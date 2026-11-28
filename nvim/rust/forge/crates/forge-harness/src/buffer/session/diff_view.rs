@@ -347,8 +347,7 @@ pub(crate) async fn update(
                 {
                     analysis.push(prepared);
                 }
-                let prefix = format!("{}:shared", id.0);
-                let prepared_root = worker(diff.analysis_pool(), 0, move || {
+                let mut retained = worker(diff.analysis_pool(), 0, move || {
                     for analysis in analysis {
                         retained.model.install(
                             &analysis.key,
@@ -369,6 +368,12 @@ pub(crate) async fn update(
                     if let Some(target) = target {
                         retained.model.section(&target, expanded, limits)?;
                     }
+                    Ok(retained)
+                })
+                .await?;
+                retained.model.highlight_demanded_hunks(&syntax).await;
+                let prefix = format!("{}:shared", id.0);
+                let prepared_root = worker(diff.analysis_pool(), 0, move || {
                     let frame = retained.model.render(&prefix)?;
                     let mut block = frame.block;
                     native_nodes(&mut block, &id, &frame.target);

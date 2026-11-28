@@ -40,7 +40,7 @@ A review opened or reopened in a new tab draws no number, sign, fold, or status 
 
 The PlanReview winbar shows review state, visibility, walkthrough progress when present, and the `? help` shortcut. The help popup reads the registered commands and configured bindings.
 
-Press `]w` or `[w` for the next or previous walkthrough step. Starting forward goes to the first comment, and starting backward goes to the last. Steps follow JSON order, so a jump can return to an earlier file. Navigation stops at either end. A jump loads a deferred body, opens the destination folds, and places the cursor on the frame. Files opened by earlier jumps stay open. When the cursor is already inside a frame, navigation starts from that frame's step.
+Press `z` or `]w` for the next walkthrough step and `y` or `[w` for the previous step. Starting forward goes to the first comment, and starting backward goes to the last. Steps follow JSON order, so a jump can return to an earlier file. Navigation stops at either end. A jump loads a deferred body, opens the destination folds, and places the cursor on the frame. Files opened by earlier jumps stay open. When the cursor is already inside a frame, navigation starts from that frame's step.
 
 `.` and `open` resolve the selected token through saved Tree-sitter coordinates. A target inside the plan is revealed in PlanReview, opening folds and restoring omitted context. A target outside the plan opens its real source buffer.
 

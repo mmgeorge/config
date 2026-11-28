@@ -432,10 +432,17 @@ T["wrapped_transcript_diff_gutter"] = function()
     vim.api.nvim_set_hl(0, "Normal", { fg = 0xffffff, bg = 0x000000 })
     vim.api.nvim_set_hl(0, "ForgeAddLineNr", { fg = 0x00ff00, bg = 0x002800 })
     vim.api.nvim_set_hl(0, "ForgeAddBg", { bg = 0x002800 })
+    vim.api.nvim_set_hl(0, "ForgeInlineAddBg", { bg = 0x005800 })
+    vim.api.nvim_set_hl(0, "@property.json", { fg = 0xcc55ff })
     local indent = 8
     local gutter = "       19  + "
     local source = "    START " .. string.rep("word ", 17)
     local line = string.rep(" ", indent + #gutter) .. source
+    local code = indent + #gutter + 4
+    local function span(capture, priority, columns)
+      return { capture = capture, priority = priority,
+        range = { start = { row = 0, column = code }, ["end"] = { row = 0, column = code + columns } } }
+    end
     assert(replica.apply_snapshot(owner, { document = owner.document, revision = 1, block = {
       { id = "diff-row", text = { line }, metadata = {
         target = {}, editable_region = {},
@@ -444,6 +451,7 @@ T["wrapped_transcript_diff_gutter"] = function()
           chunk = { { text = gutter, capture = "ForgeAddLineNr" } } } },
         decoration = { { priority = 90, capture = "ForgeAddBg",
           range = { start = { row = 0, column = indent + #gutter }, ["end"] = { row = 1, column = 0 } } } },
+        visible_decoration = { span("@property.json", 100, #"START"), span("ForgeInlineAddBg", 200, #"START word") },
       } },
     } }).kind == "Applied")
     local commands = require("forge.document_commands")
@@ -464,6 +472,8 @@ T["wrapped_transcript_diff_gutter"] = function()
     assert(continuation:find("word", 1, true) == code_column, first .. "\n" .. continuation)
     assert(not continuation:find("19  +", 1, true), continuation)
     assert(screen.attr[1][code_column - 1] == screen.attr[2][code_column - 1], "wrapped padding lost its diff background")
+    assert(screen.attr[1][code_column] ~= screen.attr[1][code_column + #"START "], "intraline background hid the syntax color")
+    assert(screen.attr[1][code_column + #"START "] ~= screen.attr[1][code_column + #"START word "], "missing intraline background")
   end
 end
 

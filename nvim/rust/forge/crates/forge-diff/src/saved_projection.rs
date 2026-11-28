@@ -1,11 +1,14 @@
 //! Shared multi-file saved diffs retain canonical sources and demand each body independently.
 
 use crate::{
-    display::{ChunkLimits, DisplayHunk, DisplayRow, RowKind},
+    display::{ChunkLimits, DisplayHunk, DisplayRow, DisplaySource, RowKind},
     engine::{DiffEngine, DiffRequest, EngineError},
     file_header::FileChange,
     patch::{PatchFile, PatchHunk, UnifiedPatch},
-    presentation::{DiffPresenter, FoldPolicy, HunkHeading, PresentationOptions, patch_rows},
+    presentation::{
+        DiffPresenter, FoldPolicy, HunkHeading, PresentationOptions, patch_rows,
+        patch_syntax::{PatchHunkSource, PatchHunkSyntax},
+    },
     saved_source::SavedDiffSource,
     source::SourcePair,
     source_projection::{SourceDiffElement, SourceDiffProjection, SourceExpansionState},
@@ -23,7 +26,12 @@ use forge_buffer::{
     text::BufferText,
 };
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, ops::Range, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    ops::Range,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone)]
 pub struct SavedDiffProjection {
@@ -77,13 +85,22 @@ pub enum SavedPatchPresentation {
 #[derive(Clone)]
 struct SavedPatchBody {
     header_offsets: Arc<[usize]>,
+    language: Option<SyntaxLanguage>,
     hunk: Vec<SavedPatchHunk>,
+}
+
+#[derive(Clone)]
+enum SavedPatchSyntax {
+    Pending(PatchHunkSource),
+    Loaded(PatchHunkSyntax),
+    Unavailable,
 }
 
 #[derive(Clone)]
 struct SavedPatchHunk {
     display: Arc<SavedPatchHunkDisplay>,
     visible_rows: usize,
+    syntax: SavedPatchSyntax,
 }
 
 struct SavedPatchHunkDisplay {
@@ -185,6 +202,7 @@ impl SavedDiffProjection {
                                     hunk.header.as_ptr() as usize - source.text.as_ptr() as usize
                                 })
                                 .collect(),
+                            language: SyntaxLanguage::for_path(&path),
                             hunk: Vec::new(),
                         },
                     }
@@ -550,6 +568,31 @@ impl SavedDiffProjection {
         }
     }
 
+    /// Load syntax for hunks whose rows are already demanded in an open file.
+    ///
+    /// Reopening and paging within a parsed hunk reuse its captures. If a language or parser
+    /// is unavailable, the hunk retains its line and intraline diff highlights.
+    pub async fn highlight_demanded_hunks(&mut self, engine: &Arc<SyntaxEngine>) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for file in self.file.iter_mut().filter(|file| file.expanded) {
+            let SavedFileContent::Hunks { body, .. } = &mut file.content else {
+                continue;
+            };
+            for hunk in body
+                .hunk
+                .iter_mut()
+                .take_while(|hunk| hunk.visible_rows > 0)
+            {
+                if let SavedPatchSyntax::Pending(source) = &hunk.syntax {
+                    hunk.syntax = match source.analyze(engine, deadline).await {
+                        Ok(syntax) => SavedPatchSyntax::Loaded(syntax),
+                        Err(_) => SavedPatchSyntax::Unavailable,
+                    };
+                }
+            }
+        }
+    }
+
     /// Render shared headings and folds, retaining targets for native on-demand expansion.
     /// Closed files emit their heading and boundary without formatting cached source bodies.
     pub fn render(&self, prefix: &str) -> Result<SavedDiffFrame, ContractError> {
@@ -749,6 +792,10 @@ impl SavedPatchBody {
                 let hunk = PatchHunk::parse_at_header(&text[self.header_offsets[next]..])
                     .map_err(|failure| ContractError(failure.0))?;
                 let (group, rows) = patch_rows(&hunk);
+                let syntax = self
+                    .language
+                    .and_then(|language| PatchHunkSource::capture(&hunk, language).ok())
+                    .map_or(SavedPatchSyntax::Unavailable, SavedPatchSyntax::Pending);
                 self.hunk.push(SavedPatchHunk {
                     display: Arc::new(SavedPatchHunkDisplay {
                         header: hunk.header.into_owned(),
@@ -756,6 +803,7 @@ impl SavedPatchBody {
                         rows,
                     }),
                     visible_rows: 0,
+                    syntax,
                 });
             }
             let hunk = self.hunk.last_mut().expect("pending hunk has display rows");
@@ -802,13 +850,26 @@ impl SavedPatchBody {
                 .chunks(128)
                 .enumerate()
             {
-                block.push(presenter.rows(
+                let mut batch = presenter.rows(
                     BlockId(format!("{id}:rows:{index}")),
                     rows,
                     &hunk.display.group,
                     None,
                     None,
-                )?);
+                )?;
+                if let SavedPatchSyntax::Loaded(syntax) = &hunk.syntax {
+                    for (index, row) in rows.iter().enumerate() {
+                        if let DisplaySource::Diff(coordinates) = row.source {
+                            syntax.append_row(
+                                &mut batch.metadata,
+                                coordinates,
+                                index,
+                                &row.text,
+                            )?;
+                        }
+                    }
+                }
+                block.push(batch);
             }
         }
         Ok(())

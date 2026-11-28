@@ -1,4 +1,5 @@
 pub mod file_review;
+pub mod patch_syntax;
 
 use std::ops::Range;
 

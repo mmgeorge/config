@@ -112,6 +112,8 @@
 
 ---@class ForgePlanReviewKeymapConfig
 ---@field checks ForgeKeymap
+---@field walkthrough_next ForgeKeymap
+---@field walkthrough_previous ForgeKeymap
 ---@field toggle_tests ForgeKeymap
 ---@field toggle_imports ForgeKeymap
 ---@field delete_tests ForgeKeymap
@@ -342,8 +344,8 @@ M.defaults = {
     },
     plan_review = {
       checks = "oc",
-      walkthrough_next = "]w",
-      walkthrough_previous = "[w",
+      walkthrough_next = { "z", "]w" },
+      walkthrough_previous = { "y", "[w" },
       toggle_tests = "ot",
       toggle_imports = "oi",
       delete_tests = "j",

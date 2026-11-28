@@ -1,12 +1,12 @@
 # Authoring `docs/walkthrough.json`
 
-`docs/walkthrough.json` is an ordered JSON array of inline review comments. `PlanReview` renders each comment after the complete declaration and before any function pseudocode. Reviewers step through entries `1..N` in order. `PlanReview` sorts files by their earliest comment index.
+`docs/walkthrough.json` is an ordered JSON array of inline review comments rendered above declarations in `PlanReview`. Reviewers step through entries `1..N` in order. `PlanReview` sorts files by their earliest comment index.
 
 ## Schema
 
 - `path` (required): changed repository-relative path (destination for renames, original for deletions).
 - `symbol` (required): qualified declaration name such as `Worker::start` (an unambiguous short name also works, and deleted files use baseline declarations).
-- `title` (required): 2 to 5 plain-text words naming the action.
+- `title` (required): 3 to 7 plain-text words naming the action and domain subject.
 - `comment` (required): nonblank Markdown rendered above the symbol.
 
 ## Selection and Order
@@ -20,7 +20,12 @@ Order entries along the runtime path from entry point through setup, execution, 
 
 ## Style
 
-Write 1 to 2 succinct imperative sentences per comment. Anchor strictly to what the diff at that symbol changes, never unchanged surrounding code or another function's work. Use `<action>` when self-explanatory and `<action>  <reason>` when the reason is non-obvious. When a `Change` or `Algorithm` block hides concrete rules behind an abstract call, spell out the limits.
+Anchor each entry strictly to what the diff at that symbol changes, never unchanged surrounding code or another function's work.
+
+- **Imperative title, declarative comment:** Name the action in `title`, then describe how the change works in 1 to 2 succinct present-tense sentences without restating the title.
+- **Add reasons only when non-obvious:** State the change on its own when self-explanatory, and include the reason only when a reviewer could not infer it from the diff.
+- **Plain English:** Name real domain objects (such as bearer tokens, search indexes, or cache lookups) and explain what checks or flags allow or block rather than repeating internal enum names, shorthand, or unnecessary symbol names.
+- **Scannable Markdown:** Use a short lead-in with bullets for multiple endpoints, rules, or branches, and **bold** or *italics* sparingly for key emphasis.
 
 ## Examples
 
@@ -31,75 +36,75 @@ Write 1 to 2 succinct imperative sentences per comment. Anchor strictly to what 
   {
     "path": "src/http/routes.rs",
     "symbol": "register_account_routes",
-    "title": "Register token API routes",
-    "comment": "Register `POST`, `GET`, and `DELETE /api/tokens` on the account router."
+    "title": "Register token management API routes",
+    "comment": "Exposes three account endpoints under `/api/tokens`:\n- `POST`: issue a new token (returns plaintext once)\n- `GET`: list prefixes, scopes, and expiry\n- `DELETE /{id}`: revoke immediately"
   },
   {
     "path": "src/auth/token_store.rs",
     "symbol": "TokenStore::create",
-    "title": "Store prefix and SHA-256 hash",
-    "comment": "Generate an `app_live_` prefix plus 32 random bytes, store only the prefix and SHA-256 hash, and return the plaintext once. The visible prefix makes log correlation possible without ever keeping raw secrets on disk."
+    "title": "Create scoped API tokens with hashed secret storage",
+    "comment": "Tokens are created with a visible prefix (`app_live_` plus 8 random characters) and 32 random secret bytes. The short prefix makes it easier to identify tokens in logs."
   },
   {
     "path": "src/auth/token_service.rs",
     "symbol": "TokenService::issue",
-    "title": "Require explicit scope allowlist",
-    "comment": "Require a nonempty scope allowlist on creation and cap access at the user's current role. Automation jobs usually need one narrow action, limiting the blast radius of a leaked CI secret."
+    "title": "Enforce explicit token scope limits",
+    "comment": "New tokens declare a narrow set of permissions:\n- Requires a nonempty scope allowlist\n- Rejects inherited full-account access\n- Caps effective permissions at the user's current role"
   },
   {
     "path": "src/auth/middleware.rs",
     "symbol": "AuthMiddleware::authenticate",
-    "title": "Intersect token scopes with role",
-    "comment": "Reject revoked or expired hashes with `401` and intersect the token's scopes with the owning user's role. Route guards then return `403` on missing scopes without changing downstream handlers."
+    "title": "Verify bearer token and scopes",
+    "comment": "Incoming bearer tokens are checked before route handlers run:\n- **Invalid tokens:** Revoked or expired hashes return `401`\n- **Scope checks:** Token scopes are intersected with the user's role so guards return `403` on missing scopes"
   },
   {
     "path": "src/auth/token_store.rs",
     "symbol": "TokenStore::touch_last_used",
-    "title": "Throttle last-used writes",
-    "comment": "Throttle `last_used_at` writes to once per hour to avoid write contention on the tokens table during bursty CI runs."
+    "title": "Throttle last-used timestamp writes",
+    "comment": "Updates are capped at **once per hour** per token, avoiding write contention on the tokens table during bursty CI runs."
   }
 ]
 ```
 
-### Multi-concern module and private hooks (Scene and snapshot plugins)
+### Multi-concern module and private hooks (Search plugin and index cutover)
 
 ```json
 [
   {
-    "path": "crates/scene/src/plugin.rs",
-    "symbol": "ScenePlugin::build",
-    "title": "Register opt-in ScenePlugin",
-    "comment": "Register `ScenePlugin` as an opt-in plugin owning scene storage, loading, and scene commands. Apps that do not use authored scenes no longer pull in scene dependencies."
+    "path": "crates/search/src/plugin.rs",
+    "symbol": "SearchPlugin::register",
+    "title": "Register search plugin",
+    "comment": "Document indexing, query routing, and admin reindex commands are wired through the new plugin."
   },
   {
-    "path": "crates/runtime/src/engine.rs",
-    "symbol": "Engine::defer",
-    "title": "Expose frame-boundary deferral",
-    "comment": "Make frame-boundary deferral public via `Engine::defer`. Now that scene loading lives outside core, external plugins need a way to schedule ordered world mutations from read-only systems and gateway commands."
+    "path": "crates/storage/src/ledger.rs",
+    "symbol": "WriteLedger::after_commit",
+    "title": "Expose post-commit change hook",
+    "comment": "External plugins can now subscribe to *committed* record changes instead of raw writes. The search plugin uses this hook so rolled-back transactions never enter the index."
   },
   {
-    "path": "crates/runtime/src/persistence.rs",
-    "symbol": "RestoreTransaction::commit",
-    "title": "Validate all hooks before swap",
-    "comment": "Require an exact match on registered persistence keys and run every prepare hook against a read-only candidate world before swapping. Any mismatch or decode error discards the candidate and leaves live state intact."
+    "path": "crates/search/src/rebuilder.rs",
+    "symbol": "IndexCutover::commit",
+    "title": "Validate staging index before cutover",
+    "comment": "The live read alias stays untouched until the full staging index passes:\n- Field and analyzer mappings must match the configured index schema\n- Smoke queries run against the **read-only** staging shard, which is discarded on any error"
   },
   {
-    "path": "crates/scene/src/loader.rs",
-    "symbol": "SceneLoader::commit_load",
-    "title": "Guard against stale async loads",
-    "comment": "Re-check that the root still wants this asset and revision before committing an async load. Late loads can arrive after a root switches scenes or unloads, and committing them would corrupt live entities."
+    "path": "crates/search/src/worker.rs",
+    "symbol": "IndexWorker::apply_batch",
+    "title": "Guard against stale index updates",
+    "comment": "Before writing a document batch, each record's write sequence is compared against the indexed entry. Retried queue deliveries can arrive out of order and would otherwise overwrite newer edits."
   },
   {
-    "path": "crates/snapshot/src/storage.rs",
-    "symbol": "SnapshotStorage::load_reload_state",
-    "title": "Consume reload file once",
-    "comment": "Clear `reload-state.json` on startup even when restore fails, while keeping named `snapshot-{name}.json` files on disk after load. Consuming reload state once prevents a broken reload file from crash-looping startup."
+    "path": "crates/search/src/recovery.rs",
+    "symbol": "RecoveryStore::load_replay_marker",
+    "title": "Consume replay marker file once",
+    "comment": "Startup replay markers are handled differently from periodic checkpoints:\n- **Replay marker (`replay.lock`):** Removed on boot *even when replay fails* to prevent restart loops\n- **Checkpoints:** Kept on disk after loading"
   },
   {
-    "path": "crates/editor/src/snapshot_proxy.rs",
-    "symbol": "EditorUiStateProxy",
-    "title": "Preserve typed editor IDs",
-    "comment": "Decode `EditorUiState` through a dedicated snapshot proxy. Reflected decoding cannot round-trip its typed IDs directly without altering `EditorSceneDocument`."
+    "path": "crates/search/src/codec.rs",
+    "symbol": "IndexedDocumentCodec",
+    "title": "Decode typed search document payloads",
+    "comment": "Stored search documents decode through a dedicated codec because generic deserialization cannot round-trip typed document IDs without breaking existing index segments on disk."
   }
 ]
 ```
@@ -111,20 +116,20 @@ Write 1 to 2 succinct imperative sentences per comment. Anchor strictly to what 
   {
     "path": "src/cache/metadata.rs",
     "symbol": "MetadataCache::get",
-    "title": "Keep cache hits lock-light",
-    "comment": "Check the cache under a read lock first and enter the sharded flight table only on a miss. Concurrent hits stay on the read-only fast path without contending on in-flight RPCs."
+    "title": "Keep metadata cache hits lock-light",
+    "comment": "Lookups check the cache under a read lock first and enter the sharded in-flight map *only* on a miss. Concurrent hits stay on the read-only fast path without waiting on upstream requests."
   },
   {
     "path": "src/cache/flight.rs",
     "symbol": "FlightTable::join_or_spawn",
     "title": "Share one upstream fetch per key",
-    "comment": "Spawn one detached broadcast fetch per missing key and remove the flight entry before broadcasting the result. Clearing the entry first ensures callers arriving after a transient failure start a fresh fetch rather than seeing the stale error."
+    "comment": "Missing keys share one detached broadcast fetch, and its in-flight entry is removed **before** broadcasting the result. Clearing the entry first lets callers arriving after a transient failure start a fresh fetch instead of seeing the stale error."
   },
   {
     "path": "src/cache/flight.rs",
     "symbol": "FlightGuard::drop",
-    "title": "Cancel only after last waiter drops",
-    "comment": "Detach the fetch task from the first caller's future and cancel it only when the final waiter drops. An early timeout on the first caller lets remaining followers finish without restarting the RPC."
+    "title": "Cancel fetch after last waiter drops",
+    "comment": "The shared fetch task runs detached from the first caller's future and cancels *only* when the final waiter drops. An early timeout on the first caller lets remaining followers finish without restarting the upstream request."
   }
 ]
 ```

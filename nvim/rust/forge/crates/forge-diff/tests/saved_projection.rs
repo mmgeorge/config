@@ -14,8 +14,8 @@ use forge_diff::{
 
 mod support;
 
-#[test]
-fn patch_only_edit_keeps_hunk_styling_across_expansion_and_paging() {
+#[tokio::test]
+async fn patch_only_edit_keeps_hunk_styling_across_expansion_and_paging() {
     let patch = concat!(
         "diff --git a/docs/walkthrough.json b/docs/walkthrough.json\n",
         "--- a/docs/walkthrough.json\n",
@@ -25,8 +25,8 @@ fn patch_only_edit_keeps_hunk_styling_across_expansion_and_paging() {
         "+    \"title\": \"New title\"\n",
         "   }\n",
         "@@ -40 +50 @@\n",
-        "-old comment\n",
-        "+new comment\n",
+        "-    \"enabled\": true\n",
+        "+    \"enabled\": false\n",
     );
     let source = SavedDiffSource {
         text: Arc::new(patch.into()),
@@ -40,12 +40,20 @@ fn patch_only_edit_keeps_hunk_styling_across_expansion_and_paging() {
     let target = frame.target.values().next().unwrap().clone();
     assert!(!rows(&model).contains("@@"));
     assert!(model.pending_source(&target.file).is_none());
+    let syntax = SyntaxEngine::new(Arc::new(AnalysisPool::new(PoolLimits {
+        workers: 1,
+        jobs: 2,
+    })));
+    model.highlight_demanded_hunks(&syntax).await;
+    assert_eq!(syntax.usage().cached_entries, 0);
 
     let first_page = ChunkLimits {
         rows: 1,
         ..Default::default()
     };
     model.section(&target, true, first_page).unwrap();
+    model.highlight_demanded_hunks(&syntax).await;
+    assert_eq!(syntax.usage().cached_entries, 2);
     let first = rows(&model);
     assert!(first.contains("@@ -10,2 +20,2 @@"));
     assert!(first.contains("Old title"));
@@ -57,11 +65,15 @@ fn patch_only_edit_keeps_hunk_styling_across_expansion_and_paging() {
     model.section(&target, false, first_page).unwrap();
     assert!(!rows(&model).contains("Old title"));
     model.section(&target, true, first_page).unwrap();
+    model.highlight_demanded_hunks(&syntax).await;
+    assert_eq!(syntax.usage().cached_entries, 2);
     assert_eq!(rows(&model), first);
 
     model
         .section(&target, true, ChunkLimits::default())
         .unwrap();
+    model.highlight_demanded_hunks(&syntax).await;
+    assert_eq!(syntax.usage().cached_entries, 4);
     assert!(!model.more());
     let frame = model.render("edit").unwrap();
     let hunk = frame
@@ -82,9 +94,27 @@ fn patch_only_edit_keeps_hunk_styling_across_expansion_and_paging() {
         assert!(hunk.metadata.visible_decoration.iter().any(|decoration| {
             decoration.range.start.row == row && decoration.capture == emphasis
         }));
+        let syntax = |capture, expected| {
+            hunk.metadata.visible_decoration.iter().any(|decoration| {
+                let range = &decoration.range;
+                range.start.row == row
+                    && decoration.capture == capture
+                    && &hunk.text.row(row).unwrap()[range.start.column..range.end.column]
+                        == expected
+            })
+        };
+        assert!(syntax("@property.json", "\"title\""));
+        assert!(syntax(
+            "@string.json",
+            if row == 0 {
+                "\"Old title\""
+            } else {
+                "\"New title\""
+            }
+        ));
     }
     let formatted = rows(&model);
-    assert!(formatted.contains("@@ -40 +50 @@\nold comment\nnew comment"));
+    assert!(formatted.contains("@@ -40 +50 @@\n    \"enabled\": true\n    \"enabled\": false"));
     model = model
         .reconfigure(
             DiffViewOptions {

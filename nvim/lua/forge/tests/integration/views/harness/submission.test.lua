@@ -36,6 +36,12 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       toolCallId:`skill-read-${prompt}`,kind:'read',title:'Read fixture',status:'completed',rawInput:{path:process.argv[4]}}}});
     write({method:'session/update',params:{sessionId:'native',update:{sessionUpdate:'tool_call',
       toolCallId:`edit-${prompt}`,kind:'edit',title:'File changes',status:'interrupted'}}});
+    if (prompt === 2) {
+      const oldText = '{\n  "first": true,\n  "second": true,\n  "third": true,\n  "fourth": true,\n  "title": "Old title"\n}\n';
+      write({method:'session/update',params:{sessionId:'native',update:{sessionUpdate:'tool_call',
+        toolCallId:'walkthrough-edit',kind:'edit',title:'Edit walkthrough',status:'completed',
+        content:[{type:'diff',path:'docs/walkthrough.json',oldText,newText:oldText.replace('Old title','New title')}]}}});
+    }
     write({method:'session/update',params:{sessionId:'native',update:{sessionUpdate:'agent_message_chunk',
       content:{type:'text',text:'ACP_SUBMISSION_ACCEPTED'}}}});
     result = {stopReason:'end_turn'};
@@ -190,6 +196,43 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       assert(visible:find(read_label, 1, true) and visible:find("Edits", 1, true))
       assert(visible:find("1 unsuccessful", 1, true), "failed ACP edit lost its outcome")
       vim.api.nvim_set_current_win(state.transcript_win)
+      local function expand_row(label, kind)
+        local section
+        wait_until(function()
+          for row, text in ipairs(buffer.lines(state.transcript_buf)) do
+            if text:find(label, 1, true) then
+              local location = require("forge.buffer").locate(transcript, row - 1, 0)
+              local node = location and transcript.sequence.node[location.block].entry.metadata.node
+              if node and node ~= vim.NIL and node.kind == kind then
+                section = node.id
+                return true
+              end
+            end
+          end
+        end, label .. " did not appear")
+        state.presentation.set_section(section, true, false)
+      end
+      expand_row("Edits · 2 operations", "changes")
+      expand_row("Changed 1 file", "changes")
+      assert(not buffer.text(state.transcript_buf):find("New title", 1, true), "closed diff loaded its body")
+      expand_row("walkthrough.json", "file")
+      wait_until(function()
+        for row, text in ipairs(buffer.lines(state.transcript_buf)) do
+          if text:find("New title", 1, true) then
+            local location = require("forge.buffer").locate(transcript, row - 1, 0)
+            local entry = transcript.sequence.node[location.block].entry
+            local capture = {}
+            for _, span in ipairs(entry.metadata.visible_decoration or {}) do
+              if span.range.start.row == location.position.row then
+                capture[span.capture] = text:sub(span.range.start.column + 1, span.range["end"].column)
+              end
+            end
+            return capture["@property.json"] == '"title"' and capture["@string.json"] == '"New title"'
+              and capture.ForgeInlineAddBg ~= nil
+          end
+        end
+        return false
+      end, "opened patch hunk did not get source and diff highlights")
       for row, text in ipairs(buffer.lines(state.transcript_buf)) do
         if text:find(read_label, 1, true) or text:find("Edits", 1, true) then
           vim.api.nvim_win_set_cursor(state.transcript_win, { row, 0 })

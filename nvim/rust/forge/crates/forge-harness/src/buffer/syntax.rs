@@ -6,7 +6,8 @@ use forge_buffer::block::{BlockMetadata, BufferBlock};
 use forge_buffer::identity::{BlockId, TargetId};
 use forge_buffer::markdown::MarkdownCode;
 use forge_buffer::text::BufferText;
-use forge_diff::patch::{PatchHunk, UnifiedPatch};
+use forge_diff::patch::UnifiedPatch;
+use forge_diff::presentation::patch_syntax::PatchHunkSource;
 use forge_diff::source::{Representation, SourceVersion};
 use forge_diff::syntax::{SyntaxEngine, SyntaxLanguage, SyntaxRequest};
 use forge_diff::workers::WorkPriority;
@@ -116,23 +117,12 @@ impl SavedDiffSyntax {
             };
             let file_id = super::changes::file_identity(&self.target.0, path);
             for (hunk_index, hunk) in file.hunk.iter().enumerate() {
-                let old_request = SyntaxRequest {
-                    source: fragment(hunk, true)?,
-                    language,
-                    priority: WorkPriority::Visible,
-                    deadline: Some(deadline),
-                };
-                let new_request = SyntaxRequest {
-                    source: fragment(hunk, false)?,
-                    language,
-                    priority: WorkPriority::Visible,
-                    deadline: Some(deadline),
-                };
-                let (old, new) =
-                    tokio::try_join!(engine.analyze(old_request), engine.analyze(new_request))
-                        .map_err(|error| {
-                            anyhow::anyhow!("Saved diff syntax analysis failed: {error:?}")
-                        })?;
+                let syntax = PatchHunkSource::capture(hunk, language)?
+                    .analyze(engine, deadline)
+                    .await
+                    .map_err(|error| {
+                        anyhow::anyhow!("Saved diff syntax analysis failed: {error:?}")
+                    })?;
                 let hunk_id = format!("{file_id}:hunk:{hunk_index}");
                 for (batch, rows) in hunk.row.chunks(128).enumerate() {
                     let mut result = BufferBlock {
@@ -143,19 +133,9 @@ impl SavedDiffSyntax {
                         metadata: BlockMetadata::default(),
                     };
                     for (index, row) in rows.iter().enumerate() {
-                        let (syntax, source_row) = match row.coordinates() {
-                            forge_diff::display::RowCoordinates::Added { new_line }
-                            | forge_diff::display::RowCoordinates::Context { new_line, .. } => {
-                                (&new, new_line - hunk.new_lines.start)
-                            }
-                            forge_diff::display::RowCoordinates::Removed { old_line } => {
-                                (&old, old_line - hunk.old_lines.start)
-                            }
-                        };
-                        forge_diff::projection::append_syntax_row(
+                        syntax.append_row(
                             &mut result.metadata,
-                            syntax,
-                            source_row,
+                            row.coordinates(),
                             index,
                             row.text.trim_end_matches('\r'),
                         )?;
@@ -166,18 +146,4 @@ impl SavedDiffSyntax {
         }
         Ok(block)
     }
-}
-
-/// Reconstruct one hunk side without filling absent file ranges or mixing replacement sides.
-fn fragment(hunk: &PatchHunk<'_>, old: bool) -> Result<SourceVersion> {
-    let mut text = Vec::new();
-    for row in &hunk.row {
-        if (old && row.old_line().is_some()) || (!old && row.new_line().is_some()) {
-            text.extend_from_slice(row.text.as_bytes());
-            if !row.no_newline {
-                text.push(b'\n');
-            }
-        }
-    }
-    Ok(SourceVersion::new(text, Representation::Raw)?)
 }

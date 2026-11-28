@@ -101,7 +101,9 @@ T["walkthrough keys reveal deferred files and show the active step"] = function(
   end
   winbar(0)
   assert(nodes.closed(replica, file_a) and nodes.closed(replica, file_b))
-  keymap.invoke("]w")
+  eq(keymap.get("z").callback, keymap.get("]w").callback)
+  eq(keymap.get("y").callback, keymap.get("[w").callback)
+  keymap.feed("z")
   eq(pending.input.action, "walkthrough_next")
   local loaded = delivery(pending.input.document, true)
   loaded.jump, loaded.walkthrough = { block = step(1), position = position }, { step = 1, total = 3 }
@@ -113,7 +115,7 @@ T["walkthrough keys reveal deferred files and show the active step"] = function(
 
   local _, third = replica.sequence:position(step(3))
   vim.api.nvim_win_set_cursor(review.win, { replica.physical_row(third) + 1, 3 })
-  keymap.invoke("[w")
+  keymap.feed("y")
   eq(pending.input.action, "walkthrough_previous")
   eq(pending.input.block, step(3))
   pending.callback({ jump = { block = step(2), position = position },
