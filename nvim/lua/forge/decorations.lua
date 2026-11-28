@@ -3,6 +3,7 @@ local gutter = require("forge.gutter")
 local sessions = setmetatable({}, { __mode = "v" })
 local namespace = vim.api.nvim_create_namespace("forge.visible.decorations")
 local code_info = {}
+local visual_window, visual_first, visual_last
 
 ---Identify background captures that fill the display row beyond its text.
 ---@param capture string
@@ -67,24 +68,27 @@ local function build(values, first, last)
     finish = math.max(end_row, left and left.finish or -1, right and right.finish or -1) }
 end
 
-local function emit(tree, buffer, row, relative, prefix, indent, continuation)
+local function emit(tree, buffer, row, relative, prefix, indent, continuation, padding_highlight)
   if not tree or tree.finish < relative then return end
-  emit(tree.left, buffer, row, relative, prefix, indent, continuation)
+  emit(tree.left, buffer, row, relative, prefix, indent, continuation, padding_highlight)
   local span = tree.span
   if span.range.start.row > relative then return end
   local projected = M.project_row(span, relative, row, nil, prefix)
   if projected then
     projected.options.ephemeral = true
     if projected.options.hl_eol and indent > 0 then
+      -- Repeated wrap padding also overlays the first screen line.
+      local background = padding_highlight or span.capture
       local chunks, column = {}, 0
       for _, marker in ipairs(continuation or {}) do
         if marker.column < indent then
-          chunks[#chunks + 1] = { string.rep(" ", marker.column - column), span.capture }
-          chunks[#chunks + 1] = { marker.text, { span.capture, marker.capture } }
+          chunks[#chunks + 1] = { string.rep(" ", marker.column - column), background }
+          local marker_highlight = padding_highlight and { marker.capture, padding_highlight } or { background, marker.capture }
+          chunks[#chunks + 1] = { marker.text, marker_highlight }
           column = marker.column + #marker.text
         end
       end
-      chunks[#chunks + 1] = { string.rep(" ", indent - column), span.capture }
+      chunks[#chunks + 1] = { string.rep(" ", indent - column), background }
       projected.options.virt_text = chunks
       projected.options.virt_text_win_col = 0
       projected.options.virt_text_repeat_linebreak = true
@@ -92,14 +96,21 @@ local function emit(tree, buffer, row, relative, prefix, indent, continuation)
     end
     vim.api.nvim_buf_set_extmark(buffer, namespace, row, projected.column, projected.options)
   end
-  emit(tree.right, buffer, row, relative, prefix, indent, continuation)
+  emit(tree.right, buffer, row, relative, prefix, indent, continuation, padding_highlight)
 end
 
 vim.api.nvim_set_decoration_provider(namespace, {
-  on_win = function(_, _, buffer)
+  on_win = function(_, window, buffer)
     local session = sessions[buffer]
     if session and session.prepare_source then session.prepare_source() end
-    return session and session.status == "Applied" and not session.applying or false
+    if not session or session.status ~= "Applied" or session.applying then return false end
+    visual_window = nil
+    if window == vim.api.nvim_get_current_win() and vim.api.nvim_get_mode().mode == "V" then
+      local anchor = vim.fn.line("v") - 1
+      local cursor = vim.api.nvim_win_get_cursor(window)[1] - 1
+      visual_window, visual_first, visual_last = window, math.min(anchor, cursor), math.max(anchor, cursor)
+    end
+    return true
   end,
   on_line = function(_, window, buffer, row)
     local session = sessions[buffer]
@@ -130,8 +141,11 @@ vim.api.nvim_set_decoration_provider(namespace, {
       require("forge.content_layout").draw_fold(window, buffer, namespace, row,
         node.entry.metadata.layout, require("forge.nodes").display(node.entry))
     end
-    if indent > 0 then emit(node.entry.row_background, buffer, row, relative, prefix, indent, continuation) end
-    emit(node.entry.visible_decoration, buffer, row, relative, prefix, indent, continuation)
+    local padding_highlight = window == visual_window and row >= visual_first and row <= visual_last and "Visual" or nil
+    if indent > 0 then
+      emit(node.entry.row_background, buffer, row, relative, prefix, indent, continuation, padding_highlight)
+    end
+    emit(node.entry.visible_decoration, buffer, row, relative, prefix, indent, continuation, padding_highlight)
     local source_overlay = node.entry.source_overlay_row[relative]
     if source_overlay or node.entry.source_highlight then
       local mode = vim.api.nvim_get_mode().mode:sub(1, 1):lower()
@@ -144,7 +158,7 @@ vim.api.nvim_set_decoration_provider(namespace, {
       end
       local reveal = vim.wo[window].conceallevel == 0
         or (selected and not vim.wo[window].concealcursor:find(mode, 1, true))
-      if not reveal then emit(node.entry.source_highlight, buffer, row, relative, prefix, indent) end
+      if not reveal then emit(node.entry.source_highlight, buffer, row, relative, prefix, indent, nil, padding_highlight) end
       for _, overlay in ipairs(source_overlay or {}) do
         local right_aligned = overlay.capture == "ForgeRightAlignedOwner"
         if not reveal or right_aligned then

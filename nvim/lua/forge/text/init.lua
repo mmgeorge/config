@@ -1,5 +1,9 @@
 local M = {}
 local configured=false
+local prompt_filetypes = {
+  ForgeHarnessInput = true,
+  ForgePlanCommentInput = true,
+}
 
 ---@param buffer integer
 ---@param owner? table
@@ -7,9 +11,10 @@ function M.attach(buffer,owner)
   local config=require("forge.infra.config").options.text_correction
   if not config or not vim.api.nvim_buf_is_valid(buffer) then return end
   local explicit=owner~=nil
-  owner=owner or {kind=vim.bo[buffer].filetype=="markdown" and "markdown" or vim.bo[buffer].filetype=="gitcommit" and "commit"
-    or vim.bo[buffer].filetype=="ForgeHarnessInput" and "prompt"
-    or (vim.bo[buffer].filetype=="text" or vim.bo[buffer].filetype=="mail") and "prose" or "source"}
+  local filetype = vim.bo[buffer].filetype
+  owner=owner or {kind=filetype=="markdown" and "markdown" or filetype=="gitcommit" and "commit"
+    or prompt_filetypes[filetype] and "prompt"
+    or (filetype=="text" or filetype=="mail") and "prose" or "source"}
   owner.explicit=explicit
   owner.root=owner.root or vim.b[buffer].forge_workspace or vim.fs.root(vim.api.nvim_buf_get_name(buffer),{ ".git" }) or vim.fn.getcwd()
   if config.enabled then require("forge.text.input").attach(buffer,owner) end
@@ -28,6 +33,13 @@ function M.detach(buffer)
   if package.loaded["forge.text.harper"] then require("forge.text.harper").detach(buffer) end
 end
 
+local function attach_detected(buffer)
+  if not vim.api.nvim_buf_is_loaded(buffer) then return end
+  local options = vim.bo[buffer]
+  local filetype = options.filetype
+  if filetype ~= "" and (options.buftype == "" or prompt_filetypes[filetype]) then M.attach(buffer) end
+end
+
 function M.setup()
   require("forge.text.harper").setup()
   if package.loaded["forge.text.input"] then require("forge.text.input").invalidate_all() end
@@ -35,8 +47,7 @@ function M.setup()
     configured=true
     local group=vim.api.nvim_create_augroup("ForgeTextCorrection",{clear=true})
     vim.api.nvim_create_autocmd({"FileType","BufEnter","BufReadPost"},{group=group,callback=function(event)
-      local filetype=vim.bo[event.buf].filetype
-      if filetype~="" and (vim.bo[event.buf].buftype=="" or filetype=="ForgeHarnessInput") then M.attach(event.buf) end
+      attach_detected(event.buf)
     end})
     vim.api.nvim_create_autocmd("BufWritePre",{group=group,callback=function(event) M.invalidate(event.buf) end})
     vim.api.nvim_create_autocmd("BufWritePost",{group=group,callback=function(event)
@@ -55,7 +66,7 @@ function M.setup()
     if package.loaded["forge.text.input"] then require("forge.text.input").detach_all() end
   end
   for _, buffer in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_loaded(buffer) and vim.bo[buffer].filetype~="" and vim.bo[buffer].buftype=="" then M.attach(buffer) end
+    attach_detected(buffer)
   end
 end
 

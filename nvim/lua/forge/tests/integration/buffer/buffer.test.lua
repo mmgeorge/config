@@ -255,6 +255,69 @@ T["markdown_follows_scroll_inside_a_message"] = function()
   owner.close()
 end
 
+T["visual_line_with_gutter_highlights_wrapped_diff_padding"] = function()
+  local child = MiniTest.new_child_neovim()
+  child.start({ "-u", "NONE", "-i", "NONE" })
+  MiniTest.finally(function() pcall(child.stop) end)
+  child.api.nvim_ui_attach(48, 16, { rgb = true })
+  child.lua([[vim.api.nvim__inspect_cell(1, 0, 0)]])
+  local source = "    nested " .. string.rep("word ", 10) .. "tail"
+  local prefix = "    8  +    "
+  child.lua([[
+    local runtime, source, prefix = ...
+    vim.opt.rtp:prepend(runtime)
+    local replica = require("forge.buffer")
+    local owner = replica.open("selected-diff")
+    owner.materialized_prefix = true
+    vim.api.nvim_set_current_buf(owner.buffer)
+    vim.wo.number, vim.wo.signcolumn, vim.wo.foldcolumn = false, "no", "0"
+    vim.wo.wrap, vim.wo.linebreak, vim.wo.breakindent = true, true, true
+    vim.wo.breakindentopt = "shift:0"
+    vim.api.nvim_set_hl(0, "Normal", { fg = 0xffffff, bg = 0x000000 })
+    vim.api.nvim_set_hl(0, "Visual", { bg = 0x123456 })
+    vim.api.nvim_set_hl(0, "ForgeAddBg", { bg = 0x002800 })
+    vim.api.nvim_set_hl(0, "ForgeAddLineNr", { fg = 0x00ff00, bg = 0x002800 })
+    local metadata = { target = {}, editable_region = {}, gutter = {}, decoration = {} }
+    for row = 0, 1 do
+      local position = { row = row, column = 0 }
+      metadata.gutter[#metadata.gutter + 1] = { position = position, priority = 100,
+        chunk = { { text = prefix, capture = "ForgeAddLineNr" } } }
+      metadata.decoration[#metadata.decoration + 1] = { capture = "ForgeAddBg", priority = 90,
+        range = { start = position, ["end"] = { row = row + 1, column = 0 } } }
+    end
+    assert(replica.apply_snapshot(owner, { document = owner.document, revision = 1, block = {
+      { id = "source", text = { string.rep(" ", #prefix) .. source, string.rep(" ", #prefix) .. "unselected" },
+        metadata = metadata },
+    } }).kind == "Applied")
+    owner.decoration_location = function(row)
+      local location = replica.locate(owner, row, 0)
+      if location then location.display_indent = #prefix end
+      return location
+    end
+    local commands = require("forge.document_commands")
+    vim.api.nvim_win_set_cursor(0, { 1, #prefix })
+    commands.attach_selection(owner, { normalize = true }).start()
+    assert(vim.deep_equal(commands.selection_lines(owner), { prefix .. source }))
+  ]], { vim.fs.normalize(vim.fn.fnamemodify("nvim", ":p")), source, prefix })
+  local function backgrounds()
+    return child.lua([[
+      vim.cmd("redraw!")
+      local function background(row, column)
+        return vim.api.nvim__inspect_cell(1, row - 1, column - 1)[2].background or -1
+      end
+      return { background(1, 6), background(1, 14), background(1, 18),
+        background(2, 14), background(2, 45), background(3, 14) }
+    ]])
+  end
+  local visual, added = 0x123456, 0x002800
+  MiniTest.expect.equality(backgrounds(), { visual, visual, visual, visual, visual, added })
+  child.type_keys("<Esc>")
+  MiniTest.expect.equality(backgrounds(), { added, added, added, added, added, added })
+  child.type_keys("V")
+  local native = backgrounds()
+  MiniTest.expect.equality({ native[2], native[3], native[4], native[6] }, { visual, visual, visual, added })
+end
+
 T["row_prefix"] = function()
   local replica = require("forge.buffer")
   local gutter = require("forge.gutter")

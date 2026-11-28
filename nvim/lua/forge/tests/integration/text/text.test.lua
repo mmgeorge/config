@@ -377,6 +377,31 @@ T["eligibility"] = function()
   assert(fixture.exec('return #text_requests')==requests,'read-only native text was admitted')
 end
 
+T["plan_review_prompts"] = function()
+  local fixture = text_fixture.open()
+  MiniTest.finally(fixture.close)
+  fixture.exec([[
+    local buffer, window = vim.api.nvim_get_current_buf(), vim.api.nvim_get_current_win()
+    vim.bo[buffer].filetype = 'forge'
+    require('forge.draft_comments').attach(buffer, window, { 'Proposed change' }, {},
+      { markdown = true, popup_input = true })
+  ]])
+  for _, question in ipairs({ true, false }) do
+    fixture.exec([[
+      vim.api.nvim_win_set_cursor(0, { 1, 0 })
+      local target = assert(require('forge.draft_comments').input_target(vim.api.nvim_get_current_buf()))
+      require('forge.views.plan_review.comment_input').open(target, ..., function() end)
+    ]], { question })
+    fixture.type('i ')
+    fixture.wait('I ')
+    fixture.type('recieve ')
+    fixture.wait('I receive ')
+    fixture.type('<C-c>')
+    wait_until(function() return fixture.exec('return vim.bo.filetype') == 'forge' end,
+      'closing the prompt did not restore the review buffer')
+  end
+end
+
 T["comment_context"] = function()
   local fixture = text_fixture.open()
   MiniTest.finally(fixture.close)
