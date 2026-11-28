@@ -413,6 +413,60 @@ T["row_prefix"] = function()
   end
 end
 
+T["wrapped_transcript_diff_gutter"] = function()
+  local child = MiniTest.new_child_neovim()
+  child.start({ "-u", "NONE", "-i", "NONE" })
+  MiniTest.finally(function() pcall(child.stop) end)
+  child.api.nvim_ui_attach(56, 16, { rgb = true })
+  child.lua([[
+    vim.opt.rtp:prepend(...)
+    local replica = require("forge.buffer")
+    local layout = require("forge.views.harness.layout")
+    local owner = replica.open("wrapped-transcript-diff")
+    vim.api.nvim_set_current_buf(owner.buffer)
+    layout.configure_transcript_buffer(owner.buffer)
+    vim.wo.number, vim.wo.relativenumber, vim.wo.signcolumn, vim.wo.foldcolumn = false, false, "yes:1", "0"
+    vim.wo.wrap, vim.wo.linebreak, vim.wo.breakindent = true, true, layout.transcript_wrapping.indent
+    vim.wo.breakindentopt = layout.transcript_wrapping.options
+    vim.o.laststatus, vim.o.showtabline, vim.o.showmode, vim.o.ruler = 0, 0, false, false
+    vim.api.nvim_set_hl(0, "Normal", { fg = 0xffffff, bg = 0x000000 })
+    vim.api.nvim_set_hl(0, "ForgeAddLineNr", { fg = 0x00ff00, bg = 0x002800 })
+    vim.api.nvim_set_hl(0, "ForgeAddBg", { bg = 0x002800 })
+    local indent = 8
+    local gutter = "       19  + "
+    local source = "    START " .. string.rep("word ", 17)
+    local line = string.rep(" ", indent + #gutter) .. source
+    assert(replica.apply_snapshot(owner, { document = owner.document, revision = 1, block = {
+      { id = "diff-row", text = { line }, metadata = {
+        target = {}, editable_region = {},
+        layout = { indent = indent + 2, source_indent = indent },
+        gutter = { { placement = "overlay", priority = 100, position = { row = 0, column = indent },
+          chunk = { { text = gutter, capture = "ForgeAddLineNr" } } } },
+        decoration = { { priority = 90, capture = "ForgeAddBg",
+          range = { start = { row = 0, column = indent + #gutter }, ["end"] = { row = 1, column = 0 } } } },
+      } },
+    } }).kind == "Applied")
+    local commands = require("forge.document_commands")
+    local selection = commands.attach_selection(owner, { normalize = true })
+    vim.api.nvim_win_set_cursor(0, { 1, 0 })
+    selection.start()
+    assert(commands.selection_lines(owner)[1] == string.rep(" ", indent) .. gutter .. source)
+    selection.close()
+    vim.cmd("normal! \27")
+  ]], { vim.fs.normalize(vim.fn.fnamemodify("nvim", ":p")) })
+  for _, width in ipairs({ 56, 80 }) do
+    child.api.nvim_ui_try_resize(width, 16)
+    local screen = child.get_screenshot()
+    local first = table.concat(screen.text[1])
+    local continuation = table.concat(screen.text[2])
+    local code_column = assert(first:find("START", 1, true), first)
+    assert(first:find("19  +", 1, true), first)
+    assert(continuation:find("word", 1, true) == code_column, first .. "\n" .. continuation)
+    assert(not continuation:find("19  +", 1, true), continuation)
+    assert(screen.attr[1][code_column - 1] == screen.attr[2][code_column - 1], "wrapped padding lost its diff background")
+  end
+end
+
 -- requires-forge-host
 T["source"] = function()
   local source, state

@@ -9,7 +9,7 @@ use forge_buffer::{
 use forge_diff::{
     display::ChunkLimits,
     engine::DiffEngine,
-    saved_projection::{SavedDiffProjection, SavedDiffTarget},
+    saved_projection::{SavedDiffProjection, SavedDiffTarget, SavedPatchPresentation},
     saved_source::SavedDiffSource,
     source::{Representation, SourceVersion},
     syntax::SyntaxEngine,
@@ -77,7 +77,10 @@ impl SourceDocumentService {
                     saved_worker(diff.analysis_pool(), input_bytes, move || {
                         let original =
                             SourceVersion::from_shared(source.text.clone(), Representation::Raw)?;
-                        Ok((original, SavedDiffProjection::new(source)))
+                        Ok((
+                            original,
+                            SavedDiffProjection::new(source, SavedPatchPresentation::Raw),
+                        ))
                     })
                     .await?;
                 let model = match model {

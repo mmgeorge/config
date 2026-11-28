@@ -11,7 +11,7 @@ use forge_buffer::{
 use forge_diff::{
     display::ChunkLimits,
     engine::DiffEngine,
-    saved_projection::{SavedDiffProjection, SavedDiffTarget},
+    saved_projection::{SavedDiffProjection, SavedDiffTarget, SavedPatchPresentation},
     syntax::SyntaxEngine,
     view::{DiffCapabilities, DiffViewAction, DiffViewRequest, DiffViewState, DiffVisibility},
     workers::{AnalysisPool, WorkBudget, WorkPriority},
@@ -274,7 +274,8 @@ pub(crate) async fn update(
                                 captured.text,
                             );
                             let mut model =
-                                SavedDiffProjection::new(source).map_err(anyhow::Error::msg)?;
+                                SavedDiffProjection::new(source, SavedPatchPresentation::Hunks)
+                                    .map_err(anyhow::Error::msg)?;
                             model.collapse_files();
                             if let Some(previous) = previous_model {
                                 model.inherit_expansion(&previous);
@@ -664,7 +665,8 @@ fn replace_tree(
         .layout
         .as_ref()
         .map_or(UNNESTED_INDENT, |layout| layout.indent);
-    let nested = replacement.iter().cloned().map(|mut block| {
+    let mut nested = Vec::with_capacity(replacement.len() + 1);
+    for mut block in replacement.iter().cloned() {
         block
             .metadata
             .layout
@@ -674,9 +676,11 @@ fn replace_tree(
                 source_indent: 0,
             })
             .indent += nesting;
-        block
-    });
-    block.splice(start + 1..=end, nested.chain(std::iter::once(boundary)));
+        super::super::layout::materialize_diff(&mut block)?;
+        nested.push(block);
+    }
+    nested.push(boundary);
+    block.splice(start + 1..=end, nested);
     let replacement_end = start + replacement.len() + 1;
     for (index, block) in block.iter_mut().enumerate() {
         if index > start && index <= replacement_end {
@@ -712,7 +716,9 @@ async fn worker<Value: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forge_buffer::block::{BlockMetadata, FoldRange};
+    use forge_buffer::block::{
+        BlockMetadata, Decoration, FoldRange, Gutter, GutterPlacement, TextChunk, TextRange,
+    };
     use forge_buffer::text::BufferText;
 
     /// Build one block whose content column is `indent`, or unset when absent.
@@ -755,13 +761,31 @@ mod tests {
             laid_out_block("changes:body", "Created notes/wave.txt +1 -0", Some(6))?,
             laid_out_block("following", "● Next row", Some(2))?,
         ];
+        let mut source = laid_out_block("changes:shared:file:0:source", "wave", Some(4))?;
+        source.metadata.gutter.push(Gutter {
+            placement: GutterPlacement::Inline,
+            position: TextPosition { row: 0, column: 0 },
+            chunk: vec![TextChunk {
+                text: "  1 + ".into(),
+                capture: "ForgeAddLineNr".into(),
+            }],
+            priority: 100,
+        });
+        source.metadata.visible_decoration.push(Decoration {
+            range: TextRange {
+                start: TextPosition { row: 0, column: 0 },
+                end: TextPosition { row: 0, column: 4 },
+            },
+            capture: "ForgeInlineAddBg".into(),
+            priority: 200,
+        });
         let replacement = [
             laid_out_block(
                 "changes:shared:file:0",
                 "Created notes/wave.txt +1 -0",
                 None,
             )?,
-            laid_out_block("changes:shared:file:0:source", "wave", Some(4))?,
+            source,
         ];
         replace_tree(&mut block, &TargetId("changes".into()), &replacement)?;
         let indent = block
@@ -783,6 +807,19 @@ mod tests {
                 ("following", Some(2)),
             ]
         );
+        assert_eq!(
+            block[1].text.row(0),
+            Some("    Created notes/wave.txt +1 -0")
+        );
+        let source = &block[2];
+        assert_eq!(source.text.row(0), Some("            wave"));
+        assert_eq!(source.metadata.gutter[0].position.column, 6);
+        assert_eq!(
+            source.metadata.gutter[0].placement,
+            GutterPlacement::Overlay
+        );
+        let emphasis = &source.metadata.visible_decoration[0].range;
+        assert_eq!((emphasis.start.column, emphasis.end.column), (12, 16));
         Ok(())
     }
 }

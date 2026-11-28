@@ -10,6 +10,7 @@ local M = {}
 ---@field chunk {text: string, capture: string}[]
 ---@field priority integer
 ---@field width integer
+---@field overlay? boolean
 
 ---@class ForgeRowLayout
 ---@field column integer
@@ -47,15 +48,15 @@ function M.prepare(entry, read_row)
   entry.row_layout = {}
   ---@type ForgePrefixSign[]
   entry.prefix_sign = {}
-  local function append(row, column, chunks, priority)
+  local function append(row, column, chunks, priority, overlay)
     local row_layout = entry.row_layout[row]
     if not row_layout then
       row_layout = { column = column, width = 0, insertion = {}, continuation = {} }
       entry.row_layout[row] = row_layout
     end
     local insertion = row_layout.insertion[#row_layout.insertion]
-    if not insertion or insertion.position.column ~= column then
-      insertion = { position = { row = row, column = column }, chunk = {}, priority = priority, width = 0 }
+    if not insertion or insertion.position.column ~= column or insertion.overlay ~= overlay then
+      insertion = { position = { row = row, column = column }, chunk = {}, priority = priority, width = 0, overlay = overlay }
       row_layout.insertion[#row_layout.insertion + 1] = insertion
     end
     insertion.priority = math.max(insertion.priority, priority)
@@ -95,7 +96,9 @@ function M.prepare(entry, read_row)
         chunks = indent and { { text = indent, capture = "Normal" } } or {}
       end
     end
-    if #chunks > 0 then append(gutter.position.row, gutter.position.column, chunks, gutter.priority) end
+    if #chunks > 0 then
+      append(gutter.position.row, gutter.position.column, chunks, gutter.priority, gutter.placement == "overlay" or nil)
+    end
   end
   for row, row_layout in pairs(entry.row_layout) do
     local preceding_width = 0
@@ -110,7 +113,7 @@ function M.prepare(entry, read_row)
       end
       local width = 0
       for _, chunk in ipairs(insertion.chunk) do
-        if (chunk.text == "+" or chunk.text == "~" or chunk.text == "-")
+        if not insertion.overlay and (chunk.text == "+" or chunk.text == "~" or chunk.text == "-")
           and (chunk.capture == "ForgeAddLineNr" or chunk.capture == "ForgeModifyLineNr" or chunk.capture == "ForgeDeleteLineNr") then
           row_layout.continuation[#row_layout.continuation + 1] = {
             column = start + width, text = chunk.text, capture = chunk.capture,
@@ -119,7 +122,7 @@ function M.prepare(entry, read_row)
         width = width + vim.fn.strdisplaywidth(chunk.text, start + width)
       end
       insertion.width = width
-      preceding_width = preceding_width + width
+      if not insertion.overlay then preceding_width = preceding_width + width end
     end
     local first = row_layout.insertion[1]
     row_layout.column, row_layout.width = first.position.column, first.width
@@ -134,7 +137,7 @@ function M.leading_width(entry, row)
   local width = 0
   local layout = entry.row_layout and entry.row_layout[row]
   for _, insertion in ipairs(layout and layout.insertion or {}) do
-    if insertion.position.column == 0 then width = width + insertion.width end
+    if insertion.position.column == 0 and not insertion.overlay then width = width + insertion.width end
   end
   return width
 end
@@ -172,9 +175,10 @@ function M.install(buffer, namespace, start_row, entry, physical_row, materializ
         for _, chunk in ipairs(insertion.chunk) do chunks[#chunks + 1] = { chunk.text, chunk.capture } end
         local leading = materialized and M.leading_width(entry, row) or 0
         local column = insertion.position.column == 0 and 0 or insertion.position.column + leading
+        local overlay = insertion.overlay or materialized and column == 0
         marks[#marks + 1] = vim.api.nvim_buf_set_extmark(buffer, namespace,
           target_row, column, {
-          virt_text = chunks, virt_text_pos = materialized and column == 0 and "overlay" or "inline", hl_mode = "combine", priority = insertion.priority,
+          virt_text = chunks, virt_text_pos = overlay and "overlay" or "inline", hl_mode = "combine", priority = insertion.priority,
           right_gravity = true, strict = true,
         })
       end

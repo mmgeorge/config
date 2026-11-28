@@ -3,7 +3,7 @@ use std::sync::Arc;
 use forge_diff::{
     display::ChunkLimits,
     raw::compute_hunks,
-    saved_projection::{SavedDiffProjection, SavedDiffTarget},
+    saved_projection::{SavedDiffProjection, SavedDiffTarget, SavedPatchPresentation},
     saved_source::{SavedDiffSource, SavedFileSource},
     source::{Representation, SourcePair, SourceVersion},
     source_projection::SourceDiffProjection,
@@ -13,6 +13,98 @@ use forge_diff::{
 };
 
 mod support;
+
+#[test]
+fn patch_only_edit_keeps_hunk_styling_across_expansion_and_paging() {
+    let patch = concat!(
+        "diff --git a/docs/walkthrough.json b/docs/walkthrough.json\n",
+        "--- a/docs/walkthrough.json\n",
+        "+++ b/docs/walkthrough.json\n",
+        "@@ -10,2 +20,2 @@\n",
+        "-    \"title\": \"Old title\"\n",
+        "+    \"title\": \"New title\"\n",
+        "   }\n",
+        "@@ -40 +50 @@\n",
+        "-old comment\n",
+        "+new comment\n",
+    );
+    let source = SavedDiffSource {
+        text: Arc::new(patch.into()),
+        file: Vec::new(),
+        diagnostic: None,
+    };
+    let mut model =
+        SavedDiffProjection::new(source.clone(), SavedPatchPresentation::Hunks).unwrap();
+    model.collapse_files();
+    let frame = model.render("edit").unwrap();
+    let target = frame.target.values().next().unwrap().clone();
+    assert!(!rows(&model).contains("@@"));
+    assert!(model.pending_source(&target.file).is_none());
+
+    let first_page = ChunkLimits {
+        rows: 1,
+        ..Default::default()
+    };
+    model.section(&target, true, first_page).unwrap();
+    let first = rows(&model);
+    assert!(first.contains("@@ -10,2 +20,2 @@"));
+    assert!(first.contains("Old title"));
+    assert!(!first.contains("New title"));
+    assert!(!first.contains("@@ -40 +50 @@"));
+    assert!(!first.contains("diff --git"));
+    assert!(model.more());
+
+    model.section(&target, false, first_page).unwrap();
+    assert!(!rows(&model).contains("Old title"));
+    model.section(&target, true, first_page).unwrap();
+    assert_eq!(rows(&model), first);
+
+    model
+        .section(&target, true, ChunkLimits::default())
+        .unwrap();
+    assert!(!model.more());
+    let frame = model.render("edit").unwrap();
+    let hunk = frame
+        .block
+        .iter()
+        .find(|block| block.text.row(0) == Some("    \"title\": \"Old title\""))
+        .unwrap();
+    assert_eq!(hunk.text.row(1), Some("    \"title\": \"New title\""));
+    assert_eq!(hunk.text.row(2), Some("  }"));
+    for (row, index, line, background, emphasis) in [
+        (0, 0, "10", "ForgeDeleteBg", "ForgeInlineDeleteBg"),
+        (1, 2, "20", "ForgeAddBg", "ForgeInlineAddBg"),
+    ] {
+        assert_eq!(hunk.metadata.gutter[row].chunk[index].text.trim(), line);
+        assert!(hunk.metadata.decoration.iter().any(|decoration| {
+            decoration.range.start.row == row && decoration.capture == background
+        }));
+        assert!(hunk.metadata.visible_decoration.iter().any(|decoration| {
+            decoration.range.start.row == row && decoration.capture == emphasis
+        }));
+    }
+    let formatted = rows(&model);
+    assert!(formatted.contains("@@ -40 +50 @@\nold comment\nnew comment"));
+    model = model
+        .reconfigure(
+            DiffViewOptions {
+                presentation: DiffPresentation::Semantic,
+                visibility: DiffVisibility::Public,
+            },
+            ChunkLimits::default(),
+        )
+        .unwrap();
+    assert!(rows(&model).contains("complete captured sources are unavailable"));
+    model = model
+        .reconfigure(DiffViewOptions::default(), ChunkLimits::default())
+        .unwrap();
+    assert_eq!(rows(&model), formatted);
+
+    let mut raw = SavedDiffProjection::new(source, SavedPatchPresentation::Raw).unwrap();
+    let file = raw.next_file().unwrap().to_owned();
+    raw.demand(&file, ChunkLimits::default()).unwrap();
+    assert!(rows(&raw).contains(patch.trim_end()));
+}
 
 #[tokio::test]
 async fn saved_semantics_retains_body_evidence_visibility_and_cached_full_rows() {
@@ -32,7 +124,11 @@ async fn saved_semantics_retains_body_evidence_visibility_and_cached_full_rows()
             .collect::<String>()
     );
     let source = pair(before, &after);
-    let mut model = SavedDiffProjection::new(captured(patch, source.clone())).unwrap();
+    let mut model = SavedDiffProjection::new(
+        captured(patch, source.clone()),
+        SavedPatchPresentation::Hunks,
+    )
+    .unwrap();
     let key = model.next_file().unwrap().to_owned();
     assert!(model.pending_source(&key).is_some());
     let syntax = SyntaxEngine::new(Arc::new(AnalysisPool::new(PoolLimits {

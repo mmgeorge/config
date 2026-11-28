@@ -57,7 +57,7 @@ local function selected_rows(session)
       for _, entry in ipairs(layout.insertion) do
         fragment[#fragment + 1] = visible_text(column, entry.position.column)
         for _, chunk in ipairs(entry.chunk) do fragment[#fragment + 1] = chunk.text end
-        column = entry.position.column
+        column = entry.position.column + (entry.overlay and entry.width or 0)
       end
       fragment[#fragment + 1] = visible_text(column, #text)
       rows[index] = table.concat(fragment)

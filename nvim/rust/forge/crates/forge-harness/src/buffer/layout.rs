@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use forge_buffer::block::{BufferBlock, TextPosition, TextRange};
+use forge_buffer::block::{BufferBlock, GutterPlacement, TextPosition, TextRange};
 use forge_buffer::text::BufferText;
 
 use crate::exchange::{Exchange, ExchangeNode};
@@ -248,28 +248,67 @@ pub(super) fn materialize(block: &mut BufferBlock) -> Result<()> {
         layout.source_indent == 0,
         "content layout was materialized before resolution completed"
     );
-    let prefix = " ".repeat(padding);
+    layout.source_indent = padding;
+    pad_rows(block, |_| padding)
+}
+
+/// Reserve transcript nesting and diff gutters as whitespace so soft wraps align with source.
+pub(super) fn materialize_diff(block: &mut BufferBlock) -> Result<()> {
+    let layout = block
+        .metadata
+        .layout
+        .as_mut()
+        .context("diff layout is missing")?;
+    let indent = layout.indent - 2;
+    let mut padding = vec![indent; block.text.row_count()];
+    for gutter in &mut block.metadata.gutter {
+        if gutter.placement != GutterPlacement::Inline || gutter.position.column != 0 {
+            continue;
+        }
+        let width = &mut padding[gutter.position.row];
+        gutter.position.column = *width;
+        gutter.placement = GutterPlacement::Overlay;
+        // Diff gutters contain ASCII line numbers, signs, and padding.
+        *width += gutter
+            .chunk
+            .iter()
+            .map(|chunk| chunk.text.len())
+            .sum::<usize>();
+    }
+    layout.source_indent = indent;
+    if padding.iter().all(|width| *width == 0) {
+        return Ok(());
+    }
+    pad_rows(block, |row| padding[row])
+}
+
+fn pad_rows(block: &mut BufferBlock, padding: impl Fn(usize) -> usize) -> Result<()> {
     let count = block.text.row_count();
     block.text = BufferText::from_rows(
         block
             .text
-            .wire_rows()
-            .into_iter()
-            .map(|line| format!("{prefix}{line}"))
-            .collect::<Vec<_>>(),
+            .rows()
+            .enumerate()
+            .map(|(row, line)| format!("{}{line}", " ".repeat(padding(row)))),
     )?;
-    layout.source_indent = padding;
     let position = |position: &mut TextPosition| {
         if position.row < count {
-            position.column += padding;
+            position.column += padding(position.row);
         }
     };
     let range = |range: &mut TextRange| {
         position(&mut range.start);
-        position(&mut range.end);
+        if range.end.column != 0 || range.start.row == range.end.row {
+            position(&mut range.end);
+        }
     };
     for target in &mut block.metadata.target {
-        range(&mut target.range);
+        if target.range.start.column != 0
+            || target.range.end.column != 0
+            || target.range.start.row == target.range.end.row
+        {
+            range(&mut target.range);
+        }
     }
     for decoration in block
         .metadata
@@ -287,7 +326,9 @@ pub(super) fn materialize(block: &mut BufferBlock) -> Result<()> {
         range(&mut overlay.range);
     }
     for gutter in &mut block.metadata.gutter {
-        position(&mut gutter.position);
+        if gutter.placement != GutterPlacement::Overlay {
+            position(&mut gutter.position);
+        }
     }
     block.validate()?;
     Ok(())

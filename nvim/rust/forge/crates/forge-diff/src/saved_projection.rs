@@ -1,11 +1,11 @@
 //! Shared multi-file saved diffs retain canonical sources and demand each body independently.
 
 use crate::{
-    display::{ChunkLimits, RowKind},
+    display::{ChunkLimits, DisplayHunk, DisplayRow, RowKind},
     engine::{DiffEngine, DiffRequest, EngineError},
     file_header::FileChange,
-    patch::{PatchFile, UnifiedPatch},
-    presentation::{DiffPresenter, FoldPolicy, PresentationOptions},
+    patch::{PatchFile, PatchHunk, UnifiedPatch},
+    presentation::{DiffPresenter, FoldPolicy, HunkHeading, PresentationOptions, patch_rows},
     saved_source::SavedDiffSource,
     source::SourcePair,
     source_projection::{SourceDiffElement, SourceDiffProjection, SourceExpansionState},
@@ -59,6 +59,37 @@ enum SavedFileContent {
         offset: usize,
         row: Vec<Range<usize>>,
     },
+    Hunks {
+        diagnostic: String,
+        body: SavedPatchBody,
+    },
+}
+
+/// Presentation for a saved patch when either source version is missing or disagrees with it.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum SavedPatchPresentation {
+    /// Display the original unified patch in the separate saved-diff document.
+    Raw,
+    /// Format textual hunks for inline display while retaining non-text patches as raw rows.
+    Hunks,
+}
+
+#[derive(Clone)]
+struct SavedPatchBody {
+    header_offsets: Arc<[usize]>,
+    hunk: Vec<SavedPatchHunk>,
+}
+
+#[derive(Clone)]
+struct SavedPatchHunk {
+    display: Arc<SavedPatchHunkDisplay>,
+    visible_rows: usize,
+}
+
+struct SavedPatchHunkDisplay {
+    header: String,
+    group: DisplayHunk,
+    rows: Vec<DisplayRow>,
 }
 
 #[derive(Clone, Debug)]
@@ -80,9 +111,14 @@ pub struct SavedFileAnalysis {
 }
 
 impl SavedDiffProjection {
-    /// Validate complete captured comparisons before admitting semantic classification.
-    /// Sparse or mismatched evidence retains its original patch rows in every control state.
-    pub fn new(source: SavedDiffSource) -> Result<Self, String> {
+    /// Parse the saved patch and validate any accompanying source pairs.
+    ///
+    /// An invalid patch fails construction. Files whose source pair is missing or mismatched
+    /// use the selected patch presentation in every diff control state.
+    pub fn new(
+        source: SavedDiffSource,
+        patch_presentation: SavedPatchPresentation,
+    ) -> Result<Self, String> {
         let patch = UnifiedPatch::parse(&source.text).map_err(|failure| failure.to_string())?;
         let mut captured = BTreeMap::new();
         for file in source.file {
@@ -133,6 +169,26 @@ impl SavedDiffProjection {
                     projection: None,
                     diagnostic: None,
                 },
+                Err(diagnostic)
+                    if patch_presentation == SavedPatchPresentation::Hunks
+                        && !patch.binary
+                        && !patch.hunk.is_empty() =>
+                {
+                    SavedFileContent::Hunks {
+                        diagnostic,
+                        body: SavedPatchBody {
+                            // Parsed headers borrow from the original patch held by this model.
+                            header_offsets: patch
+                                .hunk
+                                .iter()
+                                .map(|hunk| {
+                                    hunk.header.as_ptr() as usize - source.text.as_ptr() as usize
+                                })
+                                .collect(),
+                            hunk: Vec::new(),
+                        },
+                    }
+                }
                 Err(diagnostic) => SavedFileContent::Raw {
                     diagnostic,
                     source: patch.source_range.clone(),
@@ -176,7 +232,8 @@ impl SavedDiffProjection {
                         hash.update(format!("{:?}", identity.representation).as_bytes());
                     }
                 }
-                SavedFileContent::Raw { diagnostic, .. } => hash.update(diagnostic.as_bytes()),
+                SavedFileContent::Raw { diagnostic, .. }
+                | SavedFileContent::Hunks { diagnostic, .. } => hash.update(diagnostic.as_bytes()),
             }
         }
         format!("{:x}", hash.finalize())
@@ -403,6 +460,7 @@ impl SavedDiffProjection {
             SavedFileContent::Source {
                 projection: None, ..
             } => Err(ContractError("saved source analysis is not prepared")),
+            SavedFileContent::Hunks { body, .. } => body.demand(&self.text, limits),
             SavedFileContent::Raw {
                 source,
                 offset,
@@ -471,6 +529,7 @@ impl SavedDiffProjection {
                     SavedFileContent::Raw { source, offset, .. } => {
                         *offset > source.start || *offset == source.end
                     }
+                    SavedFileContent::Hunks { body, .. } => !body.hunk.is_empty(),
                     SavedFileContent::Source {
                         projection: None, ..
                     } => false,
@@ -526,7 +585,7 @@ impl SavedDiffProjection {
             );
             frame.block.push(header);
             if file.expanded {
-                if matches!(file.content, SavedFileContent::Source { .. })
+                if !matches!(file.content, SavedFileContent::Raw { .. })
                     && !file.metadata.is_empty()
                 {
                     frame.block.push(BufferBlock {
@@ -575,17 +634,17 @@ impl SavedDiffProjection {
                     SavedFileContent::Source {
                         projection: None, ..
                     } => {}
+                    SavedFileContent::Hunks { diagnostic, body } => {
+                        if self.options != DiffViewOptions::default() {
+                            frame.block.push(unclassified_source(&prefix, diagnostic)?);
+                        }
+                        body.render(&presenter, &prefix, &mut frame.block)?;
+                    }
                     SavedFileContent::Raw {
                         diagnostic, row, ..
                     } => {
                         if self.options != DiffViewOptions::default() {
-                            frame.block.push(BufferBlock {
-                                id: BlockId(format!("{prefix}:fallback")),
-                                text: BufferText::from_rows(
-                                    format!("Unclassified source changes: {diagnostic}").lines(),
-                                )?,
-                                metadata: BlockMetadata::default(),
-                            });
+                            frame.block.push(unclassified_source(&prefix, diagnostic)?);
                         }
                         for (index, batch) in row.chunks(128).enumerate() {
                             frame.block.push(BufferBlock {
@@ -662,8 +721,106 @@ impl SavedFileProjection {
                 .as_ref()
                 .is_none_or(|projection| projection.more()),
             SavedFileContent::Raw { source, offset, .. } => *offset < source.end,
+            SavedFileContent::Hunks { body, .. } => body.more(),
         }
     }
+}
+
+impl SavedPatchBody {
+    fn more(&self) -> bool {
+        self.hunk.len() < self.header_offsets.len()
+            || self
+                .hunk
+                .last()
+                .is_some_and(|hunk| hunk.visible_rows < hunk.display.rows.len())
+    }
+
+    fn demand(&mut self, text: &str, limits: ChunkLimits) -> Result<(), ContractError> {
+        let mut rows = 0;
+        let mut bytes = 0;
+        let mut decorations = 0;
+        while self.more() {
+            let next = self.hunk.len();
+            if self
+                .hunk
+                .last()
+                .is_none_or(|hunk| hunk.visible_rows == hunk.display.rows.len())
+            {
+                let hunk = PatchHunk::parse_at_header(&text[self.header_offsets[next]..])
+                    .map_err(|failure| ContractError(failure.0))?;
+                let (group, rows) = patch_rows(&hunk);
+                self.hunk.push(SavedPatchHunk {
+                    display: Arc::new(SavedPatchHunkDisplay {
+                        header: hunk.header.into_owned(),
+                        group,
+                        rows,
+                    }),
+                    visible_rows: 0,
+                });
+            }
+            let hunk = self.hunk.last_mut().expect("pending hunk has display rows");
+            let row = &hunk.display.rows[hunk.visible_rows];
+            let length = row.text.len() + 1;
+            let row_decorations = 1 + row.emphasis.len();
+            if rows > 0
+                && (bytes + length > limits.text_bytes
+                    || decorations + row_decorations > limits.decorations)
+            {
+                break;
+            }
+            hunk.visible_rows += 1;
+            rows += 1;
+            bytes += length;
+            decorations += row_decorations;
+            if rows >= limits.rows
+                || bytes >= limits.text_bytes
+                || decorations >= limits.decorations
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn render(
+        &self,
+        presenter: &DiffPresenter,
+        prefix: &str,
+        block: &mut Vec<BufferBlock>,
+    ) -> Result<(), ContractError> {
+        for (index, hunk) in self.hunk.iter().enumerate() {
+            if hunk.visible_rows == 0 {
+                break;
+            }
+            let id = format!("{prefix}:hunk:{index}");
+            block.push(presenter.hunk(
+                BlockId(id.clone()),
+                &hunk.display.group,
+                HunkHeading::Saved(&hunk.display.header),
+            )?);
+            for (index, rows) in hunk.display.rows[..hunk.visible_rows]
+                .chunks(128)
+                .enumerate()
+            {
+                block.push(presenter.rows(
+                    BlockId(format!("{id}:rows:{index}")),
+                    rows,
+                    &hunk.display.group,
+                    None,
+                    None,
+                )?);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn unclassified_source(prefix: &str, diagnostic: &str) -> Result<BufferBlock, ContractError> {
+    Ok(BufferBlock {
+        id: BlockId(format!("{prefix}:fallback")),
+        text: BufferText::from_rows(format!("Unclassified source changes: {diagnostic}").lines())?,
+        metadata: BlockMetadata::default(),
+    })
 }
 
 fn metadata_ranges(file: &PatchFile<'_>, source: &str) -> Vec<Range<usize>> {

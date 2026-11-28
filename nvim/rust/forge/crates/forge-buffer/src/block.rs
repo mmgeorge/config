@@ -117,11 +117,13 @@ pub struct TextChunk {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-/// Controls whether a marker enters text layout or occupies the reserved sign column.
+/// Controls how a gutter occupies space in the view.
 pub enum GutterPlacement {
     #[default]
     Inline,
     Sign,
+    /// Draw over padding already present in the buffer row.
+    Overlay,
 }
 
 /// Positions a marker relative to a physical source row.

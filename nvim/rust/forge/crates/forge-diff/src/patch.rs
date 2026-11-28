@@ -275,6 +275,15 @@ pub struct PatchHunk<'source> {
 }
 
 impl<'source> PatchHunk<'source> {
+    /// Read one previously indexed hunk from a patch slice starting at its header.
+    pub(crate) fn parse_at_header(source: &'source str) -> Result<Self, PatchParseError> {
+        let mut lines = source.split_terminator('\n').peekable();
+        let header = lines
+            .next()
+            .ok_or(PatchParseError("saved patch hunk header is missing"))?;
+        Self::parse(header.trim_end_matches('\r'), &mut lines)
+    }
+
     fn parse(
         header: &'source str,
         lines: &mut Peekable<SplitTerminator<'source, char>>,

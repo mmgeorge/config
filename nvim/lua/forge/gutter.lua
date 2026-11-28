@@ -28,9 +28,10 @@ function M.normalize(session, selection)
   if not bounds then return end
   local text = vim.api.nvim_buf_get_lines(session.buffer, position[2] - 1, position[2], true)[1]
   local column, offset = position[3] - 1, position[4]
+  local materialized = session.materialized_prefix or bounds.insertion[1].overlay
   if selection then
     column, offset = bounds.column, 0
-  elseif session.materialized_prefix then
+  elseif materialized then
     column, offset = math.max(column, bounds.column + bounds.width), 0
   elseif #text <= bounds.column or column <= bounds.column then
     column, offset = bounds.column, bounds.width
@@ -42,7 +43,7 @@ function M.normalize(session, selection)
   end
   if column ~= position[3] - 1 or offset ~= position[4] then
     local window, virtualedit
-    if not selection and session.materialized_prefix and column == #text then
+    if not selection and materialized and column == #text then
       -- A blank source row ends at its gutter. Position the cursor one cell past the prefix.
       window = vim.api.nvim_get_current_win()
       virtualedit = vim.wo[window].virtualedit
