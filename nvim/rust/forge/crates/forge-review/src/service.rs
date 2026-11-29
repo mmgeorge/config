@@ -38,7 +38,8 @@ mod file_view;
 mod input;
 mod snapshot;
 pub(crate) mod thread_projection;
-pub use file::{ReviewFileAnalysis, ReviewFileDelivery};
+pub use commit::CommitDiffDelivery;
+pub use file::{ReviewDiffTiming, ReviewFileAnalysis, ReviewFileDelivery};
 mod section;
 mod thread;
 pub use comment::ReviewCommentResult;
@@ -123,6 +124,7 @@ pub struct ReviewShutdown {
 /// All remote mutations and reconciliation use the shared GithubService resource queue.
 #[derive(Clone)]
 pub struct ReviewService {
+    repositories: Arc<forge_git::store::RepositoryStore>,
     diff: Option<Arc<forge_diff::engine::DiffEngine>>,
     syntax: Option<Arc<forge_diff::syntax::SyntaxEngine>>,
     section_bytes: Arc<std::sync::atomic::AtomicUsize>,
@@ -149,6 +151,7 @@ struct DocumentOwner {
     document: Mutex<ReviewDocument>,
     publication: tokio::sync::Mutex<()>,
     section_projection: tokio::sync::Mutex<()>,
+    merge_base: tokio::sync::Mutex<Option<file::LocalMergeBase>>,
     remote: Arc<dyn ReviewRemote>,
     initial_page: Mutex<BTreeMap<ReviewSectionKind, forge_github::review_api::ReviewPage>>,
     remote_active: AtomicBool,
@@ -488,6 +491,7 @@ impl ReviewService {
 
     pub fn new(github: GithubService) -> Self {
         Self {
+            repositories: Arc::new(forge_git::store::RepositoryStore::default()),
             diff: None,
             syntax: None,
             section_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -510,12 +514,15 @@ impl ReviewService {
         service
     }
 
+    /// Create a review service with the host's repository, diff, and syntax services.
     pub fn with_engines(
         github: GithubService,
+        repositories: Arc<forge_git::store::RepositoryStore>,
         diff: Arc<forge_diff::engine::DiffEngine>,
         syntax: Arc<forge_diff::syntax::SyntaxEngine>,
     ) -> Self {
         let mut service = Self::with_analysis(github, diff.analysis_pool());
+        service.repositories = repositories;
         service.diff = Some(diff);
         service.syntax = Some(syntax);
         service
@@ -716,6 +723,7 @@ impl ReviewService {
                     document: Mutex::new(document),
                     publication: tokio::sync::Mutex::new(()),
                     section_projection: tokio::sync::Mutex::new(()),
+                    merge_base: tokio::sync::Mutex::new(None),
                     remote,
                     initial_page: Mutex::new(initial_page),
                     remote_active: AtomicBool::new(false),

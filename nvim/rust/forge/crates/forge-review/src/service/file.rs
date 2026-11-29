@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Instant};
 
 use anyhow::{Context, Result, ensure};
 use forge_buffer::{
@@ -13,11 +13,7 @@ use forge_diff::{
     syntax::{SyntaxHandle, SyntaxLanguage, SyntaxRequest},
     workers::{WorkBudget, WorkPriority},
 };
-use forge_github::{
-    model::GithubRepositoryId,
-    review_api::GithubReviewRemote,
-    review_source::{ReviewComparisonRequest, ReviewSourceRequest},
-};
+use forge_git::{RepositoryPath, revision::pinned};
 use serde::Serialize;
 
 use super::{ReviewComparisonIdentity, ReviewSectionKind, ReviewService};
@@ -36,6 +32,8 @@ pub struct ReviewFileAnalysis {
 
 #[derive(Debug, Serialize)]
 pub struct ReviewFileDelivery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timing: Option<ReviewDiffTiming>,
     #[serde(flatten)]
     pub file: ReviewFileAnalysis,
     pub patch: Option<forge_buffer::patch::BufferPatch>,
@@ -46,6 +44,31 @@ impl std::ops::Deref for ReviewFileDelivery {
     fn deref(&self) -> &Self::Target {
         &self.file
     }
+}
+
+/// Native timings recorded while loading or projecting a PR diff.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ReviewDiffTiming {
+    /// PR file path for a file expansion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Published commit ID for a commit expansion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// Microseconds spent acquiring local Git objects.
+    pub source_us: u64,
+    /// Microseconds spent validating and comparing source bytes.
+    pub diff_us: u64,
+    /// Microseconds spent analyzing source syntax.
+    pub syntax_us: u64,
+    /// Microseconds spent preparing and publishing review rows.
+    pub projection_us: u64,
+}
+
+pub(super) struct LocalMergeBase {
+    directory: PathBuf,
+    comparison: ReviewComparisonIdentity,
+    commit: String,
 }
 
 #[derive(Clone)]
@@ -129,13 +152,8 @@ pub(super) fn publish_file(
     document: &mut crate::review::ReviewDocument,
     mut file: RetainedFile,
 ) -> Result<ReviewFileDelivery> {
-    let current = document
-        .section
-        .get(&ReviewSectionKind::Overview)
-        .and_then(|section| section.item.first())
-        .and_then(|item| item.comparison.as_ref());
     ensure!(
-        current == Some(&file.identity),
+        document.comparison() == Some(&file.identity),
         "PR comparison changed during source projection"
     );
     let path = file.summary.path.clone();
@@ -164,6 +182,7 @@ pub(super) fn publish_file(
         .checked_add(1)
         .context("review section revision exhausted")?;
     Ok(ReviewFileDelivery {
+        timing: None,
         file: summary,
         patch,
     })
@@ -250,11 +269,11 @@ impl ReviewService {
             .context("review source projection task ended")?
     }
 
+    /// Expand a PR file from the local objects for the published comparison.
     pub async fn read_file(
         &self,
         id: &DocumentId,
         directory: PathBuf,
-        remote: Arc<dyn GithubReviewRemote>,
         path: String,
     ) -> Result<ReviewFileDelivery> {
         let owner = self.owner(id)?;
@@ -272,26 +291,22 @@ impl ReviewService {
             .clone()
             .try_acquire_owned()
             .context("review file admission is full")?;
-        let (repository, identity, source) = {
+        let (identity, source) = {
             let mut document = owner.document.lock().expect("review document poisoned");
             ensure!(
                 !document.file_loading.contains(&path),
                 "review file acquisition is already running"
             );
             let identity = document
-                .section
-                .get(&ReviewSectionKind::Overview)
-                .and_then(|section| section.item.first())
-                .and_then(|item| item.comparison.clone())
+                .comparison()
+                .cloned()
                 .context("PR overview omitted immutable comparison identity")?;
             let source = document
-                .section
-                .get(&ReviewSectionKind::Files)
-                .and_then(|section| section.item.iter().find(|item| item.identity == path))
-                .and_then(|item| item.source.clone())
+                .file_source(&path)
+                .cloned()
                 .context("file is not in the observed PR page")?;
             document.file_loading.insert(path.clone());
-            (document.target.repository.clone(), identity, source)
+            (identity, source)
         };
         let service = self.clone();
         let rollback = owner.clone();
@@ -299,74 +314,92 @@ impl ReviewService {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let spawned = self.spawn(async move {
             let _admission = admission;
+            let mut timing = ReviewDiffTiming {
+                path: Some(path.clone()),
+                ..Default::default()
+            };
             let observed: Result<RetainedFile> = async {
-                let comparison = service
-                    .github
-                    .review_comparison(
-                        directory.clone(),
-                        remote.clone(),
-                        ReviewComparisonRequest {
-                            repository: repository.clone(),
-                            base: identity.base_commit.clone(),
-                            head: identity.head_commit.clone(),
-                        },
-                    )
-                    .await?;
-                let (head_owner, head_name) = identity
-                    .head_repository
-                    .split_once('/')
-                    .context("head repository identity is incomplete")?;
-                let head_repository =
-                    GithubRepositoryId::new(repository.hostname(), head_owner, head_name)
-                        .map_err(anyhow::Error::msg)?;
-                let old = service
-                    .github
-                    .review_source(
-                        directory.clone(),
-                        remote.clone(),
-                        ReviewSourceRequest {
-                            repository,
-                            commit: comparison.merge_base.clone(),
-                            path: source.previous_path.clone().unwrap_or_else(|| path.clone()),
-                        },
-                    )
-                    .await?;
-                let new = service
-                    .github
-                    .review_source(
-                        directory,
-                        remote,
-                        ReviewSourceRequest {
-                            repository: head_repository,
-                            commit: identity.head_commit.clone(),
-                            path: path.clone(),
-                        },
-                    )
-                    .await?;
+                let source_started = Instant::now();
+                let repository = service
+                    .repositories
+                    .open(directory.clone())
+                    .await?
+                    .context("Open a local checkout containing the published PR commits")?;
+                let merge_base = {
+                    let mut cached = owner.merge_base.lock().await;
+                    if let Some(ancestor) = cached.as_ref()
+                        && ancestor.directory == directory
+                        && ancestor.comparison == identity
+                    {
+                        ancestor.commit.clone()
+                    } else {
+                        let ancestor = pinned::merge_base(
+                            &service.repositories,
+                            Arc::clone(&repository),
+                            identity.base_commit.clone(),
+                            identity.head_commit.clone(),
+                        )
+                        .await?;
+                        *cached = Some(LocalMergeBase {
+                            directory,
+                            comparison: identity.clone(),
+                            commit: ancestor.clone(),
+                        });
+                        ancestor
+                    }
+                };
+                let [old, new] = pinned::blobs(
+                    &service.repositories,
+                    repository,
+                    merge_base.clone(),
+                    identity.head_commit.clone(),
+                    RepositoryPath::new(
+                        source
+                            .previous_path
+                            .as_deref()
+                            .unwrap_or(&path)
+                            .as_bytes()
+                            .to_vec(),
+                    )?,
+                    RepositoryPath::new(path.as_bytes().to_vec())?,
+                )
+                .await?;
+                timing.source_us = source_started.elapsed().as_micros() as u64;
                 ensure!(
-                    old.blob.is_none() == (source.status == "added"),
-                    "old PR file presence disagrees with the captured file status"
+                    old.is_none() == (source.status == "added")
+                        && new.is_none() == (source.status == "removed"),
+                    "Local file presence disagrees with the PR file list. Refresh the pull request"
                 );
+                let expected = if source.status == "removed" {
+                    old.as_ref()
+                } else {
+                    new.as_ref()
+                };
                 ensure!(
-                    new.blob.is_none() == (source.status == "removed"),
-                    "new PR file presence disagrees with the captured file status"
-                );
-                ensure!(
-                    new.blob.as_ref().is_none_or(|blob| blob == &source.blob),
-                    "PR file page belongs to a different head blob"
+                    expected.is_some_and(|blob| blob.id == source.blob),
+                    "Local file identity disagrees with the PR file list. Refresh the pull request"
                 );
                 let summary = ReviewFileAnalysis {
                     path: path.clone(),
-                    base_commit: comparison.base,
-                    head_commit: comparison.head,
-                    merge_base: comparison.merge_base,
-                    old_blob: old.blob,
-                    new_blob: new.blob,
+                    base_commit: identity.base_commit.clone(),
+                    head_commit: identity.head_commit.clone(),
+                    merge_base,
+                    old_blob: old.as_ref().map(|blob| blob.id.clone()),
+                    new_blob: new.as_ref().map(|blob| blob.id.clone()),
                     syntax_diagnostic: None,
                     more: false,
                 };
                 analyze_file(
-                    &diff, &syntax, identity, summary, old.bytes, new.bytes, None,
+                    &diff,
+                    &syntax,
+                    identity,
+                    summary,
+                    [
+                        old.map_or_else(Vec::new, |blob| blob.bytes),
+                        new.map_or_else(Vec::new, |blob| blob.bytes),
+                    ],
+                    None,
+                    &mut timing,
                 )
                 .await
             }
@@ -374,6 +407,7 @@ impl ReviewService {
             let _projection = owner.section_projection.lock().await;
             let result = async {
                 let mut observed = observed?;
+                let projection_started = Instant::now();
                 let options = owner
                     .document
                     .lock()
@@ -394,7 +428,14 @@ impl ReviewService {
                 }
                 let mut document = owner.document.lock().expect("review document poisoned");
                 document.file_loading.remove(&path);
-                publish_file(&mut document, observed)
+                ensure!(
+                    document.file_source(&path) == Some(&source),
+                    "PR file list changed during source projection"
+                );
+                let mut delivery = publish_file(&mut document, observed)?;
+                timing.projection_us += projection_started.elapsed().as_micros() as u64;
+                delivery.timing = Some(timing);
+                Ok(delivery)
             }
             .await;
             if result.is_err() {
@@ -420,15 +461,37 @@ impl ReviewService {
     }
 }
 
+impl crate::review::ReviewDocument {
+    pub(super) fn comparison(&self) -> Option<&ReviewComparisonIdentity> {
+        self.section
+            .get(&ReviewSectionKind::Overview)?
+            .item
+            .first()?
+            .comparison
+            .as_ref()
+    }
+
+    pub(super) fn file_source(&self, path: &str) -> Option<&super::ReviewFileSource> {
+        self.section
+            .get(&ReviewSectionKind::Files)?
+            .item
+            .iter()
+            .find(|item| item.identity == path)?
+            .source
+            .as_ref()
+    }
+}
+
 pub(super) async fn analyze_file(
     diff: &Arc<forge_diff::engine::DiffEngine>,
     syntax: &Arc<forge_diff::syntax::SyntaxEngine>,
     identity: ReviewComparisonIdentity,
     summary: ReviewFileAnalysis,
-    old_bytes: Vec<u8>,
-    new_bytes: Vec<u8>,
+    [old_bytes, new_bytes]: [Vec<u8>; 2],
     commit: Option<String>,
+    timing: &mut ReviewDiffTiming,
 ) -> Result<RetainedFile> {
+    let diff_started = Instant::now();
     let path = summary.path.clone();
     let pool = diff.analysis_pool();
     let permit = pool
@@ -458,6 +521,7 @@ pub(super) async fn analyze_file(
         })
         .await
         .map_err(|error| anyhow::anyhow!("native PR diff failed: {error:?}"))?;
+    timing.diff_us += diff_started.elapsed().as_micros() as u64;
     let mut result = RetainedFile {
         commit,
         identity,
@@ -471,6 +535,7 @@ pub(super) async fn analyze_file(
         view_revision: 0,
         projected_blocks: 0,
     };
+    let syntax_started = Instant::now();
     if let Some(language) = SyntaxLanguage::for_path(&path) {
         for (source, target) in [
             (source.old, &mut result.old_syntax),
@@ -493,6 +558,8 @@ pub(super) async fn analyze_file(
             }
         }
     }
+    timing.syntax_us += syntax_started.elapsed().as_micros() as u64;
+    let projection_started = Instant::now();
     let permit = pool
         .reserve(WorkPriority::Foreground, WorkBudget::new(512 * 1024, None))
         .map_err(|error| anyhow::anyhow!("PR row projection admission failed: {error:?}"))?;
@@ -505,6 +572,7 @@ pub(super) async fn analyze_file(
     let projected = receiver.await.context("PR row projection worker ended");
     ticket.completed().await;
     let result = projected??;
+    timing.projection_us += projection_started.elapsed().as_micros() as u64;
     Ok(result)
 }
 

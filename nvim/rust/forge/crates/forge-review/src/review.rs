@@ -80,7 +80,6 @@ pub struct ReviewDocument {
     pub(crate) projection_width: Option<forge_buffer::width::WidthProfile>,
     pub(crate) file: BTreeMap<String, crate::service::file::RetainedFile>,
     pub(crate) file_loading: std::collections::BTreeSet<String>,
-    pub(crate) commit_diff: crate::commit_diff::CommitDiffStore,
     pub(crate) commit_view: BTreeMap<String, crate::service::commit::RetainedCommit>,
     pub(crate) projection_link:
         BTreeMap<forge_buffer::identity::BlockId, Vec<forge_buffer::markdown::MarkdownLink>>,
@@ -146,7 +145,6 @@ impl ReviewDocument {
             projection_width: None,
             file: BTreeMap::new(),
             file_loading: std::collections::BTreeSet::new(),
-            commit_diff: crate::commit_diff::CommitDiffStore::default(),
             commit_view: BTreeMap::new(),
             projection_link: BTreeMap::new(),
             section_revision: 0,

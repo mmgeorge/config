@@ -10,6 +10,8 @@ use crate::review::ReviewDocument;
 #[derive(Debug, serde::Serialize)]
 pub struct ReviewActionDelivery {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub timing: Option<super::file::ReviewDiffTiming>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub diff_view: Option<forge_diff::view::DiffViewOptions>,
     pub patch: Vec<forge_buffer::patch::BufferPatch>,
     pub effect: Option<ReviewActionEffect>,
@@ -85,6 +87,7 @@ impl ReviewService {
             target = ReviewTarget::WorkspaceFile { path: path.clone() };
         }
         let mut delivery = ReviewActionDelivery {
+            timing: None,
             diff_view: None,
             patch: Vec::new(),
             effect: None,
@@ -189,9 +192,8 @@ impl ReviewService {
                 }
             }
             ReviewTarget::FileDiff { path } => {
-                let result = self
-                    .read_file(&input.document, directory, owner.remote.clone(), path)
-                    .await?;
+                let result = self.read_file(&input.document, directory, path).await?;
+                delivery.timing = result.timing;
                 if let Some(patch) = result.patch {
                     delivery.patch.push(patch);
                 }
@@ -233,15 +235,10 @@ impl ReviewService {
             }
             ReviewTarget::CommitDiff { oid, anchor } => {
                 let result = self
-                    .read_commit_diff(
-                        &input.document,
-                        directory,
-                        owner.remote.clone(),
-                        oid,
-                        anchor,
-                    )
+                    .read_commit_diff(&input.document, directory, oid, anchor)
                     .await?;
-                if let Some(patch) = result {
+                delivery.timing = result.timing;
+                if let Some(patch) = result.patch {
                     delivery.patch.push(patch);
                 }
             }

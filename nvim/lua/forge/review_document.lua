@@ -93,21 +93,29 @@ end
 local function revalidate(state, initial)
   if state.revalidating or state.initial_section_loading then return end
   state.revalidating = true
-  local pending = 2
-  local function complete(result, failure)
-    if failure then state.notice(tostring(failure)) end
-    for _, diagnostic in ipairs(result and result.diagnostic or {}) do state.notice(diagnostic) end
-    pending = pending - 1
-    if pending == 0 then state.revalidating = false M.refresh(state) end
-  end
   local params = { document = state.document, directory = state.directory }
-  request(state, "github.review.document.header.load", vim.tbl_extend("force", params, { initial = initial }), complete)
-  request(state, "github.review.document.load", params, complete)
+  request(state, "github.review.document.header.load", vim.tbl_extend("force", params, { initial = initial }), function(_, failure)
+    if failure then state.notice(tostring(failure)) end
+    request(state, "github.review.document.load", params, function(result, load_failure)
+      if load_failure then state.notice(tostring(load_failure)) end
+      for _, diagnostic in ipairs(result and result.diagnostic or {}) do state.notice(diagnostic) end
+      state.revalidating = false
+      M.refresh(state)
+    end)
+  end)
 end
 
 local function failed(state, failure)
   state.failure = tostring(failure)
   state.notice(state.failure)
+end
+
+local function watch_diff_redraw(state)
+  local pending = state.diff_redraw
+  if not pending or state.replica.revision < pending.revision then return end
+  state.diff_redraw = nil
+  log.watch_redraw(state.replica.buffer, state.document, pending.started, "pr.diff.redraw",
+    { path = pending.path, commit = pending.commit, load_id = state.load_id })
 end
 
 local function finish_refresh(state, ok)
@@ -379,8 +387,10 @@ function M.refresh(state, callback)
       if delivery.diff_view then state.diff_view = delivery.diff_view if state.commands then state.commands.refresh() end end
       M.sync_editing(state)
       M.sync_dirty(state)
+      watch_diff_redraw(state)
       finish_refresh(state, true)
       settled(state)
+      if state.pending_snapshot then M.refresh_snapshot(state, state.pending_snapshot) end
       return
     else
       failed(state, "Native review presentation has a missing revision")
@@ -411,6 +421,7 @@ function M.refresh(state, callback)
 
     M.sync_editing(state)
     M.sync_dirty(state)
+    if applied.kind == "Applied" then watch_diff_redraw(state) end
     log.write("pr.presentation.applied", { load_id = state.load_id, document = state.document,
       apply_us = math.floor((vim.uv.hrtime() - apply_started) / 1000),
       elapsed_us = math.floor((vim.uv.hrtime() - state.load_started) / 1000), rows = state.replica.row_count })
@@ -425,12 +436,12 @@ end
 function M.refresh_snapshot(state, snapshot)
   if not state.active then return end
   state.pending_snapshot = snapshot
-  if not state.shown or state.rendering or state.snapshot_refreshing or state.revalidating then return end
+  if not state.shown or state.rendering or state.snapshot_refreshing or state.revalidating or state.initial_section_loading then return end
   state.pending_snapshot, state.snapshot_refreshing = nil, true
-  request(state, "github.review.document.header.load", { document = state.document, directory = state.directory, initial = snapshot }, function(_, failure)
+  request(state, "github.review.document.header.load", { document = state.document, directory = state.directory, initial = snapshot }, function(result, failure)
     state.snapshot_refreshing = false
     if failure then failed(state, failure) end
-    M.refresh(state)
+    if type(result) == "table" and result.comparison_changed then load_initial_sections(state) else M.refresh(state) end
   end)
 end
 
@@ -464,6 +475,7 @@ function M.activate(state, action)
   if not captured then if failure then failed(state, failure) end return false end
   if not captured.target and captured.action ~= "browse" and not captured.action:match("^toggle_") and not captured.action:match("^source_") then return false end
   state.action_running = true
+  local action_started = vim.uv.hrtime()
   request(state, "github.review.document.input.apply", { input = captured, directory = state.directory }, function(delivery, action_failure)
     state.action_running = false
     if action_failure or type(delivery) ~= "table" or type(delivery.patch) ~= "table" then
@@ -473,6 +485,11 @@ function M.activate(state, action)
       local applied = buffer.apply_patch(state.replica, patch)
       if applied.kind ~= "Applied" and applied.kind ~= "Deferred" then failed(state, applied.reason or applied.kind) return end
       if applied.kind == "Deferred" then state.refresh_pending = true end
+    end
+    if #delivery.patch > 0 and type(delivery.timing) == "table" then
+      state.diff_redraw = { started = action_started, revision = delivery.patch[#delivery.patch].next,
+        path = delivery.timing.path, commit = delivery.timing.commit }
+      watch_diff_redraw(state)
     end
     if delivery.diff_view and not state.refresh_pending then
       state.diff_view = delivery.diff_view

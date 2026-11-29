@@ -32,17 +32,6 @@ pub(super) fn decode(
         title: Some(required(&snapshot, "title")?.into()),
         body: Some(required(&snapshot, "body")?.into()),
     };
-    let head_repository = snapshot["headRepository"]["nameWithOwner"]
-        .as_str()
-        .filter(|identity| !identity.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            Some(format!(
-                "{}/{}",
-                snapshot["headRepositoryOwner"]["login"].as_str()?,
-                snapshot["headRepository"]["name"].as_str()?
-            ))
-        });
     let head = snapshot["commits"].as_array().and_then(|commits| {
         commits
             .iter()
@@ -53,7 +42,7 @@ pub(super) fn decode(
         "body": text.body, "html_url": snapshot["url"],
         "state": snapshot["state"], "draft": snapshot["isDraft"],
         "base": { "sha": snapshot["baseRefOid"], "ref": snapshot["baseRefName"] },
-        "head": { "sha": snapshot["headRefOid"], "ref": snapshot["headRefName"], "repo": { "full_name": head_repository } },
+        "head": { "sha": snapshot["headRefOid"], "ref": snapshot["headRefName"] },
         "milestone": snapshot["milestone"], "created_at": snapshot["createdAt"], "updated_at": snapshot["updatedAt"],
         "head_commit": head.map(|commit| json!({ "sha": commit["oid"], "headline": commit["messageHeadline"], "committed_at": commit["committedDate"] })),
     });

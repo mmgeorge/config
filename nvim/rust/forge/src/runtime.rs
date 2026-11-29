@@ -61,8 +61,12 @@ impl ForgeRuntime {
             Arc::clone(&syntax),
         );
         let github = GithubService::default();
-        let review =
-            ReviewService::with_engines(github.clone(), Arc::clone(&diff), Arc::clone(&syntax));
+        let review = ReviewService::with_engines(
+            github.clone(),
+            Arc::clone(&repositories),
+            Arc::clone(&diff),
+            Arc::clone(&syntax),
+        );
         let walkthrough =
             forge_review::walkthrough::WalkthroughService::new(Arc::clone(&repositories));
         let notifications =

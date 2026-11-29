@@ -10,6 +10,7 @@ use crate::{
 };
 
 pub mod comparison;
+pub mod pinned;
 
 #[derive(Clone, Debug)]
 pub enum RevisionOrigin {
@@ -61,15 +62,9 @@ pub async fn resolve_file(
             };
             cancellation.check()?;
             let blob = if let Some(commit) = commit {
-                let tree = local
-                    .find_object(commit)
-                    .context("read revision commit")?
-                    .peel_to_tree()
-                    .context("read revision tree")?;
-                tree.lookup_entry_by_path(&path_argument)
-                    .context("look up revision file")?
+                revision_tree_entry(&local, commit, &path_argument)?
                     .context("revision file is unavailable")?
-                    .object_id()
+                    .oid
             } else {
                 let index = local.index_or_empty().context("read revision index")?;
                 index
@@ -87,4 +82,13 @@ pub async fn resolve_file(
             })
         })
         .await
+}
+
+fn revision_tree_entry(
+    local: &gix::Repository,
+    commit: gix::ObjectId,
+    path: &std::ffi::OsStr,
+) -> Result<Option<gix::objs::tree::Entry>> {
+    let tree = local.find_commit(commit)?.tree()?;
+    Ok(tree.lookup_entry_by_path(path)?.map(|entry| entry.detach()))
 }

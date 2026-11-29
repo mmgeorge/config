@@ -250,7 +250,7 @@ fn ensure_mergeable(
     }
 }
 
-fn parse(bytes: &[u8], worktree: bool) -> Result<Vec<PathRecord>> {
+pub(super) fn parse(bytes: &[u8], worktree: bool) -> Result<Vec<PathRecord>> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }

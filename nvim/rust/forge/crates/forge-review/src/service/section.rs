@@ -64,10 +64,9 @@ pub struct ReviewSummaryPresentation {
 pub struct ReviewComparisonIdentity {
     pub base_commit: String,
     pub head_commit: String,
-    pub head_repository: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ReviewFileSource {
     pub path: String,
     pub status: String,
@@ -210,13 +209,20 @@ impl ReviewService {
             .collect())
     }
 
-    /// Loads required header metadata before the first visible presentation.
+    /// Load the header and report whether a previously loaded comparison changed.
     pub async fn header(
         &self,
         id: &DocumentId,
         directory: PathBuf,
         remote: Arc<dyn GithubReviewRemote>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let previous = self
+            .owner(id)?
+            .document
+            .lock()
+            .expect("review document poisoned")
+            .comparison()
+            .cloned();
         let (overview, reviewer) = tokio::join!(
             self.read_section(
                 id,
@@ -242,7 +248,11 @@ impl ReviewService {
             reviewer?.complete,
             "PR header reviewer metadata is incomplete"
         );
-        Ok(())
+        let current = overview
+            .item
+            .first()
+            .and_then(|item| item.comparison.as_ref());
+        Ok(previous.is_some() && current != previous.as_ref())
     }
 
     /// Loads independent overview sections concurrently and retains each successful result.
@@ -470,6 +480,26 @@ impl ReviewService {
                 })();
                 match outcome {
                     Ok(candidate) => {
+                        if section == ReviewSectionKind::Overview {
+                            let comparison = candidate
+                                .item
+                                .first()
+                                .and_then(|item| item.comparison.as_ref());
+                            if document.comparison() != comparison {
+                                for file in std::mem::take(&mut document.file).into_values() {
+                                    for target in file.target.keys() {
+                                        document.projection_target.remove(target);
+                                    }
+                                }
+                                for commit in
+                                    std::mem::take(&mut document.commit_view).into_values()
+                                {
+                                    for target in commit.target.keys() {
+                                        document.projection_target.remove(target);
+                                    }
+                                }
+                            }
+                        }
                         document.section.insert(section, candidate.clone());
                         Ok(candidate)
                     }
@@ -558,17 +588,13 @@ fn normalize(
             item.identity = node_id.into();
             required(&record, "title")?;
             item.title = format!("PR #{number}");
-            if let (Some(base_commit), Some(head_commit), Some(head_repository)) = (
+            if let (Some(base_commit), Some(head_commit)) = (
                 record.pointer("/base/sha").and_then(Value::as_str),
                 record.pointer("/head/sha").and_then(Value::as_str),
-                record
-                    .pointer("/head/repo/full_name")
-                    .and_then(Value::as_str),
             ) {
                 item.comparison = Some(ReviewComparisonIdentity {
                     base_commit: base_commit.into(),
                     head_commit: head_commit.into(),
-                    head_repository: head_repository.into(),
                 });
             }
             for (label, pointer) in [

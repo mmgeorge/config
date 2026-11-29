@@ -908,11 +908,10 @@ impl HostRouter {
             }
             RoutedMethod::GithubReviewDocumentFileGet => {
                 let params: ReviewFileParams = serde_json::from_value(request.params)?;
-                let remote = std::sync::Arc::clone(&self.host.github_remote);
                 let result = self
                     .host
                     .review
-                    .read_file(&params.document, params.directory, remote, params.path)
+                    .read_file(&params.document, params.directory, params.path)
                     .await?;
                 send_completed_result(sink, request.id, result).await?;
             }
@@ -1033,7 +1032,7 @@ impl HostRouter {
                     )?;
                 }
                 let remote = std::sync::Arc::clone(&self.host.github_remote);
-                self.host
+                let comparison_changed = self.host
                     .review
                     .header(&params.document, params.directory, remote)
                     .await?;
@@ -1041,7 +1040,7 @@ impl HostRouter {
                 send_completed_result(
                     sink,
                     request.id,
-                    serde_json::json!({ "ready": true, "timing": timing }),
+                    serde_json::json!({ "ready": true, "comparison_changed": comparison_changed, "timing": timing }),
                 )
                 .await?;
             }

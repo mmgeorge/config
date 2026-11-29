@@ -18,11 +18,7 @@ use forge_review::service::ReviewService;
 use tokio::sync::Semaphore;
 
 struct TestRemote {
-    commit_detail: Mutex<Option<forge_github::review_source::ReviewCommitDetail>>,
-    immutable_content: Mutex<std::collections::BTreeMap<(String, String), Vec<u8>>>,
     section_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
-    source_content: Mutex<Option<(Vec<u8>, Vec<u8>)>>,
-    source_request: Mutex<Vec<forge_github::review_source::ReviewSourceRequest>>,
     section_page: Mutex<std::collections::VecDeque<forge_github::review_api::ReviewPage>>,
     recovery: tempfile::TempDir,
     state: Mutex<PullRequestState>,
@@ -129,11 +125,7 @@ impl GithubRemote for TestRemote {
 
 fn remote() -> Arc<TestRemote> {
     Arc::new(TestRemote {
-        commit_detail: Mutex::new(None),
-        immutable_content: Mutex::new(Default::default()),
         section_barrier: Mutex::new(None),
-        source_content: Mutex::new(None),
-        source_request: Mutex::new(Vec::new()),
         section_page: Mutex::new(std::collections::VecDeque::new()),
         recovery: tempfile::tempdir().unwrap(),
         comment: Mutex::new(Some(comment_state())),
@@ -161,93 +153,6 @@ fn remote() -> Arc<TestRemote> {
 }
 
 impl forge_github::review_api::GithubReviewRemote for TestRemote {
-    fn read_commit_detail(
-        &self,
-        request: forge_github::review_source::ReviewCommitDetailRequest,
-    ) -> Pin<
-        Box<
-            dyn Future<
-                    Output = Result<forge_github::review_source::ReviewCommitDetail, RemoteFailure>,
-                > + Send
-                + '_,
-        >,
-    > {
-        Box::pin(async move {
-            let detail = self
-                .commit_detail
-                .lock()
-                .unwrap()
-                .clone()
-                .expect("unexpected commit detail read");
-            assert_eq!(detail.commit, request.commit);
-            Ok(detail)
-        })
-    }
-    fn read_comparison(
-        &self,
-        request: forge_github::review_source::ReviewComparisonRequest,
-    ) -> Pin<
-        Box<
-            dyn Future<
-                    Output = Result<forge_github::review_source::ReviewComparison, RemoteFailure>,
-                > + Send
-                + '_,
-        >,
-    > {
-        Box::pin(async move {
-            Ok(forge_github::review_source::ReviewComparison {
-                base: request.base,
-                head: request.head,
-                merge_base: "c".repeat(40),
-            })
-        })
-    }
-    fn read_source(
-        &self,
-        request: forge_github::review_source::ReviewSourceRequest,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<forge_github::review_source::ReviewSource, RemoteFailure>>
-                + Send
-                + '_,
-        >,
-    > {
-        Box::pin(async move {
-            self.source_request.lock().unwrap().push(request.clone());
-            let old = request.commit == "c".repeat(40);
-            Ok(forge_github::review_source::ReviewSource {
-                bytes: if let Some(bytes) = self
-                    .immutable_content
-                    .lock()
-                    .unwrap()
-                    .get(&(request.commit.clone(), request.path.clone()))
-                {
-                    bytes.clone()
-                } else {
-                    self.source_content
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .map(|(previous, current)| {
-                            if old {
-                                previous.clone()
-                            } else {
-                                current.clone()
-                            }
-                        })
-                        .unwrap_or_else(|| {
-                            if old {
-                                b"fn old() {}\r\n".to_vec()
-                            } else {
-                                b"fn new() {}\n".to_vec()
-                            }
-                        })
-                },
-                request,
-                blob: Some(if old { "d".repeat(40) } else { "e".repeat(40) }),
-            })
-        })
-    }
     fn read_review(
         &self,
         request: forge_github::review_api::ReviewReadRequest,
@@ -308,6 +213,22 @@ fn github(remote: &TestRemote) -> GithubService {
     service
 }
 
+fn commit_file(root: &std::path::Path, path: &str, contents: &[u8], message: &str) -> String {
+    let file = root.join(path);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, contents).unwrap();
+    forge_git::test_support::stage_and_commit(root, &[path], message).to_string()
+}
+
+fn stable_commit_ids(recording: serde_json::Value, commit: &[(&str, char)]) -> serde_json::Value {
+    let mut json = serde_json::to_string(&recording).unwrap();
+    for (oid, digit) in commit {
+        json = json.replace(oid, &digit.to_string().repeat(40));
+        json = json.replace(&oid[..7], &digit.to_string().repeat(7));
+    }
+    serde_json::from_str(&json).unwrap()
+}
+
 #[tokio::test]
 async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() {
     use forge_buffer::{
@@ -324,20 +245,30 @@ async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() 
     use forge_github::review_api::ReviewPage;
     use forge_review::service::ReviewSectionKind;
     let remote = remote();
-    *remote.source_content.lock().unwrap() = Some((
-        b"pub fn visible() {\n    previous();\n}\nfn hidden() {\n    old_private();\n}\n".to_vec(),
-        b"pub fn visible() {\n    updated();\n}\nfn hidden() {\n    new_private();\n}\n".to_vec(),
-    ));
+    let directory = remote.recovery.path().to_path_buf();
+    forge_git::test_support::init_repository(&directory);
+    let base = commit_file(
+        &directory,
+        "source.rs",
+        b"pub fn visible() {\n    previous();\n}\nfn hidden() {\n    old_private();\n}\n",
+        "base",
+    );
+    let head = commit_file(
+        &directory,
+        "source.rs",
+        b"pub fn visible() {\n    updated();\n}\nfn hidden() {\n    new_private();\n}\n",
+        "head",
+    );
+    let blob = forge_git::test_support::resolve_revision(&directory, "HEAD:source.rs").to_string();
     remote.section_page.lock().unwrap().extend([
         ReviewPage { records: vec![serde_json::json!({"number":7,"node_id":"PR_test","title":"Initial title", "state":"open", "html_url":"https://example.invalid/owner/repo/pull/7",
-            "base":{"sha":"a".repeat(40)},"head":{"sha":"b".repeat(40),"repo":{"full_name":"fork/project"}}})], next_cursor: None, complete:true },
-        ReviewPage { records: vec![serde_json::json!({"filename":"source.rs","status":"modified","sha":"e".repeat(40),"additions":2,"deletions":2})], next_cursor:None, complete:true },
+            "base":{"sha":base},"head":{"sha":head,"repo":{"full_name":"fork/project"}}})], next_cursor: None, complete:true },
+        ReviewPage { records: vec![serde_json::json!({"filename":"source.rs","status":"modified","sha":blob,"additions":2,"deletions":2})], next_cursor:None, complete:true },
     ]);
     let diff = DiffEngine::new(CacheLimits::default(), 2);
     let syntax = SyntaxEngine::new(diff.analysis_pool());
-    let service = ReviewService::with_engines(github(&remote), diff, syntax);
+    let service = ReviewService::with_engines(github(&remote), Arc::default(), diff, syntax);
     let opened = service.open_pr(remote.clone(), target()).await.unwrap();
-    let directory = remote.recovery.path().to_path_buf();
     for section in [ReviewSectionKind::Overview, ReviewSectionKind::Files] {
         service
             .read_section(
@@ -350,24 +281,45 @@ async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() 
             .await
             .unwrap();
     }
-    service
-        .materialize(&opened.document, Default::default())
-        .await
-        .unwrap();
-    service
-        .read_file(
-            &opened.document,
-            directory.clone(),
-            remote.clone(),
-            "source.rs".into(),
-        )
-        .await
-        .unwrap();
     let view = ViewId("semantic-file-controls".into());
     service
         .view(&opened.document, view.clone(), Default::default())
         .await
         .unwrap();
+    let frame = service
+        .materialize(&opened.document, Default::default())
+        .await
+        .unwrap();
+    let header = frame
+        .snapshot
+        .block
+        .iter()
+        .find(|block| {
+            block
+                .text
+                .row(0)
+                .is_some_and(|row| row.contains("source.rs"))
+        })
+        .unwrap();
+    let target = header.metadata.target.first().unwrap();
+    let delivery = service
+        .act(
+            DocumentInput {
+                document: opened.document.clone(),
+                revision: frame.snapshot.revision,
+                view: view.clone(),
+                sequence: InputSequence(1),
+                action: "expand".into(),
+                block: header.id.clone(),
+                position: target.range.start,
+                target: Some(target.id.clone()),
+            },
+            directory.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delivery.patch.len(), 1);
+    assert_eq!(delivery.timing.unwrap().path.as_deref(), Some("source.rs"));
     let mut frame = service
         .materialize(&opened.document, Default::default())
         .await
@@ -383,7 +335,6 @@ async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() 
     );
     let initial = serde_json::to_value(&frame).unwrap();
     let mut transition = Vec::new();
-    let acquired = remote.source_request.lock().unwrap().len();
     for (sequence, action) in [
         "toggle_presentation",
         "source_expand",
@@ -410,7 +361,7 @@ async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() 
                     document: opened.document.clone(),
                     revision: frame.snapshot.revision,
                     view: view.clone(),
-                    sequence: InputSequence(sequence as u64 + 1),
+                    sequence: InputSequence(sequence as u64 + 2),
                     action: action.into(),
                     block: selected.id.clone(),
                     position: TextPosition { row: 0, column: 0 },
@@ -480,12 +431,14 @@ async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() 
             _ => unreachable!(),
         }
     }
-    assert_eq!(remote.source_request.lock().unwrap().len(), acquired);
     assert!(remote.writes.lock().unwrap().is_empty());
     assert!(remote.inline_creation.lock().unwrap().is_empty());
     forge_recorded_fixtures::assert_matches_recording(
         "review-semantic.json",
-        &serde_json::json!({"initial":initial,"transition":transition}),
+        &stable_commit_ids(
+            serde_json::json!({"initial":initial,"transition":transition}),
+            &[(&base, 'a'), (&head, 'b')],
+        ),
     );
 }
 
@@ -495,27 +448,27 @@ async fn immutable_file_continuation_publishes_only_new_rows_after_an_edit() {
     use forge_github::review_api::ReviewPage;
     use forge_review::service::ReviewSectionKind;
     let remote = remote();
-    *remote.source_content.lock().unwrap() = Some((
+    let directory = remote.recovery.path().to_path_buf();
+    forge_git::test_support::init_repository(&directory);
+    let notes = |prefix| {
         (0..180)
-            .map(|row| format!("old {row}\n"))
+            .map(|row| format!("{prefix} {row}\n"))
             .collect::<String>()
-            .into_bytes(),
-        (0..180)
-            .map(|row| format!("new {row}\n"))
-            .collect::<String>()
-            .into_bytes(),
-    ));
+    };
+    let base = commit_file(&directory, "notes.txt", notes("old").as_bytes(), "base");
+    let head = commit_file(&directory, "notes.txt", notes("new").as_bytes(), "head");
+    let blob = forge_git::test_support::resolve_revision(&directory, "HEAD:notes.txt").to_string();
     remote.section_page.lock().unwrap().extend([
         ReviewPage { records: vec![serde_json::json!({"number":7,"node_id":"PR_test","title":"Initial title", "state":"open", "html_url":"https://example.invalid/owner/repo/pull/7",
-            "base":{"sha":"a".repeat(40)},"head":{"sha":"b".repeat(40),"repo":{"full_name":"fork/project"}}})], next_cursor: None, complete:true },
-        ReviewPage { records: vec![serde_json::json!({"filename":"notes.txt","status":"modified","sha":"e".repeat(40),"additions":180,"deletions":180})], next_cursor:None, complete:true },
+            "base":{"sha":base},"head":{"sha":head,"repo":{"full_name":"fork/project"}}})], next_cursor: None, complete:true },
+        ReviewPage { records: vec![serde_json::json!({"filename":"notes.txt","status":"modified","sha":blob,"additions":180,"deletions":180})], next_cursor:None, complete:true },
         ReviewPage { records: vec![], next_cursor:None, complete:true },
     ]);
     let diff = DiffEngine::new(CacheLimits::default(), 2);
     let syntax = SyntaxEngine::new(diff.analysis_pool());
-    let service = ReviewService::with_engines(github(&remote), diff.clone(), syntax);
+    let service =
+        ReviewService::with_engines(github(&remote), Arc::default(), diff.clone(), syntax);
     let opened = service.open_pr(remote.clone(), target()).await.unwrap();
-    let directory = remote.recovery.path().to_path_buf();
     for section in [
         ReviewSectionKind::Overview,
         ReviewSectionKind::Files,
@@ -617,12 +570,7 @@ async fn immutable_file_continuation_publishes_only_new_rows_after_an_edit() {
     );
     assert!(remote.writes.lock().unwrap().is_empty());
     let first = service
-        .read_file(
-            &opened.document,
-            directory.clone(),
-            remote.clone(),
-            "notes.txt".into(),
-        )
+        .read_file(&opened.document, directory.clone(), "notes.txt".into())
         .await
         .unwrap();
     assert!(first.more);
@@ -1751,16 +1699,43 @@ async fn immutable_file_analysis_uses_merge_base_and_fork_head_sources() {
     use forge_github::review_api::ReviewPage;
     use forge_review::service::ReviewSectionKind;
     let remote = remote();
+    let directory = remote.recovery.path().to_path_buf();
+    use forge_git::test_support::{
+        create_branch, init_repository, reset_index_to_head, resolve_revision, set_head_branch,
+        stage_and_commit,
+    };
+    init_repository(&directory);
+    let ancestor = commit_file(&directory, "src/old.rs", b"fn old() {}\n", "ancestor");
+    let old_blob = resolve_revision(&directory, "HEAD:src/old.rs").to_string();
+    create_branch(&directory, "topic");
+    let base = commit_file(&directory, "base.txt", b"base only\n", "base");
+    set_head_branch(&directory, "topic");
+    reset_index_to_head(&directory);
+    std::fs::remove_file(directory.join("src/old.rs")).unwrap();
+    std::fs::write(directory.join("src/new.rs"), b"fn new() {}\n").unwrap();
+    let head = stage_and_commit(&directory, &["src/old.rs", "src/new.rs"], "rename").to_string();
+    let blob = resolve_revision(&directory, "HEAD:src/new.rs").to_string();
+    let ahead = commit_file(
+        &directory,
+        "src/new.rs",
+        b"fn ahead() {}\n",
+        "ahead of published head",
+    );
+    std::fs::write(directory.join("src/new.rs"), b"fn dirty() {}\n").unwrap();
     remote.section_page.lock().unwrap().extend([
     ReviewPage { records: vec![serde_json::json!({"number":7,"node_id":"PR_test","title":"Title",
-        "base":{"sha":"a".repeat(40)},"head":{"sha":"b".repeat(40),"repo":{"full_name":"fork/project"}}})], next_cursor: None, complete:true },
-    ReviewPage { records: vec![serde_json::json!({"filename":"src/new.rs","previous_filename":"src/old.rs","status":"renamed","sha":"e".repeat(40)})], next_cursor:None, complete:true },
+        "base":{"sha":base},"head":{"sha":head,"repo":{"full_name":"fork/project"}}})], next_cursor: None, complete:true },
+    ReviewPage { records: vec![serde_json::json!({"filename":"src/new.rs","previous_filename":"src/old.rs","status":"renamed","sha":blob})], next_cursor:None, complete:true },
 ]);
     let diff = DiffEngine::new(CacheLimits::default(), 2);
     let syntax = SyntaxEngine::new(diff.analysis_pool());
-    let service = ReviewService::with_engines(github(&remote), diff.clone(), syntax.clone());
+    let service = ReviewService::with_engines(
+        github(&remote),
+        Arc::default(),
+        diff.clone(),
+        syntax.clone(),
+    );
     let opened = service.open_pr(remote.clone(), target()).await.unwrap();
-    let directory = remote.recovery.path().to_path_buf();
     for section in [ReviewSectionKind::Overview, ReviewSectionKind::Files] {
         service
             .read_section(
@@ -1780,35 +1755,54 @@ async fn immutable_file_analysis_uses_merge_base_and_fork_head_sources() {
         )
         .await
         .unwrap();
+    let head_object = directory
+        .join(".git/objects")
+        .join(&head[..2])
+        .join(&head[2..]);
+    let object_bytes = std::fs::read(&head_object).unwrap();
+    std::fs::remove_file(&head_object).unwrap();
+    let failure = service
+        .read_file(&opened.document, directory.clone(), "src/new.rs".into())
+        .await
+        .unwrap_err();
+    assert!(
+        failure
+            .to_string()
+            .contains(&format!("Fetch commit {head}"))
+    );
+    std::fs::write(head_object, object_bytes).unwrap();
+    let blob_object = directory
+        .join(".git/objects")
+        .join(&blob[..2])
+        .join(&blob[2..]);
+    let blob_bytes = std::fs::read(&blob_object).unwrap();
+    std::fs::remove_file(&blob_object).unwrap();
+    let failure = service
+        .read_file(&opened.document, directory.clone(), "src/new.rs".into())
+        .await
+        .unwrap_err();
+    assert!(failure.to_string().contains(&format!("Fetch blob {blob}")));
+    std::fs::write(blob_object, blob_bytes).unwrap();
     let file = service
-        .read_file(
-            &opened.document,
-            directory,
-            remote.clone(),
-            "src/new.rs".into(),
-        )
+        .read_file(&opened.document, directory.clone(), "src/new.rs".into())
         .await
         .unwrap();
     assert_eq!(
         file.patch.as_ref().unwrap().base,
         projection.snapshot.revision
     );
-    assert_eq!(file.merge_base, "c".repeat(40));
-    assert_eq!(file.old_blob.as_deref(), Some("d".repeat(40).as_str()));
-    assert_eq!(file.new_blob.as_deref(), Some("e".repeat(40).as_str()));
+    assert_eq!(file.merge_base, ancestor);
+    assert_eq!(file.old_blob.as_deref(), Some(old_blob.as_str()));
+    assert_eq!(file.new_blob.as_deref(), Some(blob.as_str()));
     assert!(
         file.syntax_diagnostic.is_none(),
         "{:?}",
         file.syntax_diagnostic
     );
-    {
-        let request = remote.source_request.lock().unwrap();
-        assert_eq!(request.len(), 2);
-        assert_eq!(request[0].commit, "c".repeat(40));
-        assert_eq!(request[0].path, "src/old.rs");
-        assert_eq!(request[1].repository.repository_name(), "fork/project");
-        assert_eq!(request[1].commit, "b".repeat(40));
-    }
+    assert_eq!(
+        file.timing.as_ref().unwrap().path.as_deref(),
+        Some("src/new.rs")
+    );
     assert_eq!(diff.usage().active_jobs, 0);
     assert_eq!(diff.analysis_pool().usage().admitted_jobs, 0);
     assert_eq!(syntax.usage().active_jobs, 0);
@@ -1833,6 +1827,42 @@ async fn immutable_file_analysis_uses_merge_base_and_fork_head_sources() {
             .block
             .iter()
             .any(|block| block.text.wire_rows() == vec!["fn new() {}"])
+    );
+    assert!(
+        rendered
+            .inline_anchor
+            .values()
+            .any(|anchor| anchor.revision == head)
+    );
+    remote.section_page.lock().unwrap().push_back(ReviewPage {
+        records: vec![
+            serde_json::json!({"number":7,"node_id":"PR_test","title":"Title",
+            "base":{"sha":base},"head":{"sha":ahead,"repo":{"full_name":"fork/project"}}}),
+        ],
+        next_cursor: None,
+        complete: true,
+    });
+    service
+        .read_section(
+            &opened.document,
+            directory,
+            remote,
+            ReviewSectionKind::Overview,
+            None,
+        )
+        .await
+        .unwrap();
+    let refreshed = service
+        .materialize(&opened.document, Default::default())
+        .await
+        .unwrap();
+    assert!(refreshed.inline_anchor.is_empty());
+    assert!(
+        refreshed
+            .snapshot
+            .block
+            .iter()
+            .all(|block| block.text.row(0) != Some("fn new() {}"))
     );
 }
 
@@ -2007,48 +2037,67 @@ async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_ref
         syntax::SyntaxEngine,
         view::{DiffPresentation, DiffVisibility},
     };
-    use forge_github::{
-        review_api::ReviewPage,
-        review_source::{ReviewCommitDetail, ReviewCommitFile},
-    };
+    use forge_github::review_api::ReviewPage;
     use forge_review::service::ReviewSectionKind;
     let remote = remote();
     let source = |public: &str, private: &str| {
         format!("pub fn visible() {{\n    {public}();\n}}\nfn hidden() {{\n    {private}();\n}}\n")
             .into_bytes()
     };
-    remote.immutable_content.lock().unwrap().extend([
-        (
-            ("c".repeat(40), "source.rs".into()),
-            source("previous", "old_private"),
-        ),
-        (
-            ("b".repeat(40), "source.rs".into()),
-            source("pr_current", "pr_private"),
-        ),
-        (
-            ("f".repeat(40), "source.rs".into()),
-            source("first_commit", "first_private"),
-        ),
-        (
-            ("a".repeat(40), "source.rs".into()),
-            source("second_commit", "second_private"),
-        ),
-    ]);
+    let directory = remote.recovery.path().to_path_buf();
+    use forge_git::test_support::{
+        create_branch, init_repository, reset_index_to_head, resolve_revision, set_head_branch,
+    };
+    init_repository(&directory);
+    commit_file(
+        &directory,
+        "source.rs",
+        &source("previous", "old_private"),
+        "ancestor",
+    );
+    create_branch(&directory, "base");
+    create_branch(&directory, "pr");
+    let first = commit_file(
+        &directory,
+        "source.rs",
+        &source("first_commit", "first_private"),
+        "first commit",
+    );
+    set_head_branch(&directory, "base");
+    reset_index_to_head(&directory);
+    let second = commit_file(
+        &directory,
+        "source.rs",
+        &source("second_commit", "second_private"),
+        "second commit",
+    );
+    set_head_branch(&directory, "pr");
+    reset_index_to_head(&directory);
+    let head = commit_file(
+        &directory,
+        "source.rs",
+        &source("pr_current", "pr_private"),
+        "PR head",
+    );
+    let blob = resolve_revision(&directory, "HEAD:source.rs").to_string();
     remote.section_page.lock().unwrap().extend([
         ReviewPage { records: vec![serde_json::json!({"number":7,"node_id":"PR_test","title":"Initial title", "state":"open",
-            "base":{"sha":"a".repeat(40)},"head":{"sha":"b".repeat(40),"repo":{"full_name":"owner/repo"}}})], next_cursor:None, complete:true },
-        ReviewPage { records: vec![serde_json::json!({"filename":"source.rs","status":"modified","sha":"e".repeat(40)})], next_cursor:None, complete:true },
+            "base":{"sha":second},"head":{"sha":head,"repo":{"full_name":"owner/repo"}}})], next_cursor:None, complete:true },
+        ReviewPage { records: vec![serde_json::json!({"filename":"source.rs","status":"modified","sha":blob})], next_cursor:None, complete:true },
         ReviewPage { records: vec![
-            serde_json::json!({"sha":"f".repeat(40),"commit":{"message":"first commit", "committer":{"date":"1 day ago"}}}),
-            serde_json::json!({"sha":"a".repeat(40),"commit":{"message":"second commit", "committer":{"date":"2 days ago"}}}),
+            serde_json::json!({"sha":first,"commit":{"message":"first commit", "committer":{"date":"1 day ago"}}}),
+            serde_json::json!({"sha":second,"commit":{"message":"second commit", "committer":{"date":"2 days ago"}}}),
         ], next_cursor:None, complete:true },
     ]);
     let diff = DiffEngine::new(CacheLimits::default(), 2);
     let syntax = SyntaxEngine::new(diff.analysis_pool());
-    let service = ReviewService::with_engines(github(&remote), diff.clone(), syntax.clone());
+    let service = ReviewService::with_engines(
+        github(&remote),
+        Arc::default(),
+        diff.clone(),
+        syntax.clone(),
+    );
     let opened = service.open_pr(remote.clone(), target()).await.unwrap();
-    let directory = remote.recovery.path().to_path_buf();
     for section in [
         ReviewSectionKind::Overview,
         ReviewSectionKind::Files,
@@ -2071,31 +2120,15 @@ async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_ref
         .await
         .unwrap();
     service
-        .read_file(
-            &opened.document,
-            directory.clone(),
-            remote.clone(),
-            "source.rs".into(),
-        )
+        .read_file(&opened.document, directory.clone(), "source.rs".into())
         .await
         .unwrap();
-    for commit in ["f".repeat(40), "a".repeat(40)] {
-        *remote.commit_detail.lock().unwrap() = Some(ReviewCommitDetail {
-            commit: commit.clone(),
-            parent: Some("c".repeat(40)),
-            subject: "commit".into(),
-            file: vec![ReviewCommitFile {
-                path: "source.rs".into(),
-                previous_path: None,
-                status: "modified".into(),
-                patch: Some("@@ -1 +1 @@\n-sparse_previous\n+sparse_current".into()),
-            }],
-        });
+    for (sequence, commit) in [first.clone(), second.clone()].into_iter().enumerate() {
         let frame = service
             .materialize(&opened.document, Default::default())
             .await
             .unwrap();
-        let anchor = frame
+        let block = frame
             .snapshot
             .block
             .iter()
@@ -2111,31 +2144,45 @@ async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_ref
                         .iter()
                         .any(|row| row.starts_with(&commit[..7]))
             })
-            .unwrap()
-            .id
-            .clone();
-        service
-            .read_commit_diff(
-                &opened.document,
+            .unwrap();
+        let target = block
+            .metadata
+            .target
+            .iter()
+            .find(|target| target.id.0.ends_with(":diff"))
+            .unwrap();
+        let delivery = service
+            .act(
+                DocumentInput {
+                    document: opened.document.clone(),
+                    revision: frame.snapshot.revision,
+                    view: view.clone(),
+                    sequence: InputSequence(sequence as u64 + 1),
+                    action: "expand".into(),
+                    block: block.id.clone(),
+                    position: target.range.start,
+                    target: Some(target.id.clone()),
+                },
                 directory.clone(),
-                remote.clone(),
-                commit.clone(),
-                anchor.clone(),
             )
             .await
-            .unwrap()
             .unwrap();
+        assert_eq!(delivery.patch.len(), 1);
+        assert_eq!(
+            delivery.timing.unwrap().commit.as_deref(),
+            Some(commit.as_str())
+        );
         assert!(
             service
                 .read_commit_diff(
                     &opened.document,
                     directory.clone(),
-                    remote.clone(),
                     commit,
-                    anchor
+                    block.id.clone()
                 )
                 .await
                 .unwrap()
+                .patch
                 .is_none()
         );
     }
@@ -2161,7 +2208,6 @@ async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_ref
         assert!(contains(&frame, text), "{text}");
     }
     assert!(!contains(&frame, "sparse_current"));
-    let acquired = remote.source_request.lock().unwrap().len();
     let initial = serde_json::to_value(&frame).unwrap();
     let mut transitions = Vec::new();
     for (sequence, action) in [
@@ -2180,10 +2226,7 @@ async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_ref
                 .block
                 .iter()
                 .find(|block| {
-                    block
-                        .id
-                        .0
-                        .starts_with(&format!("commit:{}:", "f".repeat(40)))
+                    block.id.0.starts_with(&format!("commit:{}:", first))
                         && block.text.row(0) == Some("pub fn visible() {")
                 })
                 .unwrap()
@@ -2196,7 +2239,7 @@ async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_ref
                     document: opened.document.clone(),
                     revision: frame.snapshot.revision,
                     view: view.clone(),
-                    sequence: InputSequence(sequence as u64 + 1),
+                    sequence: InputSequence(sequence as u64 + 3),
                     action: action.into(),
                     block: selected.id.clone(),
                     position: TextPosition { row: 0, column: 0 },
@@ -2270,12 +2313,120 @@ async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_ref
             "commit rows cannot create current PR comments"
         );
     }
-    assert_eq!(remote.source_request.lock().unwrap().len(), acquired);
     assert!(remote.inline_creation.lock().unwrap().is_empty());
     assert_eq!(diff.analysis_pool().usage().admitted_jobs, 0);
     assert_eq!(syntax.usage().active_jobs, 0);
     forge_recorded_fixtures::assert_matches_recording(
         "review-commit-semantic.json",
-        &serde_json::json!({"initial":initial,"transition":transitions}),
+        &stable_commit_ids(
+            serde_json::json!({"initial":initial,"transition":transitions}),
+            &[(&second, 'a'), (&head, 'b'), (&first, 'f')],
+        ),
     );
+}
+
+#[tokio::test]
+async fn local_commit_diff_reads_the_first_parent_and_binary_patch() {
+    use forge_git::{
+        RepositoryPath,
+        revision::pinned,
+        snapshot::{ChangeKind, PathState},
+        store::RepositoryStore,
+        test_support::{
+            create_branch, git, init_repository, reset_index_to_head, resolve_revision,
+            set_head_branch, set_identity, stage_and_commit,
+        },
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    init_repository(root);
+    set_identity(root);
+    std::fs::write(root.join("old.txt"), "rename this file\n").unwrap();
+    std::fs::write(root.join("deleted.txt"), "delete this file\n").unwrap();
+    std::fs::write(root.join("image.bin"), [0, 1]).unwrap();
+    let ancestor = stage_and_commit(root, &["old.txt", "deleted.txt", "image.bin"], "root");
+    create_branch(root, "side");
+    let first = commit_file(root, "first.txt", b"first parent only\n", "first parent");
+    set_head_branch(root, "side");
+    reset_index_to_head(root);
+    std::fs::rename(root.join("old.txt"), root.join("new.txt")).unwrap();
+    std::fs::remove_file(root.join("deleted.txt")).unwrap();
+    std::fs::write(root.join("added.txt"), "add this file\n").unwrap();
+    std::fs::write(root.join("image.bin"), [0, 2]).unwrap();
+    let side = stage_and_commit(
+        root,
+        &[
+            "old.txt",
+            "new.txt",
+            "deleted.txt",
+            "added.txt",
+            "image.bin",
+        ],
+        "side",
+    )
+    .to_string();
+    let tree = resolve_revision(root, "HEAD^{tree}").to_string();
+    let merge = String::from_utf8(git(
+        root,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &first,
+            "-p",
+            &side,
+            "-m",
+            "merge",
+        ],
+    ))
+    .unwrap()
+    .trim()
+    .to_owned();
+    let empty = String::from_utf8(git(
+        root,
+        &["commit-tree", &tree, "-p", &merge, "-m", "empty commit"],
+    ))
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    let store = RepositoryStore::default();
+    let repository = store.open(root.to_path_buf()).await.unwrap().unwrap();
+    let root_changes =
+        pinned::commit_changes(&store, Arc::clone(&repository), ancestor.to_string())
+            .await
+            .unwrap();
+    assert!(root_changes.parent.is_none());
+    assert!(root_changes.paths.is_empty());
+    let empty_changes = pinned::commit_changes(&store, Arc::clone(&repository), empty)
+        .await
+        .unwrap();
+    assert_eq!(empty_changes.parent.as_deref(), Some(merge.as_str()));
+    assert!(empty_changes.paths.is_empty());
+    let changes = pinned::commit_changes(&store, Arc::clone(&repository), merge.clone())
+        .await
+        .unwrap();
+    assert_eq!(changes.parent.as_deref(), Some(first.as_str()));
+    let path = |name| {
+        changes
+            .paths
+            .iter()
+            .find(|record| record.path.raw() == name)
+            .unwrap()
+    };
+    assert_eq!(path(b"added.txt".as_slice()).staged, ChangeKind::Added);
+    assert_eq!(path(b"deleted.txt").staged, ChangeKind::Deleted);
+    assert_eq!(path(b"first.txt").staged, ChangeKind::Deleted);
+    assert_eq!(path(b"image.bin").staged, ChangeKind::Modified);
+    let renamed = path(b"new.txt");
+    assert_eq!(renamed.staged, ChangeKind::Renamed);
+    assert!(
+        matches!(&renamed.state, PathState::Tracked { relocation: Some(change), .. } if change.origin.raw() == b"old.txt")
+    );
+
+    let binary = RepositoryPath::new(b"image.bin".to_vec()).unwrap();
+    let patch = pinned::patch(&store, repository, first, merge, binary.clone(), binary)
+        .await
+        .unwrap();
+    assert!(patch.contains("Binary files"));
 }

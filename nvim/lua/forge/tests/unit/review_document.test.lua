@@ -507,6 +507,15 @@ T["document"] = function()
   adapter.refresh_snapshot(state, shared_snapshot)
   wait_until(function() return not state.snapshot_refreshing and not state.rendering end, "shared snapshot refresh did not settle")
   assert(vim.deep_equal(header_request.initial, shared_snapshot), "status refresh did not supply its shared snapshot")
+  assert(#section_request == 1, "an unchanged comparison reloaded the PR sections")
+  hold_header = true
+  local updated_snapshot = vim.tbl_extend("force", shared_snapshot, { headRefOid = string.rep("a", 40) })
+  adapter.refresh_snapshot(state, updated_snapshot)
+  wait_until(function() return not hold_header end, "updated comparison did not request the header")
+  delayed_header({ ready = true, comparison_changed = true })
+  wait_until(function()
+    return #section_request == 2 and not state.initial_section_loading and not state.rendering
+  end, "updated comparison did not reload its file and commit inventory")
   for _, key in ipairs({ "<C-S>", "<Tab>", "gR", "q" }) do
     assert(keymap.get(key).buffer == 1, "native review omitted " .. key .. " action")
   end
