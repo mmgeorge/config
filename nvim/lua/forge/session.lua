@@ -225,6 +225,32 @@ M.harness = new_harness_state()
 -- a render is scoped to, so code that decides whether to take focus reads this record instead.
 local selected_harness = M.harness
 
+---@class ForgeActiveHarnessSession
+---@field id string
+---@field model_status string
+
+---@type ForgeActiveHarnessSession?
+local active_session
+
+---The Harness session explicitly selected as the destination for editor actions.
+---@return string?
+function M.active_session_id() return active_session and active_session.id end
+
+---@return ForgeActiveHarnessSession?
+function M.active_session_status() return active_session end
+
+---@param session_id string
+---@param model_status string
+function M.activate_session(session_id, model_status)
+  active_session = { id = session_id, model_status = model_status }
+end
+
+---@param session_id? string Clear only this session when supplied.
+function M.deactivate_session(session_id)
+  if session_id and session_id ~= M.active_session_id() then return end
+  active_session = nil
+end
+
 --- Constructs a fresh Harness presentation state container.
 ---@return ForgeHarnessPresentationState state Newly initialized presentation state.
 function M.new_harness_state() return new_harness_state() end

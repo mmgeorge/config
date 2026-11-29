@@ -144,6 +144,7 @@ M.view_specs = {
     { id = "history_previous", label = "history-", desc = "Select the previous completion or browse history from an empty prompt", modes = { "n", "i" }, pinned = false },
     { id = "history_next", label = "history+", desc = "Select the next completion or move forward through prompt history", modes = { "n", "i" }, pinned = false },
     { id = "toggle_activity", label = "activity", desc = "Toggle complete tool output", modes = "n", pinned = false },
+    { id = "open_active", label = "active session", desc = "Open the active Harness session or toggle activity", modes = "n", pinned = false },
     { id = "open_artifact", label = "artifacts", desc = "Open a session artifact", modes = "n", pinned = false,
       hints = { review_status = function() return "open plan" end } },
     { id = "status_details", label = "status", desc = "Read the complete current Harness status", modes = "n", pinned = false },

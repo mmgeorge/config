@@ -30,6 +30,23 @@ return {
     },
     config = function()
       local neogit = require("neogit")
+      vim.api.nvim_create_autocmd("FileType", {
+        group = vim.api.nvim_create_augroup("ForgeActiveSessionNeogit", { clear = true }),
+        pattern = "Neogit*",
+        callback = function(event)
+          -- Neogit installs its popup mappings after setting the filetype.
+          vim.schedule(function()
+            if not vim.api.nvim_buf_is_valid(event.buf) then return end
+            local mapping = vim.api.nvim_buf_call(event.buf, function()
+              return vim.fn.maparg("oa", "n", false, true)
+            end)
+            if mapping.buffer ~= 1 or type(mapping.callback) ~= "function" then return end
+            vim.keymap.set("n", "oa", function()
+              if not require("forge.views.harness").open_active() then mapping.callback() end
+            end, { buffer = event.buf, silent = true, nowait = true, desc = "Open active Harness or cherry-pick" })
+          end)
+        end,
+      })
       neogit.setup {
         disable_hint = false,
         disable_context_highlighting = true,

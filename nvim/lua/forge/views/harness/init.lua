@@ -116,7 +116,8 @@ local function finish_start(state, result, start_error, error_detail, callback)
   if callback and callback.on_ready then callback.on_ready(result) end
 end
 
-function M.open()
+---@param target_session_id? string Explicit destination when reopening the active session.
+function M.open(target_session_id)
   local state = session.harness
   if valid_window(state.composer_win) then
     -- A view whose host stopped or now serves another provider comes back in place.
@@ -130,7 +131,8 @@ function M.open()
   state.initial_snapshot_pending = true
   local retained_session = state.session and state.transcript_buf and state.composer_buf
     and vim.api.nvim_buf_is_valid(state.transcript_buf) and vim.api.nvim_buf_is_valid(state.composer_buf)
-  local timeline_key = retained_session and state.session.id or ("initial-pending-" .. tostring(vim.uv.hrtime()))
+  target_session_id = target_session_id or (retained_session and state.session.id or nil)
+  local timeline_key = target_session_id or ("initial-pending-" .. tostring(vim.uv.hrtime()))
   state.transcript_buf, state.transcript_win, state.composer_buf, state.composer_win, state.timeline_tab =
     layout.open(timeline_key, "tab")
   layout.attach_auto_height(state.composer_buf, state.composer_win)
@@ -138,13 +140,37 @@ function M.open()
   controller.attach()
   controller.render()
   startup.mark("layout.ready")
+  if target_session_id and state.host_error then
+    state.initial_snapshot_pending = nil
+    if M.reconnect(state) then
+      startup.finish("reconnecting")
+      vim.api.nvim_set_current_win(state.composer_win)
+      return
+    end
+    state.initial_snapshot_pending = true
+  end
   local transcript_buffer = assert(state.transcript_buf)
   client.session_initialize(function(result, start_error, error_detail)
     if state.transcript_buf ~= transcript_buffer or not vim.api.nvim_buf_is_valid(transcript_buffer)
       or not valid_window(state.composer_win) then startup.finish("closed_before_ready") return end
     finish_start(state, result, start_error, error_detail)
-  end, retained_session and { session_id = state.session.id } or nil, startup)
+  end, target_session_id and { session_id = target_session_id } or nil, startup)
   vim.api.nvim_set_current_win(state.composer_win)
+end
+
+---Focus or reopen the explicitly activated session, if one is bound.
+---@return boolean
+function M.open_active()
+  local session_id = session.active_session_id()
+  if not session_id then return false end
+  local target = session.harness_by_id[session_id]
+  if target and target.session and target.session.id == session_id then
+    session.select_harness(target)
+    M.open(session_id)
+  else
+    session_navigation.resume(session_id)
+  end
+  return true
 end
 
 ---Describe the work in `state` that stopping the shared host would interrupt or lose.

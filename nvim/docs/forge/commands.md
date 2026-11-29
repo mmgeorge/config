@@ -15,6 +15,17 @@ Claude, Copilot, and Codex conversations show `Instruction · <path>` rows besid
 
 ## Harness inspection
 
+Run `/activate` in a Harness composer to select that session across the current
+Neovim instance. The bottom bar shows the speed icon for fast and ultrafast tiers,
+then the model and thinking level. Navigating to another session or project, or
+closing the session's tab, keeps the selection.
+Press `oa` to focus or reopen the active session. With no active session, `oa`
+opens Harness from the editor and toggles activity from a Harness pane.
+
+Run `/deactivate` from any Harness composer to clear it. Deleting the selected
+session, clearing Harness history, or exiting Neovim also clears the selection.
+The bottom bar leaves the indicator blank until a session is active.
+
 Opening, creating, or resuming a Harness conversation starts its Codex or Copilot
 provider session in the background. The editor remains usable while the provider
 and MCP servers initialize. This sends no prompt and starts no model turn.
@@ -929,8 +940,8 @@ first picker was opened from, and a provider switch keeps the composer in that m
 Press `Up` on the first draft line to recall submitted prompts. Repeated `Up` and
 `Down` browse history, and `Down` past the newest entry restores your unfinished
 draft and attachments. Inside a multiline draft, the arrows move between lines.
-`Alt-Up` and `Alt-Down` also browse history. Prompt navigation and `oa` or `Tab`
-focus the timeline before navigating or toggling activity. Timeline row activation
+`Alt-Up` and `Alt-Down` also browse history. Prompt navigation and `Tab` focus the
+timeline before navigating or toggling activity. Timeline row activation
 and gutter selection remain in the upper pane.
 
 In the timeline, press `W` to select whole lines from the left gutter, including

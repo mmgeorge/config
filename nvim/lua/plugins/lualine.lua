@@ -235,6 +235,11 @@ return {
             }
           },
           lualine_x = {
+            function()
+              local active = require("forge.session").active_session_status()
+              if not active then return "" end
+              return (active.model_status:gsub("%%", "%%%%"))
+            end,
             {
               "overseer",
               label = "",         -- Prefix for task counts
@@ -247,12 +252,6 @@ return {
             },
             -- 'encoding',
             -- 'fileformat',
-            { 'filetype', fmt = function(filetype)
-              if filetype ~= 'forge' or vim.b.forge_native_document ~= true then return filetype end
-              local path = vim.api.nvim_buf_get_name(0)
-              if path == '' or path:find('://', 1, true) then return filetype end
-              return vim.filetype.match({ filename = path }) or filetype
-            end }
           },
           lualine_y = { 'progress' },
           lualine_z = { 'location' }

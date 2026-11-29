@@ -174,6 +174,7 @@ end
 ---in another tab or retained without one.
 ---@param session_id string
 function M.session_deleted(session_id)
+  session.deactivate_session(session_id)
   local deleted_state_set = {}
   if state_by_session_id[session_id] then deleted_state_set[state_by_session_id[session_id]] = true end
   if session.harness_by_id[session_id] then deleted_state_set[session.harness_by_id[session_id]] = true end
@@ -188,6 +189,7 @@ end
 
 ---Forget deleted session identities while retaining unsent composer text.
 function M.history_clear()
+  session.deactivate_session()
   for _, state in pairs(state_by_session_id) do
     detach_session(state)
     state.session, state.client, state.input = nil, nil, nil

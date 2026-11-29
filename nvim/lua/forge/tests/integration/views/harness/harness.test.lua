@@ -2678,10 +2678,11 @@ local initialize_count = 0
 local session_new_count = 0
 local session_sequence = 0
 local initialize_request
+local snapshot_by_id = {}
 
 local function snapshot(name)
   session_sequence = session_sequence + 1
-  return {
+  local result = {
     session = {
       id = "session-" .. session_sequence,
       name = name or "",
@@ -2704,6 +2705,8 @@ local function snapshot(name)
     agent = { definition = {}, run = {}, turn = {} },
     prompt_history = {},
   }
+  snapshot_by_id[result.session.id] = result
+  return result
 end
 
 local function emit(options, message)
@@ -2726,7 +2729,8 @@ local function mock_launcher(_, options, _)
     elseif request.method == "session.initialize" then
       initialize_count = initialize_count + 1
       initialize_request = request
-      local initialized = snapshot(request.params.new_session_name)
+      local initialized = request.params.session_id and assert(snapshot_by_id[request.params.session_id])
+        or snapshot(request.params.new_session_name)
       emit(options, { id = request.id, result = initialized })
     elseif request.method == "session.new" then
       session_new_count = session_new_count + 1
@@ -2735,6 +2739,8 @@ local function mock_launcher(_, options, _)
       else
         emit(options, { id = request.id, result = snapshot(request.params.name) })
       end
+    elseif request.method == "session.resume" then
+      emit(options, { id = request.id, result = assert(snapshot_by_id[request.params.session_id]) })
     elseif request.method == "host.trace.configure" then
       emit(options, { id = request.id, result = { level = request.params.level } })
     elseif request.method == "host.shutdown" then
@@ -2778,6 +2784,19 @@ do
 
   local cold_tab = session.harness.timeline_tab
   eq(cold_tab ~= original_tab, true)
+  local first = session.harness
+  vim.api.nvim_set_current_win(first.composer_win)
+  buffer.set(first.composer_buf, { "/a" })
+  vim.api.nvim_win_set_cursor(first.composer_win, { 1, 1 })
+  local completion
+  require("forge.views.harness.completion.command_source").new():get_completions({}, function(result)
+    completion = vim.tbl_map(function(item) return item.label end, result.items)
+  end)
+  wait_until(function() return completion ~= nil end, "Harness commands did not complete")
+  assert(vim.tbl_contains(completion, "/activate") and vim.tbl_contains(completion, "/deactivate"))
+  buffer.set(first.composer_buf, { "/activate" })
+  keymap.invoke("<C-s>", { mode = "i", window = first.composer_win })
+  wait_until(function() return session.active_session_id() == "session-2" end, "composer did not activate its session")
   forge.new_harness_session()
   eq(vim.fn.tabpagenr("$"), baseline_tab_count + 2,
     { fail_reason = "warm ForgeHarnessNew should open another tab" })
@@ -2787,10 +2806,31 @@ do
   eq(initialize_count, 1, { fail_reason = "warm ForgeHarnessNew should reuse the running broker" })
   eq(session_new_count, 2, { fail_reason = "warm ForgeHarnessNew should create one broker session" })
   eq(session.harness.timeline_tab ~= cold_tab, true)
+  eq(session.active_session_id(), "session-2")
 
+  local second_tab = session.harness.timeline_tab
+  local second_composer = session.harness.composer_win
+  keymap.invoke("oa", { window = second_composer })
+  eq(vim.api.nvim_get_current_win(), first.composer_win)
+  vim.api.nvim_set_current_tabpage(second_tab)
   close_panes()
   vim.cmd("tabclose " .. vim.api.nvim_tabpage_get_number(cold_tab))
+  eq(session.active_session_id(), "session-2")
+  assert(session.active_session_status())
   eq(vim.fn.tabpagenr("$"), baseline_tab_count, { fail_reason = "closing Harness timelines should restore the baseline" })
+  require("plugins.forge")[1].keys[1][2]()
+  wait_until(function() return vim.api.nvim_get_current_win() == first.composer_win
+    and not first.initial_snapshot_pending end, "oa did not reopen the active session")
+  eq(first.session.id, "session-2")
+  keymap.invoke("<Tab>", { window = first.composer_win })
+  eq(vim.api.nvim_get_current_win(), first.transcript_win)
+  session.deactivate_session()
+  keymap.invoke("oa", { window = first.composer_win })
+  eq(vim.api.nvim_get_current_win(), first.transcript_win)
+  require("plugins.forge")[1].keys[1][2]()
+  eq(vim.api.nvim_get_current_win(), first.composer_win)
+  close_panes()
+
   forge.new_harness_session()
   eq(vim.fn.tabpagenr("$"), baseline_tab_count + 1,
     { fail_reason = "ForgeHarnessNew after closing every timeline should open a new tab" })

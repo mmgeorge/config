@@ -286,20 +286,11 @@ local function set_composer_text(buf, text, attachments)
   attachment.restore(buf, attachments)
 end
 
----@return { text: string, group: string }[]
-local function status_text()
-  local state = harness_state()
-  if state.initial_snapshot_pending or not state.session then return {} end
+---@param state ForgeHarnessPresentationState
+---@return string text
+---@return string tier
+local function root_model_status(state)
   local active_session = state.session
-  local current_task = task_control.current(state)
-  local approval = active_session.approval_mode or "ask"
-  local abbreviation = state.access_abbreviation or "rxw"
-  local policy_label = abbreviation .. (({ deny = "dx", allow = "ax" })[approval] or "")
-    .. (state.check_editing and "ce" or "")
-    .. (current_task and (current_task.kind == "plan" or current_task.kind == "execute")
-      and current_task.auto_accept_plan and "pa" or "")
-  local yolo = abbreviation == "rxwx" and approval == "allow"
-    and (active_session.access or {}).sandbox == false
   local configured_model = active_session.model or config.options.harness.model
   local confirmed_model = type(active_session.resolved_model) == "string" and active_session.resolved_model or nil
   local model_catalog = state.model_provider == active_session.provider and state.model_list or nil
@@ -319,7 +310,31 @@ local function status_text()
   local waiting = selected.waiting and (selected.model ~= configured_model
     or selected.effort ~= applied_setting(state, "effort")
     or tier ~= applied_setting(state, "service_tier"))
-  local model_text = ("%s %s%s"):format(model, effort, waiting and "*" or "")
+  return ("%s %s%s"):format(model, effort, waiting and "*" or ""), tier
+end
+
+---@param state ForgeHarnessPresentationState
+---@return string model_status
+local function active_session_status(state)
+  local text, tier = root_model_status(state)
+  local segments = require("forge.render.harness.model_status").segments(text, tier)
+  return table.concat(vim.tbl_map(function(segment) return segment.text end, segments))
+end
+
+---@return { text: string, group: string }[]
+local function status_text()
+  local state = harness_state()
+  if state.initial_snapshot_pending or not state.session then return {} end
+  local active_session = state.session
+  local current_task = task_control.current(state)
+  local approval = active_session.approval_mode or "ask"
+  local abbreviation = state.access_abbreviation or "rxw"
+  local policy_label = abbreviation .. (({ deny = "dx", allow = "ax" })[approval] or "")
+    .. (state.check_editing and "ce" or "")
+    .. (current_task and (current_task.kind == "plan" or current_task.kind == "execute")
+      and current_task.auto_accept_plan and "pa" or "")
+  local yolo = abbreviation == "rxwx" and approval == "allow"
+    and (active_session.access or {}).sandbox == false
   local segment_list = {}
   local function append_status(text, group)
     if not text or text == "" then return end
@@ -342,12 +357,13 @@ local function status_text()
     -- profile may choose independently of the root session's.
     local child_catalog = state.model_provider == child_selection.provider and state.model_list or nil
     local child_model = child_selection.model or "default"
+    local model_options = require("forge.views.harness.model_options")
     local child_model_text = ("%s · %s %s"):format(child_selection.provider,
       model_options.label(child_catalog, child_model),
       model_options.thinking(model_options.find(child_catalog, child_model), child_selection.reasoning_effort))
     append_model(child_model_text, child_selection.service_tier)
   else
-    append_model(model_text, tier)
+    append_model(root_model_status(state))
   end
   if selected_run then
     append_status(require("forge.render.harness.agent_summary").label(selected_run), "ForgeStatusLabel")
@@ -402,6 +418,10 @@ end
 
 function M.refresh_winbar()
   local state = harness_state()
+  local active_id = session.active_session_id()
+  if active_id and state.session and state.session.id == active_id and not state.initial_snapshot_pending then
+    session.activate_session(active_id, active_session_status(state))
+  end
   if not state.command_set then return end
   write_winbar(state)
   render_status_hint(state)
@@ -2260,16 +2280,43 @@ local function admit_execution(state)
   return false
 end
 
+---@param state ForgeHarnessPresentationState
+---@param text string
+---@return boolean handled
+local function handle_activation_command(state, text)
+  local command = text:match("^%S+")
+  if state.queue_edit or (command ~= "/activate" and command ~= "/deactivate") then return false end
+  if text ~= command then
+    notifications.warn("Use " .. command .. " without arguments.", "ForgeHarness")
+    return true
+  end
+  if not attachments_ready(state.composer_buf) then return true end
+  if command == "/activate" then
+    local session_id = state.session and state.session.id
+    if type(session_id) ~= "string" or session_id == "" or state.initial_snapshot_pending then
+      M.report_uninitialized(state, "ForgeHarness")
+      return true
+    end
+    session.activate_session(session_id, active_session_status(state))
+  else
+    session.deactivate_session()
+  end
+  require("forge.text").invalidate(state.composer_buf)
+  set_composer_text(state.composer_buf, "")
+  return true
+end
+
 function M.submit()
   local state = harness_state()
   -- Enter submitted instead of accepting a completion, so the menu closes on every outcome,
   -- including a refused or rejected submit that leaves its text in the composer.
   dismiss_composer_completion(state.composer_buf)
+  local text = composer_text(state.composer_buf)
+  if handle_activation_command(state, text) then return end
   if not admit_composer_input(state) then return end
   require("forge.text").invalidate(state.composer_buf)
   if not attachments_ready(state.composer_buf) then return end
   state.execution_notice = nil
-  local text = composer_text(state.composer_buf)
   if state.queue_edit then finish_queue_edit(state, text) return end
   if text == "/task refresh" then
     synchronize_state()
@@ -2636,11 +2683,12 @@ end
 ---Send the composer into the active provider turn without creating a new interaction.
 function M.steer_submit()
   local state = harness_state()
+  local text = composer_text(state.composer_buf)
+  if handle_activation_command(state, text) then return end
   if not admit_composer_input(state) then return end
   if not admit_execution(state) then return end
   if not attachments_ready(state.composer_buf) then return end
   if state.queue_edit then M.submit() return end
-  local text = composer_text(state.composer_buf)
   if text == "" then return end
   if state.selected_agent_run_id then
     prompt_history.record(text)
@@ -2656,11 +2704,12 @@ function M.queue_submit()
   local state = harness_state()
   -- As in `submit`, the menu closes on every outcome, including a refusal that keeps the draft.
   dismiss_composer_completion(state.composer_buf)
+  local text = composer_text(state.composer_buf)
+  if handle_activation_command(state, text) then return end
   if not admit_composer_input(state) then return end
   if not attachments_ready(state.composer_buf) then return end
   state.execution_notice = nil
-  if state.queue_edit then finish_queue_edit(state, composer_text(state.composer_buf), true) return end
-  local text = composer_text(state.composer_buf)
+  if state.queue_edit then finish_queue_edit(state, text, true) return end
   if text == "" then return end
   local accepted, admission_failure = require("forge.views.harness.completion.command_source").accepts_prompt(text)
   if not accepted then notifications.warn(assert(admission_failure), "ForgeHarness") return end
@@ -3223,6 +3272,9 @@ function M.command_set()
   command_set.register(set, "previous_prompt", function() M.jump_prompt(-1) end)
   command_set.register(set, "next_prompt", function() M.jump_prompt(1) end)
   command_set.register(set, "toggle_activity", M.toggle_activity)
+  command_set.register(set, "open_active", function()
+    if not require("forge.views.harness").open_active() then M.toggle_activity() end
+  end)
   command_set.register(set, "open_artifact", M.open_artifact_picker)
   command_set.register(set, "status_details", function()
     local presentation = harness_state().presentation

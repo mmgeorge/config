@@ -49,6 +49,8 @@ local command_list = {
   { label = "/execute last", detail = "Execute the latest submitted plan in this conversation" },
   { label = "/plan cancel", detail = "Cancel the active plan" },
   { label = "/sessions", detail = "Search, preview, resume, or delete a Harness session" },
+  { label = "/activate", detail = "Use this session for editor AI actions" },
+  { label = "/deactivate", detail = "Clear the active session for editor AI actions" },
   { label = "/s", detail = "Alias for /sessions" },
   { label = "/undo", detail = "Keep an exchange and roll back what follows" },
   { label = "/provider", detail = "Switch the Harness CLI provider" },

@@ -10,6 +10,71 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["explicit_activation_is_local_to_the_editor_and_keeps_the_destination_until_cleared"] = function()
+  local session = require("forge.session")
+  local controller = require("forge.views.harness.controller")
+  local navigation = require("forge.views.harness.session_navigation")
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local statusline
+  stub(package.loaded, "lualine", { setup = function(options)
+    eq(options.options.globalstatus, true)
+    statusline = options.sections.lualine_x[1]
+  end })
+  stub(package.loaded, "noice", { api = { status = { message = { has = function() return false end } } } })
+  require("plugins.lualine")[1].config()
+  stub(require("forge.client"), "request", function() error("Activation must not contact the host") end)
+  local function view(id, workspace)
+    local state = session.new_harness_state()
+    state.session = { id = id, workspace = workspace, model = "fixture", effort = "high" }
+    state.composer_buf = buffer.scratch()
+    session.register_harness(id, state)
+    return state
+  end
+  local first = view("first", "workspace-one")
+  local second = view("second", "workspace-two")
+  local function submit(state, text, action)
+    buffer.set(state.composer_buf, { text })
+    controller.with_state(state, action or controller.submit)
+  end
+  eq(statusline(), "")
+  first.activity = { revision = 1, phase = "working" }
+  submit(first, "/activate")
+  eq(buffer.text(first.composer_buf), "")
+  eq(session.active_session_id(), "first")
+  eq(statusline(), "fixture high")
+  local initial_label = statusline()
+  submit(first, "/activate")
+  eq(statusline(), initial_label)
+  session.select_harness(second)
+  submit(second, "/activate extra")
+  eq(buffer.text(second.composer_buf), "/activate extra")
+  eq(session.active_session_id(), "first")
+  first.session.name = "100% ready"
+  first.session.resolved_model = "resolved"
+  first.session.service_tier = "fast"
+  controller.with_state(first, controller.refresh_winbar)
+  local label = vim.api.nvim_eval_statusline(statusline(), {}).str
+  eq(label, "󱐌 resolved high")
+  first.session.effort = "low"
+  first.session.service_tier = "default"
+  controller.with_state(first, controller.refresh_winbar)
+  eq(vim.api.nvim_eval_statusline(statusline(), {}).str, "resolved low")
+
+  submit(second, "/activate", controller.steer_submit)
+  eq(session.active_session_id(), "second")
+  submit(first, "/deactivate", controller.queue_submit)
+  eq(statusline(), "")
+  submit(second, "/activate")
+  local unrelated = view("unrelated", "workspace-one")
+  navigation.session_deleted(unrelated.session.id)
+  eq(session.active_session_id(), "second")
+  navigation.session_deleted("second")
+  eq(statusline(), "")
+  submit(first, "/activate")
+  navigation.history_clear()
+  eq(statusline(), "")
+end
+
 T["timeline_activation_dispatches_quickfix_and_source_columns"] = function()
   local state = require("forge.session").harness
   local controller = require("forge.views.harness.controller")
