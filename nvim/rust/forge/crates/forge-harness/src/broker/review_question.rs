@@ -25,14 +25,18 @@ pub struct ReviewAnswerProgress {
 }
 
 impl ReviewAnswerProgress {
-    /// Publish the answer settings and the latest visible reasoning preview to the requesting editor.
+    /// Publish the answer settings, tool summary, and visible reasoning preview to the requesting editor.
     pub(crate) fn publish(
         &self,
         sink: &forge_protocol::outbound::MessageSender,
         request_id: u64,
+        tool_summary: Option<&str>,
         reasoning_summary: Option<&str>,
     ) -> Result<()> {
         let mut payload = serde_json::to_value(self)?;
+        if let Some(summary) = tool_summary {
+            payload["tool_summary"] = json!(summary);
+        }
         if let Some(summary) = reasoning_summary {
             payload["reasoning_summary"] = json!(summary);
         }

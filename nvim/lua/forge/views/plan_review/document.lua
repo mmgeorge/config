@@ -8,6 +8,7 @@ local perf = require("forge.infra.perf")
 local node_projection = require("forge.node_projection")
 local model_options = require("forge.views.harness.model_options")
 local model_status = require("forge.render.harness.model_status")
+local winbar_separator = require("forge.shared.keymaps").winbar_separator
 
 ---@type table<string, table<string, boolean>>
 local file_fold_choices = {}
@@ -37,6 +38,7 @@ local walkthrough_action = { walkthrough_next = true, walkthrough_previous = tru
 ---@field effort string
 ---@field model_label? string
 ---@field service_tier? string
+---@field tool_summary? string
 ---@field reasoning_summary? string
 
 ---@param options table
@@ -62,8 +64,12 @@ function M.attach(options, callback)
     local label = model_options.label(models, id, saved_label)
     local effort = model_options.thinking(model, progress.effort ~= "" and progress.effort or nil)
     local status = model_status.segments(label .. " " .. effort, progress.service_tier)
+    if type(progress.tool_summary) == "string" and progress.tool_summary ~= "" then
+      status[#status + 1] = winbar_separator
+      status[#status + 1] = { text = progress.tool_summary, group = "ForgeStatusLabel" }
+    end
     if type(progress.reasoning_summary) == "string" and progress.reasoning_summary ~= "" then
-      status[#status + 1] = require("forge.shared.keymaps").winbar_separator
+      status[#status + 1] = winbar_separator
       status[#status + 1] = { text = progress.reasoning_summary, group = "ForgeHarnessCommentary" }
     end
     return status

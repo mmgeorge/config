@@ -1,7 +1,58 @@
 use super::*;
 use crate::broker::publication::SessionUpdate;
 use crate::broker::review_question::{ReviewAnswerModel, ReviewAnswerProgress};
+use crate::exchange::ExchangeState;
 use crate::plan::review_answer::ReviewAnswerScope;
+use crate::session::state_machine::SessionPhase;
+use crate::timeline::{
+    TimelineEntry,
+    stream::{TimelineOperation, TimelinePatch},
+};
+
+#[derive(Clone, Default, Eq, PartialEq)]
+struct ReviewAnswerActivity {
+    tool_summary: Option<String>,
+    reasoning_summary: Option<String>,
+}
+
+impl ReviewAnswerActivity {
+    fn observe(&mut self, patch: &TimelinePatch) {
+        for operation in &patch.operation {
+            let (TimelineOperation::Insert { entry, .. }
+            | TimelineOperation::Replace { entry, .. }) = operation
+            else {
+                continue;
+            };
+            match entry {
+                TimelineEntry::Exchange { exchange, .. }
+                    if matches!(
+                        exchange.state(),
+                        ExchangeState::Running | ExchangeState::Finalizing
+                    ) =>
+                {
+                    self.tool_summary = crate::buffer::projection::tool_count_label(
+                        exchange.tool_counter.clone().into(),
+                        None,
+                    );
+                }
+                TimelineEntry::Status {
+                    status:
+                        SessionPhase::Working {
+                            reasoning_summary: Some(summary),
+                            ..
+                        },
+                    status_thoughts: true,
+                    ..
+                } => {
+                    if let Some(preview) = reasoning_preview(summary) {
+                        self.reasoning_summary = Some(preview);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
 
 pub(super) async fn answer(
     registry: Arc<SessionControllerRegistry>,
@@ -164,17 +215,24 @@ async fn observe_answer(
     let (finished, mut completion) = tokio::sync::oneshot::channel();
     let forwarder = tokio::spawn(async move {
         let mut model: Option<ReviewAnswerProgress> = None;
-        let mut previous = None;
+        let mut activity = ReviewAnswerActivity::default();
         let mut publish = |update| -> Result<()> {
             if let SessionUpdate::ReviewAnswerStarted { progress } = update {
-                progress.publish(&sink, request_id, None)?;
+                progress.publish(&sink, request_id, None, None)?;
                 model = Some(progress);
             } else if let Some(model) = &model
-                && let Some(summary) = reasoning_preview(&update)
-                && previous.as_ref() != Some(&summary)
+                && let SessionUpdate::DocumentChanged { patch } = update
             {
-                model.publish(&sink, request_id, Some(&summary))?;
-                previous = Some(summary);
+                let previous = activity.clone();
+                activity.observe(&patch);
+                if activity != previous {
+                    model.publish(
+                        &sink,
+                        request_id,
+                        activity.tool_summary.as_deref(),
+                        activity.reasoning_summary.as_deref(),
+                    )?;
+                }
             }
             Ok(())
         };
@@ -210,33 +268,7 @@ async fn observe_answer(
     }
 }
 
-fn reasoning_preview(update: &SessionUpdate) -> Option<String> {
-    use crate::session::state_machine::SessionPhase;
-    use crate::timeline::{TimelineEntry, stream::TimelineOperation};
-
-    let SessionUpdate::DocumentChanged { patch } = update else {
-        return None;
-    };
-    let summary = patch
-        .operation
-        .iter()
-        .rev()
-        .find_map(|operation| match operation {
-            TimelineOperation::Insert { entry, .. } | TimelineOperation::Replace { entry, .. } => {
-                match entry {
-                    TimelineEntry::Status {
-                        status:
-                            SessionPhase::Working {
-                                reasoning_summary, ..
-                            },
-                        status_thoughts: true,
-                        ..
-                    } => reasoning_summary.as_deref(),
-                    _ => None,
-                }
-            }
-            _ => None,
-        })?;
+fn reasoning_preview(summary: &str) -> Option<String> {
     let mut words = summary.split_whitespace();
     let mut preview = words.by_ref().take(6).collect::<Vec<_>>().join(" ");
     if words.next().is_some() {

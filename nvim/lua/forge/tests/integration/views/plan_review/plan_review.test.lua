@@ -291,8 +291,14 @@ T["review_answer_reasoning_preview"] = function()
 
   -- A follow-up reuses the first answer's binding, so the mock can stream its status in steps.
   request("session.provider.mock_response", { operation = "script", script = { steps = {
-    { kind = "message", content = { reasoning = "summary" }, text = "Checking   who owns\n the reviewed declaration and tests" },
+    { kind = "message", content = { reasoning = "summary" }, text = "See   how we\n use this type and tests" },
     { kind = "barrier", id = "review-first-thought" },
+    { kind = "tool_event", id = "inspect", event = { kind = "announced",
+      descriptor = { name = "inspect", title = "Inspect", semantics = { kind = "other" }, arguments = {} } } },
+    { kind = "tool_event", id = "inspect", event = { kind = "execution_started" } },
+    { kind = "barrier", id = "review-tool-running" },
+    { kind = "tool_event", id = "inspect", event = { kind = "completed", outcome = { kind = "succeeded" } } },
+    { kind = "barrier", id = "review-tool-complete" },
     { kind = "message", content = { reasoning = "summary" }, text = "Verifying the follow-up" },
     { kind = "barrier", id = "review-next-thought" },
     { kind = "message", content = "response", text = "The declaration owns it." },
@@ -302,14 +308,17 @@ T["review_answer_reasoning_preview"] = function()
   local function barrier(operation, id)
     request("session.provider.mock_response", { operation = operation, id = id }, answer_session)
   end
-  barrier("wait", "review-first-thought")
-  wait_until(function() return buffer.find_row(review.buf, progress_label .. " · Checking who owns the reviewed declaration…") end,
-    "the answer did not show its first six reasoning words", { errors = errors })
-  barrier("release", "review-first-thought")
-  barrier("wait", "review-next-thought")
-  wait_until(function() return buffer.find_row(review.buf, progress_label .. " · Verifying the follow-up") end,
-    "the answer did not replace its live reasoning summary", { errors = errors })
-  barrier("release", "review-next-thought")
+  for _, stage in ipairs({
+    { "review-first-thought", "See how we use this type…" },
+    { "review-tool-running", "0/1 tools · See how we use this type…" },
+    { "review-tool-complete", "1/1 tools · See how we use this type…" },
+    { "review-next-thought", "1/1 tools · Verifying the follow-up" },
+  }) do
+    barrier("wait", stage[1])
+    wait_until(function() return buffer.find_row(review.buf, progress_label .. " · " .. stage[2]) end,
+      "review answer did not show " .. stage[2], { errors = errors })
+    barrier("release", stage[1])
+  end
   wait_until(function() return review.owner.reply_by_id[follow_up] end, "the follow-up did not finish", { errors = errors })
   MiniTest.expect.equality(buffer.find_row(review.buf, progress_label), nil)
   errors:assert_none()

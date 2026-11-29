@@ -437,9 +437,13 @@ T["questions"] = function()
     service_tier = "ultrafast" })
   assert(buffer_support.text(buffer):find("󱐋 Test Ask high", 1, true),
     "request did not display its resolved model and thinking")
+  assert(not buffer_support.text(buffer):find(" tools", 1, true), "an answer with zero calls showed a tool count")
   pending[2].progress({ question_id = question_id, model = "test-ask-model", model_label = "Test Ask", effort = "high",
-    service_tier = "ultrafast", reasoning_summary = "Checking who owns the state here…" })
-  leave_and_return("󱐋 Test Ask high · Checking who owns the state here…")
+    service_tier = "ultrafast", tool_summary = "0/1 tools" })
+  assert(buffer_support.text(buffer):find("󱐋 Test Ask high · 0/1 tools", 1, true), "tool progress waited for a thought")
+  pending[2].progress({ question_id = question_id, model = "test-ask-model", model_label = "Test Ask", effort = "high",
+    service_tier = "ultrafast", tool_summary = "1/1 tools", reasoning_summary = "Checking who owns the state here…" })
+  leave_and_return("󱐋 Test Ask high · 1/1 tools · Checking who owns the state here…")
   local function response(question, answer)
     return { annotation = { { id = question_id, kind = "question", source = { start_line = 1, end_line = 1, body = question },
       reply = { question_body = question, body = answer, duration_ms = 3210 } } } }
