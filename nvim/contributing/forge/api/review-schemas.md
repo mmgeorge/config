@@ -217,8 +217,15 @@ Source: [service/input.rs](../../../rust/forge/crates/forge-review/src/service/i
 #[derive(Debug, serde::Serialize)]
 pub struct ReviewActionDelivery {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub timing: Option<super::file::ReviewDiffTiming>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub diff_view: Option<forge_diff::view::DiffViewOptions>,
     pub patch: Vec<forge_buffer::patch::BufferPatch>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub inline_anchor: std::collections::BTreeMap<
+        forge_buffer::identity::TargetId,
+        crate::comments::CommentAnchor,
+    >,
     pub effect: Option<ReviewActionEffect>,
     pub diagnostic: Option<String>,
     pub refresh: bool,

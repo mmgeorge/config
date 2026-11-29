@@ -118,6 +118,11 @@ local function watch_diff_redraw(state)
     { path = pending.path, commit = pending.commit, load_id = state.load_id })
 end
 
+local function defer_projection(state)
+  state.snapshot_required = true
+  state.refresh_pending = true
+end
+
 local function finish_refresh(state, ok)
   local waiter = state.refresh_waiter or {}
   state.refresh_waiter = {}
@@ -201,15 +206,16 @@ local function settled(state)
     elseif pending.kind == "lifecycle" then dispatch_lifecycle(state) end
     return
   end
-  if not state.replica or editable.suspend_generated_text(state.replica.editable) then return end
+  if not state.replica or state.rendering or state.resizing or state.action_running
+    or not state.local_comment_view and editable.suspend_generated_text(state.replica.editable) then return end
   if state.effect_pending and state.replica.status == "Applied" then
     effects.apply(state.replica, state.view, state.effect_pending)
     state.effect_pending = nil
   end
   if state.closing then finish_close(state)
-  elseif state.activation_pending and state.view_ready then M.activate(state)
-
-  elseif state.refresh_pending then M.refresh(state) end
+  elseif state.refresh_pending then M.refresh(state)
+  elseif state.resize_pending then M.resize(state)
+  elseif state.activation_pending and state.view_ready then M.activate(state) end
 end
 
 local function notify_operation(state, callback, result, failure)
@@ -342,8 +348,8 @@ function M.refresh(state, callback)
   if callback then state.refresh_waiter[#state.refresh_waiter + 1] = callback end
   if state.rebinding then state.refresh_pending = true return end
   if state.saving or state.pending_operation then state.refresh_pending = true return end
-  if state.rendering then state.refresh_pending = true return end
-  if state.replica and editable.suspend_generated_text(state.replica.editable) then
+  if state.rendering or state.resizing or state.action_running then state.refresh_pending = true return end
+  if state.replica and not state.local_comment_view and editable.suspend_generated_text(state.replica.editable) then
     state.refresh_pending = true
     return
   end
@@ -362,24 +368,13 @@ function M.refresh(state, callback)
       return
     end
     if delivery.field and save_generation == state.save_generation then state.fields = delivery.field end
-    if state.local_comment_view and editable.suspend_generated_text(state.replica.editable) then
-      state.refresh_pending = true
-      return
-    end
-    local retained_view
-    if state.local_comment_view then
-      local retained = {}
-      for _, block in ipairs(delivery.snapshot.block) do retained[block.id] = true end
-      local previous = state.replica.preserve_view
-      state.replica.preserve_view = true
-      retained_view = require("forge.buffer_view").capture(state.replica, function(identity) return retained[identity] == true end)
-      state.replica.preserve_view = previous
-      require("forge.review_comments").detach(state)
-      state.snapshot_required = true
-    end
-    state.replica.source_projected = delivery.comment ~= nil
+    local attached = state.local_comment_view ~= nil
+    state.replica.source_projected = delivery.comment ~= nil or attached
     local applied
-    if state.replica.revision == nil or state.snapshot_required then
+    if attached then
+      applied = require("forge.review_comments").apply_snapshot(state, delivery)
+      if applied.kind == "Applied" then state.snapshot_required = nil end
+    elseif state.replica.revision == nil or state.snapshot_required then
       applied = buffer.apply_snapshot(state.replica, delivery.snapshot)
       if applied.kind == "Applied" then state.snapshot_required = nil end
     elseif delivery.patch and delivery.patch ~= vim.NIL then applied = buffer.apply_patch(state.replica, delivery.patch)
@@ -402,6 +397,14 @@ function M.refresh(state, callback)
       finish_refresh(state, false)
       return
     end
+    if applied.kind == "Deferred" then
+      if attached then
+        state.snapshot_required = true
+        finish_refresh(state, false)
+        return
+      end
+      defer_projection(state)
+    end
     if applied.kind == "Applied" and delivery.diff_view then state.diff_view = delivery.diff_view if state.commands then state.commands.refresh() end end
     if not state.shown and applied.kind == "Applied" then
       vim.bo[state.replica.buffer].buftype = "acwrite"
@@ -416,8 +419,7 @@ function M.refresh(state, callback)
       M.resize(state)
       if state.on_open then state.on_open(state) end
     end
-    if applied.kind == "Applied" and delivery.comment then require("forge.review_comments").attach(state, delivery) end
-    if applied.kind == "Applied" and retained_view then require("forge.buffer_view").restore(state.replica, retained_view) end
+    if applied.kind == "Applied" and delivery.comment and not attached then require("forge.review_comments").attach(state, delivery) end
 
     M.sync_editing(state)
     M.sync_dirty(state)
@@ -448,16 +450,29 @@ end
 function M.resize(state)
   if not state.active or state.rebinding or not state.view then return end
   local view = state.view
+  if state.rendering or state.resizing or state.action_running or state.view_ready
+    and (state.refresh_pending or not state.local_comment_view and editable.suspend_generated_text(state.replica.editable)) then
+    state.resize_pending = true
+    return
+  end
+  state.resize_pending, state.resizing = false, view
   local width = require("forge.width").capture(view.window)
   request(state, "github.review.document.view.set", { document = state.document, view = view.id, width = width }, function(delivery, failure)
-    if failure then failed(state, failure) return end
-    if type(delivery) == "table" and delivery.patch and delivery.patch ~= vim.NIL then
+    if state.resizing ~= view then return end
+    state.resizing = false
+    if failure then failed(state, failure) settled(state) return end
+    if type(delivery) == "table" and state.local_comment_view and delivery.snapshot then
+      local applied = require("forge.review_comments").apply_snapshot(state, delivery)
+      if applied.kind == "Applied" then state.snapshot_required = nil
+      elseif applied.kind == "Deferred" then defer_projection(state)
+      else failed(state, applied.reason or applied.kind) end
+    elseif type(delivery) == "table" and delivery.patch and delivery.patch ~= vim.NIL then
       local applied = buffer.apply_patch(state.replica, delivery.patch)
       if applied.kind ~= "Applied" and applied.kind ~= "Deferred" then failed(state, applied.reason or applied.kind) return end
-      if applied.kind == "Deferred" then state.refresh_pending = true end
+      if applied.kind == "Deferred" then defer_projection(state) end
     end
     view.ready = true
-    if state.view ~= view then return end
+    if state.view ~= view then settled(state) return end
     state.view_ready = true
     M.sync_editing(state)
     settled(state)
@@ -466,8 +481,14 @@ end
 
 function M.activate(state, action)
   if not state.active or not state.view or state.action_running then return false end
-  state.activation_pending = state.activation_pending or { cursor = vim.api.nvim_win_get_cursor(state.window), action = action or "activate" }
-  if not state.view_ready then return true end
+  action = action or (state.activation_pending and state.activation_pending.action) or "activate"
+  if not state.local_comment_view and (action == "expand" or action:match("^source_") or state.snapshot_required)
+    and editable.suspend_generated_text(state.replica.editable) then
+    failed(state, "PR diff expansion is paused while this buffer has unsaved edits")
+    return false
+  end
+  state.activation_pending = state.activation_pending or { cursor = vim.api.nvim_win_get_cursor(state.window), action = action }
+  if not state.view_ready or state.rendering or state.resizing or state.refresh_pending then return true end
   local pending = state.activation_pending
   state.activation_pending = nil
   if not vim.deep_equal(pending.cursor, vim.api.nvim_win_get_cursor(state.window)) then return false end
@@ -479,12 +500,18 @@ function M.activate(state, action)
   request(state, "github.review.document.input.apply", { input = captured, directory = state.directory }, function(delivery, action_failure)
     state.action_running = false
     if action_failure or type(delivery) ~= "table" or type(delivery.patch) ~= "table" then
+      if action_failure == "review input revision is stale" then defer_projection(state) end
       failed(state, action_failure or "Missing native review action delivery") settled(state) return
     end
     for _, patch in ipairs(delivery.patch) do
-      local applied = buffer.apply_patch(state.replica, patch)
+      local applied
+      if state.local_comment_view then
+        applied = require("forge.review_comments").apply_patch(state, patch, delivery.inline_anchor)
+      else
+        applied = buffer.apply_patch(state.replica, patch)
+      end
       if applied.kind ~= "Applied" and applied.kind ~= "Deferred" then failed(state, applied.reason or applied.kind) return end
-      if applied.kind == "Deferred" then state.refresh_pending = true end
+      if applied.kind == "Deferred" then defer_projection(state) end
     end
     if #delivery.patch > 0 and type(delivery.timing) == "table" then
       state.diff_redraw = { started = action_started, revision = delivery.patch[#delivery.patch].next,
@@ -499,6 +526,8 @@ function M.activate(state, action)
     if delivery.comment and delivery.comment ~= vim.NIL then M.focus_comment(state, delivery.comment) end
     if delivery.diagnostic and delivery.diagnostic ~= vim.NIL then failed(state, delivery.diagnostic) end
     if delivery.refresh == true then M.read_section(state, "overview") end
+    M.sync_editing(state)
+    M.sync_dirty(state)
     settled(state)
     if type(delivery.choice) == "table" and #delivery.choice > 0 then
       require("forge.infra.choice_popup").open({
@@ -522,8 +551,9 @@ end
 
 function M.drain_diff_controls(state)
   if not state.diff_controls or not state.active or state.closing or state.action_running or state.rendering
+    or state.resizing or state.refresh_pending
     or state.host_lost or state.rebinding or operation_busy(state) or not state.view_ready or not state.replica
-    or editable.suspend_generated_text(state.replica.editable) then return false end
+    or not state.local_comment_view and editable.suspend_generated_text(state.replica.editable) then return false end
   for _, action in ipairs({ "toggle_visibility", "toggle_presentation" }) do
     if state.diff_controls[action] then
       state.diff_controls[action] = false
@@ -1200,6 +1230,7 @@ function M.rebind(state, callback)
           state.host_lost, state.rebinding, state.saving = false, false, nil
           state.comment_running, state.submission_running, state.lifecycle_running, state.save_recovering = false, false, false, false
           state.rendering, state.snapshot_refreshing, state.revalidating, state.initial_section_loading = false, false, false, false
+          state.resizing, state.resize_pending, state.refresh_pending, state.activation_pending = false, false, false, nil
           state.action_running, state.batched_running, state.initial_sections_complete = false, false, true
           state.view = input.open(state.replica, state.window, { margin = 0, virtualedit = "" })
           state.view_ready, state.snapshot_required = false, nil
@@ -1337,14 +1368,6 @@ function M.open(options)
         if event.event == "InsertEnter" or event.event == "InsertLeave"
           or event.event == "TextChanged" or event.event == "TextChangedI" then M.sync_dirty(state) end
       end })
-    vim.keymap.set("n", "i", function()
-      local region = M.editable_region(state)
-      local anchor = region and state.replica.editable.native.anchor[region]
-      if anchor and heading_mark(state.replica, anchor.start.row) then
-        return "0" .. (anchor.start.column > 0 and tostring(anchor.start.column) .. "l" or "") .. "i"
-      end
-      return "i"
-    end, { buffer = state.replica.buffer, expr = true, desc = "Insert at field input" })
     vim.keymap.set("i", "<CR>", function()
       local region = M.editable_region(state)
       return (region == "title" or region == "reviewers") and "" or "<CR>"
@@ -1360,7 +1383,10 @@ function M.open(options)
         return key
       end, { buffer = state.replica.buffer, expr = true })
     end
-    vim.api.nvim_create_autocmd({ "VimResized", "WinResized" }, { group = state.group, callback = function() M.resize(state) end })
+    vim.api.nvim_create_autocmd({ "VimResized", "WinResized" }, { group = state.group, callback = function(event)
+      local windows = event.event == "WinResized" and vim.v.event.windows
+      if not windows or vim.tbl_contains(windows, state.window) then M.resize(state) end
+    end })
     state.bind_commands = function()
     if state.commands then state.commands.close() end
     local batched = state.mode == "batched"

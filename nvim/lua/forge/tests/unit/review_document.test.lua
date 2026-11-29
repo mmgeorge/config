@@ -849,16 +849,18 @@ T["editing"] = function()
     return result
   end
   assert(vim.wo.virtualedit == "", "review enabled cursor movement past field text")
+  assert(vim.fn.maparg("i", "n", false, true).buffer ~= 1, "review overrides normal-mode i")
   for _, entry in ipairs({ { row = 1, label = "Title" }, { row = 3, label = "Review" } }) do
     cursor(entry.row)
     keys("<End>")
-    eq(vim.api.nvim_win_get_cursor(0)[2], #vim.api.nvim_get_current_line() - 1)
+    local column = #vim.api.nvim_get_current_line() - 1
+    eq(vim.api.nvim_win_get_cursor(0)[2], column)
     assert(vim.fn.getcurpos()[4] == 0, "End moved into virtual whitespace")
     local entered, insert_failure = false, nil
     vim.api.nvim_create_autocmd("InsertEnter", { buffer = state.replica.buffer, once = true, callback = function()
       entered = true
       local success, failure = pcall(function()
-        assert(vim.api.nvim_win_get_cursor(0)[2] == 0, "i did not move to the input start")
+        eq(vim.api.nvim_win_get_cursor(0)[2], column)
         assert(vim.deep_equal(marker_rows(), { entry.row }), "editing marker missing")
         local marks = vim.api.nvim_buf_get_extmarks(state.replica.buffer, state.replica.namespace,
           { entry.row - 1, 0 }, { entry.row - 1, -1 }, { details = true })
@@ -1055,6 +1057,145 @@ T["editing"] = function()
     "Missing native review save result", "You cannot request a review from yourself (@viewer)" }), vim.inspect(errors))
   assert(require("forge.editable").suspend_generated_text(state.replica.editable), "unsaved completion text lost its local capture")
   vim.api.nvim_buf_delete(state.replica.buffer, { force = true })
+end
+
+T["file expansion preserves the newest multiline draft"] = function()
+  local adapter = require("forge.review_document")
+  local editable = require("forge.editable")
+  local document = "draft-review"
+  local function block(id, text, target, field)
+    return { id = id, text = { text }, metadata = {
+      target = target and { { id = target, range = { start = { row = 0, column = 0 },
+        ["end"] = { row = 1, column = 0 } } } } or {},
+      decoration = {}, visible_decoration = {}, gutter = {}, fold = {},
+      editable_region = field and { { id = field, revision = 0, sequence = 0, range = {
+        start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #text } } } } or {},
+    } }
+  end
+  local body = block("region:body", "Description", nil, "body")
+  local first = block("first", "first.ts", "file:first")
+  local second = block("second", "second.ts", "file:second")
+  local first_diff = block("first-diff", "+ first change", "inline:first")
+  local second_diff = block("second-diff", "+ second change")
+  local inline = { revision = string.rep("a", 40), path = "first.ts", side = "right", first_line = 4, last_line = 4 }
+  local function presentation(revision, blocks)
+    return { snapshot = { document = document, revision = revision, block = blocks },
+      field = { { region = "body", baseline = "Description", revision = 0 } },
+      comment = {}, inline_anchor = {} }
+  end
+  local current = presentation(1, { body, first, second })
+  local render_count, action, send, errors = 0, nil, nil, {}
+  adapter._set_runner_for_test(function(method, params, callback)
+    if method == "github.review.document.open" then callback({ document = document, field = current.field })
+    elseif method == "github.review.document.render" then render_count = render_count + 1 callback(current)
+    elseif method == "github.review.document.input.apply" then
+      assert(not action)
+      action = { input = params.input, reply = callback }
+    elseif method == "github.review.document.comment" then
+      send = { capture = params.capture, reply = callback }
+    elseif method == "github.review.document.header.load" or method == "github.review.document.load" then callback({})
+    elseif method == "github.review.document.view.set" then callback(vim.NIL)
+    elseif method == "github.review.document.close" then callback({})
+    else error("unexpected route " .. method) end
+  end)
+  local state = adapter.open({ directory = vim.fn.getcwd(), target = { number = 9 },
+    on_error = function(message) errors[#errors + 1] = message end })
+  wait_until(function() return state.view_ready and state.initial_sections_complete and not state.rendering end,
+    "review did not open")
+  local buffer_id = state.replica.buffer
+  local attached, initial_renders = state.local_comment_view, render_count
+  local function move(text)
+    for row, line in ipairs(buffer.lines(buffer_id)) do
+      if line == text then
+        vim.api.nvim_win_set_cursor(state.window, { row, 0 })
+        vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buffer_id })
+        return
+      end
+    end
+    error("missing row " .. text)
+  end
+  local function edit(rows)
+    move("Description")
+    local bounds = state.replica.editable.native.anchor.body
+    vim.api.nvim_buf_set_text(buffer_id, bounds.start.row, bounds.start.column, bounds.finish.row, bounds.finish.column, rows)
+  end
+  local function tab(target, revision)
+    local mapping = keymap.get("<Tab>")
+    assert(mapping.buffer == 1 and mapping.callback)
+    mapping.callback()
+    wait_until(function() return action ~= nil end, "Tab did not dispatch")
+    eq(action.input.target, target)
+    eq(action.input.revision, revision)
+  end
+  local function delivery(base, index, entry)
+    return { patch = { { document = document, base = base, next = base + 1,
+      base_rows = base + 2, next_rows = base + 3, base_blocks = base + 2, next_blocks = base + 3,
+      text_edit = { { start_row = index, removed_rows = 0, text = entry.text } },
+      block_edit = { { start_block = index, removed_blocks = 0, inserted = { entry.id } } },
+      metadata_edit = { { block = entry.id, row_count = 1, metadata = entry.metadata } }, removed_block = {},
+    } }, inline_anchor = { ["inline:first"] = inline } }
+  end
+  edit({ "Description", "local draft" })
+  move("first.ts")
+  tab("file:first", 1)
+  edit({ "Description", "local draft", "typed while loading" })
+  vim.api.nvim_win_set_cursor(state.window, { 3, 7 })
+  action.reply(delivery(1, 2, first_diff))
+  action = nil
+  wait_until(function() return state.replica.revision == 2 or #errors > 0 end, "diff patch did not settle")
+  assert(#errors == 0, table.concat(errors, "\n"))
+  eq(vim.api.nvim_win_get_cursor(state.window), { 3, 7 })
+  move("+ first change")
+  assert(adapter.add_comment(state))
+  eq(state.comment_focus.anchor, inline)
+  vim.wait(20, function() return false end, 5)
+  vim.cmd("stopinsert")
+  local comment = vim.deepcopy(state.comment_focus)
+  local function comment_text(text)
+    local bounds = state.replica.editable.native.anchor[comment.region]
+    vim.bo[buffer_id].modifiable = true
+    vim.api.nvim_buf_set_text(buffer_id, bounds.start.row, bounds.start.column, bounds.finish.row, bounds.finish.column, { text })
+  end
+  comment_text("Submitted")
+  assert(adapter.save_comment(state, "save"))
+  wait_until(function() return send ~= nil end, "comment did not dispatch")
+  eq(send.capture[1].text, "Submitted")
+  comment_text("Typed after Send")
+  move("second.ts")
+  tab("file:second", 2)
+  local second_delivery = delivery(2, 4, second_diff)
+  assert(state.comment_running, "comment acknowledgement arrived before expansion")
+  action.reply(second_delivery)
+  action = nil
+  wait_until(function() return state.replica.revision == 3 or #errors > 0 end, "diff patch did not settle")
+  assert(#errors == 0, table.concat(errors, "\n"))
+  eq(render_count, initial_renders)
+  assert(state.local_comment_view == attached and vim.bo[buffer_id].modified)
+  assert(buffer.text(buffer_id):find("+ first change", 1, true) and buffer.text(buffer_id):find("+ second change", 1, true))
+  eq(editable.capture_draft(state.replica.editable)[1].text, "Description\nlocal draft\ntyped while loading")
+  local confirmed = vim.tbl_extend("force", comment, {
+    comment = 17, text = "Submitted", baseline = "Submitted", revision = 1, local_draft = false,
+  })
+  send.reply({ snapshot = confirmed })
+  wait_until(function() return not state.comment_running end, "comment did not settle")
+  eq(editable.capture_draft(state.replica.editable, { [comment.region] = true })[1].text, "Typed after Send")
+  move("second.ts")
+  tab("file:second", 3)
+  current = presentation(5, { body, first, first_diff, second, second_diff })
+  current.inline_anchor = { ["inline:first"] = inline }
+  current.comment = { confirmed }
+  action.reply(delivery(4, 4, second_diff))
+  wait_until(function() return state.replica.revision == 5 end, "missing revision did not recover")
+  eq(render_count, initial_renders + 1)
+  local before_duplicate = buffer.lines(buffer_id)
+  local duplicate = require("forge.review_comments").apply_patch(state, second_delivery.patch[1], second_delivery.inline_anchor)
+  eq(duplicate.revision, 5)
+  eq(buffer.lines(buffer_id), before_duplicate)
+  assert(state.local_comment_view == attached and #errors == 0, table.concat(errors, "\n"))
+  eq(editable.capture_draft(state.replica.editable, { body = true })[1].text,
+    "Description\nlocal draft\ntyped while loading")
+  eq(editable.capture_draft(state.replica.editable, { [comment.region] = true })[1].text, "Typed after Send")
+  vim.api.nvim_buf_delete(buffer_id, { force = true })
 end
 
 T["rebind"] = function()
@@ -1267,7 +1408,7 @@ T["semantic"] = function()
   wait_until(function() return state.shown and state.view_ready end, "semantic review did not open its view")
   for identity, record in pairs(state.replica.fold.record) do
     if record.owner:match("section:Files:.*:title$") or (commit_fixture and record.owner == "section:Commits:heading") then
-      assert(nodes.set_open(state.replica, state.window, identity, true))
+      assert(nodes.set_open(state.replica, state.window, identity, true), table.concat(errors, "\n"))
     end
   end
   wait_until(function() return not state.replica.update_pending end, "opened file sections did not render")

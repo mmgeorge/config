@@ -4225,6 +4225,22 @@
       "delivery": {
         "diagnostic": null,
         "effect": null,
+        "inline_anchor": {
+          "file:cb0d1df92d2bca57:source:1:none": {
+            "first_line": 2,
+            "last_line": 2,
+            "path": "source.rs",
+            "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "side": "left"
+          },
+          "file:cb0d1df92d2bca57:source:none:1": {
+            "first_line": 2,
+            "last_line": 2,
+            "path": "source.rs",
+            "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "side": "right"
+          }
+        },
         "patch": [
           {
             "base": 2,
@@ -8735,6 +8751,22 @@
           "visibility": "public"
         },
         "effect": null,
+        "inline_anchor": {
+          "file:cb0d1df92d2bca57:source:1:none": {
+            "first_line": 2,
+            "last_line": 2,
+            "path": "source.rs",
+            "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "side": "left"
+          },
+          "file:cb0d1df92d2bca57:source:none:1": {
+            "first_line": 2,
+            "last_line": 2,
+            "path": "source.rs",
+            "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "side": "right"
+          }
+        },
         "patch": [
           {
             "base": 4,
@@ -10752,6 +10784,22 @@
           "visibility": "all"
         },
         "effect": null,
+        "inline_anchor": {
+          "file:cb0d1df92d2bca57:source:4:none": {
+            "first_line": 5,
+            "last_line": 5,
+            "path": "source.rs",
+            "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "side": "left"
+          },
+          "file:cb0d1df92d2bca57:source:none:4": {
+            "first_line": 5,
+            "last_line": 5,
+            "path": "source.rs",
+            "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "side": "right"
+          }
+        },
         "patch": [
           {
             "base": 5,

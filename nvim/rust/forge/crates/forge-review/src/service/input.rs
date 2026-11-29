@@ -14,6 +14,12 @@ pub struct ReviewActionDelivery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diff_view: Option<forge_diff::view::DiffViewOptions>,
     pub patch: Vec<forge_buffer::patch::BufferPatch>,
+    /// Inline comment anchors for targets supplied by the returned patches.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub inline_anchor: std::collections::BTreeMap<
+        forge_buffer::identity::TargetId,
+        crate::comments::CommentAnchor,
+    >,
     pub effect: Option<ReviewActionEffect>,
     pub diagnostic: Option<String>,
     pub refresh: bool,
@@ -90,6 +96,7 @@ impl ReviewService {
             timing: None,
             diff_view: None,
             patch: Vec::new(),
+            inline_anchor: std::collections::BTreeMap::new(),
             effect: None,
             diagnostic: None,
             refresh: false,
@@ -357,6 +364,17 @@ impl ReviewService {
                     delivery.patch.push(patch);
                 }
             }
+        }
+        if !delivery.patch.is_empty() {
+            let document = owner.document.lock().expect("review document poisoned");
+            delivery.inline_anchor = document.inline_anchors(
+                delivery
+                    .patch
+                    .iter()
+                    .flat_map(|patch| &patch.metadata_edit)
+                    .flat_map(|edit| &edit.metadata.target)
+                    .map(|target| &target.id),
+            );
         }
         Ok(delivery)
     }

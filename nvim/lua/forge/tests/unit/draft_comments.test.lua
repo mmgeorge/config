@@ -2,8 +2,34 @@
 local MiniTest = require("mini.test")
 local isolation = dofile("nvim/lua/forge/tests/support/isolation.lua")
 local buffer_support = dofile("nvim/lua/forge/tests/support/buffer.lua")
+local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
+
+T["resizing a completion popup leaves the draft cursor alone"] = function()
+  local comments = require("forge.draft_comments")
+  local buffer = buffer_support.scratch()
+  local window = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(window, buffer)
+  local popup = vim.api.nvim_open_win(buffer_support.scratch(), false,
+    { relative = "editor", row = 1, col = 1, width = 12, height = 2 })
+  local renders = 0
+  comments.attach(buffer, window, { "A PR description #tele" }, {}, {
+    before_render = function() renders = renders + 1 end,
+  })
+
+  local position = { 1, 12 }
+  vim.api.nvim_win_set_cursor(window, position)
+  local event = { windows = { popup } }
+  stub(vim, "v", setmetatable({ event = event }, { __index = vim.v }))
+  vim.api.nvim_exec_autocmds("WinResized", {})
+  MiniTest.expect.equality(vim.api.nvim_win_get_cursor(window), position)
+  MiniTest.expect.equality(renders, 1)
+
+  event.windows = { window, popup }
+  vim.api.nvim_exec_autocmds("WinResized", {})
+  MiniTest.expect.equality(renders, 2)
+end
 
 T["a deferred file keeps its comment at its canonical line"] = function()
   local comments = require("forge.draft_comments")

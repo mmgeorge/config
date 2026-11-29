@@ -740,18 +740,7 @@ impl ReviewService {
         Ok(ReviewMaterialization {
             diff_view: document.diff_view.committed(),
             field: document.snapshot()?.field,
-            inline_anchor: document
-                .projection_target
-                .iter()
-                .filter_map(|(identity, target)| {
-                    if let super::thread_projection::ReviewTarget::InlineComment { anchor } = target
-                    {
-                        Some((identity.clone(), anchor.clone()))
-                    } else {
-                        None
-                    }
-                })
-                .collect(),
+            inline_anchor: document.inline_anchors(document.projection_target.keys()),
             comment: document
                 .comments
                 .records()
@@ -801,6 +790,24 @@ fn attach_fold(owner: &mut BufferBlock, identity: String, endpoint: &BufferBlock
 }
 
 impl ReviewDocument {
+    /// Get the comment anchors for the supplied presentation targets.
+    pub(super) fn inline_anchors<'a>(
+        &self,
+        identities: impl IntoIterator<Item = &'a TargetId>,
+    ) -> std::collections::BTreeMap<TargetId, crate::comments::CommentAnchor> {
+        identities
+            .into_iter()
+            .filter_map(|identity| {
+                let Some(super::thread_projection::ReviewTarget::InlineComment { anchor }) =
+                    self.projection_target.get(identity)
+                else {
+                    return None;
+                };
+                Some((identity.clone(), anchor.clone()))
+            })
+            .collect()
+    }
+
     pub(crate) fn project_comment(
         &mut self,
         comment: &crate::review::ReviewCommentSnapshot,

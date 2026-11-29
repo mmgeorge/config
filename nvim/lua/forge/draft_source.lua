@@ -14,12 +14,13 @@ function M.attach(replica, comments, source)
   local tick, generation
   local by_row, by_canonical, position = {}, {}, {}
   local last_canonical = 0
-  for index, original in ipairs(source) do
-    last_canonical = math.max(last_canonical, original.canonical_row or index - 1)
-  end
   replica.prepare_source = function()
     local current_tick = vim.api.nvim_buf_get_changedtick(comments.buf)
     if tick == current_tick and generation == comments.generation then return end
+    last_canonical = replica.row_count - 1
+    for index, original in ipairs(source) do
+      last_canonical = math.max(last_canonical, original.canonical_row or index - 1)
+    end
     local source_index = {}
     for _, mark in ipairs(comments.source_mark) do source_index[mark.mark] = mark.source_index end
     by_row, by_canonical, position = {}, {}, {}
@@ -28,7 +29,8 @@ function M.attach(replica, comments, source)
       if index then
         local original = source[index]
         local canonical = original.canonical_row or index - 1
-        by_row[mark[2]], by_canonical[canonical] = original, mark[2]
+        by_row[mark[2]] = original
+        by_canonical[canonical] = by_canonical[canonical] or mark[2]
         position[#position + 1] = { row = mark[2], canonical = canonical, source = original }
       end
     end

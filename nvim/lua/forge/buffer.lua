@@ -422,23 +422,26 @@ local function install_metadata(session, prepared, replace_all)
       -- A source renderer that paints its visible rows owns their highlights and conceal marks.
       -- Hidden rows have no physical byte columns at which canonical marks could be installed.
       local row_marks = prepared.source_projected and session.projection_owns_row_marks and {} or entry.metadata
+      local function install_range(range, options)
+        local first, last = start_row + range.start.row, start_row + range["end"].row
+        if physical_row then
+          first = layout_row(first)
+          last = range["end"].column == 0 and physical_row(last) or layout_row(last)
+          if not first or not last or last < first then return end
+          local first_text = vim.api.nvim_buf_get_lines(session.buffer, first, first + 1, false)[1] or ""
+          local last_text = vim.api.nvim_buf_get_lines(session.buffer, last, last + 1, false)[1] or ""
+          if range.start.column > #first_text or range["end"].column > #last_text then return end
+        end
+        options.end_row, options.end_col = last, range["end"].column
+        options.strict = true
+        mark[#mark + 1] = vim.api.nvim_buf_set_extmark(session.buffer, session.namespace, first, range.start.column, options)
+      end
       for _, decoration in ipairs(row_marks.decoration or {}) do
-        local range = decoration.range
-        mark[#mark + 1] = vim.api.nvim_buf_set_extmark(session.buffer, session.namespace,
-          physical_row and physical_row(start_row + range.start.row) or start_row + range.start.row, range.start.column, {
-            end_row = physical_row and physical_row(start_row + range["end"].row) or start_row + range["end"].row, end_col = range["end"].column,
-            hl_group = decoration.capture, hl_eol = decorations.full_width(decoration.capture),
-            priority = decoration.priority, strict = true,
-          })
+        install_range(decoration.range, { hl_group = decoration.capture, hl_eol = decorations.full_width(decoration.capture),
+          priority = decoration.priority })
       end
       for _, conceal in ipairs(row_marks.conceal or {}) do
-        local range = conceal.range
-        mark[#mark + 1] = vim.api.nvim_buf_set_extmark(session.buffer, session.namespace,
-          physical_row and physical_row(start_row + range.start.row) or start_row + range.start.row, range.start.column, {
-            end_row = physical_row and physical_row(start_row + range["end"].row) or start_row + range["end"].row, end_col = range["end"].column,
-            conceal = conceal.replacement, conceal_lines = conceal.line and "" or nil,
-            priority = conceal.priority, strict = true,
-          })
+        install_range(conceal.range, { conceal = conceal.replacement, conceal_lines = conceal.line and "" or nil })
       end
       session.marks[id] = mark
       cooperative.checkpoint()
@@ -1176,6 +1179,18 @@ end
 ---@param prepared table Body metadata with positions resolved into the owning buffer.
 function M.install_fragment_metadata(session, prepared)
   install_metadata(session, prepared, false)
+end
+
+---Publish the metadata for rows already rendered by the source owner.
+function M.commit_source_patch(session, fragment, prepared)
+  prepared.source_projected = true
+  prepared.retain_folds = true
+  nodes.update(session, prepared, false)
+  install_metadata(session, prepared, false)
+  session.changedtick = vim.api.nvim_buf_get_changedtick(session.buffer)
+  session.status, session.diagnostic = "Applied", nil
+  decorations.attach(session)
+  session.revision = fragment.revision
 end
 
 return M

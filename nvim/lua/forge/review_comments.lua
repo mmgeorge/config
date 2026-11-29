@@ -4,6 +4,11 @@ local editable = require("forge.editable")
 local source_mapping = require("forge.draft_source")
 local namespace = vim.api.nvim_create_namespace("ForgeReviewDraftField")
 
+local function anchor_key(anchor)
+  if type(anchor) ~= "table" then return nil end
+  return table.concat({ anchor.revision, anchor.path, anchor.side, anchor.last_line }, "\0")
+end
+
 ---@class ForgeReviewCommentAnchor
 ---@field revision string
 ---@field path string
@@ -48,6 +53,11 @@ function M.capture(state)
       for _, row in ipairs(source) do
         if row.source_line == captured.source.start_line then identity = row.id break end
       end
+      if not identity then
+        for _, item in ipairs(state.local_comment_view.annotation_list) do
+          if item.id == captured.id then identity = item.review_source_id break end
+        end
+      end
       assert(identity, "review comment source identity is missing")
       annotation[#annotation + 1] = { id = captured.id, source_id = identity,
         body = captured.source.body, comment = vim.deepcopy(comment) }
@@ -77,34 +87,39 @@ function M.attach(state, delivery, recovery)
   end
   state.comment_by_region = snapshot_by_region
   state.inline_anchor = delivery.inline_anchor or {}
-  local canonical = 0
-  for _, block in ipairs(delivery.snapshot.block) do
-    local region = block.id:match("^region:(.+)$") or block.id:match("^label:(.+)$")
-    if not inline_region[region] then
-      for offset, text in ipairs(block.text) do
-        local target
-        for _, candidate in ipairs(block.metadata.target or {}) do
-          local span = candidate.range
-          if span.start.row <= offset - 1 and (span["end"].row > offset - 1
-            or span["end"].row == offset - 1 and span["end"].column > 0) then
-            target = target or candidate.id
-            if state.inline_anchor[candidate.id] then target = candidate.id break end
+  local function source_rows(fragment, excluded, anchors)
+    local rows = {}
+    for index = 0, fragment.sequence:count() - 1 do
+      local node = fragment.sequence:at(index)
+      local region = node.id:match("^region:(.+)$") or node.id:match("^label:(.+)$")
+      if not excluded[region] then
+        local _, canonical = fragment.sequence:position(node.id)
+        for offset, text in ipairs(node.entry.text) do
+          local target
+          for _, candidate in ipairs(node.entry.metadata.target or {}) do
+            local span = candidate.range
+            if span.start.row <= offset - 1 and (span["end"].row > offset - 1
+              or span["end"].row == offset - 1 and span["end"].column > 0) then
+              target = target or candidate.id
+              if anchors[candidate.id] then target = candidate.id break end
+            end
           end
+          rows[#rows + 1] = { id = node.id .. ":" .. offset, text = text,
+            source_line = canonical + offset, canonical_row = canonical + offset - 1,
+            block = node.id, position = { row = offset - 1, column = 0 }, target = target }
         end
-        source[#source + 1] = { id = block.id .. ":" .. offset, text = text,
-          source_line = canonical + offset, canonical_row = canonical + offset - 1,
-          block = block.id, position = { row = offset - 1, column = 0 }, target = target }
       end
     end
-    canonical = canonical + #block.text
+    return rows
   end
   local projection = require("forge.node_projection")
   local retained_source = require("forge.buffer").fragment(delivery.snapshot, true)
   local node_owner = replica.projection or projection.new(retained_source)
   node_owner.source = retained_source
   replica.projection = node_owner
+  source = source_rows(retained_source, inline_region, state.inline_anchor)
   local previous_hidden
-  local function project_source()
+  local function update_visibility()
     local rendered, mapping = projection.render(node_owner)
     node_owner.mapping = mapping
     local projected = {}
@@ -123,6 +138,9 @@ function M.attach(state, delivery, recovery)
         end
       end
     end
+  end
+  local function project_source()
+    update_visibility()
     if state.local_comment_view then comments.update(replica.buffer, {}) end
     previous_hidden = nil
     return true
@@ -169,6 +187,7 @@ function M.attach(state, delivery, recovery)
   end
   local field_mark = {}
   local local_state
+  local source_update, snapshot_update
   local function before_render()
     editable.applying(replica.editable, true)
     vim.api.nvim_buf_clear_namespace(replica.buffer, namespace, 0, -1)
@@ -222,14 +241,20 @@ function M.attach(state, delivery, recovery)
           retained[#retained + 1] = row
         end
       end
+      local replacing = source_update ~= nil
+      if source_update then
+        retained = source_update(retained)
+        source_update = nil
+      end
       for index = #source, 1, -1 do source[index] = nil end
       vim.list_extend(source, retained)
+      if replacing then update_visibility() end
     end
   end
   local function after_render(_, _, projection)
     local anchor = {}
     local present = {}
-    for _, range in ipairs(projection.range_list) do present[range.annotation.id] = true end
+    for _, annotation in ipairs(local_state and local_state.annotation_list or annotation) do present[annotation.id] = true end
     for region, comment in pairs(state.comment_by_region) do
       if comment.local_draft and not present[region] then
         state.comment_by_region[region], replica.editable.region[region] = nil, nil
@@ -241,12 +266,48 @@ function M.attach(state, delivery, recovery)
       local last = vim.api.nvim_buf_get_extmark_by_id(replica.buffer, namespace, mark[2], {})
       anchor[region] = { start = { row = first[1], column = first[2] }, finish = { row = last[1], column = last[2] } }
     end
+    if snapshot_update then
+      local physical = {}
+      for _, record in ipairs(projection.source_record_list) do
+        local row = source[record.source_index]
+        physical[row.block] = physical[row.block] or {}
+        physical[row.block][row.position.row] = record.row
+      end
+      for region, block in pairs(retained_source.region_owner) do
+        local entry = replica.editable.region[region]
+        if not (entry and entry.pending) then
+          for _, field in ipairs(retained_source.block[block].metadata.editable_region) do
+            if field.id == region then
+              local first, last = field.range.start, field.range["end"]
+              local row = physical[block] or {}
+              if row[first.row] and row[last.row] then
+                anchor[region] = { start = { row = row[first.row], column = first.column },
+                  finish = { row = row[last.row], column = last.column } }
+              else
+                anchor[region] = nil
+              end
+              replica.editable.region[region] = { revision = field.revision }
+              replica.editable.sequence = math.max(replica.editable.sequence, field.sequence or 0)
+            end
+          end
+        end
+      end
+      for region in pairs(replica.editable.region) do
+        if not retained_source.region_owner[region] and not present[region] then
+          replica.editable.region[region], anchor[region] = nil, nil
+        end
+      end
+      snapshot_update = nil
+    end
     for _, range in ipairs(projection.range_list) do
       if not range.compact and not range.annotation.readonly then
         local region = range.annotation.id
         if not replica.editable.region[region] then
-          editable.register(replica.editable, region, 0)
-          editable.record(replica.editable, region, vim.split(range.annotation.body, "\n", { plain = true }))
+          local comment = state.comment_by_region[region]
+          editable.register(replica.editable, region, comment and comment.revision or 0)
+          if comment and comment.local_draft then
+            editable.record(replica.editable, region, vim.split(range.annotation.body, "\n", { plain = true }))
+          end
         end
         local last = range.last_row - 1
         anchor[region] = { start = { row = range.first_row + 1, column = 0 },
@@ -283,7 +344,193 @@ function M.attach(state, delivery, recovery)
   state.local_comment_view = local_state
   replica.local_projection = true
   source_mapping.attach(replica, local_state, source)
+  state.update_comment_source = function(fragment, anchors, incoming)
+    snapshot_update = incoming ~= nil
+    source_update = function(previous)
+      if incoming then
+        local anchor_by_line = {}
+        for _, anchor in pairs(anchors) do anchor_by_line[anchor_key(anchor)] = true end
+        inline_region = {}
+        for _, comment in ipairs(incoming) do
+          if not comment.deleted and anchor_by_line[anchor_key(comment.anchor)] then inline_region[comment.region] = comment end
+        end
+      end
+      local replacement = source_rows(fragment, inline_region, anchors)
+      local old_id, next_line, active_anchor, anchor_line, old_block = {}, {}, {}, {}, {}
+      for _, row in ipairs(previous) do
+        old_id[row.source_line] = row.id
+        old_block[row.block] = old_block[row.block] or {}
+        old_block[row.block][#old_block[row.block] + 1] = row
+      end
+      for _, row in ipairs(replacement) do
+        next_line[row.id] = row.source_line
+        local anchor = row.target and anchors[row.target]
+        if anchor then
+          active_anchor[row.target] = anchor
+          local key = anchor_key(anchor)
+          anchor_line[key] = anchor_line[key] or row.source_line
+        end
+      end
+      if incoming then
+        local by_region = {}
+        for _, comment in ipairs(incoming) do by_region[comment.region] = comment end
+        for index = #local_state.annotation_list, 1, -1 do
+          local item = local_state.annotation_list[index]
+          local comment = state.comment_by_region[item.id]
+          local field = replica.editable.region[item.id]
+          if comment and not comment.local_draft and not (field and field.pending) then
+            local updated = by_region[item.id]
+            if updated and not updated.deleted and inline_region[item.id] then
+              item.body = updated.text
+              state.comment_by_region[item.id] = updated
+            else
+              table.remove(local_state.annotation_list, index)
+              state.comment_by_region[item.id] = nil
+            end
+          end
+        end
+        local annotated = {}
+        for _, item in ipairs(local_state.annotation_list) do annotated[item.id] = true end
+        for _, comment in ipairs(incoming) do
+          if not annotated[comment.region] and inline_region[comment.region] then
+            local_state.annotation_list[#local_state.annotation_list + 1] = {
+              id = comment.region, source_line = 0, end_source_line = 0,
+              body = comment.text, readonly = not comment.viewer_did_author,
+            }
+          end
+          if not (replica.editable.region[comment.region] or {}).pending then
+            state.comment_by_region[comment.region] = comment
+          end
+        end
+      end
+      for _, item in ipairs(local_state.annotation_list) do
+        local comment = state.comment_by_region[item.id]
+        local anchor = comment and comment.anchor
+        item.review_source_id = old_id[item.source_line] or item.review_source_id
+        local line
+        if anchor and anchor ~= vim.NIL then
+          line = anchor_line[anchor_key(anchor)]
+        else
+          line = next_line[item.review_source_id]
+        end
+        item.source_line, item.end_source_line = line or 0, line or 0
+      end
+      local merged = {}
+      for _, row in ipairs(replacement) do
+        local node = fragment.block[row.block]
+        local region = node.metadata.editable_region[1]
+        local field = region and replica.editable.region[region.id]
+        if field and (field.pending or not incoming) then
+          if row.position.row == 0 then
+            local baseline = old_block[row.block] or {}
+            for index, draft_row in ipairs(baseline) do
+              local offset = math.min(index - 1, node.row_count - 1)
+              merged[#merged + 1] = vim.tbl_extend("force", row, {
+                id = row.block .. ":" .. (offset + 1),
+                source_line = row.source_line + offset,
+                canonical_row = row.canonical_row + offset,
+                position = { row = offset, column = 0 },
+                text = draft_row.text,
+              })
+            end
+          end
+        else
+          merged[#merged + 1] = row
+        end
+      end
+      state.inline_anchor = active_anchor
+      return merged
+    end
+    retained_source = fragment
+    node_owner.source = fragment
+    comments.update(replica.buffer, {})
+    previous_hidden = nil
+  end
   if recovery and editable.suspend_generated_text(replica.editable) then vim.bo[replica.buffer].modified = true end
+end
+
+local function publish_source(state, fragment, prepared, anchors, incoming, mutate)
+  local replica = state.replica
+  local view = require("forge.buffer_view")
+  local preserve_view = replica.preserve_view
+  replica.preserve_view = true
+  local retained = view.capture(replica, function(id) return not prepared.retired[id] end)
+  replica.preserve_view = preserve_view
+  if mutate then mutate() end
+  replica.sequence, replica.block, replica.region_owner = fragment.sequence, fragment.block, fragment.region_owner
+  replica.row_count = fragment.row_count
+  state.update_comment_source(fragment, anchors, incoming)
+  require("forge.buffer").commit_source_patch(replica, fragment, prepared)
+  view.restore(replica, retained)
+  return { kind = "Applied", revision = replica.revision }
+end
+
+---Apply a host patch through the renderer that owns the visible review buffer.
+function M.apply_patch(state, patch, inline_anchor)
+  local replica = state.replica
+  local fragment = replica.projection.source
+  if patch.next <= replica.revision then return { kind = "Applied", revision = replica.revision } end
+  if patch.base ~= replica.revision or replica.editable.fault or replica.editable.native.rejecting then
+    return { kind = "Deferred" }
+  end
+  local buffer = require("forge.buffer")
+  local ok, result = pcall(function()
+    local prepared = buffer.prepare_fragment_patch(fragment, patch)
+    for region in pairs(prepared.released_region) do
+      local owner = fragment.region_owner[region]
+      local old, next_block = fragment.block[owner], prepared.block[owner]
+      if prepared.region_owner[region] ~= owner or not next_block
+        or not vim.deep_equal(old.text, next_block.text)
+        or not vim.deep_equal(old.metadata.editable_region, next_block.metadata.editable_region) then
+        return { kind = "Deferred" }
+      end
+    end
+    for region in pairs(prepared.region_owner) do
+      if not prepared.released_region[region] then return { kind = "Deferred" } end
+    end
+    local anchors = vim.tbl_extend("force", {}, state.inline_anchor)
+    local function release(id)
+      local previous = fragment.block[id]
+      for _, target in ipairs(previous and previous.metadata.target or {}) do anchors[target.id] = nil end
+    end
+    for id in pairs(prepared.retired) do release(id) end
+    for _, edit in ipairs(patch.metadata_edit) do release(edit.block) end
+    anchors = vim.tbl_extend("force", anchors, inline_anchor or {})
+    return publish_source(state, fragment, prepared, anchors, nil, function()
+      buffer.apply_fragment_patch(fragment, patch, prepared)
+    end)
+  end)
+  if ok then return result end
+  return buffer.fail_apply(replica, result)
+end
+
+---Reconcile a host snapshot through the attached renderer, retaining unsaved fields.
+function M.apply_snapshot(state, delivery)
+  local replica = state.replica
+  local buffer = require("forge.buffer")
+  if delivery.snapshot.revision < replica.revision then return { kind = "Applied", revision = replica.revision } end
+  if replica.editable.fault or replica.editable.native.rejecting then return { kind = "Deferred" } end
+  local ok, result = pcall(function()
+    local before = replica.projection.source
+    local next_source = buffer.fragment(delivery.snapshot, true, before)
+    local prepared = { block = next_source.block, position = {}, changed = {}, retired = {} }
+    for id in pairs(before.block) do
+      if not next_source.block[id] then prepared.retired[id] = true end
+    end
+    for region, owner in pairs(before.region_owner) do
+      local field = replica.editable.region[region]
+      if field and field.pending and next_source.region_owner[region] ~= owner then
+        return { kind = "Deferred" }
+      end
+    end
+    for id in pairs(next_source.block) do
+      local _, row = next_source.sequence:position(id)
+      prepared.position[id], prepared.changed[id] = row, true
+    end
+    return publish_source(state, next_source, prepared, delivery.inline_anchor or {}, delivery.comment or {})
+  end)
+  if ok then return result end
+  return buffer.fail_apply(replica, result)
 end
 
 ---@param state ForgeReviewCommentOwner
@@ -320,7 +567,7 @@ function M.detach(state)
   for _, name in ipairs({ "locate", "physical_row", "prepare_source", "decoration_location", "fold_location", "project_source" }) do
     state.replica[name] = nil
   end
-  state.local_comment_view = nil
+  state.local_comment_view, state.update_comment_source = nil, nil
   state.replica.local_projection = nil
 end
 

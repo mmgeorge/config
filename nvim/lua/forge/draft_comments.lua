@@ -887,10 +887,13 @@ local function handle_cursor_moved(state)
 end
 
 ---@param state ForgeDraftCommentState
-local function handle_resize(state)
-  if state.rendering or not displayed_window(state) then return end
+---@param resized_windows? integer[]
+local function handle_resize(state, resized_windows)
+  if state.rendering then return end
+  local win = displayed_window(state)
+  if not win or resized_windows and not vim.tbl_contains(resized_windows, win) then return end
   sync_focused_body(state)
-  local row = vim.api.nvim_win_get_cursor(state.win)[1] - 1
+  local row = vim.api.nvim_win_get_cursor(win)[1] - 1
   local annotation = annotation_at_row(state, row)
   local source_line = source_line_at_row(state, row)
   render(state, annotation and { annotation_id = annotation.id } or { source_line = source_line })
@@ -923,7 +926,9 @@ local function install_autocmd(state)
   })
   vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
     group = group,
-    callback = function() handle_resize(state) end,
+    callback = function(event)
+      handle_resize(state, event.event == "WinResized" and vim.v.event.windows or nil)
+    end,
   })
   vim.api.nvim_create_autocmd("BufWipeout", {
     group = group,

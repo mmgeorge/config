@@ -619,11 +619,16 @@ async fn immutable_file_continuation_publishes_only_new_rows_after_an_edit() {
         assert_eq!(patch.base, revision);
         revision = patch.next;
         patch.validate().unwrap();
+        assert!(!delivered.inline_anchor.is_empty());
         continuation.push(serde_json::to_value(patch).unwrap());
         let frame = service
             .materialize(&opened.document, Default::default())
             .await
             .unwrap();
+        for (identity, anchor) in &delivered.inline_anchor {
+            assert_eq!(frame.inline_anchor.get(identity), Some(anchor));
+            assert_eq!(anchor.path, "notes.txt");
+        }
         more = frame
             .snapshot
             .block
