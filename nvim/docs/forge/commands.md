@@ -1291,12 +1291,20 @@ with its first row.
 Separate old and new signatures have separate folds. When a comparison shares one
 signature, its fold controls both versions of the pseudocode.
 
-Flows appear as the agent wrote them in `plan:flows.md`: one heading per
+The agent writes flows in `plan:flows.md`, with one heading per
 independently triggered flow, a one-to-two-line description, and a fenced
 Mermaid diagram. A `sequenceDiagram` shows a flow that crosses ownership
 boundaries, a `flowchart` shows branching inside one owner, and a
-`stateDiagram-v2` shows a lifecycle. PlanReview shows the Mermaid source as
-text and does not link names inside it to declarations.
+`stateDiagram-v2` shows a lifecycle. PlanReview displays the diagram inline
+with a black background in terminals that support Kitty graphics. The source
+stays visible while rendering, on render failure, and in other terminals.
+Flows start collapsed. Press `Tab` on a flow title to unfold or fold its
+description and diagram.
+Press `b` on a flow title or inside the flow to open the diagram in your
+default browser. The page fits the diagram to the window and has an
+**Actual size** toggle.
+Use `:ForgePlanDiagramSource` to switch between diagrams and source in the
+current review.
 
 Inline-code names in plan prose use declaration-kind colors when the proposed
 plan resolves them. Go to definition opens that proposed declaration, including

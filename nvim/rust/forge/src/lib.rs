@@ -2,6 +2,7 @@
 #![recursion_limit = "256"]
 
 mod host;
+mod plan_flow_image;
 mod router;
 mod runtime;
 mod runtime_lag;
@@ -18,6 +19,9 @@ pub enum Command {
     Nvim,
     /// Run the plan and goal control-tool MCP server.
     Mcp,
+    /// Read one Mermaid plan flow from stdin and write its PNG to stdout.
+    #[command(hide = true)]
+    RenderPlanFlow,
     /// Delete unlocked Harness state versions while retaining settings and reporting locked versions.
     HistoryClear {
         /// Harness data directory, separate from repository files and permissions.
@@ -32,9 +36,13 @@ pub enum Command {
 /// The diagnostic flag skips repository line statistics in Neovim mode.
 /// Returns service, initialization, or shutdown errors to the process entry point.
 pub fn run(command: Command, diagnostic_skip_line_stats: bool) -> Result<()> {
+    if matches!(command, Command::RenderPlanFlow) {
+        return plan_flow_image::write(std::io::stdin().lock(), std::io::stdout().lock());
+    }
     forge_harness::trace::install()?;
     shutdown::run(async {
         match command {
+            Command::RenderPlanFlow => unreachable!("rendering does not start a Forge host"),
             Command::HistoryClear { data_root } => {
                 let report = forge_harness::storage::state::clear(&data_root)?;
                 println!("{}", serde_json::to_string(&report)?);

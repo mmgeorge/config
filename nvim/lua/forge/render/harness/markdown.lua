@@ -107,6 +107,7 @@ end
 ---@field frame? {width: integer, indent: integer} Text area inside a Plan Review card.
 ---@field footer? {namespace: integer, id: integer, anchor: integer, lines: table[]} Virtual bottom border on the last body row.
 ---@field continues_region? boolean Parse with the previous range while skipping intervening rows.
+---@field heading_icons? table<integer, string> Inline heading icons by physical row.
 
 --- Format line ranges as Tree-sitter parser regions.
 ---@param range_list ForgeMarkdownRange[] Array of range boundaries.
@@ -589,6 +590,7 @@ function M.render(buf, win, range_list)
           local ranges = layout_ranges[context.buf]
           if not ranges then return marks end
           local visible = {}
+          local heading_width_delta = {}
           local annotation
           if ranges[#ranges] and ranges[#ranges].annotation then
             local root_row = context.root:start()
@@ -609,16 +611,35 @@ function M.render(buf, win, range_list)
                 local padding = math.max(0, (range.indent or 2) - 2 - (range.source_indent or 0))
                 local options = source_mark.opts
                 local clipped = options.end_row and options.end_row >= range.after0
-                local shifted = shift > 0 and options.virt_text_win_col ~= nil
+                local shifted = options.virt_text_win_col and shift or 0
                 local padded = padding > 0 and options.virt_lines ~= nil
+                local heading_icon = range.heading_icons and range.heading_icons[source_mark.start_row]
+                local replace_icon = heading_icon and source_mark.conceal == "head_icon" and options.virt_text_pos == "inline"
+                if replace_icon then
+                  -- Keep the conceal range and adjust the heading box to fit the fold icon.
+                  heading_width_delta[source_mark.start_row] =
+                    vim.fn.strdisplaywidth(heading_icon) - vim.fn.strdisplaywidth(options.virt_text[1][1])
+                elseif source_mark.conceal == "head_background" and options.virt_text_win_col then
+                  shifted = shifted + (heading_width_delta[source_mark.start_row] or 0)
+                end
                 -- Most marks pass through unchanged, and only a mark that is rewritten needs its
                 -- own copy; copying every mark of every parse dominated this handler.
                 local mark = source_mark
                 local framed = range.frame and (options.virt_text or options.virt_lines or options.hl_eol)
-                if clipped or shifted or padded or framed then
+                if clipped or shifted ~= 0 or padded or framed or replace_icon then
                   mark = vim.deepcopy(source_mark)
                   if clipped then mark.opts.end_row, mark.opts.end_col = range.after0, 0 end
-                  if shifted then mark.opts.virt_text_win_col = mark.opts.virt_text_win_col + shift end
+                  if replace_icon then
+                    -- Anchor at the visible title so the icon inherits its background and selection.
+                    visible[#visible + 1] = {
+                      conceal = mark.conceal, modes = mark.modes,
+                      start_row = mark.start_row, start_col = mark.opts.end_col,
+                      opts = { virt_text = { { heading_icon } }, virt_text_pos = "inline",
+                        hl_mode = "combine", priority = mark.opts.priority },
+                    }
+                    mark.opts.virt_text, mark.opts.virt_text_pos = nil, nil
+                  end
+                  if shifted ~= 0 then mark.opts.virt_text_win_col = mark.opts.virt_text_win_col + shifted end
                   if framed then fit_frame_mark(context.buf, mark, range.frame) end
                   if padded then
                     for _, line in ipairs(mark.opts.virt_lines) do

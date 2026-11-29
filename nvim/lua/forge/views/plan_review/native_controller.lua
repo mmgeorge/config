@@ -403,6 +403,7 @@ end
 local function commands(review)
   local set = command_set.new()
   command_set.register(set, "toggle", function() toggle_fold(review, function() action(review, "toggle_declaration") end) end)
+  command_set.register(set, "browse_flow", review.owner.browse_flow)
   command_set.register(set, "visual_line_with_gutter", review.owner.gutter_selection.start)
   command_set.register(set, "delete_tests", function() delete_tests(review) end)
   command_set.register(set, "checks", function()

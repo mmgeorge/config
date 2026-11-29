@@ -58,6 +58,12 @@ const FILE_FOLD: FoldPolicy = FoldPolicy {
     expand_children: false,
 };
 
+const FLOW_FOLD: FoldPolicy = FoldPolicy {
+    closed: true,
+    collapse_children: false,
+    expand_children: false,
+};
+
 fn file_heading(
     presenter: &forge_diff::presentation::DiffPresenter,
     id: BlockId,
@@ -1509,7 +1515,30 @@ fn rows(
         } else {
             metadata.text.as_str()
         };
+        let mut flow_headings = (section == super::PlanSection::Flows)
+            .then(|| super::design_flows::heading_rows(text))
+            .into_iter()
+            .flatten()
+            .peekable();
+        let mut flow_start: Option<usize> = None;
+        let mut trailing_blanks = 0;
         for (index, line) in text.lines().enumerate() {
+            if flow_headings.next_if_eq(&index).is_some() {
+                if let Some(start) = flow_start {
+                    // Keep the separator outside the fold so it is visible in either state.
+                    let id = overview[start].id.clone();
+                    let end = overview.len() - trailing_blanks;
+                    fold(&mut overview[..end], start, &id.0, FLOW_FOLD)?;
+                    if trailing_blanks == 0 {
+                        overview.push(BufferBlock {
+                            id: BlockId(format!("plan:metadata:{name}:separator:{index}")),
+                            text: BufferText::from_rows([""])?,
+                            metadata: BlockMetadata::default(),
+                        });
+                    }
+                }
+                flow_start = Some(overview.len());
+            }
             overview.push(BufferBlock {
                 id: BlockId(format!("plan:metadata:{name}:{index}")),
                 text: BufferText::from_rows([line])?,
@@ -1518,6 +1547,15 @@ fn rows(
                     ..BlockMetadata::default()
                 },
             });
+            trailing_blanks = if line.trim().is_empty() {
+                trailing_blanks + 1
+            } else {
+                0
+            };
+        }
+        if let Some(start) = flow_start {
+            let id = overview[start].id.clone();
+            fold(&mut overview, start, &id.0, FLOW_FOLD)?;
         }
         if !authored_overview {
             fold(&mut overview, start, &fold_id, FoldPolicy::default())?;

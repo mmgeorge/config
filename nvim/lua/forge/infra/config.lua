@@ -117,6 +117,7 @@
 ---@field toggle_tests ForgeKeymap
 ---@field toggle_imports ForgeKeymap
 ---@field delete_tests ForgeKeymap
+---@field browse_flow ForgeKeymap
 ---@field open ForgeKeymap
 ---@field jump_entity ForgeKeymap
 ---@field references ForgeKeymap
@@ -352,6 +353,7 @@ M.defaults = {
       references = { "or", "of" },
       visual_line_with_gutter = "W",
       toggle = "<Tab>",
+      browse_flow = "b",
       open = "<CR>",
       jump_entity = ".",
       entity_info = "ol",

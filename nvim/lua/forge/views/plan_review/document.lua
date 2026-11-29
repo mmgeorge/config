@@ -49,6 +49,7 @@ function M.attach(options, callback)
   local plan_key = options.session_id .. "\0" .. options.plan.id
   local owner = { document = "plan:review:" .. vim.uv.hrtime(), generation = client.host_get_generation(), views = {}, pending_operation = {},
     public_only = false, show_tests = false, show_imports = false }
+  local diagrams
   local function answer_status(progress)
     local state = options.harness
     local active = state and state.session
@@ -131,6 +132,13 @@ function M.attach(options, callback)
     if window then return owner.views[window] end
     local current_window = vim.api.nvim_get_current_win()
     return owner.views[current_window] or owner.views[vim.fn.win_findbuf(options.buffer)[1]]
+  end
+  function owner.browse_flow()
+    local view = owner.current_view()
+    if not (diagrams and view) then return end
+    local row = vim.api.nvim_win_get_cursor(view.window)[1] - 1
+    local fold = require("forge.nodes").at(owner.replica, row, true)
+    if fold then diagrams.open(fold.fold.id) end
   end
   function owner.is_current(captured, cursor_bound)
     local view
@@ -230,6 +238,7 @@ function M.attach(options, callback)
     end
     if not drafts_recovered and vim.api.nvim_buf_is_valid(options.buffer) and vim.bo[options.buffer].modified then return true end
     owner.closed = true
+    if diagrams then diagrams.close() end
     comments.detach(options.buffer, false)
     if owner.gutter_selection then owner.gutter_selection.close() end
     if owner.group then vim.api.nvim_del_augroup_by_id(owner.group) end
@@ -532,10 +541,20 @@ function M.attach(options, callback)
         end
       end
       if owner.comment_state and options.configure_view then options.configure_view(owner.view, owner) end
-      local ranges = require("forge.views.plan_review.markdown").ranges(source, projection)
+      local ranges = require("forge.views.plan_review.markdown").ranges(source, projection, owner.replica.projection.choice)
       for _, window in ipairs(vim.fn.win_findbuf(options.buffer)) do
         require("forge.render.harness.markdown").render(options.buffer, window, ranges)
       end
+      local projected_source = owner.optimistic_source or source
+      if not diagrams then
+        for _, row in ipairs(projected_source) do
+          if vim.startswith(row.block, "plan:metadata:flows:") then
+            diagrams = require("forge.views.plan_review.diagrams").attach(options.buffer, options.notice)
+            break
+          end
+        end
+      end
+      if diagrams then diagrams.update(projected_source, projection) end
     end
     owner.comment_state = nil
     owner.replica.materialized_prefix = true
@@ -741,7 +760,7 @@ function M.attach(options, callback)
     owner.views[window] = view
     if owner.projection then
       require("forge.render.harness.markdown").render(options.buffer, window,
-        require("forge.views.plan_review.markdown").ranges(owner.source, owner.projection))
+        require("forge.views.plan_review.markdown").ranges(owner.source, owner.projection, owner.replica.projection.choice))
     end
     if owner.ready and alive() then
       request({ operation = "plan_view", document = owner.document, view = view.id, width = owner.source_width }, function(result, failure)

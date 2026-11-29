@@ -45,14 +45,16 @@ pub(super) fn allowed_keywords() -> String {
 
 /// Count the flows in flow Markdown: its `## Title` headings outside code fences.
 pub(crate) fn count(text: &str) -> usize {
+    heading_rows(text).count()
+}
+
+/// Find zero-based flow headings outside fenced Mermaid source.
+pub(super) fn heading_rows(text: &str) -> impl Iterator<Item = usize> + '_ {
     let mut fenced = false;
-    let mut flows = 0;
-    for line in text.lines() {
+    text.lines().enumerate().filter_map(move |(row, line)| {
         if line.starts_with("```") {
             fenced = !fenced;
-        } else if !fenced && line.starts_with("## ") {
-            flows += 1;
         }
-    }
-    flows
+        (!fenced && line.starts_with("## ")).then_some(row)
+    })
 }

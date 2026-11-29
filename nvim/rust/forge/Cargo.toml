@@ -52,7 +52,7 @@ libc = "0.2.189"
 memchr = "2"
 nextest-metadata = "=0.15.0"
 process-wrap = { version = "=10.0.1", default-features = false }
-pulldown-cmark = { version = "=0.13.4", default-features = false }
+pulldown-cmark = { version = "=0.13.6", default-features = false }
 redb = "=2.6.3"
 regex = "1"
 reqwest = { version = "0.12.28", default-features = false }
@@ -106,8 +106,8 @@ tree-sitter-vim = { git = "https://github.com/tree-sitter-grammars/tree-sitter-v
 tree-sitter-vimdoc = { git = "https://github.com/neovim/tree-sitter-vimdoc", rev = "2694c3d27e2ca98a0ccde72f33887394300d524e" }
 tree-sitter-yaml = "=0.7.0"
 tree-sitter-zsh = "=0.63.4"
-unicode-segmentation = "=1.12.0"
-unicode-width = "=0.2.2"
+unicode-segmentation = "=1.13.3"
+unicode-width = "=0.2.3"
 uuid = "1.18"
 windows = "0.62.2"
 
@@ -130,6 +130,7 @@ forge-providers = { workspace = true }
 forge-review = { workspace = true }
 forge-status = { workspace = true }
 forge-text = { workspace = true }
+merman = { version = "=0.11.0", default-features = false, features = ["diagram-flowchart", "diagram-sequence", "diagram-state", "png", "system-fonts"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }

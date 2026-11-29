@@ -180,6 +180,7 @@ M.view_specs = {
     { id = "schema", label = "schema", desc = "Show the canonical plan document as JSON", modes = "n", pinned = false },
     { id = "toggle_visibility", label = "visibility", desc = "Toggle All/Public diff visibility", modes = "n", keymap = "diff", pinned = false },
     { id = "toggle", label = "fold", desc = "Fold or expand the current walkthrough comment, thread, plan heading, file, or hunk", modes = "n", pinned = false },
+    { id = "browse_flow", label = "browse flow", desc = "Open the current flow diagram in the default browser", modes = "n", pinned = false },
     { id = "open", label = "open", desc = "Jump to the selected definition or open the source file", modes = "n", pinned = false },
     { id = "comment", label = "comment", desc = "Comment on the plan selection or follow up in a comment card", modes = { "n", "x" }, visual = true, pinned = false },
     { id = "question", label = "ask", desc = "Ask about the plan selection or follow up in a comment card", modes = { "n", "x" }, visual = true, pinned = false },

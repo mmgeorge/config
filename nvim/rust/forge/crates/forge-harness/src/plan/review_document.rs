@@ -3760,8 +3760,12 @@ mod tests {
         design.document.background = "The fixture contains the declarations under review.".into();
         design.document.requirements = vec!["Preserve the declared behavior.".into()];
         design.document.design = "Use a focused state owner.".into();
-        design.document.flows =
-            "## Flow\r\nRuns once.\r\n\r\n```mermaid\r\nflowchart TD\r\n  a --> b\r\n```".into();
+        design.document.flows = concat!(
+            "## Flow\r\nRuns once.\r\n\r\n```mermaid\r\nflowchart TD\r\n  a --> b\r\n```\r\n\r\n\r\n",
+            "## Retry\r\nRuns again.\r\n\r\n```mermaid\r\nflowchart TD\r\n  b --> c\r\n```\r\n",
+            "## Finish\r\nStops the flow.\r\n\r\n```mermaid\r\nflowchart TD\r\n  c --> d\r\n```",
+        )
+        .into();
         design.proposed_source.insert(
             "state.rs".into(),
             "/// Owns shared state.\npub struct State;\n".into(),
@@ -3786,12 +3790,15 @@ mod tests {
             None,
         )
         .unwrap();
-        let flow_heading = document
-            .snapshot()
-            .block
-            .into_iter()
-            .find(|block| block.id.0 == "plan:metadata:flows:0")
-            .unwrap();
+        let snapshot = document.snapshot();
+        let row = |id: &str| {
+            snapshot
+                .block
+                .iter()
+                .find(|block| block.id.0 == id)
+                .unwrap()
+        };
+        let flow_heading = row("plan:metadata:flows:0");
         assert_eq!(flow_heading.text.wire_rows(), ["## Flow"]);
         assert!(
             flow_heading
@@ -3800,6 +3807,28 @@ mod tests {
                 .iter()
                 .any(|decoration| decoration.range.end.column == "## Flow".len())
         );
+        for (start, end) in [(0, 6), (9, 15), (16, 22)] {
+            let id = format!("plan:metadata:flows:{start}");
+            let [fold] = row(id.as_str()).metadata.fold.as_slice() else {
+                panic!("expected one fold on {id}");
+            };
+            assert_eq!(fold.id.0, id);
+            assert!(fold.closed);
+            assert_eq!(fold.end.block.0, format!("plan:metadata:flows:{end}"));
+            assert_eq!(fold.end.position.row, 1);
+        }
+        for (heading, separator) in [
+            ("plan:metadata:flows:9", "plan:metadata:flows:7"),
+            ("plan:metadata:flows:16", "plan:metadata:flows:separator:16"),
+        ] {
+            let index = snapshot
+                .block
+                .iter()
+                .position(|block| block.id.0 == heading)
+                .unwrap();
+            assert_eq!(snapshot.block[index - 1].id.0, separator);
+            assert_eq!(snapshot.block[index - 1].text.wire_rows(), [""]);
+        }
     }
 
     /// Keep code and same-section prose questions bound to their own saved selections.

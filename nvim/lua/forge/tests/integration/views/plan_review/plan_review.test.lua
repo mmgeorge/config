@@ -1227,4 +1227,124 @@ T["question_preserves_fenced_code_rendering"] = function()
   MiniTest.expect.equality(has_capture('local example = "two  spaces"', "lua", "keyword"), true)
 end
 
+T["flow titles fold independently and b browses the flow under the cursor"] = function()
+  vim.opt.termguicolors = true
+  vim.api.nvim__inspect_cell(1, 0, 0)
+  vim.opt.runtimepath:append(vim.fn.stdpath("data") .. "/lazy/render-markdown.nvim")
+  require("render-markdown").setup({
+    heading = { icons = { " " }, position = "inline", sign = false, width = "block", left_pad = 0, right_pad = 1 },
+  })
+  vim.api.nvim_set_hl(0, "RenderMarkdownH2", { fg = 0xffffff, bg = 0x555555 })
+  vim.api.nvim_set_hl(0, "RenderMarkdownH2Bg", { fg = 0xffffff, bg = 0x555555 })
+  vim.api.nvim_set_hl(0, "Visual", { bg = 0x444466 })
+  local plan_review_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua")
+  local lines = { "Flows", "## First & <flow>", "First description.", "```mermaid", "flowchart TD", "a --> b", "```", "",
+    "## Second flow", "Second description.", "```mermaid", "flowchart TD", "b --> c", "```", "Next section" }
+  local section, metadata = {}, {}
+  for index in ipairs(lines) do
+    section[index] = index > 1 and index < #lines and "plan:metadata:flows:" .. (index - 2) or "plan:section:" .. index
+  end
+  for _, pair in ipairs({ { 2, 7 }, { 9, 14 } }) do
+    local first, last = unpack(pair)
+    metadata[first] = {
+      fold = { { id = section[first], start = { row = 0, column = 0 },
+        ["end"] = { block = section[last], position = { row = 1, column = 0 } }, closed = true } },
+    }
+  end
+  local fixture = plan_review_host.start({ lines = lines, block_id = section, markdown = true, metadata = metadata })
+  local review = fixture.open()
+  local function on(text, key)
+    vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, text)), 0 })
+    keymap.invoke(key, { buffer = review.buf })
+  end
+  local function expect_first_heading(icon, background)
+    local rendered
+    require("forge.render.harness.markdown").after_render(review.buf, function(success) rendered = success end)
+    wait_until(function() return rendered ~= nil end, "flow headings did not render as Markdown")
+    MiniTest.expect.equality(rendered, true)
+    vim.cmd.redraw({ bang = true })
+    local heading = assert(buffer.find_row(review.buf, "First & <flow>"))
+    local screen_row = vim.fn.screenpos(review.win, heading, 1).row
+    local cells, icon_column = {}, nil
+    for column = 1, vim.api.nvim_win_get_width(review.win) do
+      cells[column] = vim.fn.screenstring(screen_row, column)
+      if cells[column] == icon then icon_column = column end
+    end
+    local text = table.concat(cells)
+    assert(text:find(icon .. " First & <flow>", 1, true), text)
+    assert(icon_column, text)
+    for column = icon_column, icon_column + 2 do
+      local cell = vim.api.nvim__inspect_cell(1, screen_row - 1, column - 1)
+      assert(cell[2].background == background, vim.inspect(cell))
+    end
+  end
+
+  local opened, rendered = {}, {}
+  vim.ui.open = function(uri)
+    local path = vim.uri_to_fname(uri)
+    opened[#opened + 1] = table.concat(vim.fn.readfile(path), "\n")
+    vim.fn.delete(path)
+  end
+  vim.system = function(command, options, callback)
+    MiniTest.expect.equality(command[2], "render-plan-flow")
+    rendered[#rendered + 1] = options.stdin
+    callback({ code = 0, stdout = "\137PNG\r\n\26\n\0\0\0\13IHDR" .. string.char(0, 0, 0, 64, 0, 0, 0, 32) })
+    return {}
+  end
+
+  expect_first_heading("▸", 0x555555)
+  MiniTest.expect.equality(buffer.find_row(review.buf, "First description."), nil)
+  MiniTest.expect.equality(buffer.find_row(review.buf, "Second description."), nil)
+  on("First & <flow>", "b")
+  wait_until(function() return #opened == 1 end, "b on the folded title did not open the diagram")
+  assert(opened[1]:find("<title>First &amp; &lt;flow&gt;</title>", 1, true))
+  assert(opened[1]:find("data:image/png;base64,", 1, true))
+  assert(opened[1]:find("Actual size", 1, true))
+
+  on("First & <flow>", "<Tab>")
+  expect_first_heading("▾", 0x555555)
+  assert(buffer.find_row(review.buf, "First description."), "opening the first flow hid its description")
+  MiniTest.expect.equality(buffer.find_row(review.buf, "Second description."), nil)
+  on("First & <flow>", "<Tab>")
+  expect_first_heading("▸", 0x555555)
+  local first = assert(buffer.find_row(review.buf, "First & <flow>"))
+  local second = assert(buffer.find_row(review.buf, "Second flow"))
+  MiniTest.expect.equality(second, first + 2)
+  MiniTest.expect.equality(buffer.line(review.buf, first + 1), "")
+  local first_screen = vim.fn.screenpos(review.win, first, 1).row
+  local second_screen = vim.fn.screenpos(review.win, second, 1).row
+  assert(first_screen > 0, "first flow heading is offscreen")
+  MiniTest.expect.equality(second_screen, first_screen + 2)
+  vim.api.nvim_win_set_cursor(review.win, { first, 0 })
+  vim.cmd.normal({ args = { "v2j$" }, bang = true })
+  MiniTest.expect.equality(vim.api.nvim_get_mode().mode, "v")
+  expect_first_heading("▸", 0x444466)
+  vim.cmd.normal({ args = { "\27" }, bang = true })
+  on("Second flow", "<Tab>")
+  MiniTest.expect.equality(buffer.find_row(review.buf, "First description."), nil)
+  on("First & <flow>", "<Tab>")
+  on("First description.", "b")
+  on("a --> b", "b")
+  MiniTest.expect.equality(#opened, 3)
+  on("Second description.", "b")
+  wait_until(function() return #opened == 4 end, "b inside the second flow did not open its diagram")
+  assert(opened[4]:find("<title>Second flow</title>", 1, true))
+  MiniTest.expect.equality(rendered, { "flowchart TD\na --> b", "flowchart TD\nb --> c" })
+  on("Next section", "b")
+  MiniTest.expect.equality(#opened, 4)
+
+  local terminal = require("forge.render.terminal_image")
+  local placed = false
+  terminal.probe = function(callback) callback(true) end
+  terminal.measure = function(callback) callback(8, 16) end
+  terminal.place = function() placed = true end
+  terminal.remove = function() end
+  vim.api.nvim_win_set_cursor(review.win, { 1, 0 })
+  vim.api.nvim_exec_autocmds("UIEnter", { group = "ForgePlanDiagrams" .. review.buf })
+  wait_until(function() return placed end, "the cached diagram did not render inline")
+  on("flowchart TD", "b")
+  MiniTest.expect.equality(#opened, 5)
+  assert(opened[5]:find("<title>First &amp; &lt;flow&gt;</title>", 1, true))
+end
+
 return T

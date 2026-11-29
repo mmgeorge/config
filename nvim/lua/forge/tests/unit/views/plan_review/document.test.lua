@@ -765,4 +765,74 @@ T["saved_follow_up_draws_its_block_like_the_others"] = function()
   end
 end
 
+T["inline flows clip to the viewport and preserve their Markdown source"] = function()
+  local wait = dofile("nvim/lua/forge/tests/support/wait.lua")
+  local terminal = require("forge.render.terminal_image")
+  local window = vim.api.nvim_get_current_win()
+  local lines = { "## Flow", "Runs once.", "", "```mermaid", "flowchart TD", "a --> b", "```", "Next section" }
+  local buffer = buffer_support.scratch(lines)
+  vim.api.nvim_win_set_buf(window, buffer)
+  vim.wo[window].conceallevel = 3
+  vim.wo[window].winbar = "PlanReview"
+  local placed, removed, render, error_message
+  local expected_source = "flowchart TD\na --> b"
+  terminal.probe = function(callback) callback(true) end
+  terminal.measure = function(callback) callback(8, 16) end
+  terminal.place = function(_, _, area) placed = area end
+  terminal.remove = function() removed = true end
+  vim.system = function(command, options, callback)
+    eq(command[2], "render-plan-flow")
+    eq(options.stdin, expected_source)
+    render = callback
+    return {}
+  end
+  local diagrams = require("forge.views.plan_review.diagrams").attach(buffer, function(message) error_message = message end)
+  MiniTest.finally(diagrams.close)
+  local source, records = {}, {}
+  for index, line in ipairs(lines) do
+    source[index] = { block = index == #lines and "plan:next" or "plan:metadata:flows:" .. index, text = line }
+    records[index] = { source_index = index, row = index - 1 }
+  end
+  diagrams.update(source, { source_record_list = records, line_list = lines })
+  wait(function() return render ~= nil end, "the visible fence never requested a render")
+  eq(placed, nil)
+  render({ code = 0, stdout = "\137PNG\r\n\26\n\0\0\0\13IHDR" .. string.char(0, 0, 0, 64, 0, 0, 4, 0) })
+  wait(function() return placed ~= nil end, "the rendered diagram never received a placement")
+  eq(placed.columns, 8)
+  eq(placed.rows, 64)
+  eq(placed.clip_above, 0)
+  eq(error_message, nil)
+  eq(placed.row, vim.fn.screenpos(window, 3, 1).row + 1)
+  assert(placed.visible_rows < placed.rows, "a tall image extended outside the window")
+
+  vim.api.nvim_win_call(window, function()
+    vim.fn.winrestview({ lnum = 5, col = 0, topline = 5, topfill = 12 })
+  end)
+  vim.cmd.redraw()
+  vim.api.nvim_exec_autocmds("WinScrolled", { pattern = tostring(window) })
+  wait(function() return placed.clip_above == 52 end, "the image did not crop from the top")
+  eq(placed.visible_rows, 12)
+
+  vim.cmd.ForgePlanDiagramSource()
+  local namespace = vim.api.nvim_get_namespaces()["forge.plan_review.diagrams"]
+  wait(function()
+    return removed and #vim.api.nvim_buf_get_extmarks(buffer, namespace, 0, -1, {}) == 0
+  end, "source mode retained image decorations")
+  eq(buffer_support.lines(buffer), lines)
+
+  expected_source = "flowchart TD\na --> ["
+  source[6].text, lines[6] = "a --> [", "a --> ["
+  vim.api.nvim_buf_set_lines(buffer, 5, 6, false, { lines[6] })
+  vim.api.nvim_win_set_cursor(window, { 1, 0 })
+  diagrams.update(source, { source_record_list = records, line_list = lines })
+  render = nil
+  vim.cmd.ForgePlanDiagramSource()
+  wait(function() return render ~= nil end, "the revised fence never requested a render")
+  render({ code = 1, stderr = "invalid transition" })
+  wait(function() return error_message ~= nil end, "render failure was lost")
+  eq(error_message, "Mermaid diagram: invalid transition")
+  eq(#vim.api.nvim_buf_get_extmarks(buffer, namespace, 0, -1, {}), 0)
+  eq(buffer_support.lines(buffer), lines)
+end
+
 return T

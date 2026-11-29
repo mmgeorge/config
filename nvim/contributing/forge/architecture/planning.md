@@ -103,7 +103,7 @@ The shared Tree-sitter `DeclarationIndex` resolves Rust and TypeScript names wit
 
 ## Flows
 
-`DesignDocument::flows` stores `plan:flows.md` as the Markdown the agent wrote, so review, section reads, and revision diffs show the same text without a renderer of their own. Submission checks only the shape: `design_artifact::parse_flows` requires each `## Title` block to hold a description and exactly one closed `mermaid` block whose first line names an allowed diagram type, and reports each violation at its line. Harness does not parse Mermaid, so a diagram with a syntax error inside an allowed type passes submission, and PlanReview does not link names inside a diagram to declarations.
+`DesignDocument::flows` stores `plan:flows.md` as the Markdown the agent wrote. `design_artifact::parse_flows` checks the heading, description, and Mermaid fence on submission and reports structural violations at their source lines. PlanReview sends visible flows to a Forge subprocess for Merman to render as PNGs. The editor reserves space for each image at its fence and clips the image to the window as the plan scrolls. The stored Markdown remains available for source review and revision diffs.
 
 ## Acceptance
 
