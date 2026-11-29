@@ -7,6 +7,19 @@ local notifications = require("forge.infra.notifications")
 local pr_cache = {}
 local pr_cache_order = {}
 
+---Look up a title from a branch PR already retained by Status.
+---@param hostname string
+---@param repo string
+---@param number integer
+---@return string?
+function M.cached_pr_title(hostname, repo, number)
+  local url = ("https://%s/%s/pull/%d"):format(hostname, repo, number):lower()
+  for _, entry in pairs(pr_cache) do
+    local pr = entry.pr
+    if pr and type(pr.url) == "string" and pr.url:lower() == url then return pr.title end
+  end
+end
+
 local function cache_key(workspace, info)
   return vim.json.encode({ require("github.repo_cache").hostname(), vim.fs.normalize(workspace),
     type(info.branch) == "string" and info.branch or "",

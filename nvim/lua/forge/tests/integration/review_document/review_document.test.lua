@@ -5,6 +5,51 @@ local buffer = dofile("nvim/lua/forge/tests/support/buffer.lua")
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["reference_titles_follow_the_cursor"] = function()
+  local child = MiniTest.new_child_neovim()
+  child.start()
+  MiniTest.finally(function() pcall(child.stop) end)
+  child.api.nvim_ui_attach(100, 20, { rgb = true })
+  child.lua([[
+    vim.opt.runtimepath:prepend(vim.fn.getcwd() .. "/nvim")
+    local buffer = require("forge.buffer")
+    local replica = buffer.open("reference-fixture", { editable = {} })
+    local line = "See #4 and #7 or #99 and other/repo#4"
+    local metadata = { editable_region = {}, target = {}, decoration = {}, gutter = {}, fold = {} }
+    local body = vim.deepcopy(metadata)
+    body.editable_region = { { id = "body", revision = 0, sequence = 0,
+      range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #line } } } }
+    assert(buffer.apply_snapshot(replica, { document = "reference-fixture", revision = 1, block = {
+      { id = "body", text = { line }, metadata = body },
+      { id = "diff", text = { "+ #4" }, metadata = metadata },
+    } }).kind == "Applied")
+    vim.api.nvim_win_set_buf(0, replica.buffer)
+    require("forge.review_references").attach({ replica = replica }, function(number)
+      return ({ [4] = "Cached issue", [7] = "Cached pull request" })[number]
+    end)
+    local function screen(row)
+      vim.cmd("redraw!")
+      local settled = false
+      vim.schedule(function() settled = true end)
+      assert(vim.wait(1000, function() return settled end))
+      vim.cmd("redraw!")
+      local screen_row = vim.fn.screenpos(vim.api.nvim_get_current_win(), row, 1).row
+      local cells = {}
+      for column = 1, 100 do cells[column] = vim.fn.screenstring(screen_row, column) end
+      return vim.trim(table.concat(cells))
+    end
+    assert(screen(1) == "See #4 (Cached issue) and #7 (Cached pull request) or #99 and other/repo#4", screen(1))
+    assert(screen(2) == "+ #4", screen(2))
+    vim.api.nvim_win_set_cursor(0, { 1, 5 })
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = replica.buffer })
+    assert(screen(1) == "See #4 and #7 (Cached pull request) or #99 and other/repo#4", screen(1))
+    vim.api.nvim_win_set_cursor(0, { 1, 11 })
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = replica.buffer })
+    assert(screen(1) == "See #4 (Cached issue) and #7 or #99 and other/repo#4", screen(1))
+    assert(vim.api.nvim_get_current_line() == line and not vim.bo.modified)
+  ]])
+end
+
 T["review_comments"] = function()
   local forge_buffer = require("forge.buffer")
   local comments = require("forge.review_comments")

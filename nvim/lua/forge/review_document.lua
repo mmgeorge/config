@@ -1253,6 +1253,41 @@ function M.rebind(state, callback)
   return true
 end
 
+local function reference_title(state, number)
+  local repo = state.repository
+  local function title(candidate)
+    if candidate.number ~= number or not candidate.repository
+      or candidate.hostname:lower() ~= state.hostname:lower()
+      or (candidate.repository.owner or ""):lower() ~= repo.owner:lower()
+      or (candidate.repository.name or ""):lower() ~= repo.name:lower() then return nil end
+    for _, field in ipairs(candidate.fields or {}) do
+      if field.region == "title" then return field.baseline end
+    end
+  end
+  local current = title(state)
+  if current then return current end
+  for _, candidate in pairs(retained) do
+    if candidate ~= state then
+      local known = title(candidate)
+      if known then return known end
+    end
+  end
+  local status = package.loaded["forge.views.status.status_context"]
+  if status then return status.cached_pr_title(state.hostname, repo.owner .. "/" .. repo.name, number) end
+end
+
+local function browse_reference(state)
+  local repo = state.repository
+  if not repo or not repo.owner or not repo.name then return false end
+  local cursor = vim.api.nvim_win_get_cursor(0)
+  local number = require("forge.review_references").at(state.replica, cursor[1] - 1, cursor[2])
+  if not number then return false end
+  local path = (number == state.number or reference_title(state, number)) and "pull" or "issues"
+  local _, failure = vim.ui.open(("https://%s/%s/%s/%s/%d"):format(state.hostname, repo.owner, repo.name, path, number))
+  if failure then failed(state, failure) end
+  return true
+end
+
 function M.open(options)
   local started = options.started_at or vim.uv.hrtime()
   local window = options.window or vim.api.nvim_get_current_win()
@@ -1348,7 +1383,16 @@ function M.open(options)
       if not repository.hostname or repository.hostname == cache.hostname() then
         cache.enable_user_completion(state.replica.buffer, repo)
         cache.ensure_metadata(state.directory, repo)
-        require("github.issue_index").ensure_repo(state.directory, repo, { manual = false })
+        local issues = require("github.issue_index")
+        local references = require("forge.review_references")
+        references.attach(state, function(number)
+          return issues.cached_title(repo, number) or reference_title(state, number)
+        end)
+        issues.ensure_repo(state.directory, repo, { manual = false, on_complete = function(result)
+          if result.ok and state.active and vim.api.nvim_buf_is_valid(state.replica.buffer) then
+            references.refresh(state.replica.buffer)
+          end
+        end })
       end
     end
     state.group = vim.api.nvim_create_augroup("ForgeReviewDocument" .. state.replica.buffer, { clear = true })
@@ -1411,7 +1455,9 @@ function M.open(options)
         close = function() M.close(state) end,
         refresh = function() M.refresh(state) end,
         open = function() M.activate(state, "open") end,
-        browse = function() M.activate(state, "browse") end,
+        browse = function(visual)
+          if visual or not browse_reference(state) then M.activate(state, "browse") end
+        end,
         review = function() M.begin_batched(state) end,
         reply = function() if not M.reply_comment(state) then M.refresh(state) end end,
         comment = function()

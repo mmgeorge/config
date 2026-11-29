@@ -32,6 +32,7 @@ local request_by_repo = {}
 local cache_bytes = 0
 ---@type { entry: GithubIssueSnapshotEntry, issues: table[] }?
 local active_snapshot
+local title_by_records = setmetatable({}, { __mode = "k" })
 local active_reads = 0
 local access = 0
 ---@type GithubIssueSnapshotLoad[]
@@ -122,13 +123,16 @@ local function validate(value, repo)
       or value.issue_count ~= #value.issues then
     return nil, "Invalid completion snapshot identity or record count"
   end
+  local titles = {}
   for _, issue in ipairs(value.issues) do
     if type(issue) ~= "table" or issue.repo ~= repo or type(issue.number) ~= "number" or issue.number < 1
         or issue.number % 1 ~= 0 or type(issue.title) ~= "string" or type(issue.state) ~= "string"
         or type(issue.url) ~= "string" then
       return nil, "Invalid completion issue record"
     end
+    if issue.title ~= "" then titles[issue.number] = issue.title end
   end
+  title_by_records[value.issues] = titles
   return value.issues, nil
 end
 
@@ -322,6 +326,15 @@ function M.records(repo)
   entry.touched = access
   if active_snapshot and active_snapshot.entry == entry then return active_snapshot.issues end
   return entry.issues
+end
+
+---Look up a title while the repository snapshot is loaded.
+---@param repo string
+---@param number integer
+---@return string?
+function M.title(repo, number)
+  local titles = title_by_records[M.records(repo)]
+  return titles and titles[number] or nil
 end
 
 ---Invalidates cached records and prevents pending reads from republishing them.

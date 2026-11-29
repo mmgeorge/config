@@ -1056,6 +1056,22 @@ T["editing"] = function()
     "injected observation failure. Press gR to retry recovery. Your edits are retained.",
     "Missing native review save result", "You cannot request a review from yourself (@viewer)" }), vim.inspect(errors))
   assert(require("forge.editable").suspend_generated_text(state.replica.editable), "unsaved completion text lost its local capture")
+  local original_open, opened = vim.ui.open, {}
+  vim.ui.open = function(url) opened[#opened + 1] = url end
+  local bounds = state.replica.editable.native.anchor.body
+  cursor(bounds.start.row + 1)
+  vim.api.nvim_buf_set_text(state.replica.buffer, bounds.start.row, bounds.start.column,
+    bounds.finish.row, bounds.finish.column, { "See #2 and #7" })
+  cursor(bounds.start.row + 1, 5)
+  keys("b")
+  cursor(bounds.start.row + 1, 11)
+  keys("b")
+  vim.ui.open = original_open
+  eq(opened, {
+    ("https://%s/owner/repo/issues/2"):format(cache.hostname()),
+    ("https://%s/owner/repo/pull/7"):format(cache.hostname()),
+  })
+  eq(actions, 0)
   vim.api.nvim_buf_delete(state.replica.buffer, { force = true })
 end
 

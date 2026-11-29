@@ -64,6 +64,8 @@ T["issue_snapshot"] = function()
   local query_ok, query_failure = pcall(function()
     local items = index.search(repo, "first")
     assert(#items == 1 and items[1].number == 7)
+    eq(index.cached_title(repo, 7), "First record")
+    eq(index.cached_title(repo, 70), nil)
     local listed = index.list(repo)
     listed[1].labels[1].name = "mutated"
     eq(#index.search(repo, "original"), 1, { fail_reason = "consumer mutated cached labels" })
@@ -73,6 +75,7 @@ T["issue_snapshot"] = function()
 
   publish(path, "Watcher replacement")
   wait_until(function() return #index.search(repo, "watcher") == 1 end, "atomic publication did not reload completion", { timeout_ms = 2000 })
+  eq(index.cached_title(repo, 7), "Watcher replacement")
   local temporary = path .. ".next"
   vim.fn.writefile({ "invalid JSON" }, temporary)
   assert(vim.uv.fs_rename(temporary, path))

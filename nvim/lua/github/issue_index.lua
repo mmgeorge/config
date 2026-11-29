@@ -736,6 +736,19 @@ function M.cached_detail(repo, number)
   return detail_result_from_record(repo, number, detail_memory_cache[detail_key(repo, number)], "memory")
 end
 
+---Look up an exact reference title in the loaded repository caches.
+---@param repo string
+---@param number integer
+---@return string?
+function M.cached_title(repo, number)
+  repo = normalize_repo(repo)
+  if not repo then return nil end
+  local detail = detail_memory_cache[detail_key(repo, number)]
+  local title = detail and detail.item.title
+  if type(title) == "string" and title ~= "" then return title end
+  return issue_snapshot.title(repo, number)
+end
+
 ---@param values table[]
 ---@param limit integer
 ---@return integer[]
