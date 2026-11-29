@@ -385,17 +385,40 @@ T["plan_review_prompts"] = function()
     vim.bo[buffer].filetype = 'forge'
     require('forge.draft_comments').attach(buffer, window, { 'Proposed change' }, {},
       { markdown = true, popup_input = true })
+    review_harness = {
+      session = { id = 'review', provider = 'mock', model = 'mock-model' },
+      model_provider = 'mock', model_list = { { id = 'mock-model' } },
+      capability = { model_selection = true },
+    }
+    require('forge.client').request = function(spec, callback)
+      assert(spec.method == 'provider.model.pin.list', spec.method)
+      callback({})
+    end
   ]])
   for _, question in ipairs({ true, false }) do
     fixture.exec([[
       vim.api.nvim_win_set_cursor(0, { 1, 0 })
       local target = assert(require('forge.draft_comments').input_target(vim.api.nvim_get_current_buf()))
-      require('forge.views.plan_review.comment_input').open(target, ..., function() end)
+      require('forge.views.plan_review.comment_input').open(target, ..., function() end, review_harness)
     ]], { question })
     fixture.type('i ')
     fixture.wait('I ')
     fixture.type('recieve ')
     fixture.wait('I receive ')
+    fixture.type('<CR>')
+    fixture.wait('I receive \n')
+    if question then
+      fixture.type('/model<CR>')
+      wait_until(function() return fixture.exec([[
+        local picker = require('forge.views.picker')._state_for_test()
+        return picker and picker.spec.page_list[1].id == 'model' and vim.api.nvim_get_mode().mode == 'n'
+      ]]) end,
+        'typing /model did not open the model picker')
+      fixture.type('q')
+      fixture.wait('I receive \n')
+      wait_until(function() return fixture.exec('return vim.api.nvim_get_mode().mode') == 'i' end,
+        'closing the model picker did not restore Insert mode')
+    end
     fixture.type('<C-c>')
     wait_until(function() return fixture.exec('return vim.bo.filetype') == 'forge' end,
       'closing the prompt did not restore the review buffer')

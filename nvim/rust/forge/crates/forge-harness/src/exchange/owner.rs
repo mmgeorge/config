@@ -344,7 +344,6 @@ impl ExchangeOwner {
         catalog: Option<crate::broker::ConfigurationCatalogResult>,
         sink: crate::broker::publication::SessionUpdateSink,
         messages: MessageSender,
-        request_id: u64,
     ) -> Result<DispatchResult> {
         let (reply, response) = oneshot::channel();
         self.sender
@@ -354,7 +353,6 @@ impl ExchangeOwner {
                 catalog,
                 sink,
                 messages,
-                request_id,
                 reply,
             })
             .await
@@ -518,7 +516,6 @@ pub(super) enum OwnerEvent {
         catalog: Option<crate::broker::ConfigurationCatalogResult>,
         sink: crate::broker::publication::SessionUpdateSink,
         messages: MessageSender,
-        request_id: u64,
         reply: oneshot::Sender<Result<DispatchResult>>,
     },
     ApprovalTimeout {

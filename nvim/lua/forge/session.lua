@@ -87,6 +87,7 @@ M.empty_diff_rows = {}
 ---@field question_failure? string
 ---@field input_timeout_configuration? ForgeTimeoutConfiguration
 ---@field capability table
+---@field ask_model? ForgeAskModelSelection
 ---@field model_list table[]?
 ---@field model_provider string?
 ---@field model_list_provisional? boolean `model_list` is the provider's latest catalog from another session, held until this session's own arrives.

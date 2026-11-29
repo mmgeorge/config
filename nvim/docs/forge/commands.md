@@ -1037,6 +1037,10 @@ Ask lists the current session's models. A Background settings failure
 disables only the Background rows.
 Ask serves Plan Review questions created with `A` and defaults to the main planning
 model. Turn on **Override** to select a separate model, thinking level, and speed.
+The **Ask** and **Comment** prompts show the Ask model and its settings in the header.
+Use the main prompt's model and thinking shortcuts there, or type `/model` on its own
+line to open the picker. `/fast` and `/ultrafast` toggle supported speeds. These controls
+update the session's Ask settings. Comments become review feedback for the planner.
 Answers run in a forked session using the same provider and appear below their
 review questions without entering the main timeline. Answer sessions never appear in
 `/sessions` or **Resume session**, which list conversations newest created first.
@@ -1060,8 +1064,9 @@ Extra-directory settings open a text buffer with one directory per line. Save wi
 are ignored, duplicate paths collapse to one grant, and every nonblank line must
 name an existing directory. Failed saves retain the draft. Read and write lists
 are independent, and neither changes sandbox settings.
-After saving a question, its answer block shows
-`Generating response · <model> · Thinking: <effort>`. Leaving and returning to the
+After saving a question, its answer block shows the speed icon, model name, and
+thinking level in the winbar's format. When the provider sends a reasoning summary,
+the row appends its first six words and an ellipsis if more follow. Leaving and returning to the
 block preserves the pending status and the eventual answer. Plan Review formats
 Markdown and highlights fenced code in compact comments and answers. Closing PlanReview
 while an answer, save, or review edit is running keeps the review open with the notice

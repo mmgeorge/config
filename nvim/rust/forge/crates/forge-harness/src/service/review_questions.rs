@@ -1,5 +1,6 @@
 use super::*;
-use crate::broker::review_question::ReviewAnswerModel;
+use crate::broker::publication::SessionUpdate;
+use crate::broker::review_question::{ReviewAnswerModel, ReviewAnswerProgress};
 use crate::plan::review_answer::ReviewAnswerScope;
 
 pub(super) async fn answer(
@@ -137,9 +138,10 @@ async fn answer_question(
             catalog_result,
             sink,
             message_sink.clone(),
-            request_id,
         ),
         updates,
+        message_sink.clone(),
+        request_id,
     )
     .await?;
     if let Some(error) = result.response.error() {
@@ -152,13 +154,30 @@ async fn answer_question(
     Ok(())
 }
 
-/// Drain an answer's accepted publications at completion without awaiting producer destruction.
+/// Forward review progress and drain accepted updates when the answer settles.
 async fn observe_answer(
     answer: impl std::future::Future<Output = Result<crate::broker::DispatchResult>>,
     mut updates: crate::broker::publication::SessionUpdateStream,
+    sink: MessageSender,
+    request_id: u64,
 ) -> Result<crate::broker::DispatchResult> {
     let (finished, mut completion) = tokio::sync::oneshot::channel();
     let forwarder = tokio::spawn(async move {
+        let mut model: Option<ReviewAnswerProgress> = None;
+        let mut previous = None;
+        let mut publish = |update| -> Result<()> {
+            if let SessionUpdate::ReviewAnswerStarted { progress } = update {
+                progress.publish(&sink, request_id, None)?;
+                model = Some(progress);
+            } else if let Some(model) = &model
+                && let Some(summary) = reasoning_preview(&update)
+                && previous.as_ref() != Some(&summary)
+            {
+                model.publish(&sink, request_id, Some(&summary))?;
+                previous = Some(summary);
+            }
+            Ok(())
+        };
         loop {
             tokio::select! {
                 _ = &mut completion => {
@@ -166,11 +185,14 @@ async fn observe_answer(
                     break;
                 }
                 update = updates.recv() => {
-                    if update?.is_none() { return Ok::<(), anyhow::Error>(()); }
+                    let Some(update) = update? else { return Ok(()); };
+                    publish(update)?;
                 }
             }
         }
-        while updates.recv().await?.is_some() {}
+        while let Some(update) = updates.recv().await? {
+            publish(update)?;
+        }
         Ok(())
     });
     let result = answer.await;
@@ -186,4 +208,39 @@ async fn observe_answer(
             Err(error.context(format!("review publication also failed: {publication:#}")))
         }
     }
+}
+
+fn reasoning_preview(update: &SessionUpdate) -> Option<String> {
+    use crate::session::state_machine::SessionPhase;
+    use crate::timeline::{TimelineEntry, stream::TimelineOperation};
+
+    let SessionUpdate::DocumentChanged { patch } = update else {
+        return None;
+    };
+    let summary = patch
+        .operation
+        .iter()
+        .rev()
+        .find_map(|operation| match operation {
+            TimelineOperation::Insert { entry, .. } | TimelineOperation::Replace { entry, .. } => {
+                match entry {
+                    TimelineEntry::Status {
+                        status:
+                            SessionPhase::Working {
+                                reasoning_summary, ..
+                            },
+                        status_thoughts: true,
+                        ..
+                    } => reasoning_summary.as_deref(),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })?;
+    let mut words = summary.split_whitespace();
+    let mut preview = words.by_ref().take(6).collect::<Vec<_>>().join(" ");
+    if words.next().is_some() {
+        preview.push('…');
+    }
+    (!preview.is_empty()).then_some(preview)
 }

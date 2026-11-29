@@ -518,13 +518,12 @@ function M.open(state, host, resume_state, defaults)
         return
       end
       pending = true
-      client.request({ session_id = session_id, method = "session.configure", params = { ask_model = selection } }, function(result, failure)
+      require("forge.views.harness.ask_model").configure(state, selection, function(failure)
         if not current() then return end
         pending = false
         if failure then notifications.error(failure, "Ask model")
         else
-          ask = result.ask_model or {}
-          state.ask_model = vim.deepcopy(ask)
+          ask = vim.deepcopy(state.ask_model)
         end
         if completed then completed(failure == nil) end
         if current() and picker.is_open("harness-config") then picker.update(build_spec()) end
@@ -699,7 +698,7 @@ function M.open(state, host, resume_state, defaults)
         picker.close(false)
         require("forge.views.harness.model_picker").open({ host = host, model_list = models,
           provider = active.provider, current_model = ask.model or active.model, is_current = current,
-          on_close = reopen,
+          hide_context = true, on_close = reopen,
           on_confirm = function(value)
             picker.close(false)
             configure_ask({ model = value.model, effort = value.effort, service_tier = "default" },

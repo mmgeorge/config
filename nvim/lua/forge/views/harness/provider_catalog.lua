@@ -34,9 +34,11 @@ end
 ---@param method string
 ---@param force boolean?
 ---@param callback fun(value: table[]?, error: string?)
-local function request_catalog(cache, method, force, callback)
-  local owner_session_id = session.harness.session and session.harness.session.id
-  local key = cache_key()
+---@param owner? ForgeHarnessPresentationState
+local function request_catalog(cache, method, force, callback, owner)
+  owner = owner or session.harness
+  local owner_session_id = owner.session and owner.session.id
+  local key = cache_key(owner)
   local entry = cache[key]
   if not entry or force then
     entry = { value = nil, callback_list = {} }
@@ -72,10 +74,14 @@ end
 
 ---@param force boolean?
 ---@param callback fun(value: table[]?, error: string?)
-function M.models(force, callback)
-  local state = session.harness
+---@param owner? ForgeHarnessPresentationState The source session for a view outside the Harness transcript.
+function M.models(force, callback, owner)
+  local state = owner or session.harness
   local provider = state.session and state.session.provider
   local revision = state.model_catalog_revision
+  local function refresh_winbar()
+    if state == session.harness then require("forge.views.harness.controller").refresh_winbar() end
+  end
   local function deliver(value, failure)
     if failure then callback(nil, failure) return end
     local models = vim.deepcopy(value or {})
@@ -113,13 +119,13 @@ function M.models(force, callback)
     -- A provider switch leaves the winbar naming the previous provider's catalog; it names the
     -- model from this provider's latest catalog at once instead of by its raw id.
     state.model_provider, state.model_list, state.model_list_provisional = provider, vim.deepcopy(latest), true
-    require("forge.views.harness.controller").refresh_winbar()
+    refresh_winbar()
   end
-  local key = cache_key()
+  local key = cache_key(state)
   request_catalog(model_cache, "session.provider.model.list", force, function(value, failure)
-    if state ~= session.harness or key ~= cache_key() then return end
+    if (not owner and state ~= session.harness) or key ~= cache_key(state) then return end
     if revision ~= state.model_catalog_revision then
-      M.models(false, callback)
+      M.models(false, callback, owner)
       return
     end
     if not failure then
@@ -127,10 +133,10 @@ function M.models(force, callback)
       state.model_provider, state.model_list, state.model_list_provisional = provider, vim.deepcopy(value or {}), nil
       -- The winbar names the session's model by its catalog label, so it must redraw once the
       -- catalog arrives instead of keeping the raw selection id such as `opus`.
-      require("forge.views.harness.controller").refresh_winbar()
+      refresh_winbar()
     end
     deliver(value, failure)
-  end)
+  end, state)
 end
 
 ---Keep the last labels visible while the next request samples the new native catalog.

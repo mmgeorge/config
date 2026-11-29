@@ -19,7 +19,7 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field readonly boolean?
 ---@field kind string? Opaque workflow tag retained in explicit captures.
 ---@field heading string? Per-comment heading overrides the view default.
----@field replies {heading: string, body_lines: string[]}[]?
+---@field replies ForgeCommentBoxReply[]?
 ---@field replies_body string? Restricts replies to the parent body they answer.
 
 ---@class ForgeDraftCommentCapture
@@ -341,24 +341,32 @@ local function append_card(projection, box, ancestors, continuation)
   local frame = { width = box.inner_width - 2, indent = vim.fn.strdisplaywidth(box[2][1][1]) }
   for index, segments in ipairs(box) do
     local span = box.markdown_rows[index]
-    if span then
+    local body_length = span and span.end_col - span.first_col or box.status_rows[index]
+    if body_length then
       local row = #projection.line_list
-      local body = segments[2][1]:sub(1, span.end_col - span.first_col)
-      projection.line_list[row + 1] = body
+      local body = {}
+      local column = 0
+      for segment_index = 2, #segments - 1 do
+        local segment = segments[segment_index]
+        local text = segment[1]:sub(1, body_length - column)
+        if text == "" then break end
+        local finish = column + #text
+        body[#body + 1] = text
+        marks[#marks + 1] = { row = row, col = column, options = { end_col = finish, hl_group = segment[2],
+          priority = vim.hl.priorities.syntax - 1 } }
+        column = finish
+      end
+      projection.line_list[row + 1] = table.concat(body)
       projection.line_meta_list[row + 1] = { ancestor_ids = ancestors, comment_frame = frame }
-      add_markdown_row(projection, row, 0, #body, span.starts_body)
+      if span then add_markdown_row(projection, row, 0, body_length, span.starts_body) end
       if #headings > 0 then
         marks[#marks + 1] = { row = row, col = 0, options = { virt_lines = headings, virt_lines_above = true } }
         headings = {}
       end
-      if span.starts_body and row > first_body_row then reply_rows[#reply_rows + 1] = row end
+      if (not span or span.starts_body) and row > first_body_row then reply_rows[#reply_rows + 1] = row end
       marks[#marks + 1] = { row = row, col = 0, options = { virt_text = { segments[1] },
         virt_text_pos = "inline", right_gravity = false } }
-      if #body > 0 then
-        marks[#marks + 1] = { row = row, col = 0, options = { end_col = #body, hl_group = segments[2][2],
-          priority = vim.hl.priorities.syntax - 1 } }
-      end
-      marks[#marks + 1] = { row = row, col = #body, options = { virt_text = { { "│", segments[3][2] } },
+      marks[#marks + 1] = { row = row, col = body_length, options = { virt_text = { { "│", segments[#segments][2] } },
         virt_text_win_col = 3 + box.inner_width } }
     elseif index < #box then
       headings[#headings + 1] = segments
@@ -594,11 +602,14 @@ local function build_projection(state, width)
         for reply_index, reply in ipairs(replies or {}) do
           local first_reply_row = #projection.line_list - 1
           projection.line_list[#projection.line_list] = comment_editor.rule_line(" " .. reply.heading .. " ", "", width)
-          local reply_lines = comment_box.wrap_body(reply.body_lines or {}, width, state.markdown)
+          local reply_lines = comment_box.wrap_body(reply.status and { comment_box.status_text(reply.status) }
+            or reply.body_lines or {}, width, state.markdown)
           for index, line in ipairs(reply_lines) do
             projection.line_list[#projection.line_list + 1] = line
             projection.line_meta_list[#projection.line_list] = { ancestor_ids = vim.deepcopy(source_row.ancestor_ids or {}) }
-            if state.markdown then add_markdown_row(projection, #projection.line_list - 1, 0, #line, index == 1) end
+            if state.markdown and not reply.status then
+              add_markdown_row(projection, #projection.line_list - 1, 0, #line, index == 1)
+            end
           end
           projection.line_list[#projection.line_list + 1] = comment_editor.footer_line(width)
           projection.line_meta_list[#projection.line_list] = { ancestor_ids = vim.deepcopy(source_row.ancestor_ids or {}) }
@@ -1318,7 +1329,7 @@ end
 
 --- Update thread presentation in one render without replacing local draft bodies.
 ---@param buf integer
----@param updates {id: integer|string, heading?: string, replies?: {heading: string, body_lines: string[]}[], replies_body?: string}[]
+---@param updates {id: integer|string, heading?: string, replies?: ForgeCommentBoxReply[], replies_body?: string}[]
 function M.update(buf, updates)
   local state = state_by_buf[buf]
   if not state then return end

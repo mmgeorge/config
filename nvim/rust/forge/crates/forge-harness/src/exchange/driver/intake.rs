@@ -629,7 +629,6 @@ impl ExchangeDriver {
                 catalog,
                 sink,
                 messages: output,
-                request_id,
                 reply,
             } => {
                 let available = active.is_none()
@@ -655,19 +654,19 @@ impl ExchangeDriver {
                         Some(catalog) => broker.commit_configuration_catalog(catalog)?,
                         None => Vec::new(),
                     };
-                    let prompt = broker.prepare_review_question(
-                        &scope,
-                        &selection,
-                        &catalog,
-                        Some((&output, request_id)),
-                    )?;
+                    let (prompt, progress) =
+                        broker.prepare_review_question(&scope, &selection, &catalog)?;
                     let transaction = broker.begin_review_question_dispatch(
                         prompt,
                         scope.question.body.clone(),
-                        sink,
+                        sink.clone(),
                     )?;
                     drop(broker);
                     drop(control);
+                    sink.send_wait(
+                        crate::broker::publication::SessionUpdate::ReviewAnswerStarted { progress },
+                    )
+                    .await?;
                     Ok::<_, anyhow::Error>((transaction, execution))
                 }
                 .await;

@@ -510,6 +510,87 @@ local function save(scene)
   vim.cmd("write")
 end
 
+T["review prompt controls configure only the Ask model"] = function()
+  local scene = question_review()
+  local state = require("forge.session").harness
+  state.session.provider, state.session.model = "mock", "mock-main"
+  state.session.effort, state.session.service_tier = "low", "fast"
+  state.capability = { model_selection = true, effort_selection = true, fast_mode = true }
+  state.model_provider = "mock"
+  state.model_list = {
+    { id = "mock-main", label = "Main model", reasoning = { "low", "medium", "high" }, default_reasoning = "low",
+      service_tiers = { "fast" } },
+    { id = "mock-ask", label = "Review model", reasoning = { "low", "high" }, default_reasoning = "low" },
+  }
+  local settings = {}
+  local client = require("forge.client")
+  local request = client.request
+  stub(client, "request", function(spec, callback, progress)
+    if spec.method == "provider.model.pin.list" then callback({}) return end
+    if spec.method == "session.configure" then
+      eq(spec.session_id, state.session.id)
+      settings[#settings + 1] = { params = spec.params, confirm = function() callback({ ask_model = spec.params.ask_model }) end }
+      return
+    end
+    return request(spec, callback, progress)
+  end)
+  local function check_header(window, title, model)
+    local config = vim.api.nvim_win_get_config(window)
+    local line = table.concat(vim.tbl_map(function(chunk) return chunk[1] end, config.title))
+    local start, finish = "─ " .. title .. " ", " " .. model .. " ─"
+    eq(config.title_pos, "left")
+    eq(line:sub(1, #start), start)
+    eq(line:sub(-#finish), finish)
+    eq(vim.fn.strdisplaywidth(line), config.width)
+    eq(vim.wo[window].winbar, "")
+  end
+
+  keymap.invoke("C", { buffer = scene.review.buf })
+  local comment_window = vim.api.nvim_get_current_win()
+  check_header(comment_window, "Comment", "󱐌 Main model low")
+  buffer_support.set(0, { "Feedback draft" })
+  keymap.invoke("oM")
+  eq(vim.bo.filetype, "ForgePicker")
+  keymap.invoke("q")
+  eq(vim.api.nvim_get_current_win(), comment_window)
+  eq(buffer_support.lines(0), { "Feedback draft" })
+  keymap.invoke("<C-c>")
+
+  focus_source(scene)
+  keymap.invoke("A", { buffer = scene.review.buf })
+  local ask_window = vim.api.nvim_get_current_win()
+  check_header(ask_window, "Ask", "󱐌 Main model low")
+  keymap.invoke("<M-.>", { mode = "i" })
+  keymap.invoke("<M-.>", { mode = "i" })
+  eq(#settings, 1)
+  check_header(ask_window, "Ask", "󱐌 Main model high")
+  eq(settings[1].params, { ask_model = { model = "mock-main", effort = "medium", service_tier = "fast" } })
+  settings[1].confirm()
+  eq(settings[2].params, { ask_model = { model = "mock-main", effort = "high", service_tier = "fast" } })
+  settings[2].confirm()
+
+  buffer_support.set(0, { "Question draft", "/model" })
+  vim.api.nvim_win_set_cursor(ask_window, { 2, 0 })
+  keymap.invoke(keymap.invoke("<CR>", { mode = "i" }), { mode = "i" })
+  eq(vim.bo.filetype, "ForgePicker")
+  local picker = require("forge.views.picker")
+  local selected = picker._state_for_test()
+  eq(require("forge.views.picker.state").selected_option(selected.state, selected.spec).id, "mock-main")
+  keymap.invoke("<Down>")
+  keymap.invoke("<CR>")
+  eq(vim.api.nvim_get_current_win(), ask_window)
+  eq(buffer_support.lines(0), { "Question draft", "" })
+  check_header(ask_window, "Ask", "Review model low")
+  eq(settings[3].params, { ask_model = { model = "mock-ask", effort = "low", service_tier = "default" } })
+  keymap.invoke("<C-s>")
+  eq(#scene.host.answers, 0)
+  settings[3].confirm()
+  eq(#scene.host.answers, 1)
+  eq(state.ask_model, settings[3].params.ask_model)
+  eq({ state.session.model, state.session.effort, state.session.service_tier }, { "mock-main", "low", "fast" })
+  scene.host.answer(1, "The original model is unchanged.")
+end
+
 local function leave_question(scene, id)
   vim.api.nvim_set_current_win(scene.review.win)
   vim.api.nvim_win_set_cursor(scene.review.win, { 1, 0 })
@@ -547,10 +628,10 @@ local function assert_answer(scene, question, body, options)
   local answer_row = row_containing(scene, body, question_row + 1)
   assert(answer_row > question_row, "answer did not appear below its question")
   if options and options.others_pending then
-    local progress_row = buffer_support.find_row(scene.review.buf, "Generating response", { first_row = question_row + 1 })
+    local progress_row = buffer_support.find_row(scene.review.buf, "mock-model high", { first_row = question_row + 1 })
     assert(not progress_row or progress_row > answer_row, "completed question retained its progress row")
   else
-    assert(not buffer_support.text(scene.review.buf):find("Generating response", 1, true), "completed question retained its progress row")
+    assert(not buffer_support.text(scene.review.buf):find("mock-model high", 1, true), "completed question retained its progress row")
   end
   local reply = scene.review.owner.reply_by_id[tostring(question.id)]
   assert(reply and reply.question_body == question.source.body, "answer attached to a different question")
@@ -758,7 +839,7 @@ end
 
 local function pending_progress(scene, question)
   local question_row = row_containing(scene, question.source.body)
-  row_containing(scene, "Generating response · mock-model · Thinking: high", question_row + 1)
+  row_containing(scene, "mock-model high", question_row + 1)
   eq(scene.review.owner.reply_by_id[tostring(question.id)], nil, { fail_reason = "pending question already has an answer" })
 end
 
@@ -810,7 +891,7 @@ T["failed answer clears only its own question"] = function()
   eq(#scene.notices, 1, { fail_reason = "the failed answer did not report one failure" })
   local first_row = row_containing(scene, first.source.body)
   local second_row = row_containing(scene, second.source.body)
-  local progress_row = buffer_support.find_row(scene.review.buf, "Generating response", { first_row = first_row + 1 })
+  local progress_row = buffer_support.find_row(scene.review.buf, "mock-model high", { first_row = first_row + 1 })
   assert(progress_row and progress_row > second_row, "the failure cleared the other question's pending answer")
   scene.host.answer(2, "The second caller owns it.")
   assert_answer(scene, second, "The second caller owns it.")

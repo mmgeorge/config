@@ -14,6 +14,42 @@ pub(crate) enum ReviewAnswerModel {
     Override(AskModel),
 }
 
+/// Display settings captured when a review answer enters its forked session.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ReviewAnswerProgress {
+    question_id: String,
+    model: String,
+    model_label: Option<String>,
+    effort: String,
+    service_tier: crate::provider::ServiceTier,
+}
+
+impl ReviewAnswerProgress {
+    /// Publish the answer settings and the latest visible reasoning preview to the requesting editor.
+    pub(crate) fn publish(
+        &self,
+        sink: &forge_protocol::outbound::MessageSender,
+        request_id: u64,
+        reasoning_summary: Option<&str>,
+    ) -> Result<()> {
+        let mut payload = serde_json::to_value(self)?;
+        if let Some(summary) = reasoning_summary {
+            payload["reasoning_summary"] = json!(summary);
+        }
+        sink.send(forge_protocol::message::Message::RequestEvent(
+            forge_protocol::message::RequestEvent {
+                request_id,
+                event:
+                    forge_protocol::contract::RequestEventName::SessionPlanQuestionAnswerProgress
+                        .as_str()
+                        .into(),
+                payload,
+            },
+        ))?;
+        Ok(())
+    }
+}
+
 impl HarnessBroker {
     /// Capture admitted review questions without appending an exchange to their source session.
     pub(crate) fn prepare_review_questions(
@@ -87,29 +123,22 @@ impl HarnessBroker {
         scope: &ReviewAnswerScope,
         selection: &ReviewAnswerModel,
         catalog: &[crate::provider::ProviderModel],
-        progress: Option<(&forge_protocol::outbound::MessageSender, u64)>,
-    ) -> Result<String> {
+    ) -> Result<(String, ReviewAnswerProgress)> {
         scope.check()?;
         self.apply_review_model(selection, catalog)?;
         scope.check()?;
-        if let Some((sink, request_id)) = progress {
-            sink.send(forge_protocol::message::Message::RequestEvent(
-                forge_protocol::message::RequestEvent {
-                    request_id,
-                    event: forge_protocol::contract::RequestEventName::SessionPlanQuestionAnswerProgress
-                        .as_str().into(),
-                    payload: json!({
-                        "question_id": scope.question.id,
-                        "model": self.session.model,
-                        "effort": if self.session.effort.is_empty() { "Default" } else { &self.session.effort },
-                    }),
-                },
-            ))?;
-        }
-        Ok(format!(
+        let progress = ReviewAnswerProgress {
+            question_id: scope.question.id.clone(),
+            model: self.session.model.clone(),
+            model_label: self.session.model_label.clone(),
+            effort: self.session.effort.clone(),
+            service_tier: self.session.service_tier,
+        };
+        let prompt = format!(
             "Answer this Plan Review question in 1-2 sentences in your final response. Do not edit files or the plan.\n\n{}",
             scope.question.prompt
-        ))
+        );
+        Ok((prompt, progress))
     }
 
     /// Apply the same read-only model configuration to a warm binding and an answer turn.

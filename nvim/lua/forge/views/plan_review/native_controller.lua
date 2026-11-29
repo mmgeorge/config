@@ -533,6 +533,7 @@ function M.open(plan, options)
   keymaps.setup_view_keymaps(native_buffer, "plan_review", loading_commands)
   keymaps.apply_view_winbar(window, "PlanReview", "plan_review", loading_commands, "Loading review")
   review.owner = require("forge.views.plan_review.document").attach({ plan = plan, session_id = review.session_id,
+    harness = session.harness,
     open_started = open_started, retained_buffer = retained,
     buffer = native_buffer, window = window, recovery = recovery, rebase = rebase, notice = notice,
     recovery_provider = recovery and not rebase and function() return assert(previous).owner.recovery() end or nil }, function(owner, failure)

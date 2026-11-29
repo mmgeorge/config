@@ -137,6 +137,7 @@ end
 ---@field model_list ForgeHarnessModel[]
 ---@field provider string
 ---@field current_model? string
+---@field hide_context? boolean
 ---@field is_current? fun(): boolean
 ---@field on_close? fun()
 ---@field on_confirm fun(config: {model: string, effort: string?, context_window: string|vim.NIL})
@@ -144,6 +145,11 @@ end
 ---@param options ForgeHarnessModelPickerOptions
 function ModelPicker.open(options)
   local source_model_list = vim.deepcopy(options.model_list)
+  if options.hide_context then
+    for _, model in ipairs(source_model_list) do
+      model.context_window, model.observed_context_token_limit = nil, nil
+    end
+  end
   local provider = assert(options.provider, "model picker requires provider identity")
   local pinned_id_set = model_pins.get(provider) or {}
   local model_list = model_order.order(source_model_list, pinned_id_set)

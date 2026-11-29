@@ -17,7 +17,7 @@ local view_group = vim.api.nvim_create_augroup("ForgePopupView", { clear = false
 ---@field bufpos? integer[] Zero-based buffer position in the parent window.
 ---@field width integer
 ---@field height integer
----@field title string|table
+---@field title? string|table
 ---@field title_pos? "left"|"center"|"right"
 ---@field filetype? string
 ---@field focusable? boolean
@@ -140,11 +140,13 @@ function M.open(options)
     height = options.height,
     style = "minimal",
     border = options.border or "rounded",
-    title = type(options.title) == "table" and options.title or (" " .. options.title .. " "),
-    title_pos = options.title_pos or "center",
     focusable = options.focusable ~= false,
     zindex = options.zindex or 80,
   }
+  if options.title then
+    window_config.title = type(options.title) == "table" and options.title or (" " .. options.title .. " ")
+    window_config.title_pos = options.title_pos or "center"
+  end
   if relative == "win" then window_config.win = options.win or options.parent_win end
   local popup_win = vim.api.nvim_open_win(buf, false, window_config)
   vim.wo[popup_win].winfixbuf = options.winfixbuf == true

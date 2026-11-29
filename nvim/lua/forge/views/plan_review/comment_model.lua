@@ -1,0 +1,219 @@
+local M = {}
+local ask_model = require("forge.views.harness.ask_model")
+local catalog = require("forge.views.harness.provider_catalog")
+local command_set = require("forge.shared.view_command_set")
+local display_text = require("forge.render.display_text")
+local keymaps = require("forge.shared.keymaps")
+local model_options = require("forge.views.harness.model_options")
+local model_picker = require("forge.views.harness.model_picker")
+local model_pins = require("forge.views.harness.model_pins")
+local model_status = require("forge.render.harness.model_status")
+local notifications = require("forge.infra.notifications")
+local picker = require("forge.views.picker")
+
+---@class ForgePlanCommentModelOptions
+---@field buffer integer
+---@field window integer
+---@field parent integer
+---@field title string
+---@field harness? ForgeHarnessPresentationState
+
+---@class ForgePlanCommentModelCommands
+---@field slash table<string, fun()>
+---@field when_configured fun(action: fun())
+---@field refresh_header fun()
+
+---@param title string
+---@param width integer
+---@param status? { text: string, group: string }[]
+---@return {[1]: string, [2]: string}[]
+local function border_title(title, width, status)
+  local chunks = { { "─", "FloatBorder" }, { " " .. title .. " ", "ForgeStatusLabel" } }
+  local available = width - vim.fn.strdisplaywidth(title) - 7
+  if not status or available < 2 then return chunks end
+  local status_width = 0
+  for _, segment in ipairs(status) do status_width = status_width + vim.fn.strdisplaywidth(segment.text) end
+  local right_width = math.min(status_width, available)
+  local clipped = right_width < status_width
+  local remaining = right_width - (clipped and 1 or 0)
+  local right = {}
+  local used = 0
+  for _, segment in ipairs(status) do
+    local cells = vim.fn.strdisplaywidth(segment.text)
+    local text = cells <= remaining and segment.text or display_text.take_prefix(segment.text, remaining).prefix
+    if text == "" then break end
+    right[#right + 1] = { text, segment.group }
+    cells = vim.fn.strdisplaywidth(text)
+    remaining, used = remaining - cells, used + cells
+    if text ~= segment.text then break end
+  end
+  if clipped then
+    right[#right + 1] = { "…", "ForgeStatusLabel" }
+    used = used + 1
+  end
+  chunks[#chunks + 1] = { ("─"):rep(available - used + 1) .. " ", "FloatBorder" }
+  vim.list_extend(chunks, right)
+  chunks[#chunks + 1] = { " ─", "FloatBorder" }
+  return chunks
+end
+
+---@param options ForgePlanCommentModelOptions
+---@return ForgePlanCommentModelCommands
+function M.attach(options)
+  local state = options.harness
+  local session = state and state.session
+  local id, provider = session and session.id, session and session.provider
+  local buffer, window = options.buffer, options.window
+  local commands = command_set.new()
+  local pending, after_configured
+  local resolving = 0
+  local header
+
+  local function current()
+    return vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == buffer
+      and state and state.session and state.session.id == id and state.session.provider == provider
+  end
+
+  local function selection(models)
+    return pending or ask_model.selection(state, models)
+  end
+
+  local function render()
+    if not vim.api.nvim_win_is_valid(window) then return end
+    local status
+    if current() then
+      local models = state.model_provider == provider and state.model_list or nil
+      local selected = selection(models)
+      local model = model_options.find(models, selected.model)
+      local saved_label = selected.model == state.session.model and state.session.model_label or nil
+      local label = model_options.label(models, selected.model, saved_label)
+      local effort = model_options.thinking(model, selected.effort)
+      status = model_status.segments(label .. " " .. effort, selected.service_tier)
+    end
+    local chunks = border_title(options.title, vim.api.nvim_win_get_width(window), status)
+    if vim.deep_equal(header, chunks) then return end
+    vim.api.nvim_win_set_config(window, { title = chunks, title_pos = "left" })
+    header = chunks
+  end
+
+  local function settle(failure)
+    if not current() then return end
+    if failure then
+      after_configured = nil
+      notifications.error(failure, "Ask model")
+    end
+    if pending or resolving > 0 then return end
+    local action = after_configured
+    after_configured = nil
+    if action then action() end
+  end
+
+  -- Keep rapid key presses ordered, and wait for the host before sending an answer with the new selection.
+  local function configure(requested)
+    ask_model.configure(state, requested, function(failure)
+      if pending ~= requested and state.session and state.session.id == id and state.session.provider == provider then
+        configure(pending)
+        return
+      end
+      pending = nil
+      render()
+      settle(failure)
+    end)
+  end
+
+  local function select_values(values)
+    local writing = pending ~= nil
+    pending = values
+    render()
+    if not writing then configure(values) end
+  end
+
+  local function with_models(action)
+    if not current() then return end
+    resolving = resolving + 1
+    catalog.models(false, function(models, failure)
+      if current() and not failure then action(models) end
+      resolving = resolving - 1
+      settle(failure)
+    end, state)
+  end
+
+  local function change_effort(direction)
+    with_models(function(models)
+      local selected = selection(models)
+      local model = model_options.find(models, selected.model)
+      local effort = model_options.step_thinking(model, selected.effort, direction)
+      if not effort or effort == model_options.thinking(model, selected.effort) then return end
+      select_values({ model = model.id, effort = effort, service_tier = selected.service_tier })
+    end)
+  end
+
+  local function toggle_speed(tier)
+    with_models(function(models)
+      local selected = selection(models)
+      local model = model_options.find(models, selected.model)
+      if not model or not vim.tbl_contains(model_options.speeds(model, state.capability), tier) then
+        notifications.warn("The Ask model does not support " .. tier .. " mode", "Ask model")
+        return
+      end
+      select_values({ model = model.id, effort = selected.effort,
+        service_tier = selected.service_tier == tier and "default" or tier })
+    end)
+  end
+
+  local function select_model()
+    if not current() then return end
+    if state.capability.model_selection ~= true then
+      notifications.warn("The current provider does not support model selection", "Ask model")
+      return
+    end
+    local host = { window_list = { options.parent }, control_win = window }
+    local loading = "plan-comment-model-" .. buffer
+    picker.open({ owner = loading, host = host, page_list = { {
+      id = "model-loading", title = "Select Model", option_list = {}, empty_text = "Loading models...", footer = "q close",
+    } }, on_confirm = function() return false end })
+    local function failed(failure)
+      if not picker.is_open(loading) then return end
+      picker.close()
+      if current() then notifications.error(failure, "Ask model") end
+    end
+    model_pins.refresh(provider, function(_, pin_failure)
+      if not current() or not picker.is_open(loading) then return end
+      if pin_failure then failed(pin_failure) return end
+      catalog.models(false, function(models, failure)
+        if not current() or not picker.is_open(loading) then return end
+        if failure then failed(failure) return end
+        local selected = selection(models)
+        local model = model_options.find(models, selected.model)
+        if model then model.selected_reasoning = model_options.thinking(model, selected.effort) end
+        model_picker.open({ host = host, model_list = models, provider = provider, current_model = selected.model,
+          hide_context = true, is_current = current, on_confirm = function(value)
+            local tier = selection(models).service_tier or "default"
+            local speeds = model_options.speeds(model_options.find(models, value.model), state.capability)
+            select_values({ model = value.model, effort = value.effort,
+              service_tier = vim.tbl_contains(speeds, tier) and tier or "default" })
+          end })
+      end, state)
+    end)
+  end
+
+  local slash = {}
+  if provider then
+    command_set.register(commands, "model", select_model)
+    command_set.register(commands, "effort_down", function() change_effort(-1) end)
+    command_set.register(commands, "effort_up", function() change_effort(1) end)
+    keymaps.setup_view_keymaps(buffer, "harness", commands)
+    slash = { ["/model"] = select_model, ["/fast"] = function() toggle_speed("fast") end,
+      ["/ultrafast"] = function() toggle_speed("ultrafast") end }
+    vim.api.nvim_create_autocmd("BufEnter", { buffer = buffer, callback = render })
+    if state.capability.model_selection then
+      catalog.models(false, function() if current() then render() end end, state)
+    end
+  end
+  render()
+  return { slash = slash, refresh_header = render, when_configured = function(action)
+    if pending or resolving > 0 then after_configured = action else action() end
+  end }
+end
+
+return M

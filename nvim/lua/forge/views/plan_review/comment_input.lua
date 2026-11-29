@@ -6,7 +6,8 @@ local popup = require("forge.infra.popup_window")
 ---@param target ForgeCommentInputTarget
 ---@param question boolean
 ---@param save fun()
-function M.open(target, question, save)
+---@param harness? ForgeHarnessPresentationState
+function M.open(target, question, save, harness)
   local parent = target.window
   local row, indent, width, offset = target.placement()
   if not row or not indent or not width then return end
@@ -30,29 +31,51 @@ function M.open(target, question, save)
   end
   local height = reveal(row, offset or 1)
   local buf, win = popup.open({ parent_win = parent, bufpos = { row, 0 }, row = offset or 1, col = indent,
-    width = width, height = height, title = heading, filetype = "ForgePlanCommentInput", wrap = true, linebreak = true })
+    width = width, height = height, filetype = "ForgePlanCommentInput", wrap = true, linebreak = true })
+  local model = require("forge.views.plan_review.comment_model").attach({
+    buffer = buf, window = win, parent = parent, title = question and "Ask" or "Comment", harness = harness,
+  })
   local function reposition()
     if not vim.api.nvim_win_is_valid(win) then return end
     local footer, left, interior, below = target.placement()
     if footer and left and interior then
       vim.api.nvim_win_set_config(win, { relative = "win", win = parent, bufpos = { footer, 0 },
         col = left, row = below or 1, width = interior, height = reveal(footer, below or 1) })
+      model.refresh_header()
     end
   end
   target.state.reposition_input = reposition
   vim.api.nvim_create_autocmd("WinClosed", { pattern = tostring(win), once = true, callback = function()
     if target.state.reposition_input == reposition then target.state.reposition_input = nil end
   end })
+  local function slash_command()
+    if vim.api.nvim_get_current_win() ~= win then return end
+    local row = vim.api.nvim_win_get_cursor(win)[1]
+    local line = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1]
+    return model.slash[line:match("^(/%a+)%s*$")], row, line
+  end
+  local function run_slash_command()
+    local action, row, line = slash_command()
+    if not action then return false end
+    vim.api.nvim_buf_set_text(buf, row - 1, 0, row - 1, #line, { "" })
+    action()
+    return true
+  end
   local function finish(submit)
+    if run_slash_command() then return end
     local body = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
     if vim.trim(body) == "" then popup.close(win) return end
-    target.state.reposition_input = nil
-    if not target.append(body, question and "question" or nil, heading) then
-      target.state.reposition_input = reposition
-      return
-    end
-    popup.close(win)
-    if submit then save() end
+    local changedtick = vim.api.nvim_buf_get_changedtick(buf)
+    model.when_configured(function()
+      if vim.api.nvim_get_current_win() ~= win or vim.api.nvim_buf_get_changedtick(buf) ~= changedtick then return end
+      target.state.reposition_input = nil
+      if not target.append(body, question and "question" or nil, heading) then
+        target.state.reposition_input = reposition
+        return
+      end
+      popup.close(win)
+      if submit then save() end
+    end)
   end
   local function cancel() popup.close(win) end
   vim.bo[buf].buftype = "acwrite"
@@ -62,6 +85,13 @@ function M.open(target, question, save)
     vim.keymap.set({ "n", "i" }, key, function() finish(true) end, { buffer = buf, desc = "Save plan feedback" })
   end
   vim.keymap.set("n", "<CR>", function() finish(false) end, { buffer = buf, desc = "Keep draft in plan review" })
+  if next(model.slash) then
+    local prompt_command = "<Plug>(ForgeReviewPromptCommand)"
+    vim.keymap.set("i", prompt_command, run_slash_command, { buffer = buf })
+    vim.keymap.set("i", "<CR>", function()
+      return slash_command() and prompt_command or "<CR>"
+    end, { buffer = buf, expr = true, desc = "Run a review prompt command or insert a newline" })
+  end
   vim.keymap.set("n", "<Esc>", cancel, { buffer = buf, desc = "Cancel draft" })
   vim.keymap.set({ "n", "i" }, "<C-c>", cancel, { buffer = buf, desc = "Cancel draft" })
   if quote then

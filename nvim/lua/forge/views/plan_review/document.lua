@@ -6,6 +6,8 @@ local comments = require("forge.draft_comments")
 local decorations = require("forge.decorations")
 local perf = require("forge.infra.perf")
 local node_projection = require("forge.node_projection")
+local model_options = require("forge.views.harness.model_options")
+local model_status = require("forge.render.harness.model_status")
 
 ---@type table<string, table<string, boolean>>
 local file_fold_choices = {}
@@ -33,6 +35,9 @@ local walkthrough_action = { walkthrough_next = true, walkthrough_previous = tru
 ---@field question_id string
 ---@field model string
 ---@field effort string
+---@field model_label? string
+---@field service_tier? string
+---@field reasoning_summary? string
 
 ---@param options table
 ---@param callback fun(owner: table?, failure: string?)
@@ -42,6 +47,27 @@ function M.attach(options, callback)
   local plan_key = options.session_id .. "\0" .. options.plan.id
   local owner = { document = "plan:review:" .. vim.uv.hrtime(), generation = client.host_get_generation(), views = {}, pending_operation = {},
     public_only = false, show_tests = false, show_imports = false }
+  local function answer_status(progress)
+    local state = options.harness
+    local active = state and state.session
+    local models = active and state.model_provider == active.provider and state.model_list or nil
+    if not progress then
+      if not active then return { { text = "Resolving model…", group = "ForgeStatusHint" } } end
+      progress = require("forge.views.harness.ask_model").selection(state, models)
+    end
+    local model = model_options.find(models, progress.model)
+    local id = model and model.id or progress.model
+    local saved_label = type(progress.model_label) == "string" and progress.model_label
+      or active and active.model == id and type(active.model_label) == "string" and active.model_label or nil
+    local label = model_options.label(models, id, saved_label)
+    local effort = model_options.thinking(model, progress.effort ~= "" and progress.effort or nil)
+    local status = model_status.segments(label .. " " .. effort, progress.service_tier)
+    if type(progress.reasoning_summary) == "string" and progress.reasoning_summary ~= "" then
+      status[#status + 1] = require("forge.shared.keymaps").winbar_separator
+      status[#status + 1] = { text = progress.reasoning_summary, group = "ForgeHarnessCommentary" }
+    end
+    return status
+  end
   local function update_view_state(result)
     for _, field in ipairs({ "public_only", "show_tests", "show_imports" }) do
       if type(result[field]) == "boolean" then owner[field] = result[field] end
@@ -313,7 +339,7 @@ function M.attach(options, callback)
           and (not reply or reply.question_body ~= annotation.source.body)
           and (not answering or answering.replies_body ~= annotation.source.body) then
           pending[#pending + 1] = { id = annotation.id, replies_body = annotation.source.body,
-            replies = { { heading = "Plan answer", body_lines = { "Generating response · Resolving model and thinking…" } } } }
+            replies = { { heading = "Plan answer", status = answer_status() } } }
         end
       end
       client.request({ session_id = options.session_id, method = "session.document", params = {
@@ -351,10 +377,9 @@ function M.attach(options, callback)
           local function answer_progress(progress)
             if not alive() or owner.pending_reply_by_id[tostring(update.id)] ~= update
               or progress.question_id ~= tostring(update.id) then return end
-            local model = progress.model == "default" and "Resolving model" or progress.model
-            update.replies = { { heading = "Plan answer", body_lines = {
-              "Generating response · " .. model .. " · Thinking: " .. progress.effort,
-            } } }
+            local status = answer_status(progress)
+            if vim.deep_equal(update.replies[1].status, status) then return end
+            update.replies = { { heading = "Plan answer", status = status } }
             comments.update(options.buffer, { update })
           end
           if captured then
@@ -883,7 +908,7 @@ function M.attach(options, callback)
     if action == "comment" or action == "question" then
       local target = comments.input_target(options.buffer)
       if not target then return false end
-      require("forge.views.plan_review.comment_input").open(target, action == "question", save)
+      require("forge.views.plan_review.comment_input").open(target, action == "question", save, options.harness)
       receive({}, nil)
       return true
     end

@@ -4,12 +4,17 @@
 local display_text = require("forge.render.display_text")
 local pad = "  "
 
+---@class ForgeCommentBoxReply
+---@field heading string
+---@field body_lines? string[]
+---@field status? {text: string, group: string}[] Literal, styled status displayed on one row.
+
 --- Box content the renderer reads; the full descriptor adds identity/anchor for dispatch.
 ---@class ForgeCommentBoxContent
 ---@field heading string preformatted heading text drawn in the box top border
 ---@field body_lines string[] newline-split body, never empty
 ---@field stale_note string? optional dim note appended below the body
----@field replies { heading: string, body_lines: string[] }[]? read-only reply sub-rows
+---@field replies ForgeCommentBoxReply[]? read-only reply sub-rows
 ---@field continuation boolean? Share the preceding message's bottom border as an internal divider.
 ---@field markdown boolean? Preserve fenced examples and describe Markdown content spans.
 ---@field thread? {folded: boolean, message_count: integer} Fold marker and total shown in the root header.
@@ -36,6 +41,7 @@ local M = {}
 ---@field reply_start_row? integer
 ---@field reply_start_list? integer[]
 ---@field markdown_rows table<integer, { first_col: integer, end_col: integer, starts_body: boolean }>
+---@field status_rows table<integer, integer> Byte length of each literal status body.
 
 M.box_max_inner_width = 84
 
@@ -58,6 +64,30 @@ local function truncate_display(value, width)
   if width == 1 then return "…" end
   local split = display_text.take_prefix(value, width - 1)
   return split.prefix .. "…"
+end
+
+---@param status {text: string, group: string}[]
+---@return string
+function M.status_text(status)
+  return table.concat(vim.tbl_map(function(segment) return segment.text end, status))
+end
+
+local function status_row(status, width, style, prefix)
+  local text = M.status_text(status)
+  local visible = truncate_display(text, width)
+  local cropped = visible ~= text
+  local available = #visible - (cropped and #"…" or 0)
+  local row = { { prefix, style.border } }
+  for _, segment in ipairs(status) do
+    if available == 0 then break end
+    local part = segment.text:sub(1, available)
+    row[#row + 1] = { part, segment.group }
+    available = available - #part
+  end
+  if cropped then row[#row + 1] = { "…", style.body } end
+  row[#row + 1] = { (" "):rep(width - vim.fn.strdisplaywidth(visible)), style.body }
+  row[#row + 1] = { " │", style.border }
+  return row, #visible
 end
 
 --- Wrap prose while preserving the authored lines and spacing in fenced examples.
@@ -134,7 +164,7 @@ function M.build_box_lines(desc, win_width, style)
   end
   local content_width = math.max(1, inner_width - 2)
 
-  ---@type { text: string, hl: string, divider?: boolean, markdown?: boolean, starts_body?: boolean }[]
+  ---@type { text?: string, hl?: string, divider?: boolean, markdown?: boolean, starts_body?: boolean, status?: {text: string, group: string}[] }[]
   local content = {}
   local function append_body(lines)
     for index, line in ipairs(M.wrap_body(lines, content_width, desc.markdown)) do
@@ -155,7 +185,8 @@ function M.build_box_lines(desc, win_width, style)
         divider = true,
       }
     end
-    append_body(reply.body_lines or {})
+    if reply.status then content[#content + 1] = { status = reply.status }
+    else append_body(reply.body_lines or {}) end
   end
   if desc.stale_note then
     content[#content + 1] = { text = "", hl = style.body }
@@ -166,6 +197,7 @@ function M.build_box_lines(desc, win_width, style)
 
   local box_lines = {}
   box_lines.markdown_rows = {}
+  box_lines.status_rows = {}
   box_lines.inner_width = inner_width
   box_lines[#box_lines + 1] = top_border(desc.heading, inner_width, style, desc.continuation, desc.thread)
   if desc.thread and desc.thread.folded then
@@ -173,7 +205,10 @@ function M.build_box_lines(desc, win_width, style)
     return box_lines
   end
   for _, row in ipairs(content) do
-    if row.divider then
+    if row.status then
+      local line = #box_lines + 1
+      box_lines[line], box_lines.status_rows[line] = status_row(row.status, inner_width - 2, style, body_prefix)
+    elseif row.divider then
       local row_width = vim.fn.strdisplaywidth(row.text)
       box_lines[#box_lines + 1] = {
         { pad .. "├─", style.border },

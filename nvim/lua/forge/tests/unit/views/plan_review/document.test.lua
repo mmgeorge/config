@@ -430,13 +430,16 @@ T["questions"] = function()
   eq(saves[1].annotation[1].kind, "question", { fail_reason = "question kind was lost in the saved annotation" })
   local question_id = saves[1].annotation[1].id
   eq(pending[2].params.question_ids[1], question_id, { fail_reason = "answer request lost its saved question identity" })
-  assert(buffer_support.text(buffer):find("Generating response", 1, true), "request omitted persistent progress")
+  assert(buffer_support.text(buffer):find("Resolving model…", 1, true), "request omitted persistent progress")
   pending[2].progress({ question_id = "other", model = "wrong-model", effort = "low" })
   assert(not buffer_support.text(buffer):find("wrong-model", 1, true), "another question changed this pending answer")
-  pending[2].progress({ question_id = question_id, model = "test-ask-model", effort = "high" })
-  assert(buffer_support.text(buffer):find("Generating response · test-ask-model · Thinking: high", 1, true),
+  pending[2].progress({ question_id = question_id, model = "test-ask-model", model_label = "Test Ask", effort = "high",
+    service_tier = "ultrafast" })
+  assert(buffer_support.text(buffer):find("󱐋 Test Ask high", 1, true),
     "request did not display its resolved model and thinking")
-  leave_and_return("Generating response · test-ask-model · Thinking: high")
+  pending[2].progress({ question_id = question_id, model = "test-ask-model", model_label = "Test Ask", effort = "high",
+    service_tier = "ultrafast", reasoning_summary = "Checking who owns the state here…" })
+  leave_and_return("󱐋 Test Ask high · Checking who owns the state here…")
   local function response(question, answer)
     return { annotation = { { id = question_id, kind = "question", source = { start_line = 1, end_line = 1, body = question },
       reply = { question_body = question, body = answer, duration_ms = 3210 } } } }
@@ -461,7 +464,7 @@ T["questions"] = function()
   assert(#notices == 1 and notices[1] == "Provider unavailable", "provider failure was not surfaced")
   assert(not vim.bo[buffer].modified and comments.capture(buffer)[1].source.body == "Newer unsaved question?" and not owner.saving,
     "provider failure lost the saved question or blocked retry")
-  assert(not buffer_support.text(buffer):find("Generating response", 1, true), "provider failure retained a generating placeholder")
+  assert(not buffer_support.text(buffer):find("Resolving model…", 1, true), "provider failure retained a generating placeholder")
   assert(buffer_support.text(buffer):find("No answer · failed: Provider unavailable · <C-s> to regenerate", 1, true),
     "provider failure left the question without an explicit failed state")
   vim.cmd("write")

@@ -314,7 +314,6 @@ local function status_text()
   local thinking_model = selected.model == "default" and configured_model == "default" and confirmed_model or selected.model
   local effort = model_options.thinking(model_options.find(model_catalog, thinking_model), selected.effort)
   local tier = selected.service_tier
-  local speed_icon = ({ fast = "󱐌", ultrafast = "󱐋" })[tier]
   -- Selected values that differ from the applied ones and wait for existing work carry the marker;
   -- an idle change shows its value at once, while the host validates and applies it.
   local waiting = selected.waiting and (selected.model ~= configured_model
@@ -327,6 +326,10 @@ local function status_text()
     if #segment_list > 0 then segment_list[#segment_list + 1] = keymaps.winbar_separator end
     segment_list[#segment_list + 1] = { text = text, group = group }
   end
+  local function append_model(text, service_tier)
+    if #segment_list > 0 then segment_list[#segment_list + 1] = keymaps.winbar_separator end
+    vim.list_extend(segment_list, require("forge.render.harness.model_status").segments(text, service_tier))
+  end
   if yolo then append_status("YOLO", "ForgeHarnessYoloIndicator") end
   append_status(policy_label, "ForgeStatusLabel")
   if (active_session.access or {}).sandbox ~= false then
@@ -338,25 +341,13 @@ local function status_text()
     -- A child's view names the child's own provider, model, and thinking level, which its
     -- profile may choose independently of the root session's.
     local child_catalog = state.model_provider == child_selection.provider and state.model_list or nil
-    local child_tier = child_selection.service_tier
-    local child_speed_icon = ({ fast = "󱐌", ultrafast = "󱐋" })[child_tier]
-    if child_speed_icon then
-      append_status(child_speed_icon, child_tier == "ultrafast" and "ForgeHarnessUltrafast" or "ForgeStatusLabel")
-    end
     local child_model = child_selection.model or "default"
     local child_model_text = ("%s · %s %s"):format(child_selection.provider,
       model_options.label(child_catalog, child_model),
       model_options.thinking(model_options.find(child_catalog, child_model), child_selection.reasoning_effort))
-    if child_speed_icon then
-      segment_list[#segment_list + 1] = { text = " " .. child_model_text, group = "ForgeStatusLabel" }
-    else
-      append_status(child_model_text, "ForgeStatusLabel")
-    end
-  elseif speed_icon then
-    append_status(speed_icon, tier == "ultrafast" and "ForgeHarnessUltrafast" or "ForgeStatusLabel")
-    segment_list[#segment_list + 1] = { text = " " .. model_text, group = "ForgeStatusLabel" }
+    append_model(child_model_text, child_selection.service_tier)
   else
-    append_status(model_text, "ForgeStatusLabel")
+    append_model(model_text, tier)
   end
   if selected_run then
     append_status(require("forge.render.harness.agent_summary").label(selected_run), "ForgeStatusLabel")
@@ -2736,19 +2727,9 @@ function M.change_effort(direction)
     if harness_state() ~= state or not state.session or state.session.id ~= session_id then return end
     local model_id = selected_setting(state, "model")
     if model_id == "default" then model_id = state.session.resolved_model or model_id end
-    for _, model in ipairs(model_list or {}) do
-      if model.id == model_id or (model_id == "default" and model.is_default) then
-        local model_options = require("forge.views.harness.model_options")
-        local choice = model_options.reasoning_choices(model)
-        if #choice == 0 then return end
-        local resolved = model_options.thinking(model, current)
-        local index = 1
-        for candidate_index, candidate in ipairs(choice) do if candidate == resolved then index = candidate_index end end
-        index = math.max(1, math.min(#choice, index + direction))
-        M.configure({ effort = choice[index] })
-        return
-      end
-    end
+    local options = require("forge.views.harness.model_options")
+    local effort = options.step_thinking(options.find(model_list, model_id), current, direction)
+    if effort then M.configure({ effort = effort }) end
   end)
 end
 

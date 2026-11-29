@@ -130,6 +130,18 @@ function M.reasoning_choices(model)
   return vim.list_extend({ "default" }, reasoning)
 end
 
+---Move to the adjacent thinking level and stop at the ends of the provider's list.
+---@param model table?
+---@param effort string?
+---@param direction integer
+---@return string?
+function M.step_thinking(model, effort, direction)
+  local choices = M.reasoning_choices(model)
+  local resolved = M.thinking(model, effort)
+  local index = math.max(1, vim.fn.index(choices, resolved) + 1)
+  return choices[math.max(1, math.min(#choices, index + direction))]
+end
+
 ---@param model table?
 ---@param capability table
 ---@return string[]
