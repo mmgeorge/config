@@ -87,13 +87,23 @@ impl DirectoryPolicy {
                 target_list: vec![original],
                 ..request.clone()
             })?;
-            let covered = matches!(target, PermissionTarget::Write { .. })
-                && access.effective_write_roots.as_ref().is_some_and(|roots| {
-                    roots
-                        .iter()
-                        .any(|root| path_starts_with(Path::new(path), Path::new(root)))
-                })
-                || full
+            let covered = match target {
+                PermissionTarget::Write { .. } => {
+                    access.effective_write_roots.as_ref().is_some_and(|roots| {
+                        roots
+                            .iter()
+                            .any(|root| path_starts_with(Path::new(path), Path::new(root)))
+                    })
+                }
+                PermissionTarget::Read { .. } => {
+                    access.effective_read_roots.as_ref().is_some_and(|roots| {
+                        roots
+                            .iter()
+                            .any(|root| path_starts_with(Path::new(path), Path::new(root)))
+                    })
+                }
+                _ => false,
+            } || full
                 || path_starts_with(
                     Path::new(path),
                     &resolve_path(&self.workspace, &self.workspace)?,
@@ -314,6 +324,7 @@ mod test {
         }
         let persisted = serde_json::to_value(&policy.access)?;
         assert!(persisted.get("effective_write_roots").is_none());
+        assert!(persisted.get("effective_read_roots").is_none());
         assert!(
             policy
                 .grant(&PermissionTarget::Write {
@@ -321,6 +332,76 @@ mod test {
                 })?
                 .is_none()
         );
+        Ok(())
+    }
+
+    /// Preserve temporary planning read roots when saved session settings narrow reads to Workspace.
+    #[test]
+    fn invocation_read_roots_survive_settings_reload_under_workspace_read_scope() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let root = dunce::canonicalize(root.path())?;
+        let workspace = root.join("repository");
+        let draft = root.join("draft");
+        let baseline = root.join("baseline");
+        let unrelated = root.join("unrelated");
+        let settings_root = root.join("settings");
+        for directory in [&workspace, &draft, &baseline, &unrelated] {
+            std::fs::create_dir(directory)?;
+        }
+        let mut settings = SettingsStore::open(&settings_root)?;
+        let revision = settings.get("", "fixture", "")?.revision;
+        settings.update(
+            revision,
+            SettingScope::Session,
+            "",
+            "fixture",
+            &crate::settings::PortableSettings {
+                access: Some(AccessPolicy {
+                    read_access: DirectoryScope::Workspace,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )?;
+        let policy = DirectoryPolicy {
+            access: AccessPolicy {
+                read_access: DirectoryScope::Workspace,
+                effective_write_roots: Some(std::sync::Arc::new(vec![draft.display().to_string()])),
+                effective_read_roots: Some(std::sync::Arc::new(vec![
+                    draft.display().to_string(),
+                    baseline.display().to_string(),
+                ])),
+                ..Default::default()
+            },
+            workspace: workspace.clone(),
+            session_id: "fixture".into(),
+            settings_root: Some(settings_root),
+        };
+        let compiled = CompiledPermissionDocument::compile(
+            parse_permission_document(r#"{"permission":{"read":{"*":"allow"}}}"#)?,
+            &workspace,
+        );
+        for (path, expected) in [
+            (draft.join("docs/overview.md"), PermissionDecision::Allow),
+            (baseline.join("source.rs"), PermissionDecision::Allow),
+            (unrelated.join("secret.rs"), PermissionDecision::Ask),
+        ] {
+            let mut request = PermissionRequest {
+                id: "read".into(),
+                provider: forge_provider_api::ProviderId::new("mock").unwrap(),
+                subject: forge_provider_api::permissions::PermissionSubject::Unattached,
+                reason: None,
+                target_list: vec![PermissionTarget::Read {
+                    path: path.display().to_string(),
+                }],
+            };
+            assert_eq!(
+                policy.evaluate(&compiled, &mut request)?.decision,
+                expected,
+                "{}",
+                path.display()
+            );
+        }
         Ok(())
     }
     use crate::permissions::document::parse_permission_document;

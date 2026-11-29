@@ -40,7 +40,7 @@ A new filesystem draft starts with an empty `docs/overview.md`. Submission requi
 | Path | Contents |
 | --- | --- |
 | `docs/overview.md` | Free-form Markdown with an optional `# Title` and an optional `## Manual checks` checklist. |
-| `docs/flows.md` | One `## Title` per independently triggered flow, a one-to-two-line description naming its trigger, and one `mermaid` block that opens with `sequenceDiagram`, `flowchart`, or `stateDiagram-v2`. |
+| `docs/flows.md` | One `## Title` per independent flow, a short description stating when it starts and what it accomplishes, and one `mermaid` block that opens with `sequenceDiagram`, `flowchart`, or `stateDiagram-v2`. |
 | `docs/tests.md` | One `## path` per file with `- change \`name\` [target: t]: scenario` items. |
 | `docs/checks.md` | One saved check ID per line, each selecting a check to run during Checking. `parse_checks` appends every unlisted prerequisite after the listed IDs, and listing an automatic check is harmless. |
 | `docs/walkthrough.json` | An ordered JSON array of entries with changed-file `path`, required declaration `symbol`, optional plain-text `title`, and Markdown `comment`. Starts as `[]`. |

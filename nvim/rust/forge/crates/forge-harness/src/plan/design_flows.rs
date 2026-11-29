@@ -1,6 +1,6 @@
 //! Describes the plan's runtime flows, which the plan stores as the Markdown the agent wrote.
 //!
-//! Each flow is a `## Title` heading, a one-to-two-line description, and one fenced Mermaid
+//! Each flow is a `## Title` heading, a short description, and one fenced Mermaid
 //! block. Submission checks that shape through `design_artifact::parse_flows`; review and
 //! revision diffs show the text unchanged.
 

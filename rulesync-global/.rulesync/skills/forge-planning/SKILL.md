@@ -133,7 +133,45 @@ Submission requires only non-whitespace text, and PlanReview renders the submitt
 
 ### `docs/flows.md`
 
-Write one `## Title` per independently triggered flow, a one-to-two-line description naming its trigger, and one closed ```` ```mermaid ```` block. Keep independent lifecycles separate. Use `sequenceDiagram` for cross-owner flows, `flowchart` for branching within one owner, and `stateDiagram-v2` for lifecycle transitions.
+Write one `## Title` per independent runtime flow, a short description stating when the flow starts and what it accomplishes, and one closed ```` ```mermaid ```` block. Keep independent lifecycles separate. Use `sequenceDiagram` for cross-owner flows, `flowchart` for branching within one owner, and `stateDiagram-v2` for lifecycle transitions. Write headings, descriptions, and diagram labels in plain English with concrete verbs rather than `"X triggers Y"` stubs or compressed internal jargon.
+
+````markdown
+## Export price history as Parquet
+
+When an analyst chooses Parquet in the export menu, the server streams paginated bars into compressed row groups directly on the HTTP response. If the bar cursor fails mid-stream, the server aborts the response without writing the footer so the browser reports an incomplete download.
+
+```mermaid
+sequenceDiagram
+    participant Browser
+    participant Handler as Export handler
+    participant Cursor as Bar cursor
+    Browser->>Handler: GET /export?format=parquet
+    Handler->>Cursor: Open paginated bar stream
+    loop Each batch
+        Cursor-->>Handler: OHLCV bar batch
+        Handler-->>Browser: Compressed Parquet row group
+    end
+    alt Stream completes
+        Handler-->>Browser: Parquet footer and close
+    else Cursor fails
+        Handler--xBrowser: Abort stream without footer
+    end
+```
+
+## Deliver queued webhooks
+
+A background worker claims due rows from the outbox table and posts signed HTTP requests to each subscriber. Successful responses mark the row delivered, transient failures schedule backoff retries, and rejected payloads move straight to dead-letter status.
+
+```mermaid
+flowchart TD
+    Claim["Claim due outbox batch"] --> Post["POST signed payload with delivery ID"]
+    Post -->|2xx| Delivered["Mark delivered"]
+    Post -->|4xx except 429| Dead["Mark dead immediately"]
+    Post -->|5xx, 429, or timeout| Check{"Attempts < 8?"}
+    Check -->|Yes| Backoff["Increment attempts and schedule backoff"]
+    Check -->|No| Dead
+```
+````
 
 ### `docs/tests.md`
 
@@ -154,11 +192,12 @@ Read [references/walkthrough.md](references/walkthrough.md) before writing `docs
 
 ## Prose
 
-Write for an engineer who is new to this codebase. Build intuition for how the system works: ground every claim in proposed implementation, explain what the system does and why its boundaries exist, and connect paragraphs by cause and consequence.
+Apply these guidelines across `docs/overview.md`, `docs/flows.md` (including Mermaid labels), and `docs/tests.md`. Write for an engineer who is new to this codebase. Build intuition for how the system works: ground every claim in proposed implementation, explain what the system does and why its boundaries exist, and connect paragraphs by cause and consequence.
 
 - **Write in a calm, developer-to-developer voice.** Explain constraints matter-of-factly as operational realities.
 - **Keep paragraphs focused and prose-first.** Split heavy clauses into short sentences, and explain related components in subsequent paragraphs—using bullets or tables for parallel items, ordered steps, or comparisons.
 - **Prefer active voice.** Name the acting component (*"The draft store invalidates the cache on save"*) rather than hiding ownership in passive voice (*"The cache is invalidated on save"*).
+- **Use plain domain language.** Name real objects and actions in headings, prose, and diagram labels instead of leaking internal struct names, codebase shorthand, or stacked noun modifiers (write *"open conversation"* rather than *"live binding"*, and *"shut down the worker"* rather than *"collect the worker"*). Use exact code identifiers only when naming a concrete symbol.
 - **Prefer present indicative for the design, and conditional mood for counterfactuals.** Describe implemented and target architecture with definite subjects in the present indicative (`The scheduler runs...`). Use conditional mood (`would`, `could`) for rejected alternatives or unmitigated failure scenarios.
 
 **Choppy (disconnected facts):**
@@ -168,6 +207,14 @@ Write for an engineer who is new to this codebase. Build intuition for how the s
 **Readable (causal flow in plain terms):**
 
 > The build runner compiles each update into a staging directory and moves only finished binaries into the active directory. That keeps the running host from loading an incomplete or failed build.
+
+**Jargon-heavy (internal shorthand and stacked modifiers):**
+
+> Opening the model picker without a live binding triggers disposable workspace discovery and collects the private profile afterward.
+
+**Plain English (concrete actors and actions):**
+
+> When a user opens the model picker before starting a conversation, the host starts a temporary worker to fetch the available models, then shuts it down and removes its temporary profile.
 
 
 ## Plan overview examples

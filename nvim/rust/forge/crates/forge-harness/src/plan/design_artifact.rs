@@ -844,7 +844,7 @@ fn check_flow(
         report.content(
             heading,
             &reference,
-            "the flow needs a one-to-two-line description before its mermaid block".into(),
+            "the flow needs a short description before its mermaid block".into(),
         );
     }
     let Some((fence, opening)) = remaining.next() else {

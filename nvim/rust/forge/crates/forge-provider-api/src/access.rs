@@ -61,6 +61,9 @@ pub struct AccessPolicy {
     /// Restrict one invocation to exact writable roots without persisting workflow authority.
     #[serde(skip)]
     pub effective_write_roots: Option<std::sync::Arc<Vec<String>>>,
+    /// Grant one invocation read access to temporary workflow directories without persisting them.
+    #[serde(skip)]
+    pub effective_read_roots: Option<std::sync::Arc<Vec<String>>>,
 }
 
 impl Default for AccessPolicy {
@@ -73,6 +76,7 @@ impl Default for AccessPolicy {
             writable_directory: Vec::new(),
             isolation_mode: None,
             effective_write_roots: None,
+            effective_read_roots: None,
         }
     }
 }

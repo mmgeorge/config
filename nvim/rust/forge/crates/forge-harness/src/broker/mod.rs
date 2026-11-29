@@ -3946,6 +3946,14 @@ impl HarnessBroker {
         })
     }
 
+    /// Keep managed children under the active Plan task's access roots without adopting other task prompts.
+    fn child_access_mode(&self) -> Result<PromptMode> {
+        match self.task_prompt_mode()? {
+            mode @ (PromptMode::Plan | PromptMode::PlanDiscussion) => Ok(mode),
+            _ => Ok(PromptMode::Chat),
+        }
+    }
+
     fn current_execution(&self) -> Result<Option<PlanExecutionRecord>> {
         Ok(self.capture_execution()?.map(|capture| capture.record))
     }
@@ -4330,7 +4338,7 @@ impl HarnessBroker {
             ChildWork::Spawn(spawn) => {
                 let mut root = self.provider_request(
                     ProviderInput::from_user_text(String::new()),
-                    PromptMode::Chat,
+                    self.child_access_mode()?,
                 )?;
                 if root.model == "default"
                     && let Some(model) = &self.session.resolved_model
@@ -4707,7 +4715,7 @@ impl HarnessBroker {
             let mut request = self.agent_provider_factory.request(
                 &self.provider_request(
                     ProviderInput::from_user_text(String::new()),
-                    PromptMode::Chat,
+                    self.child_access_mode()?,
                 )?,
                 &admission,
                 task,
@@ -11070,19 +11078,10 @@ impl HarnessBroker {
             .as_ref()
             .and_then(|context| context.plan_authoring.as_ref())
         {
-            request.access.effective_write_roots = Some(Arc::new(vec![
-                authoring.directory().to_string_lossy().into_owned(),
-            ]));
-            request
-                .access
-                .readable_directory
-                .push(authoring.directory().to_string_lossy().into_owned());
-            request.access.readable_directory.push(
-                authoring
-                    .readable_directory()
-                    .to_string_lossy()
-                    .into_owned(),
-            );
+            let directory = authoring.directory().to_string_lossy().into_owned();
+            let baseline = authoring.readable_directory().to_string_lossy().into_owned();
+            request.access.effective_write_roots = Some(Arc::new(vec![directory.clone()]));
+            request.access.effective_read_roots = Some(Arc::new(vec![directory, baseline]));
         }
         if let Some(selection) = &self.question_model {
             let model = selection

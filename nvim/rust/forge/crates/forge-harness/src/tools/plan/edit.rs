@@ -19,8 +19,8 @@ pub(super) fn definition() -> ControlToolDefinition {
                 plan:overview.md is free-form Markdown with an optional `# Title` and an optional \
                 `## Manual checks` dash list; every Manual checks item is a Verify action, so omit the \
                 section rather than listing \"None\". plan:flows.md has one \
-                `## Title` per independently triggered flow, then a one-to-two-line description that names \
-                its trigger, then one ```mermaid block: sequenceDiagram for a flow that crosses ownership \
+                `## Title` per independent flow, then a short description stating when the flow starts \
+                and what it accomplishes, then one ```mermaid block: sequenceDiagram for a flow that crosses ownership \
                 boundaries, flowchart for branching control flow inside one owner, or stateDiagram-v2 for a \
                 lifecycle whose transitions come from several triggers. plan:tests.md has one \
                 `## path/to/file` per file and items such as - new `exact_test_name`: \

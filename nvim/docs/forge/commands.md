@@ -1292,7 +1292,7 @@ Separate old and new signatures have separate folds. When a comparison shares on
 signature, its fold controls both versions of the pseudocode.
 
 The agent writes flows in `plan:flows.md`, with one heading per
-independently triggered flow, a one-to-two-line description, and a fenced
+independent flow, a short description, and a fenced
 Mermaid diagram. A `sequenceDiagram` shows a flow that crosses ownership
 boundaries, a `flowchart` shows branching inside one owner, and a
 `stateDiagram-v2` shows a lifecycle. PlanReview displays the diagram inline

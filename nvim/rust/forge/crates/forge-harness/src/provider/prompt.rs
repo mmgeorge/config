@@ -119,9 +119,17 @@ impl ProviderRequest {
         use forge_provider_api::access::{DirectoryScope, WriteScope};
         let read = match self.access.read_access {
             DirectoryScope::Full => ReadAccess::Full,
-            DirectoryScope::Workspace => ReadAccess::Workspace {
-                directories: self.access.readable_directory.clone(),
-            },
+            DirectoryScope::Workspace => {
+                let mut directories = self.access.readable_directory.clone();
+                if let Some(roots) = &self.access.effective_read_roots {
+                    for root in roots.iter() {
+                        if !directories.contains(root) {
+                            directories.push(root.clone());
+                        }
+                    }
+                }
+                ReadAccess::Workspace { directories }
+            }
         };
         let write = match (
             self.access.write_access,
@@ -244,13 +252,18 @@ mod tests {
     fn permissions_name_the_planning_root_and_limited_reads() {
         let mut request = request(PromptMode::Plan);
         request.access.read_access = forge_provider_api::access::DirectoryScope::Workspace;
-        request.access.readable_directory = vec!["D:/plan-data".into()];
+        request.access.readable_directory = vec!["D:/extra".into()];
+        request.access.effective_read_roots = Some(std::sync::Arc::new(vec![
+            "D:/plan-workspace".into(),
+            "D:/plan-data".into(),
+            "D:/extra".into(),
+        ]));
         request.access.effective_write_roots =
             Some(std::sync::Arc::new(vec!["D:/plan-workspace".into()]));
         let text = rendered(&request);
-        assert!(
-            text.contains("Read access: workspace.\nRead directories: \".\", \"D:/plan-data\".")
-        );
+        assert!(text.contains(
+            "Read access: workspace.\nRead directories: \".\", \"D:/extra\", \"D:/plan-workspace\", \"D:/plan-data\"."
+        ));
         assert!(text.contains(
             "Write access: planning directory only.\nWrite directories: \"D:/plan-workspace\"."
         ));

@@ -2854,3 +2854,122 @@ async fn a_manual_followup_names_its_admission_exchange() -> Result<()> {
     assert!(prompts.contains(&expected), "{prompts:?}");
     Ok(())
 }
+
+/// Managed children inherit the active Plan task's temporary read and write roots, keeping
+/// write-capable children fenced to the planning directory and allowing read-only children to read
+/// it even under Workspace read scope.
+#[tokio::test]
+async fn managed_children_inherit_active_plan_access_roots() -> Result<()> {
+    let repository = repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(repository.path(), data.path(), false);
+    broker.session.access.read_access = crate::session::DirectoryScope::Workspace;
+    broker.session.access.write_access = crate::session::WriteScope::Workspace;
+    let mut task = broker.observer.prepare_plan_task(
+        super::super::plan_entry::PlanTaskRequest::New {
+            objective: "Plan with subagents".into(),
+        },
+        1,
+    )?;
+    let plan_id = match &task.workflow {
+        crate::task::WorkflowSnapshot::Plan { plan } => plan.artifact.id.clone(),
+        _ => anyhow::bail!("expected Plan workflow"),
+    };
+    task.edit(|draft| {
+        draft
+            .entry
+            .as_mut()
+            .context("new plan task has entry")?
+            .delivery = crate::task::TaskInputDelivery::Accepted;
+        Ok(())
+    })?;
+    broker.task_controller.change(
+        &mut broker.store,
+        None,
+        crate::task::TaskChange::Install(Box::new(task)),
+        2,
+    )?;
+    let authoring = crate::plan::PlanAuthoringScope::new(
+        broker.plan_file.clone(),
+        broker.session.id.clone(),
+        plan_id,
+        broker.session.access.write_access,
+    );
+    let expected_dir = authoring.directory().to_string_lossy().into_owned();
+    let expected_baseline = authoring.readable_directory().to_string_lossy().into_owned();
+    assert_eq!(broker.child_access_mode()?, PromptMode::Plan);
+
+    let root = broker.provider_request(
+        ProviderInput::from_user_text(String::new()),
+        broker.child_access_mode()?,
+    )?;
+    assert_eq!(
+        root.access.effective_write_roots.as_deref().map(Vec::as_slice),
+        Some(&[expected_dir.clone()][..])
+    );
+    assert_eq!(
+        root.access.effective_read_roots.as_deref().map(Vec::as_slice),
+        Some(&[expected_dir.clone(), expected_baseline.clone()][..])
+    );
+
+    let writer = admit_child_fixture(&mut broker, "plan-writer")?;
+    let mut reader = admit_child_fixture(&mut broker, "plan-reader")?;
+    reader
+        .agent
+        .selection
+        .as_mut()
+        .context("child selection missing")?
+        .access
+        .write_access = crate::session::WriteScope::Off;
+
+    let child_task = |id: &str| forge_provider_api::forge::AgentTask {
+        task_id: id.into(),
+        from: forge_provider_api::forge::ROOT_AGENT_PATH.into(),
+        text: "inspect".into(),
+        messages: Vec::new(),
+    };
+    let writer_request =
+        broker
+            .agent_provider_factory
+            .request(&root, &writer, child_task("writer-task"))?;
+    assert_eq!(
+        writer_request.access.write_access,
+        crate::session::WriteScope::Workspace
+    );
+    assert_eq!(
+        writer_request.access.writable_roots(&broker.session.workspace),
+        vec![expected_dir.clone()]
+    );
+    assert_eq!(
+        writer_request
+            .access
+            .effective_read_roots
+            .as_deref()
+            .map(Vec::as_slice),
+        Some(&[expected_dir.clone(), expected_baseline.clone()][..])
+    );
+
+    let reader_request =
+        broker
+            .agent_provider_factory
+            .request(&root, &reader, child_task("reader-task"))?;
+    assert_eq!(
+        reader_request.access.write_access,
+        crate::session::WriteScope::Off
+    );
+    assert!(
+        reader_request
+            .access
+            .writable_roots(&broker.session.workspace)
+            .is_empty()
+    );
+    assert_eq!(
+        reader_request
+            .access
+            .effective_read_roots
+            .as_deref()
+            .map(Vec::as_slice),
+        Some(&[expected_dir, expected_baseline][..])
+    );
+    Ok(())
+}
