@@ -728,6 +728,8 @@ Shell-backed tool headings show the underlying command rather than the shell too
 wrapper, both while running and after completion. Expanding the call retains its
 full arguments. Native tools such as `rg` keep their structured call headings.
 The live status line shows the current phase, elapsed time, and interrupt key.
+When background terminals are running, it includes their count, as in
+`Working · 42s · 3 terminals`.
 Elapsed time counts active execution, not wall-clock time: the timer stops while an
 approval or question popup waits for you and resumes when you answer, so the status line
 and the exchange's final duration can read lower than the time since you submitted the

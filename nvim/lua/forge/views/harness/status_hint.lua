@@ -19,6 +19,12 @@ local display_text = require("forge.render.display_text")
 ---@return table
 function M.compose(snapshot, context, commands, width)
   local content = { lines = {}, highlights = {}, spinners = {} }
+  local inventory = context.background_terminals
+  local count = inventory and inventory.supported and #(inventory.terminal or {}) or 0
+  local terminal_notice = inventory and inventory.unavailable and "Terminal status unavailable"
+    or inventory and inventory.starting and "Terminal status: starting" or nil
+  local terminal_count = not terminal_notice and count > 0
+    and ("%d terminal%s"):format(count, count == 1 and "" or "s") or nil
   local pending_questions = {}
   for _, question in ipairs((context.questions or {}).questions or {}) do
     if question.resolution.kind == "pending" then pending_questions[#pending_questions + 1] = question end
@@ -88,6 +94,10 @@ function M.compose(snapshot, context, commands, width)
         append(line, "ForgeTimelineStatus")
         if type(status) == "table" and index == status.row + 1 then
           if status.animated then content.animated = row else content.waiting = row end
+          if terminal_count then
+            content.lines[row + 1] = content.lines[row + 1] .. " · " .. terminal_count
+            terminal_count = nil
+          end
           local surface = status.hint
           if surface == "question" and #pending_questions > 0 then surface = "pending_question" end
           local suffix = type(surface) == "string" and hints(surface .. "_status") or ""
@@ -183,14 +193,11 @@ function M.compose(snapshot, context, commands, width)
   if context.message_notice then append(context.message_notice.text, context.message_notice.failed and "ForgeHarnessToolFailure" or "ForgeStatusHint") end
   if context.restore_recovery then append("Restore interrupted. Open Harness undo to continue or recover pre-restore files.", "ErrorMsg") end
   if context.rename_status then append(context.rename_status, "ForgeStatusHint") end
-  local inventory = context.background_terminals
-  local count = inventory and inventory.supported and #(inventory.terminal or {}) or 0
-  local terminal = inventory and inventory.unavailable and "Terminal status unavailable"
-    or inventory and inventory.starting and "Terminal status: starting"
-    or count > 0 and ("%d terminal%s running"):format(count, count == 1 and "" or "s") or nil
-  if terminal then
-    local suffix = count > 0 and hints("terminal_status") or ""
-    append(terminal .. (suffix ~= "" and " · " .. suffix or ""), "ForgeStatusHint")
+  if terminal_count then
+    local suffix = hints("terminal_status")
+    append(terminal_count .. (suffix ~= "" and " · " .. suffix or ""), "ForgeStatusHint")
+  elseif terminal_notice then
+    append(terminal_notice, "ForgeStatusHint")
   end
   if context.recap then
     local text = context.recap.loading and "Loading..." or context.recap.text

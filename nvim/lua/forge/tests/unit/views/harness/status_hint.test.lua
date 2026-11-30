@@ -25,6 +25,22 @@ T["thought_uses_space_after_controls"] = function()
   MiniTest.expect.equality(snapshot.block[1].text[2], "Reviewing 界界界 diagnostics")
 end
 
+T["terminal_count_joins_primary_status"] = function()
+  local commands = require("forge.shared.view_command_set").new()
+  local hint = require("forge.views.harness.status_hint")
+  local snapshot = { block = { { text = { "Working · 42s", "└─ Checking" },
+    metadata = { status = { row = 0, animated = true } } } } }
+  local inventory = { supported = true, terminal = { { id = "a" }, { id = "b" }, { id = "c" } } }
+  local context = { background_terminals = inventory }
+  MiniTest.expect.equality(hint.compose(snapshot, context, commands).lines,
+    { "  Working · 42s · 3 terminals", "  └─ Checking" })
+  inventory.terminal = { { id = "a" } }
+  MiniTest.expect.equality(hint.compose({ block = {} }, context, commands).lines, { "  1 terminal" })
+  inventory.terminal = {}
+  MiniTest.expect.equality(hint.compose(snapshot, context, commands).lines,
+    { "  Working · 42s", "  └─ Checking" })
+end
+
 
 T["agent_thought_stays_on_its_row_and_clips_to_width"] = function()
   local commands = require("forge.shared.view_command_set").new()
