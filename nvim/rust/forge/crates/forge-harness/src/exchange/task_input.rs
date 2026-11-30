@@ -5,7 +5,7 @@ use super::{
     services::OwnerServices,
 };
 use crate::{
-    input::{InputDelivery, InputIntent, InputMessage, InputPurpose, InputUpdate},
+    input::{InputIntent, InputMessage, InputPurpose, InputUpdate},
     task::{TaskInputDelivery, TaskInputId, TaskNextAction, TaskPermit, TaskStatus},
 };
 
@@ -90,13 +90,7 @@ pub(super) fn reconcile(services: &OwnerServices) -> Result<TaskInputProduction,
                 {
                     return Ok(PreparedProduction::Idle);
                 }
-                if snapshot.messages.iter().any(|message| {
-                    matches!(message.purpose, InputPurpose::User)
-                        && !matches!(
-                            message.delivery(),
-                            InputDelivery::Accepted | InputDelivery::Delivering
-                        )
-                }) {
+                if snapshot.user_input_waiting() {
                     return Ok(PreparedProduction::Cancel {
                         permit: task.permit(),
                         input: continuation.id.clone(),

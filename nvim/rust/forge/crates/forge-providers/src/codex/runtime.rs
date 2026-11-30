@@ -8,15 +8,80 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
+
+/// Retain what the app-server writes to its diagnostic pipe while the server runs.
+struct DiagnosticReader {
+    output: Arc<std::sync::Mutex<Vec<u8>>>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl DiagnosticReader {
+    fn start(mut pipe: impl AsyncRead + Unpin + Send + 'static) -> Self {
+        let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let retained = Arc::clone(&output);
+        let task = tokio::spawn(async move {
+            let mut chunk = [0_u8; 4096];
+            while let Ok(length) = pipe.read(&mut chunk).await {
+                if length == 0 {
+                    break;
+                }
+                retained
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .extend(&chunk[..length]);
+            }
+        });
+        Self {
+            output,
+            task: Some(task),
+        }
+    }
+
+    /// Stop reading and join the reader once the app-server's own processes have exited.
+    ///
+    /// The pipe does not reach end of file with the server: every process the server started
+    /// inherited the pipe's write end, and one that left the server's job, as a command run
+    /// through a packaged shell does on Windows, outlives the server. Waiting for end of file
+    /// would hold this collection, and the next prompt behind it, until that process exits.
+    async fn stop(&mut self) -> Result<()> {
+        if let Some(task) = self.task.as_mut() {
+            task.abort();
+            let result = task.await;
+            self.task.take();
+            match result {
+                Err(error) if !error.is_cancelled() => {
+                    return Err(error).context("collect Codex diagnostic reader");
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn text(&self) -> String {
+        let bytes = self
+            .output
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        String::from_utf8_lossy(&bytes).trim().to_owned()
+    }
+}
+
+impl Drop for DiagnosticReader {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
 
 struct CodexAppServer {
     child: Box<dyn ChildWrapper>,
     endpoint: String,
-    stderr: Arc<std::sync::Mutex<Vec<u8>>>,
-    stderr_task: Option<JoinHandle<()>>,
+    diagnostics: DiagnosticReader,
 }
 
 impl CodexAppServer {
@@ -29,32 +94,17 @@ impl CodexAppServer {
             .wait()
             .await
             .context("collect shared Codex app-server")?;
-        if let Some(task) = self.stderr_task.as_mut() {
-            let result = task.await;
-            self.stderr_task.take();
-            result.context("collect Codex diagnostic reader")?;
-        }
-        Ok(())
+        self.diagnostics.stop().await
     }
 
     fn diagnostic(&self) -> String {
-        let bytes: Vec<u8> = self
-            .stderr
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .iter()
-            .copied()
-            .collect();
-        String::from_utf8_lossy(&bytes).trim().to_owned()
+        self.diagnostics.text()
     }
 }
 
 impl Drop for CodexAppServer {
     fn drop(&mut self) {
         let _ = self.child.start_kill();
-        if let Some(task) = &self.stderr_task {
-            task.abort();
-        }
     }
 }
 
@@ -216,31 +266,43 @@ impl CodexRuntime {
             }
         })?;
         // SAFETY: Taking stderr preserves the process identity and lifecycle owned by the wrappers.
-        let mut stderr_pipe = unsafe { child.try_inner_child_mut() }
+        let stderr_pipe = unsafe { child.try_inner_child_mut() }
             .context("owned Codex app-server has no native child")?
             .stderr
             .take()
             .context("owned Codex app-server has no stderr pipe")?;
-        let stderr = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let stderr_output = Arc::clone(&stderr);
-        let stderr_task = tokio::spawn(async move {
-            let mut chunk = [0_u8; 4096];
-            while let Ok(length) = stderr_pipe.read(&mut chunk).await {
-                if length == 0 {
-                    break;
-                }
-                let mut retained = stderr_output
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                retained.extend(&chunk[..length]);
-            }
-        });
         self.start_count.fetch_add(1, Ordering::Relaxed);
         Ok(CodexAppServer {
             child,
             endpoint,
-            stderr,
-            stderr_task: Some(stderr_task),
+            diagnostics: DiagnosticReader::start(stderr_pipe),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DiagnosticReader;
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    /// A process that left the app-server's job keeps the diagnostic pipe's write end open
+    /// after the server exits. Collection must not wait for that process to close it.
+    #[tokio::test(start_paused = true)]
+    async fn collection_does_not_wait_for_a_diagnostic_pipe_held_open() {
+        let (mut held_open, pipe) = tokio::io::duplex(64);
+        let mut diagnostics = DiagnosticReader::start(pipe);
+        held_open.write_all(b"listening failed").await.unwrap();
+        while diagnostics.text().is_empty() {
+            tokio::task::yield_now().await;
+        }
+
+        tokio::time::timeout(Duration::from_secs(1), diagnostics.stop())
+            .await
+            .expect("collection waited for the pipe to close")
+            .unwrap();
+
+        assert_eq!(diagnostics.text(), "listening failed");
+        drop(held_open);
     }
 }

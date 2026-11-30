@@ -42,6 +42,7 @@ impl AgentCommand {
     pub(crate) fn capture(
         operation: AgentOperation,
         children: &AgentCoordinator,
+        observed_task: Option<&str>,
     ) -> Result<Self, AgentFailure> {
         let capture = |target: &str| {
             children
@@ -76,7 +77,9 @@ impl AgentCommand {
             }
             AgentOperation::Interrupt { target: selector } => {
                 let target = capture(&selector)?;
-                children.signal_user_interrupt(&target);
+                if !children.signal_user_interrupt(&target, observed_task) {
+                    return Err(AgentFailure::StaleTarget);
+                }
                 Ok(Self::Interrupt(AgentTargets::One { target, selector }))
             }
             AgentOperation::InterruptAll => {
@@ -557,13 +560,12 @@ fn decode_admission(value: serde_json::Value) -> Result<AgentOutcome, AgentFailu
     })
 }
 
-/// Observe the fixed child's collection without holding any lifecycle lock.
+/// Acknowledge once the owner commits the interrupt for this exact child.
 async fn interrupt(
     children: &AgentCoordinator,
     target: &AgentTarget,
     operation_id: String,
 ) -> Result<(), AgentFailure> {
-    let mut activity = children.activity();
     request(
         children,
         &operation_id,
@@ -573,20 +575,6 @@ async fn interrupt(
         Some(target.clone()),
         None,
     )
-    .await?;
-    loop {
-        if children.cleanup_task(target.agent_id()).is_some() {
-            return Err(AgentFailure::CleanupFailed);
-        }
-        if children
-            .target_collected(target)
-            .map_err(|_| AgentFailure::StaleTarget)?
-        {
-            return Ok(());
-        }
-        activity
-            .changed()
-            .await
-            .map_err(|_| AgentFailure::WorkerLost)?;
-    }
+    .await
+    .map(|_| ())
 }

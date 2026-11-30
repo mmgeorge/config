@@ -30,8 +30,30 @@ impl AcpSubmission {
     }
 }
 
+/// Report the agent's first activity for a prompt that is still running.
+///
+/// ACP v1 answers `session/prompt` only when the turn ends. Until then, the agent's own
+/// activity for the prompt's turn is the only evidence that it took the prompt.
+#[async_trait::async_trait]
+pub(super) trait PromptObservation: Send + Sync {
+    /// Record that the native writer took the prompt, so later activity can answer it.
+    fn published(&self);
+
+    /// Wait until the agent reports activity for the turn of the published prompt.
+    async fn observed(&self);
+}
+
 impl AcpConnection {
     /// Commit ACP's provider-owned delivery evidence around one native send.
+    ///
+    /// The reply accepts the receipt. With `observation`, the receipt becomes `Accepted`
+    /// earlier, when the agent first reports activity for the published prompt while the
+    /// request is still running. A stop that kills the agent after that point finds an
+    /// accepted prompt instead of an uncertain send, so the host does not queue a copy the
+    /// agent would answer a second time. Without `observation`, or without such activity, the
+    /// receipt stays `Sending` until the reply. Steering passes no observation: the wire does
+    /// not attribute activity that follows a steer to that steer or to the prompt already
+    /// running.
     pub(super) async fn submit(
         &self,
         kind: AcpSubmission,
@@ -39,6 +61,7 @@ impl AcpConnection {
         receipt: Option<Arc<dyn InputReceipt>>,
         dispatch: Option<&forge_provider_api::submission::DispatchReporter>,
         cancellation: Option<&super::connection::PromptCancellation>,
+        observation: Option<&dyn PromptObservation>,
     ) -> Result<super::response::NativePromptEnd, ProviderError> {
         let method = kind.method();
         let operation = kind.operation();
@@ -61,10 +84,37 @@ impl AcpConnection {
                 .await
                 .map_err(|error| error.for_operation(operation))?;
         }
-        let response = match self
-            .request_prompt(method, parameter, &session_id, dispatch, cancellation)
-            .await
-        {
+        let request = self.request_prompt(
+            method,
+            parameter,
+            &session_id,
+            dispatch,
+            cancellation,
+            observation,
+        );
+        let mut accepted_early = false;
+        let response = match (observation, &receipt) {
+            (Some(observation), Some(receipt)) => {
+                tokio::pin!(request);
+                tokio::select! {
+                    biased;
+                    response = &mut request => response,
+                    () = observation.observed() => {
+                        // A commit that fails here is retried when the reply arrives, which
+                        // reports a failure that persists. A stop that already discarded the
+                        // receipt refuses the commit, and the receipt keeps the stop's decision.
+                        accepted_early = receipt
+                            .clone()
+                            .record_accepted(accepted_checkpoint.clone())
+                            .await
+                            .is_ok();
+                        request.await
+                    }
+                }
+            }
+            _ => request.await,
+        };
+        let response = match response {
             Ok(Some(native_end)) => Ok(native_end),
             Ok(None) => {
                 if kind == AcpSubmission::Prompt {
@@ -93,7 +143,7 @@ impl AcpConnection {
                     native_end,
                 )?;
             }
-            if let Some(receipt) = &receipt {
+            if let Some(receipt) = receipt.as_ref().filter(|_| !accepted_early) {
                 receipt
                     .clone()
                     .record_accepted(accepted_checkpoint)

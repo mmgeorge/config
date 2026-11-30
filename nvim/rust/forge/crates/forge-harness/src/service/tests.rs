@@ -17,6 +17,7 @@ mod session_lifecycle;
 mod session_reopen;
 mod settings_defaults;
 mod stop_backstop;
+mod stop_exploration;
 mod task_state;
 
 use super::*;
@@ -40,7 +41,9 @@ async fn check_deletion_preserves_other_definitions_and_rejects_stale_requests()
     let revision = crate::plan::digest(&source);
     std::fs::write(&path, &source)?;
     let service = service();
-    let opened = service.open_session(1, initialize(&fixture, "mock")).await?;
+    let opened = service
+        .open_session(1, initialize(&fixture, "mock"))
+        .await?;
     let session_id = opened.result().context("session result missing")?["session"]["id"]
         .as_str()
         .context("session id missing")?;

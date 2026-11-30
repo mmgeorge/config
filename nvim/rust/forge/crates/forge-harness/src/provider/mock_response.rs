@@ -39,6 +39,8 @@ pub(crate) enum MockResponseCommand {
     FailClose,
     /// Never settle a later interrupt of the session's turn.
     HoldInterrupt,
+    /// Never answer a later steer of the session's turn.
+    HoldSteer,
     /// Hold the session's next native conversation rewind until `Release` names the hold.
     HoldRewind,
     /// Fire the session's pending timed approvals through their deadline path immediately.
@@ -97,6 +99,7 @@ impl MockResponseControl {
             MockResponseCommand::History => TestControlCommand::History,
             MockResponseCommand::FailClose => TestControlCommand::FailClose,
             MockResponseCommand::HoldInterrupt => TestControlCommand::HoldInterrupt,
+            MockResponseCommand::HoldSteer => TestControlCommand::HoldSteer,
             MockResponseCommand::HoldRewind => TestControlCommand::HoldRewind,
             MockResponseCommand::DeclineCompaction { explanation } => {
                 TestControlCommand::DeclineCompaction { explanation }

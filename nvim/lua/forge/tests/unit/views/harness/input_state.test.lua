@@ -130,6 +130,8 @@ T["input_state"] = function()
   assert(renders > 0)
 end
 
+-- A prompt that a Stop returns unsent stays in the host's queue. The editor sends no second
+-- request for it and never writes it into the composer, whatever the composer holds.
 T["retracted_input"] = function()
   local input = require("forge.views.harness.input_state")
   local submission = require("forge.views.harness.prompt_submission")
@@ -141,9 +143,8 @@ T["retracted_input"] = function()
   state.composer_buf = buffer.scratch()
   local context = { document = "draft", buffer = state.composer_buf, is_current = function() return true end }
   local scenarios = { { newer = false }, { newer = true }, { newer = false, late = true }, { newer = true, late = true },
-    { newer = false, claimed = true }, { newer = false, newer_during_removal = true } }
+    { newer = false, claimed = true } }
   for index, scenario in ipairs(scenarios) do
-    local newer_draft = scenario.newer
     buffer.set(state.composer_buf, { "Cancel this prompt" })
     submission.start(state, { context = context }, function() end)
     local request = requests[#requests]
@@ -152,15 +153,13 @@ T["retracted_input"] = function()
     local revision = state.input.revision + 1
     request.callback({ operation_id = request.spec.params.id, revision = revision,
       suspended = false, upsert = { message }, removed = {} })
-    if newer_draft then buffer.set(state.composer_buf, { "Newer unsent draft" }) end
+    if scenario.newer then buffer.set(state.composer_buf, { "Newer unsent draft" }) end
     if scenario.claimed then
       -- The foreground claims and accepts the submission before the user cancels it.
       local accepted = vim.tbl_extend("force", message, { delivery = "accepted", revision = 2 })
       input.receive(state, { revision = revision + 1, suspended = false, upsert = { accepted }, removed = {} })
       revision = revision + 1
     end
-    -- The host retires the retracted identity and keeps the text as an unsent follow-up, so the
-    -- prompt survives an editor that exits before it restores the composer.
     local unsent = { id = "retracted:" .. index, revision = 1, text = "Cancel this prompt", attachments = {},
       purpose = { kind = "user" }, intent = "queue", delivery = "failed",
       error = "Interrupted before the model replied. Retry to send it again." }
@@ -177,37 +176,12 @@ T["retracted_input"] = function()
       assert(state.input.revision == revision + 2 and state.input.control_revision == 9,
         "late retraction regressed the authoritative input projection")
     end
-    if scenario.newer_during_removal then buffer.set(state.composer_buf, { "Typed during removal" }) end
-    assert(buffer.line(state.composer_buf, 1)
-      == (newer_draft and "Newer unsent draft" or scenario.newer_during_removal and "Typed during removal" or ""),
-      "cancellation overwrote the draft before removal was confirmed")
-    eq(#vim.tbl_filter(function(entry) return entry.local_only end, state.queue), 0)
-    local function held()
-      return vim.tbl_filter(function(entry) return entry.id == unsent.id end, state.queue)
-    end
-    eq(#vim.tbl_filter(function(entry) return entry.id == message.id end, state.queue), 0)
-    if newer_draft then
-      -- The composer could not take the text, so the host's unsent entry stays for retry or edit.
-      eq(#requests, count)
-      eq(#held(), 1)
-      eq(held()[1].delivery, "failed")
-      input.receive(state, { revision = state.input.revision + 1, suspended = true, upsert = {}, removed = { unsent.id } })
-    else
-      -- The editor removes the host's copy exactly once before restoring the text.
-      eq(#requests, count + 1)
-      local removal = requests[#requests]
-      eq(removal.spec.method, "session.input.apply")
-      eq(removal.spec.params.action, { kind = "remove", id = unsent.id, revision = unsent.revision })
-      removal.callback({ operation_id = removal.spec.params.id, revision = state.input.revision + 1,
-        suspended = true, upsert = {}, removed = { unsent.id } })
-      eq(buffer.line(state.composer_buf, 1), scenario.newer_during_removal and "Typed during removal" or "Cancel this prompt")
-      if scenario.newer_during_removal then
-        local draft = state.queue[1]
-        eq({ draft.text, draft.local_only }, { "Cancel this prompt", true })
-        input.discard_rejected(state, draft.id)
-      end
-    end
-    eq(#held(), 0)
+    eq(buffer.line(state.composer_buf, 1), scenario.newer and "Newer unsent draft" or "")
+    eq(#requests, count)
+    eq(vim.tbl_map(function(entry) return { entry.id, entry.delivery, entry.local_only } end, state.queue),
+      { { unsent.id, "failed" } })
+    input.receive(state, { revision = state.input.revision + 1, suspended = true, upsert = {}, removed = { unsent.id } })
+    eq(#state.queue, 0)
   end
 end
 
@@ -237,34 +211,6 @@ T["retraction_into_queue_edit"] = function()
   -- The host's unsent entry is the only copy; the editor neither removes nor duplicates it.
   eq(#requests, count)
   eq(vim.tbl_map(function(entry) return { entry.id, entry.local_only } end, state.queue), { { unsent.id } })
-end
-
-T["retraction_keeps_the_host_copy_when_removal_fails"] = function()
-  local input = require("forge.views.harness.input_state")
-  local submission = require("forge.views.harness.prompt_submission")
-  local requests = mock_client.record()
-  notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
-  local state = { session = { id = "retraction-removal" }, queue = {}, composer_buf = buffer.scratch() }
-  input.attach(state, function() end)
-  requests[1].callback({ revision = 0, suspended = false, messages = {} })
-  local context = { document = "draft", buffer = state.composer_buf, is_current = function() return true end }
-  buffer.set(state.composer_buf, { "Retract me" })
-  submission.start(state, { context = context }, function() end)
-  local request = requests[#requests]
-  local message = vim.deepcopy(request.spec.params.action.message)
-  message.revision = 1
-  request.callback({ operation_id = request.spec.params.id, revision = 1, suspended = false, upsert = { message }, removed = {} })
-  local unsent = { id = "retracted:removal-failed", revision = 1, text = "Retract me", attachments = {},
-    purpose = { kind = "user" }, intent = "queue", delivery = "failed", error = "Interrupted before the model replied." }
-  input.receive(state, { revision = 2, suspended = true, upsert = { unsent }, removed = { message.id }, retracted = message.id })
-  requests[#requests].callback(nil, "Host stopped", { code = "outcome_unknown" })
-  eq(buffer.line(state.composer_buf, 1), "")
-  eq(vim.tbl_map(function(entry) return entry.id end, state.queue), { unsent.id })
-  -- If the owner really did commit removal but the reply was lost, reconciliation
-  -- still keeps one editor-held copy without authorizing it to be sent.
-  input.receive(state, { revision = 3, snapshot = { revision = 3, suspended = true, messages = {} } })
-  eq(vim.tbl_map(function(entry) return { entry.text, entry.draft_state } end, state.queue),
-    { { unsent.text, "unknown" } })
 end
 
 T["perform_settles_after_ownership_change"] = function()
@@ -575,23 +521,6 @@ T["withdrawn_entries_leave_the_queue_before_the_host_answers"] = function()
   commit.callback(nil, "edit conflict")
   eq(vim.tbl_map(function(entry) return entry.id end, state.queue), { queued.id })
 
-  -- A retraction the composer took back is removed by the editor; its host copy never renders.
-  state.composer_buf = buffer.scratch()
-  local shown = false
-  state.input.changed = function()
-    for _, entry in ipairs(state.queue) do if entry.id == "retracted:taken" then shown = true end end
-  end
-  input.submit(state, "Take me back", {}, "auto", nil, nil, function(check_only)
-    if not check_only then buffer.set(state.composer_buf, { "Take me back" }) end
-    return true
-  end)
-  local message = fixture.commit()
-  local unsent = { id = "retracted:taken", revision = 1, text = "Take me back", attachments = {},
-    purpose = { kind = "user" }, intent = "queue", delivery = "failed", error = "Interrupted before the model replied." }
-  input.receive(state, { revision = state.input.revision + 1, suspended = true, upsert = { unsent },
-    removed = { message.id }, retracted = message.id })
-  eq(requests[#requests].spec.params.action, { kind = "remove", id = unsent.id, revision = unsent.revision })
-  eq(shown, false)
 end
 
 T["failed_submission_returns_to_the_composer_or_its_row"] = function()
@@ -662,6 +591,141 @@ T["input_during_idle_compaction_waits_as_a_follow_up"] = function()
   eq(timers.fire(input.submission_notice_delay_ms), 1)
   eq(#state.pending_steer, 0)
   eq(vim.tbl_map(function(entry) return entry.text end, state.queue), { "After compaction" })
+end
+
+-- A steer sent while the provider is still starting its turn cannot be claimed yet. Held undrawn for
+-- the notice delay, it was in neither the composer nor the status split for half a second. A running
+-- turn takes the message as steering, so the steering section lists it from the start. Progress
+-- labels still wait for the delay, so a submission that settles promptly never shows one for a frame.
+T["steer_is_listed_at_once_and_labelled_after_the_notice_delay"] = function()
+  local deferred = dofile("nvim/lua/forge/tests/support/deferred.lua")
+  local fixture = placement_fixture("early-steer", "working")
+  local state, input = fixture.state, fixture.input
+  local timers = deferred.install({ input.submission_notice_delay_ms })
+  local staging = require("forge.views.harness.queue_editor").staging
+  local function texts(entries)
+    return vim.tbl_map(function(staged) return staged.text end, staging(state, nil, entries))
+  end
+
+  input.submit(state, "Also mention cache locality.", {}, "auto")
+  eq(texts(state.pending_steer), { "Also mention cache locality." })
+  eq(#state.pending_submit, 0)
+  local steer = fixture.commit()
+  eq(texts(state.pending_steer), { "Also mention cache locality." })
+  -- Still unclaimed when the delay passes, the steer says that it waits.
+  eq(timers.fire(input.submission_notice_delay_ms), 1)
+  eq(texts(state.pending_steer), { "[waiting] Also mention cache locality." })
+  fixture.deliver(steer, "delivering", "steering")
+  eq(texts(state.pending_steer), { "Also mention cache locality." })
+  for _, render in ipairs(fixture.renders) do eq(render.queue + render.handoff, 0) end
+
+  -- A follow-up the host confirms within the delay never reads `[submitting]`.
+  input.submit(state, "Confirmed follow-up", {}, "queue")
+  eq(texts(state.queue), { "Confirmed follow-up" })
+  fixture.commit()
+  eq(texts(state.queue), { "Confirmed follow-up" })
+  -- One the host has not answered when the delay passes does.
+  input.submit(state, "Unanswered follow-up", {}, "queue")
+  eq(texts(state.queue), { "Confirmed follow-up", "Unanswered follow-up" })
+  timers.fire(input.submission_notice_delay_ms)
+  eq(texts(state.queue), { "Confirmed follow-up", "[submitting] Unanswered follow-up" })
+end
+
+-- A prompt the owner claimed for its own turn is shown by that turn's exchange. Staging it as a
+-- follow-up once the notice delay passed gave the host a row it hid only while the exchange
+-- existed, so a Stop that removed the exchange to return the prompt drew the row under "Queued
+-- follow-up inputs" for a frame. Every input render is sampled, because the row lived one frame.
+T["claimed_prompt_stays_unstaged_through_an_early_stop"] = function()
+  local deferred = dofile("nvim/lua/forge/tests/support/deferred.lua")
+  local fixture = placement_fixture("early-stop", "idle")
+  local state, input, requests = fixture.state, fixture.input, fixture.requests
+  local timers = deferred.install({ input.submission_notice_delay_ms })
+  local function texts(entries)
+    return vim.tbl_map(function(entry) return entry.text end, entries)
+  end
+
+  -- A claimed prompt that returns to the queue unsent after the delay is drawn at once.
+  input.submit(state, "Returned unsent", {}, "auto")
+  local returned = fixture.commit()
+  state.status = { kind = "working" }
+  fixture.deliver(returned, "delivering", "turn")
+  eq(timers.fire(input.submission_notice_delay_ms), 1)
+  eq({ texts(state.queue), texts(state.pending_handoff) }, { {}, {} })
+  fixture.deliver(returned, "queued")
+  eq(texts(state.queue), { "Returned unsent" })
+  input.receive(state, { revision = state.input.revision + 1, suspended = false, upsert = {}, removed = { returned.id } })
+  fixture.renders = {}
+
+  -- The next prompt opens a turn of its own, from an idle session.
+  state.status = { kind = "idle" }
+  state.composer_buf = buffer.scratch()
+  input.submit(state, "Stop me early", {}, "auto", nil, nil, function(check_only)
+    if not check_only then buffer.set(state.composer_buf, { "Stop me early" }) end
+    return true
+  end)
+  local message = fixture.commit()
+  fixture.deliver(message, "delivering", "turn")
+  -- The provider is still starting the turn when the notice delay passes.
+  timers.fire(input.submission_notice_delay_ms)
+  -- The Stop retracts the prompt and then pauses the queue. The host's unsent copy is the only
+  -- copy: the editor sends nothing more and leaves the composer alone.
+  local unsent = { id = "retracted:early-stop", revision = 1, text = "Stop me early", attachments = {},
+    purpose = { kind = "user" }, intent = "queue", delivery = "failed",
+    error = "Interrupted before the model replied. Retry to send it again." }
+  local revision, count = state.input.revision, #requests
+  input.receive(state, { revision = revision + 1, suspended = false, upsert = { unsent },
+    removed = { message.id }, retracted = message.id })
+  input.receive(state, { revision = revision + 2,
+    snapshot = { revision = revision + 2, control_revision = 1, suspended = true, messages = { unsent } } })
+  eq(#requests, count)
+  eq(buffer.line(state.composer_buf, 1), "")
+  eq(texts(state.queue), { "Stop me early" })
+end
+
+-- A rejected prompt stays as a draft only the editor holds. Retrying it submits it again as a
+-- follow-up, which does not resume a queue a Stop paused, so the first press of the retry key
+-- left it waiting in the paused queue and only a second press ran it. One retry must queue the
+-- draft and resume the queue.
+T["retrying_a_returned_draft_resumes_the_paused_queue"] = function()
+  local fixture = placement_fixture("returned-draft-retry", "idle")
+  local state, input, requests = fixture.state, fixture.input, fixture.requests
+  state.composer_buf = buffer.scratch()
+  notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+  input.receive(state, { revision = state.input.revision + 1, suspended = true, control_revision = 1,
+    upsert = {}, removed = {} })
+  input.submit(state, "Stopped early", {}, "queue")
+  requests[#requests].callback({ revision = state.input.revision + 1, suspended = true, control_revision = 1,
+    upsert = {}, removed = {}, error = "Session unavailable" })
+  local draft = state.queue[1]
+  eq({ draft.text, draft.local_only, draft.draft_state }, { "Stopped early", true, "rejected" })
+
+  local count = #requests
+  input.retry(state, draft)
+  eq(#requests, count + 1)
+  local submit = requests[#requests]
+  eq({ submit.spec.params.action.kind, submit.spec.params.action.message.intent }, { "submit", "queue" })
+  -- The host queues the follow-up and leaves the queue paused.
+  local queued = vim.deepcopy(submit.spec.params.action.message)
+  queued.revision, queued.delivery = 1, "queued"
+  submit.callback({ operation_id = submit.spec.params.id, revision = state.input.revision + 1,
+    suspended = true, control_revision = 1, upsert = { queued }, removed = {} })
+  eq(#requests, count + 2)
+  local resume = requests[#requests].spec.params
+  eq({ resume.action, resume.control_revision }, { { kind = "resume" }, 1 })
+
+  -- A retry the host rejects resumes nothing: the draft stays for another attempt.
+  local function reject_newest()
+    requests[#requests].callback({ revision = state.input.revision + 1, suspended = true, control_revision = 1,
+      upsert = {}, removed = {}, error = "Session unavailable" })
+  end
+  input.submit(state, "Rejected prompt", {}, "queue")
+  reject_newest()
+  local rejected = vim.tbl_filter(function(entry) return entry.draft_state == "rejected" end, state.queue)[1]
+  eq(rejected.text, "Rejected prompt")
+  count = #requests
+  input.retry(state, rejected)
+  reject_newest()
+  eq(#requests, count + 1)
 end
 
 return T

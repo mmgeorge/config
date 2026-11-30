@@ -83,6 +83,9 @@ pub enum TestControlCommand {
     /// Never settle a later interrupt of the selected owner's turn, as a native side that
     /// stopped answering does; only forced termination then ends the turn.
     HoldInterrupt,
+    /// Never answer a later steer of the selected owner's turn, as a native side that answers a
+    /// steer only when its turn ends does; only forced termination then ends the request.
+    HoldSteer,
     /// Hold the selected owner's next native conversation rewind, as a slow native rewind does.
     /// The result names the hold, which `Wait` and `Release` then address like a response hold.
     HoldRewind,

@@ -624,7 +624,6 @@ impl HostInvocation {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         endpoint_result?;
-        relay_result?;
         if self.executor.mutation_failed() || self.endpoint.mutation_failed() {
             return Err(HostEffectFailure::Uncertain);
         }
@@ -634,6 +633,11 @@ impl HostInvocation {
             .map_err(|_| HostEffectFailure::Uncertain)?;
         if let Some(failure) = state.failure {
             return Err(failure);
+        }
+        if !(matches!(state.admission, Admission::Cancelled)
+            && relay_result == Err(HostEffectFailure::Retired))
+        {
+            relay_result?;
         }
         state.foreground_settled = true;
         Ok(())
@@ -920,7 +924,8 @@ impl HostInvocation {
                 {
                     return Ok(denial);
                 }
-                admitted.published = false;
+                // The exchange owner records and retires questions independently of their native reply.
+                admitted.published = call.name == "question_ask";
                 self.execute_call(call, &record, &mut admitted).await
             }
             .await;

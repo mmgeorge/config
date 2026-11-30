@@ -321,10 +321,14 @@ impl HarnessBroker {
         // never arrive, so the result settles as the stopped turn the restart runs again, exactly
         // as a running turn's restart does. Finalizing it as complete captured a checkpoint over
         // the delegation tree and ended the exchange with nothing left to continue it.
-        let waiting_for_children = self
-            .active_wait_projection
-            .as_ref()
-            .is_some_and(|wait| wait.exchange_id == transaction.state.interaction.id);
+        // The restart settles the children before this result wakes, and their last report
+        // clears the wait projection, so the projection alone missed a result that woke late:
+        // it finalized, and the exchange ended cancelled without running the parent again.
+        let waiting_for_children = transaction.collection_met_parked_result
+            || self
+                .active_wait_projection
+                .as_ref()
+                .is_some_and(|wait| wait.exchange_id == transaction.state.interaction.id);
         let outcome = match outcome {
             ForegroundOutcome::NativeReady(Ok(_))
                 if waiting_for_children

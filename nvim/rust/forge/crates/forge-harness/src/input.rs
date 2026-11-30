@@ -79,6 +79,64 @@ impl InputDeliveryGuard<'_> {
     }
 }
 
+/// Where a Stop leaves one message of the user queue.
+///
+/// [`SessionInputQueue::suspend_for_stop`] applies this to every user message in the commit that
+/// pauses the queue, so each message has exactly one place after the Stop. A prompt the Stop
+/// returns to the composer is retracted before that commit by [`SessionInputQueue::retract`],
+/// which leaves an unsent copy that this function then reads as [`Self::AwaitsRetry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopDisposition {
+    /// No owner claimed the message. It stays queued and unsent.
+    Held,
+    /// An owner claimed the message and the provider never received it. It returns to the queue
+    /// unsent, as a follow-up.
+    QueuedUnsent,
+    /// The Stop cannot prove that the send never reached the provider. The message is queued
+    /// again as a resend copy.
+    QueuedForResend,
+    /// The provider accepted the message, or the message has no receipt and its owner still
+    /// settles it. The stopped exchange keeps it, and its receipt settles the queue entry.
+    KeptInExchange,
+    /// The message failed before the Stop and waits for the user's retry, edit, or removal.
+    AwaitsRetry,
+}
+
+impl StopDisposition {
+    /// Choose the disposition from the message's delivery and its receipt.
+    ///
+    /// `receipt` is the record [`crate::provider::submission::Submission::retire_for_stop`]
+    /// returned for the message's submission, or `None` for a message that has none.
+    pub(crate) fn of(
+        delivery: InputDelivery,
+        receipt: Option<&crate::provider::submission::SubmissionRecord>,
+    ) -> Self {
+        match delivery {
+            InputDelivery::Queued => Self::Held,
+            InputDelivery::Failed => Self::AwaitsRetry,
+            InputDelivery::Accepted => Self::KeptInExchange,
+            // Only an accepted receipt proves the provider holds the message. Every other
+            // receipt state sends the message again, whatever intent an earlier retirement
+            // recorded, because a prompt sent twice costs less than a prompt that never ran.
+            InputDelivery::Delivering | InputDelivery::Unknown => match receipt {
+                None => Self::KeptInExchange,
+                Some(record) => {
+                    use crate::provider::submission::SubmissionState;
+                    match record.delivery {
+                        SubmissionState::Accepted { .. } => Self::KeptInExchange,
+                        SubmissionState::Sending { .. } | SubmissionState::Discarded => {
+                            Self::QueuedForResend
+                        }
+                        SubmissionState::Prepared | SubmissionState::Cancelled => {
+                            Self::QueuedUnsent
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputDelivery {
@@ -135,6 +193,22 @@ pub enum InputPurpose {
         completed_turn_id: crate::task::TaskTurnId,
         reason: String,
     },
+}
+
+impl InputPurpose {
+    /// An independently authorized task input or reply can pass parked composer drafts.
+    ///
+    /// A task entry exists only while its task runs, and a Stop pauses the task itself, so the
+    /// pause of the composer queue never has to hold one.
+    pub(crate) fn runs_while_queue_paused(&self) -> bool {
+        matches!(
+            self,
+            Self::Question { .. }
+                | Self::Clarification { .. }
+                | Self::TaskEntry { .. }
+                | Self::TaskContinuation { .. }
+        )
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -206,7 +280,7 @@ pub struct InputUpdate {
     pub(crate) error_code: Option<InputRejection>,
     pub prepend: bool,
     /// Identity of the input this update retracted. A retracted user prompt's unsent copy is the
-    /// update's only upsert, which the editor removes once its composer holds the text.
+    /// update's only upsert, and it stays in the queue for the user to retry, edit, or remove.
     pub retracted: Option<String>,
 }
 
@@ -217,6 +291,20 @@ pub struct InputSnapshot {
     pub suspended: bool,
     pub control_revision: u64,
     pub control_operation_id: Option<String>,
+}
+
+impl InputSnapshot {
+    /// Only deliverable composer input takes priority over the active task's next step.
+    pub(crate) fn user_input_waiting(&self) -> bool {
+        !self.suspended
+            && self.messages.iter().any(|message| {
+                matches!(message.purpose, InputPurpose::User)
+                    && !matches!(
+                        message.delivery(),
+                        InputDelivery::Accepted | InputDelivery::Delivering
+                    )
+            })
+    }
 }
 
 #[derive(Clone, Default)]
@@ -290,8 +378,10 @@ impl SessionInputQueue {
                 .revision
                 .checked_add(1)
                 .context("input revision exhausted")?;
-            // Preserve uncertain sends; accepted, retracted, or discarded inputs cannot be replayed.
+            // Retain receipt evidence and complete the queue side of any committed Stop retirement.
             let mut cancelled = std::collections::HashSet::new();
+            let mut restored_drafts = Vec::new();
+            let automatic = Self::automatic_prompts(&state.snapshot.messages);
             for message in &mut state.snapshot.messages {
                 if message.reservation().is_some() {
                     message.reserve(None)?;
@@ -356,14 +446,38 @@ impl SessionInputQueue {
                         // Retirement can commit before the queue sees it. Preserve explicit
                         // return intent without treating ordinary cancellation as queued work.
                         crate::provider::submission::SubmissionState::Cancelled
+                            if channel == InputChannel::User
+                                && record.restores_draft_after_stop() =>
+                        {
+                            let draft = message
+                                .retracted_copy(format!("retracted:{}", uuid::Uuid::new_v4()));
+                            state.submitted.insert(draft.id.clone());
+                            // The copy takes the place `retract_at` would have given it.
+                            if message.keeps_queue_place() {
+                                *message = draft;
+                                continue;
+                            }
+                            cancelled.insert(message.id.clone());
+                            restored_drafts.push(draft);
+                        }
+                        crate::provider::submission::SubmissionState::Cancelled
                             if (channel == InputChannel::CheckResults
                                 || record.returns_to_queue())
                                 && message.delivery() != InputDelivery::Failed =>
                         {
+                            if record.retired_for_stop() {
+                                message.intent = InputIntent::Queue;
+                            }
                             message.queue();
                         }
                         crate::provider::submission::SubmissionState::Cancelled
                             if message.delivery() == InputDelivery::Failed => {}
+                        crate::provider::submission::SubmissionState::Discarded
+                            if channel == InputChannel::User && record.resends_after_stop() =>
+                        {
+                            message.queue_resend(submission.receipt_id().clone());
+                            state.submitted.insert(message.id.clone());
+                        }
                         crate::provider::submission::SubmissionState::Cancelled
                         | crate::provider::submission::SubmissionState::Discarded => {
                             cancelled.insert(message.id.clone());
@@ -381,9 +495,16 @@ impl SessionInputQueue {
                         .context("input message revision exhausted")?;
                 }
             }
+            // Recovery holds every restored prompt as a Stop does, and the loop above completes a
+            // Stop whose receipt retirement committed before its queue update, so the automatic
+            // prompts take the place a Stop gives them.
+            if channel == InputChannel::User {
+                Self::order_behind_resends(&mut state.snapshot.messages, &automatic);
+            }
             state.snapshot.messages.retain(|message| {
                 message.delivery() != InputDelivery::Accepted && !cancelled.contains(&message.id)
             });
+            state.snapshot.messages.extend(restored_drafts);
             if channel == InputChannel::User && !state.snapshot.messages.is_empty() {
                 state.snapshot.suspended = true;
             }
@@ -614,6 +735,55 @@ impl SessionInputQueue {
         drop(retained);
         self.changed.notify_one();
         Ok(Some(update))
+    }
+
+    /// Clear pending and in-flight results for the stopped conversation.
+    pub(crate) fn retire_stopped_check_inputs(
+        &self,
+        retired_runs: Option<&std::collections::HashSet<String>>,
+    ) -> Result<()> {
+        ensure!(
+            self.channel == InputChannel::CheckResults,
+            "expected the check result queue"
+        );
+        let mut retained = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("input queue lock poisoned"))?;
+        let should_retire = |message: &InputMessage| {
+            retired_runs.is_none_or(|runs| {
+            matches!(&message.purpose, InputPurpose::CheckResult { run_id, .. } if runs.contains(run_id))
+                || message.turn().is_some_and(|turn| turn.check_results().any(|result| runs.contains(&result.run_id)))
+        })
+        };
+        if let Some(submissions) = &self.submissions {
+            for id in retained
+                .snapshot
+                .messages
+                .iter()
+                .filter(|message| should_retire(message))
+                .filter_map(InputMessage::submission_id)
+            {
+                submissions.submission(id)?.discard()?;
+            }
+        }
+        let mut state = retained.clone();
+        let mut update = InputUpdate::default();
+        state.snapshot.messages.retain(|message| {
+            let remove = should_retire(message);
+            if remove {
+                update.removed.push(message.id.clone());
+            }
+            !remove
+        });
+        if update.removed.is_empty() {
+            return Ok(());
+        }
+        Self::advance(&mut state.snapshot, &mut update);
+        self.commit(&mut retained, state)?;
+        drop(retained);
+        self.changed.notify_one();
+        Ok(())
     }
 
     /// Publish an input reservation committed with its owning workflow transaction.
@@ -1044,6 +1214,175 @@ impl SessionInputQueue {
         Ok(update)
     }
 
+    /// Pause automatic delivery and preserve any user input whose receipt could not settle.
+    ///
+    /// `unproven` names the input whose accepted receipt proves nothing, because the Stop ends
+    /// the provider process before the provider showed that it took the input. That input is
+    /// queued for resend like a send of unknown delivery.
+    pub(crate) fn suspend_for_stop(
+        &self,
+        operation_id: &str,
+        unproven: Option<&str>,
+    ) -> Result<InputUpdate> {
+        ensure!(
+            self.channel == InputChannel::User,
+            "expected the user input queue"
+        );
+        let mut retained = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("input queue lock poisoned"))?;
+        let mut state = retained.clone();
+        let mut update = InputUpdate::default();
+        if let Some(submissions) = &self.submissions {
+            // The Stop pauses the task, and resuming it schedules a new input. A task input
+            // whose send the provider never accepted would otherwise settle as delivery
+            // unknown, which no user action on a task input resolves and which blocks the
+            // resume's own input.
+            let mut stopped = Vec::new();
+            for message in &state.snapshot.messages {
+                if !matches!(
+                    message.purpose,
+                    InputPurpose::TaskEntry { .. } | InputPurpose::TaskContinuation { .. }
+                ) || !matches!(
+                    message.delivery(),
+                    InputDelivery::Delivering | InputDelivery::Unknown
+                ) {
+                    continue;
+                }
+                let Some(id) = message.submission_id() else {
+                    continue;
+                };
+                let record = submissions.submission(id)?.retire_for_stop()?;
+                if !matches!(
+                    record.delivery,
+                    crate::provider::submission::SubmissionState::Accepted { .. }
+                ) {
+                    stopped.push(message.id.clone());
+                }
+            }
+            state
+                .snapshot
+                .messages
+                .retain(|message| !stopped.contains(&message.id));
+            update.removed = stopped;
+        }
+        let automatic = Self::automatic_prompts(&state.snapshot.messages);
+        if let Some(submissions) = &self.submissions {
+            for message in &mut state.snapshot.messages {
+                if !matches!(message.purpose, InputPurpose::User) {
+                    continue;
+                }
+                let unproven = unproven == Some(message.id.as_str());
+                // Only a send in flight has a receipt for the Stop to retire.
+                let submission = match message.delivery() {
+                    InputDelivery::Delivering | InputDelivery::Unknown => message
+                        .submission_id()
+                        .map(|id| submissions.submission(id))
+                        .transpose()?,
+                    InputDelivery::Accepted if unproven => message
+                        .submission_id()
+                        .map(|id| submissions.submission(id))
+                        .transpose()?,
+                    InputDelivery::Queued | InputDelivery::Accepted | InputDelivery::Failed => None,
+                };
+                let record = submission
+                    .as_ref()
+                    .map(|submission| {
+                        if unproven {
+                            submission.retire_unproven_for_stop()
+                        } else {
+                            submission.retire_for_stop()
+                        }
+                    })
+                    .transpose()?;
+                let disposition = match (message.delivery(), record.as_ref()) {
+                    // The queue entry already reads accepted, so its receipt decides.
+                    (InputDelivery::Accepted, Some(record)) if record.resends_after_stop() => {
+                        StopDisposition::QueuedForResend
+                    }
+                    (delivery, record) => StopDisposition::of(delivery, record),
+                };
+                match disposition {
+                    StopDisposition::QueuedForResend => {
+                        let submission = submission.context("a resend has a receipt")?;
+                        message.queue_resend(submission.receipt_id().clone());
+                        state.submitted.insert(message.id.clone());
+                    }
+                    StopDisposition::QueuedUnsent => {
+                        message.intent = InputIntent::Queue;
+                        message.queue();
+                    }
+                    StopDisposition::Held
+                    | StopDisposition::KeptInExchange
+                    | StopDisposition::AwaitsRetry => continue,
+                }
+                message.revision = message
+                    .revision
+                    .checked_add(1)
+                    .context("input message revision exhausted")?;
+            }
+        }
+        Self::order_behind_resends(&mut state.snapshot.messages, &automatic);
+        state.snapshot.suspended = true;
+        state.snapshot.control_operation_id = Some(operation_id.to_owned());
+        state.snapshot.control_revision += 1;
+        Self::advance(&mut state.snapshot, &mut update);
+        self.commit(&mut retained, state)?;
+        drop(retained);
+        self.changed.notify_one();
+        Ok(update)
+    }
+
+    /// Mark, by position, the user prompts that entered `messages` as automatic submissions.
+    ///
+    /// Call before a Stop or recovery converts entries, because both turn a returned prompt into
+    /// a follow-up, and pass the result to [`Self::order_behind_resends`] afterwards.
+    fn automatic_prompts(messages: &[InputMessage]) -> Vec<bool> {
+        messages
+            .iter()
+            .map(InputMessage::is_direct_prompt)
+            .collect()
+    }
+
+    /// Place the automatic prompts a Stop holds behind the resend copies of earlier Stops.
+    ///
+    /// A new automatic prompt enters ahead of every queued entry so that it runs first, which
+    /// puts it ahead of the copies earlier Stops queued for resend. A Stop that returns it, or
+    /// that finds it still unclaimed, leaves it at that position, so several stopped prompts
+    /// would wait newest first and a resume would run them in reverse. Those copies are older
+    /// than every such prompt, so each prompt marked in `automatic` that now waits unsent moves
+    /// directly behind the last of them, keeping the prompts' own order. An entry that was not an
+    /// automatic prompt, such as a resend copy or a follow-up stopped while it ran in queue
+    /// order, already sits where it was submitted and stays. Explicitly queued follow-ups
+    /// therefore remain behind everything a Stop returned.
+    fn order_behind_resends(messages: &mut Vec<InputMessage>, automatic: &[bool]) {
+        debug_assert_eq!(messages.len(), automatic.len());
+        let held = |index: usize, message: &InputMessage| {
+            automatic[index] && message.delivery() == InputDelivery::Queued
+        };
+        let Some(last_resend) = messages
+            .iter()
+            .enumerate()
+            .rposition(|(index, message)| message.awaits_resend() && !held(index, message))
+        else {
+            return;
+        };
+        let (mut ahead, mut returned, mut behind) = (Vec::new(), Vec::new(), Vec::new());
+        for (index, message) in std::mem::take(messages).into_iter().enumerate() {
+            if index > last_resend {
+                behind.push(message);
+            } else if held(index, &message) {
+                returned.push(message);
+            } else {
+                ahead.push(message);
+            }
+        }
+        messages.extend(ahead);
+        messages.extend(returned);
+        messages.extend(behind);
+    }
+
     /// Retract the newest user prompt that no owner has claimed yet.
     ///
     /// A cancel can run before the owner claims a just-submitted prompt. That cancel
@@ -1051,6 +1390,10 @@ impl SessionInputQueue {
     /// right after the user interrupted it. Retracting it returns the draft to the composer
     /// as a cancel of started work does, through the unsent copy [`Self::retract`] describes.
     /// Deliberately queued follow-ups stay queued.
+    ///
+    /// A paused queue starts nothing, so it has no such prompt. An automatic prompt waiting
+    /// there is one an earlier Stop held, such as a steer that Stop found unclaimed, and it
+    /// already shows as a queue entry. A cancel with nothing running leaves it in place.
     pub(crate) fn retract_unclaimed_submission(
         &self,
         operation_id: &str,
@@ -1059,6 +1402,9 @@ impl SessionInputQueue {
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("input queue lock poisoned"))?;
+        if retained.snapshot.suspended {
+            return Ok(None);
+        }
         let mut state = retained.clone();
         let Some(index) = state.snapshot.messages.iter().rposition(|message| {
             matches!(message.purpose, InputPurpose::User)
@@ -1115,6 +1461,9 @@ impl SessionInputQueue {
     ///
     /// Harness-produced input carries no user text, and its task or question keeps the authority
     /// to produce it again, so only a user prompt leaves a copy behind.
+    ///
+    /// The copy of a message that [`InputMessage::keeps_queue_place`] replaces it at `index`.
+    /// The copy of an automatic prompt goes to the back of the queue.
     fn retract_at(state: &mut InputState, index: usize) -> InputUpdate {
         let retracted = state.snapshot.messages.remove(index);
         let mut update = InputUpdate {
@@ -1128,10 +1477,14 @@ impl SessionInputQueue {
                     retracted.retracted_copy(format!("retracted:{}", uuid::Uuid::new_v4()));
                 state.submitted.insert(unsent.id.clone());
                 update.upsert.push(unsent.clone());
-                // A failed entry blocks every claim behind it. At the back of the queue the copy
-                // blocks neither the follow-ups already queued nor a newer prompt, which enters
-                // ahead of follow-ups.
-                state.snapshot.messages.push(unsent);
+                if retracted.keeps_queue_place() {
+                    state.snapshot.messages.insert(index, unsent);
+                } else {
+                    // A failed entry blocks every claim behind it. At the back of the queue the
+                    // copy blocks neither the follow-ups already queued nor a newer prompt, which
+                    // enters ahead of follow-ups.
+                    state.snapshot.messages.push(unsent);
+                }
             }
             InputPurpose::CheckResult { .. }
             | InputPurpose::Clarification { .. }
@@ -1165,11 +1518,7 @@ impl SessionInputQueue {
             return Ok(None);
         };
         let message = &snapshot.messages[index];
-        if (snapshot.suspended
-            && !matches!(
-                message.purpose,
-                InputPurpose::Question { .. } | InputPurpose::Clarification { .. }
-            ))
+        if (snapshot.suspended && !message.purpose.runs_while_queue_paused())
             || snapshot
                 .messages
                 .iter()
@@ -1184,6 +1533,7 @@ impl SessionInputQueue {
             || (matches!(message.purpose, InputPurpose::TaskContinuation { .. })
                 && snapshot.messages.iter().any(|other| {
                     !matches!(other.purpose, InputPurpose::TaskContinuation { .. })
+                        && (!snapshot.suspended || other.purpose.runs_while_queue_paused())
                         && !matches!(
                             other.delivery(),
                             InputDelivery::Delivering | InputDelivery::Accepted
@@ -1206,19 +1556,12 @@ impl SessionInputQueue {
             let steering_precedes_queue = route == InputRoute::Steering
                 && previous.intent == InputIntent::Queue
                 && previous.delivery() == InputDelivery::Queued;
-            let question_precedes_suspended = snapshot.suspended
-                && matches!(
-                    message.purpose,
-                    InputPurpose::Question { .. } | InputPurpose::Clarification { .. }
-                )
-                && !matches!(
-                    previous.purpose,
-                    InputPurpose::Question { .. } | InputPurpose::Clarification { .. }
-                );
+            let previous_is_paused =
+                snapshot.suspended && !previous.purpose.runs_while_queue_paused();
             if user_precedes_continuation
                 || user_precedes_result
                 || steering_precedes_queue
-                || question_precedes_suspended
+                || previous_is_paused
             {
                 return false;
             }

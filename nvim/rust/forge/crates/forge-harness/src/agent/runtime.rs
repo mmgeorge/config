@@ -24,6 +24,7 @@ pub struct AgentRuntime {
     pub request: ProviderRequest,
     pub task_id: String,
     pub cancellation: watch::Receiver<bool>,
+    pub(crate) coordinator: Arc<crate::agent::AgentCoordinator>,
     pub sender: AgentCommandSender,
     pub(crate) lsp_lease: Option<crate::tools::lsp::LspLease>,
 }
@@ -171,6 +172,13 @@ impl AgentRuntime {
                         if *self.cancellation.borrow_and_update() {
                             cancelled = true;
                             retry_admission.close();
+                            if self.coordinator.interruption(owner.agent_id().as_str(), &self.task_id)
+                                == Some(crate::agent::AgentSource::User)
+                            {
+                                engine.begin_forced_stop();
+                                self.provider.session_terminate_native(&owner).await?;
+                                break Err(crate::broker::TurnCancelled.into());
+                            }
                             engine.close_admission();
                             // Keep the original readiness waiter alive until its interrupted native turn is settled.
                             let collected = collect_interrupted_attempt(

@@ -452,4 +452,33 @@ impl SessionOpening {
             OpenState::Closed(pending) => *state = OpenState::Closed(pending),
         }
     }
+
+    /// Select the exact cancelled open whose adapter still owns cleanup.
+    pub(super) fn pending_id(&self) -> Option<forge_provider_api::OperationId> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*state {
+            OpenState::Pending(pending) | OpenState::Closed(Some(pending)) => {
+                Some(pending.operation.context().id().clone())
+            }
+            OpenState::Idle | OpenState::Closed(None) => None,
+        }
+    }
+
+    /// Discard the retained request after the adapter proves the exact open has been collected.
+    pub(super) fn release_stopped(&self, id: &forge_provider_api::OperationId) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let OpenState::Closed(pending) = &mut *state
+            && pending
+                .as_ref()
+                .is_some_and(|pending| pending.operation.context().id() == id)
+        {
+            pending.take();
+        }
+    }
 }

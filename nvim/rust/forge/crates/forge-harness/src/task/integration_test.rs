@@ -175,3 +175,34 @@ fn a_stalled_goal_records_why_it_is_blocked() -> Result<()> {
     );
     Ok(())
 }
+
+/// A resume sends the task's first instruction again until one of its turns was observed.
+///
+/// Claude Code, interrupted two seconds into a plan's first turn, had accepted the request and
+/// kept no record of it. The resume sent only its resume step, and the model asked which plan to
+/// continue until planning stopped for lack of progress.
+#[test]
+fn an_accepted_entry_stays_the_resume_instruction_until_a_turn_is_observed() -> Result<()> {
+    use super::TaskInputDelivery;
+    let mut task = Task::goal("Fixture goal".into(), Default::default(), 1).draft();
+    let instruction = crate::plan::task_step(forge_provider_api::forge::TaskStep::GoalResume);
+    task.request_entry(instruction.clone(), 2)?;
+    // An entry the provider has not accepted is resent by its own pending delivery.
+    assert!(task.unobserved_entry().is_none());
+    task.entry.as_mut().unwrap().delivery = TaskInputDelivery::Accepted;
+    assert_eq!(
+        task.unobserved_entry().map(|input| input.label()),
+        Some(instruction.label())
+    );
+    let mut observed = task.clone();
+    observed.observed_turn = Some(TaskTurnId {
+        exchange_ordinal: 1,
+        turn_ordinal: 1,
+    });
+    assert!(observed.unobserved_entry().is_none());
+    // A resume's own entry carries the resume step, not the task's first instruction.
+    task.request_resume_entry(instruction, 3)?;
+    task.entry.as_mut().unwrap().delivery = TaskInputDelivery::Accepted;
+    assert!(task.unobserved_entry().is_none());
+    Ok(())
+}

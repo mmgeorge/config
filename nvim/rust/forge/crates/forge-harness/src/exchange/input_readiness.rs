@@ -142,17 +142,11 @@ pub(crate) fn select_pending_input(
         .messages
         .iter()
         .any(|message| message.delivery() == InputDelivery::Unknown)
-        || input.suspended
-            && !input.messages.iter().any(|message| {
-                matches!(
-                    message.purpose,
-                    InputPurpose::Question { .. } | InputPurpose::Clarification { .. }
-                )
-            })
     {
         return Ok(PendingInput::Waiting);
     }
     let questions_block_work = questions_block_task_work(&input, questions)?;
+    let suspended = input.suspended;
     let mut pending: Vec<_> = input
         .messages
         .into_iter()
@@ -163,6 +157,12 @@ pub(crate) fn select_pending_input(
             )
         })
         .collect();
+    if suspended {
+        pending.retain(|message| message.purpose.runs_while_queue_paused());
+        if pending.is_empty() {
+            return Ok(PendingInput::Waiting);
+        }
+    }
     if pending.is_empty() {
         return Ok(PendingInput::Empty);
     }
@@ -192,22 +192,6 @@ pub(crate) fn select_pending_input(
             .required_pending()
     {
         return Ok(PendingInput::Waiting);
-    }
-    if input.suspended
-        && !matches!(
-            message.purpose,
-            InputPurpose::Question { .. } | InputPurpose::Clarification { .. }
-        )
-    {
-        let Some(position) = pending.iter().position(|message| {
-            matches!(
-                message.purpose,
-                InputPurpose::Question { .. } | InputPurpose::Clarification { .. }
-            )
-        }) else {
-            return Ok(PendingInput::Waiting);
-        };
-        message = pending.remove(position);
     }
     if questions_block_work
         && matches!(
@@ -306,9 +290,9 @@ pub(crate) enum TaskSuccessor {
 /// queued input for it appears only after the finished input settles, and Execute checks have no
 /// queued input at all. Between those steps the session would otherwise read idle. This applies
 /// the facts the producers apply before they start that work: the task runs, its input is still
-/// pending, the exchange it continues completed (`source_complete`), no question, answer, queued
-/// user message, suspension, or approval holds it back, and a check continuation starts only when
-/// no check run is collecting.
+/// pending, the exchange it continues completed (`source_complete`), no question, answer,
+/// deliverable composer message, or approval holds it back, and a continuation starts only when
+/// no check run is collecting. A running task can continue while composer drafts are parked.
 pub(crate) fn task_successor_pending(
     task: Option<&crate::task::Task>,
     input: &InputSnapshot,
@@ -320,17 +304,13 @@ pub(crate) fn task_successor_pending(
     let Some(task) = task.filter(|task| task.status() == TaskStatus::Running) else {
         return Ok(None);
     };
-    let user_waiting = input.messages.iter().any(|message| {
-        matches!(message.purpose, InputPurpose::User)
-            && !matches!(
-                message.delivery(),
-                InputDelivery::Accepted | InputDelivery::Delivering
-            )
-    });
-    if input.suspended
-        || user_waiting
+    if input.user_input_waiting()
         || gates.has_approval
         || questions_block_task_work(input, questions)?
+        || input
+            .messages
+            .iter()
+            .any(|message| message.delivery() == InputDelivery::Unknown)
     {
         return Ok(None);
     }
@@ -524,7 +504,10 @@ mod tests {
             suspended: true,
             ..idle.clone()
         };
-        assert_eq!(successor(&task, &suspended, open, true)?, None);
+        assert_eq!(
+            successor(&task, &suspended, open, true)?,
+            Some(TaskSuccessor::Checks)
+        );
         // A queued user message runs first, so the checks are not what starts next.
         let user_waiting = InputSnapshot {
             messages: vec![InputMessage::queued(crate::input::InputDraft {
@@ -538,6 +521,18 @@ mod tests {
             ..idle.clone()
         };
         assert_eq!(successor(&task, &user_waiting, open, true)?, None);
+        assert_eq!(
+            successor(
+                &task,
+                &InputSnapshot {
+                    suspended: true,
+                    ..user_waiting
+                },
+                open,
+                true
+            )?,
+            Some(TaskSuccessor::Checks)
+        );
         // Accepted work already started; nothing remains to predict.
         task.edit(|snapshot| {
             if let Some(continuation) = snapshot

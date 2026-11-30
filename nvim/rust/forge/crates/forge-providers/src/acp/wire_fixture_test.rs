@@ -26,6 +26,8 @@ struct FixtureReceipt {
     state: Mutex<ReceiptState>,
     acceptance_started: tokio::sync::Notify,
     acceptance_release: tokio::sync::Notify,
+    /// Wakes a scenario that waits for the adapter to commit acceptance.
+    acceptance_recorded: tokio::sync::Notify,
 }
 
 impl FixtureReceipt {
@@ -40,6 +42,7 @@ impl FixtureReceipt {
             state: Mutex::new(ReceiptState::default()),
             acceptance_started: Default::default(),
             acceptance_release: Default::default(),
+            acceptance_recorded: Default::default(),
         })
     }
 }
@@ -80,6 +83,7 @@ impl InputReceipt for FixtureReceipt {
             .into());
         }
         state.accepted = true;
+        self.acceptance_recorded.notify_one();
         Ok(())
     }
     async fn record_rejected(self: Arc<Self>, _: ProviderError) -> Result<(), ProviderError> {
@@ -120,9 +124,11 @@ fn wire_peer_handler(mode: String) -> super::in_memory_peer::PeerHandler {
         let Some(request_id) = request.get("id").filter(|id| !id.is_null()).cloned() else {
             if method == "session/cancel" && mode == "cancel_multiple" {
                 cancelled = true;
-                outgoing.extend(pending_cancellation.drain(..).map(|prompt_id| {
-                    json!({"id":prompt_id,"result":{"stopReason":"cancelled"}})
-                }));
+                outgoing.extend(
+                    pending_cancellation.drain(..).map(
+                        |prompt_id| json!({"id":prompt_id,"result":{"stopReason":"cancelled"}}),
+                    ),
+                );
             }
             if method == "session/cancel"
                 && mode != "held_cancel"
@@ -456,6 +462,7 @@ async fn prompt_terminal_response_commits_native_acceptance_and_normalizes_cance
                 Some(receipt.clone()),
                 None,
                 None,
+                None,
             )
             .await;
         assert!(result.is_ok());
@@ -490,6 +497,7 @@ async fn early_root_reply_cannot_accept_pending_steer() {
         Some(original_receipt.clone()),
         None,
         None,
+        None,
     );
     tokio::pin!(original);
     assert!(futures_util::poll!(&mut original).is_pending());
@@ -499,6 +507,7 @@ async fn early_root_reply_cannot_accept_pending_steer() {
         json!({"sessionId":"fixture","prompt":[{"type":"text","text":"steer"}]}),
         Some(steer_receipt.clone()),
         Some(&dispatch),
+        None,
         None,
     );
     tokio::pin!(steer);
@@ -532,6 +541,7 @@ async fn later_root_reply_owns_the_exchange_outcome() {
         Some(FixtureReceipt::named("root")),
         None,
         None,
+        None,
     );
     tokio::pin!(root);
     assert!(futures_util::poll!(&mut root).is_pending());
@@ -542,6 +552,7 @@ async fn later_root_reply_owns_the_exchange_outcome() {
             AcpSubmission::Steer,
             json!({"sessionId":"fixture","prompt":[{"type":"text","text":"steer"}]}),
             Some(FixtureReceipt::named("steer")),
+            None,
             None,
             None,
         )
@@ -572,6 +583,7 @@ async fn wire_reply_order_survives_reverse_waiter_order() {
         Some(FixtureReceipt::named("root")),
         None,
         None,
+        None,
     );
     let steer = fixture.connection.submit(
         AcpSubmission::Steer,
@@ -579,12 +591,17 @@ async fn wire_reply_order_survives_reverse_waiter_order() {
         Some(FixtureReceipt::named("steer")),
         None,
         None,
+        None,
     );
     tokio::pin!(root, steer);
     assert!(futures_util::poll!(&mut root).is_pending());
     assert!(futures_util::poll!(&mut steer).is_pending());
     // The peer replies to the steer first, then releases the root before acknowledging this call.
-    fixture.connection.request("fixture/release", json!({})).await.unwrap();
+    fixture
+        .connection
+        .request("fixture/release", json!({}))
+        .await
+        .unwrap();
     let root = root.await.unwrap();
     let steer = steer.await.unwrap();
     assert_eq!(
@@ -607,6 +624,7 @@ async fn last_native_reply_fences_late_steers_and_stop() {
             Some(FixtureReceipt::named(text)),
             None,
             Some(&cancellation),
+            None,
         )
     };
     let root = submit(AcpSubmission::Prompt, "root");
@@ -620,7 +638,11 @@ async fn last_native_reply_fences_late_steers_and_stop() {
     first.await.unwrap();
 
     // Let the peer reply to the last steer without polling its receipt worker.
-    fixture.connection.request("fixture/release", json!({})).await.unwrap();
+    fixture
+        .connection
+        .request("fixture/release", json!({}))
+        .await
+        .unwrap();
     let late = submit(AcpSubmission::Steer, "after terminal");
     tokio::pin!(late);
     assert!(matches!(
@@ -629,10 +651,25 @@ async fn last_native_reply_fences_late_steers_and_stop() {
     ));
     cancellation.notify(&fixture.connection, "fixture").unwrap();
     second.await.unwrap();
-    fixture.connection.request("fixture/barrier", json!({})).await.unwrap();
-    assert!(fixture.peer.requests().iter().all(|request| request["method"] != "session/cancel"));
+    fixture
+        .connection
+        .request("fixture/barrier", json!({}))
+        .await
+        .unwrap();
+    assert!(
+        fixture
+            .peer
+            .requests()
+            .iter()
+            .all(|request| request["method"] != "session/cancel")
+    );
     assert_eq!(
-        fixture.peer.requests().iter().filter(|request| request["method"] == "session/prompt").count(),
+        fixture
+            .peer
+            .requests()
+            .iter()
+            .filter(|request| request["method"] == "session/prompt")
+            .count(),
         3,
     );
     fixture.connection.shutdown().await.unwrap();
@@ -654,6 +691,7 @@ async fn cancelled_invocation_does_not_publish_another_prompt() {
             Some(receipt.clone()),
             None,
             Some(&cancellation),
+            None,
         )
         .await;
     assert!(matches!(result, Err(ProviderError::NotConsumed)));
@@ -687,6 +725,7 @@ async fn prevented_root_prompt_reports_clean_cancellation() {
             Some(receipt.clone()),
             None,
             Some(&cancellation),
+            None,
         )
         .await;
     assert!(result.unwrap_err().is_clean_cancellation());
@@ -715,6 +754,7 @@ async fn one_wire_cancel_follows_all_published_prompts_and_prevents_late_steer()
         Some(original_receipt.clone()),
         None,
         Some(&cancellation),
+        None,
     );
     tokio::pin!(original);
     assert!(futures_util::poll!(&mut original).is_pending());
@@ -725,6 +765,7 @@ async fn one_wire_cancel_follows_all_published_prompts_and_prevents_late_steer()
         Some(steer_receipt.clone()),
         None,
         Some(&cancellation),
+        None,
     );
     tokio::pin!(steer);
     assert!(futures_util::poll!(&mut steer).is_pending());
@@ -740,6 +781,7 @@ async fn one_wire_cancel_follows_all_published_prompts_and_prevents_late_steer()
             Some(late_receipt.clone()),
             None,
             Some(&cancellation),
+            None,
         )
         .await;
     assert!(matches!(late, Err(ProviderError::NotConsumed)));
@@ -764,7 +806,13 @@ async fn one_wire_cancel_follows_all_published_prompts_and_prevents_late_steer()
         .collect::<Vec<_>>();
     assert_eq!(
         methods,
-        ["initialize", "session/new", "session/prompt", "session/prompt", "session/cancel"],
+        [
+            "initialize",
+            "session/new",
+            "session/prompt",
+            "session/prompt",
+            "session/cancel"
+        ],
     );
     fixture.connection.shutdown().await.unwrap();
 }
@@ -831,8 +879,7 @@ fn fixture_prompt_with_receipt(
     receipt: Arc<FixtureReceipt>,
 ) -> forge_provider_api::PromptRequest {
     let host = Arc::new(InstructionTurnHost);
-    let scope =
-        forge_provider_api::InvocationScope::new(opened.binding.thread_id.clone(), prompt);
+    let scope = forge_provider_api::InvocationScope::new(opened.binding.thread_id.clone(), prompt);
     let attempt_id = receipt.attempt_id().unwrap();
     let (dispatch, _confirmation) = forge_provider_api::submission::DispatchReporter::channel(
         opened.binding.id.clone(),
@@ -919,8 +966,29 @@ async fn send_instruction_fixture_prompt(
     context
 }
 
+/// Wait until the adapter accepts `receipt` while its held `prompt` is still running.
+///
+/// The caller runs on a paused clock. The bound then elapses only once the adapter is idle, so
+/// a prompt that the agent's activity did not accept fails at once instead of hanging.
+async fn accepted_while_running<Output: std::fmt::Debug>(
+    receipt: &FixtureReceipt,
+    prompt: &mut (impl std::future::Future<Output = Output> + Unpin),
+) {
+    let accepted = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        tokio::select! {
+            () = receipt.acceptance_recorded.notified() => {},
+            result = prompt => panic!("held prompt returned early: {result:?}"),
+        }
+    })
+    .await;
+    assert!(
+        accepted.is_ok(),
+        "the agent's streamed answer did not accept the prompt it answers",
+    );
+}
+
 /// Unblock the host's unbounded interrupt by reaping the exact unresponsive transport.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn forced_binding_collection_reaps_unresponsive_native_prompt() {
     use forge_provider_api::{CancelRequest, InterruptInput, provider::Provider};
 
@@ -930,10 +998,8 @@ async fn forced_binding_collection_reaps_unresponsive_native_prompt() {
     let request = fixture_prompt_with_receipt(&opened, "Held prompt", receipt.clone());
     let scope = request.scope.clone();
     let mut prompt = Box::pin(provider.turn_start(operation_context(), binding, request));
-    tokio::select! {
-        () = fixture.peer.wait_for_request("session/prompt") => {},
-        result = &mut prompt => panic!("held prompt returned early: {result:?}"),
-    }
+    // The peer streams answer text before it holds the prompt, which accepts the prompt.
+    accepted_while_running(&receipt, &mut prompt).await;
     let (_, cancellation) = forge_provider_api::OperationCancellation::channel();
     let interrupt_context = forge_provider_api::OperationContext::unbounded(
         forge_provider_api::OperationId::new("held-interrupt").unwrap(),
@@ -942,7 +1008,10 @@ async fn forced_binding_collection_reaps_unresponsive_native_prompt() {
     let mut interrupt = Box::pin(provider.turn_interrupt(
         interrupt_context,
         binding,
-        CancelRequest { scope, input: InterruptInput::Retain },
+        CancelRequest {
+            scope,
+            input: InterruptInput::Retain,
+        },
     ));
     tokio::select! {
         () = fixture.peer.wait_for_request("session/cancel") => {},
@@ -950,28 +1019,222 @@ async fn forced_binding_collection_reaps_unresponsive_native_prompt() {
     }
 
     let termination = operation_context();
-    provider.thread_terminate(termination.clone(), binding).await.unwrap();
+    provider
+        .thread_terminate(termination.clone(), binding)
+        .await
+        .unwrap();
     assert!(prompt.await.is_err());
     assert!(interrupt.await.is_err());
+    {
+        // The agent answered before it was reaped, so the prompt stays accepted and the host
+        // keeps it in the stopped exchange instead of queuing a copy to resend.
+        let receipt = receipt.state.lock().unwrap();
+        assert!(receipt.sending && receipt.failed && receipt.accepted && !receipt.rejected);
+    }
+    assert!(
+        fixture
+            .peer
+            .requests()
+            .iter()
+            .all(|request| request["method"] != "session/close")
+    );
+    let successor = provider
+        .thread_open(
+            operation_context(),
+            resume_request(&fixture, "successor-owner"),
+        )
+        .await
+        .unwrap();
+    assert_ne!(successor.binding.id, *binding);
+    provider
+        .thread_terminate(termination, binding)
+        .await
+        .unwrap();
+    provider
+        .thread_close(operation_context(), binding)
+        .await
+        .unwrap();
+    provider
+        .thread_close(operation_context(), &successor.binding.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .peer
+            .requests()
+            .iter()
+            .filter(|request| request["method"] == "session/close")
+            .count(),
+        1,
+    );
+}
+
+/// Accept a root prompt at the agent's first activity for its turn, while its request still runs.
+///
+/// ACP v1 answers `session/prompt` only when the turn ends. A receipt left `Sending` until then
+/// made every stop of a running Antigravity turn report an uncertain delivery, and the host
+/// queued a copy of a prompt the agent was already answering.
+#[tokio::test(start_paused = true)]
+async fn agent_activity_accepts_a_running_prompt_before_its_reply() {
+    use forge_provider_api::{CancelRequest, InterruptInput, provider::Provider};
+
+    let (fixture, provider, opened) = provider_fixture("held", "").await;
+    let binding = &opened.binding.id;
+    let receipt = FixtureReceipt::named("running-prompt");
+    let request = fixture_prompt_with_receipt(&opened, "Running prompt", receipt.clone());
+    let scope = request.scope.clone();
+    let mut prompt = Box::pin(provider.turn_start(operation_context(), binding, request));
+    // The peer streams answer text and then holds the prompt.
+    accepted_while_running(&receipt, &mut prompt).await;
+    {
+        let receipt = receipt.state.lock().unwrap();
+        assert!(receipt.sending && receipt.accepted && !receipt.rejected && !receipt.failed);
+    }
+    assert!(
+        futures_util::poll!(&mut prompt).is_pending(),
+        "the native request must still be running when its prompt is accepted",
+    );
+    assert_eq!(
+        fixture
+            .peer
+            .requests()
+            .iter()
+            .filter(|request| request["method"] == "session/prompt")
+            .count(),
+        1,
+    );
+
+    // The held peer answers the prompt as cancelled once it receives `session/cancel`.
+    let (interrupted, _) = tokio::join!(
+        provider.turn_interrupt(
+            operation_context(),
+            binding,
+            CancelRequest {
+                scope,
+                input: InterruptInput::Retain
+            },
+        ),
+        prompt,
+    );
+    interrupted.unwrap();
+    provider
+        .thread_close(operation_context(), binding)
+        .await
+        .unwrap();
+}
+
+/// Keep a prompt uncertain when the agent is reaped before it reports any activity.
+///
+/// Publishing the request proves nothing about delivery, so the receipt must stay `Sending`
+/// and the host offers the documented copy marked as an unknown delivery.
+#[tokio::test]
+async fn prompt_reaped_before_agent_activity_stays_uncertain() {
+    use forge_provider_api::provider::Provider;
+
+    let (fixture, provider, opened) = provider_fixture("held_no_start", "").await;
+    let binding = &opened.binding.id;
+    let receipt = FixtureReceipt::named("silent-prompt");
+    let request = fixture_prompt_with_receipt(&opened, "Silent prompt", receipt.clone());
+    let mut prompt = Box::pin(provider.turn_start(operation_context(), binding, request));
+    tokio::select! {
+        () = fixture.peer.wait_for_request("session/prompt") => {},
+        result = &mut prompt => panic!("held prompt returned early: {result:?}"),
+    }
+
+    provider
+        .thread_terminate(operation_context(), binding)
+        .await
+        .unwrap();
+    assert!(prompt.await.is_err());
     {
         let receipt = receipt.state.lock().unwrap();
         assert!(receipt.sending && receipt.failed && !receipt.accepted && !receipt.rejected);
     }
-    assert!(
-        fixture.peer.requests().iter().all(|request| request["method"] != "session/close")
-    );
-    let successor = provider
-        .thread_open(operation_context(), resume_request(&fixture, "successor-owner"))
+    provider
+        .thread_close(operation_context(), binding)
         .await
         .unwrap();
-    assert_ne!(successor.binding.id, *binding);
-    provider.thread_terminate(termination, binding).await.unwrap();
-    provider.thread_close(operation_context(), binding).await.unwrap();
-    provider.thread_close(operation_context(), &successor.binding.id).await.unwrap();
+}
+
+/// Keep a steer uncertain while activity streams, because only its own reply accepts it.
+///
+/// A steer is a second `session/prompt` on a turn that already reports activity, and ACP v1
+/// names no prompt in a session update, so text that follows the steer may still answer the
+/// original prompt.
+#[tokio::test(start_paused = true)]
+async fn activity_after_a_steer_does_not_accept_the_steer() {
+    use forge_provider_api::provider::Provider;
+    use forge_provider_api::session::{SteeringDelivery, SteeringRequest};
+
+    let (fixture, provider, mut opened) = provider_fixture("held", "").await;
+    let binding = opened.binding.id.clone();
+    let root_receipt = FixtureReceipt::named("steered-root");
+    let request = fixture_prompt_with_receipt(&opened, "Steered root", root_receipt.clone());
+    let scope = request.scope.clone();
+    let mut prompt = Box::pin(provider.turn_start(operation_context(), &binding, request));
+    accepted_while_running(&root_receipt, &mut prompt).await;
+
+    let steer_receipt = FixtureReceipt::named("held-steer");
+    let mut steer = Box::pin(provider.turn_steer(
+        operation_context(),
+        &binding,
+        SteeringRequest {
+            scope,
+            delivery: SteeringDelivery::Journaled {
+                receipt: steer_receipt.clone(),
+            },
+            dispatch: None,
+            input: forge_provider_api::forge::TurnInput::user(
+                forge_provider_api::input::PromptInput::Text("steer".into()),
+            ),
+            attachments: Vec::new(),
+        },
+    ));
+    // The peer streams a second answer chunk when it receives the steer, then holds it.
+    loop {
+        tokio::select! {
+            result = &mut steer => panic!("held steer settled: {result:?}"),
+            envelope = opened.events.recv() => {
+                if matches!(
+                    envelope.unwrap().unwrap().event,
+                    forge_provider_api::ProviderEvent::Item {
+                        event: forge_provider_api::ItemEvent::Message {
+                            event: forge_provider_api::MessageItemEvent::Delta(_),
+                        },
+                        ..
+                    },
+                ) {
+                    break;
+                }
+            }
+        }
+    }
+    {
+        let steer_receipt = steer_receipt.state.lock().unwrap();
+        assert!(steer_receipt.sending && !steer_receipt.accepted && !steer_receipt.rejected);
+    }
     assert_eq!(
-        fixture.peer.requests().iter().filter(|request| request["method"] == "session/close").count(),
-        1,
+        fixture
+            .peer
+            .requests()
+            .iter()
+            .filter(|request| request["method"] == "session/prompt")
+            .count(),
+        2,
     );
+
+    provider
+        .thread_terminate(operation_context(), &binding)
+        .await
+        .unwrap();
+    assert!(steer.await.is_err());
+    assert!(prompt.await.is_err());
+    assert!(root_receipt.state.lock().unwrap().accepted);
+    assert!(!steer_receipt.state.lock().unwrap().accepted);
+    provider
+        .thread_close(operation_context(), &binding)
+        .await
+        .unwrap();
 }
 
 /// Reject an unsupported image before wire dispatch while the original turn stays usable.
@@ -1010,7 +1273,9 @@ async fn unsupported_attachment_does_not_poison_a_running_prompt() {
             &binding,
             SteeringRequest {
                 scope: scope.clone(),
-                delivery: SteeringDelivery::Journaled { receipt: receipt.clone() },
+                delivery: SteeringDelivery::Journaled {
+                    receipt: receipt.clone(),
+                },
                 dispatch: None,
                 input: forge_provider_api::forge::TurnInput::user(
                     forge_provider_api::input::PromptInput::Text("see the image".into()),
@@ -1075,10 +1340,18 @@ async fn unsupported_attachment_does_not_poison_a_running_prompt() {
         }
     }
     assert_eq!(
-        fixture.peer.requests().iter().filter(|request| request["method"] == "session/prompt").count(),
+        fixture
+            .peer
+            .requests()
+            .iter()
+            .filter(|request| request["method"] == "session/prompt")
+            .count(),
         2,
     );
-    provider.thread_close(operation_context(), &binding).await.unwrap();
+    provider
+        .thread_close(operation_context(), &binding)
+        .await
+        .unwrap();
 }
 
 /// Preserve native append on setup and attach the defensive prelude only after resume.
@@ -1087,7 +1360,8 @@ async fn bundled_instruction_append_covers_fresh_and_resumed_history() {
     use forge_provider_api::provider::Provider;
     let (fixture, provider, mut opened) =
         provider_fixture("native_instructions", BASE_INSTRUCTIONS).await;
-    let fresh_context = send_instruction_fixture_prompt(&provider, &mut opened, "fixture prompt").await;
+    let fresh_context =
+        send_instruction_fixture_prompt(&provider, &mut opened, "fixture prompt").await;
     provider
         .thread_close(operation_context(), &opened.binding.id)
         .await
@@ -1100,8 +1374,10 @@ async fn bundled_instruction_append_covers_fresh_and_resumed_history() {
         .thread_open(operation_context(), request)
         .await
         .unwrap();
-    let resumed_context = send_instruction_fixture_prompt(&provider, &mut resumed, "fixture prompt").await;
-    let followup_context = send_instruction_fixture_prompt(&provider, &mut resumed, "followup").await;
+    let resumed_context =
+        send_instruction_fixture_prompt(&provider, &mut resumed, "fixture prompt").await;
+    let followup_context =
+        send_instruction_fixture_prompt(&provider, &mut resumed, "followup").await;
     provider
         .thread_close(operation_context(), &resumed.binding.id)
         .await
@@ -1165,7 +1441,8 @@ async fn unadvertised_instruction_append_uses_the_prompt_prelude() {
     let (fixture, provider, mut opened) = provider_fixture("ok", BASE_INSTRUCTIONS).await;
     send_instruction_fixture_prompt(&provider, &mut opened, "/compact").await;
     let context = send_instruction_fixture_prompt(&provider, &mut opened, "fixture prompt").await;
-    let followup_context = send_instruction_fixture_prompt(&provider, &mut opened, "followup").await;
+    let followup_context =
+        send_instruction_fixture_prompt(&provider, &mut opened, "followup").await;
     provider
         .thread_close(operation_context(), &opened.binding.id)
         .await
@@ -1282,7 +1559,10 @@ async fn login_required_model_discovery_reports_authentication() {
 }
 
 /// Keep the requested operation and provide the Antigravity login command.
-fn assert_antigravity_login(error: ProviderError, operation: forge_provider_api::ProviderOperation) {
+fn assert_antigravity_login(
+    error: ProviderError,
+    operation: forge_provider_api::ProviderOperation,
+) {
     let rendered = error.to_string();
     let ProviderError::Explained { cause, .. } = error else {
         panic!("unexpected login-required failure: {error:?}");
@@ -1349,11 +1629,17 @@ async fn rejected_native_close_releases_collected_history() {
         if failure.operation() == forge_provider_api::ProviderOperation::ThreadClose
             && failure.kind() == forge_provider_api::ProviderFailureKind::Protocol));
     let replacement = provider
-        .thread_open(operation_context(), resume_request(&fixture, "replacement-owner"))
+        .thread_open(
+            operation_context(),
+            resume_request(&fixture, "replacement-owner"),
+        )
         .await
         .unwrap();
     let reopened = provider
-        .thread_open(operation_context(), resume_request(&fixture, "replacement-owner"))
+        .thread_open(
+            operation_context(),
+            resume_request(&fixture, "replacement-owner"),
+        )
         .await
         .unwrap();
     assert_ne!(reopened.binding.id, replacement.binding.id);
@@ -1361,10 +1647,85 @@ async fn rejected_native_close_releases_collected_history() {
         reopened.binding.provider_session_id,
         replacement.binding.provider_session_id,
     );
-    assert!(provider
-        .thread_close(operation_context(), &reopened.binding.id)
+    assert!(
+        provider
+            .thread_close(operation_context(), &reopened.binding.id)
+            .await
+            .is_err()
+    );
+}
+
+/// Replace the history link of the fixture binding's profile with a directory.
+///
+/// Link removal rejects a directory, so the profile cannot close until the returned path is
+/// removed again.
+fn obstruct_profile_link(fixture: &WireFixture) -> std::path::PathBuf {
+    let profiles = fixture
+        ._directory
+        .path()
+        .join("runtime/provider-runtime/antigravity");
+    let links = std::fs::read_dir(profiles)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("antigravity-cli"))
+        .filter(|link| link.exists())
+        .collect::<Vec<_>>();
+    let [link] = links.as_slice() else {
+        panic!("expected one durable profile, found the links {links:?}");
+    };
+    std::fs::remove_dir(link)
+        .or_else(|_| std::fs::remove_file(link))
+        .unwrap();
+    std::fs::create_dir(link).unwrap();
+    link.clone()
+}
+
+/// Close a forcibly terminated binding without addressing its reaped agent.
+///
+/// A forced termination succeeds once the agent process and its readers are collected, even
+/// when the binding's profile cannot be removed yet. A close that follows has no transport left
+/// to address, so it only retries the profile and reports that removal while it still fails.
+/// Gated on the whole cleanup graph, the close sent `session/close` to the collected transport
+/// and reported a `Transport` failure for a process that was already reaped.
+#[tokio::test]
+async fn close_after_forced_termination_only_retries_the_retained_profile() {
+    use forge_provider_api::provider::Provider;
+    use forge_provider_api::{ProviderFailureKind, ProviderOperation};
+
+    let (fixture, provider, opened) = provider_fixture("ok", "").await;
+    let binding = &opened.binding.id;
+    let obstruction = obstruct_profile_link(&fixture);
+    let profile = obstruction.parent().unwrap().to_owned();
+    provider
+        .thread_terminate(operation_context(), binding)
         .await
-        .is_err());
+        .unwrap();
+    assert!(profile.exists(), "the obstructed profile was removed");
+
+    let retained = provider
+        .thread_close(operation_context(), binding)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&retained, ProviderError::Failure(failure)
+            if failure.operation() == ProviderOperation::ThreadClose
+                && failure.kind() == ProviderFailureKind::Runtime),
+        "the close must report only the profile it could not remove: {retained:?}",
+    );
+
+    std::fs::remove_dir(&obstruction).unwrap();
+    provider
+        .thread_close(operation_context(), binding)
+        .await
+        .unwrap();
+    assert!(!profile.exists(), "the retried close left the profile");
+    assert!(
+        fixture
+            .peer
+            .requests()
+            .iter()
+            .all(|request| request["method"] != "session/close"),
+        "a terminated binding has no agent to close",
+    );
 }
 
 /// Bound the unanswered native close below the host shutdown budget.
@@ -1381,13 +1742,18 @@ async fn unanswered_native_close_reaches_force_collection_within_host_shutdown()
             && failure.kind() == forge_provider_api::ProviderFailureKind::Timeout));
     assert!(started_at.elapsed() < std::time::Duration::from_secs(2));
     let replacement = provider
-        .thread_open(operation_context(), resume_request(&fixture, "replacement-owner"))
+        .thread_open(
+            operation_context(),
+            resume_request(&fixture, "replacement-owner"),
+        )
         .await
         .unwrap();
-    assert!(provider
-        .thread_close(operation_context(), &replacement.binding.id)
-        .await
-        .is_err());
+    assert!(
+        provider
+            .thread_close(operation_context(), &replacement.binding.id)
+            .await
+            .is_err()
+    );
 }
 
 /// Concurrent resumes cannot obtain two writable bindings for one native history.
@@ -1459,7 +1825,11 @@ impl AcpHandler for PendingPermissionCallbacks {
         Ok(())
     }
 
-    async fn request(&self, method: &str, params: Value) -> Result<Value, super::AcpConnectionError> {
+    async fn request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, super::AcpConnectionError> {
         assert_eq!(method, "session/request_permission");
         match params["fixture"].as_str() {
             Some("withdrawn") => {

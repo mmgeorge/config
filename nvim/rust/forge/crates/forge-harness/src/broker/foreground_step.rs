@@ -394,6 +394,8 @@ impl HarnessBroker {
                     // mid-stop, as on an editor exit, settles the exchange cancelled.
                     transaction.state.interaction.cancellation_requested = true;
                 }
+                transaction.collection_met_parked_result |=
+                    transaction.native_ready_parked && transaction.pending_native_ready.is_some();
                 transaction.collection = Some(disposition);
                 if let Some(finalization) = transaction.finalization.as_mut() {
                     finalization.set_collection(disposition);

@@ -3,9 +3,7 @@ use crate::provider::ScopeOwner;
 
 use tokio::sync::OwnedSemaphorePermit;
 
-use super::command::{
-    CancellationOutcome, CancelledInputPolicy, CommandFailure, CommandId, InputRevision,
-};
+use super::command::{CancelledInputPolicy, CommandFailure, CommandId, InputRevision};
 use super::services::{OwnerServices, ProviderGenerationPermit};
 use crate::broker::{HarnessBroker, PriorFinalization, PriorFinalizationAction};
 use crate::provider::{ExchangeId, ProviderError};
@@ -84,7 +82,7 @@ impl StopIntent {
 /// Preserve the exact postcondition of collection before the command's next domain stage.
 pub(super) enum TransitionOutcome {
     /// Explicit cancellation settled its selected work.
-    Cancelled(CancellationOutcome),
+    Cancelled,
     /// Root collection settled; only a continuation authorized before collection may be replaced.
     Reconfigured { exchange: Option<ExchangeId> },
 }
@@ -100,13 +98,6 @@ struct InvocationCollection {
     >,
 }
 
-/// Select when the owner freezes the invocation targeted by collection.
-#[derive(Clone, Copy)]
-enum TargetCapture {
-    Admission,
-    Acquisition,
-}
-
 /// Keep legacy admission and child resource gates owned until cancellation settles.
 pub(super) struct ControlOwnership {
     control: Option<OwnedSemaphorePermit>,
@@ -120,11 +111,9 @@ pub(super) struct ExchangeStop {
     stage: TransitionStage,
     generation: Option<ProviderGenerationPermit>,
     invocation: Option<InvocationCollection>,
-    target_capture: TargetCapture,
     uncommitted: Option<TransitionEvent>,
     foreground_signals: std::collections::VecDeque<crate::broker::ForegroundSignal>,
     reporting: TransitionReporting,
-    backstop: StopBackstop,
 }
 
 /// Reach the session's root binding when a stop's collection outlives `STOP_COLLECTION_BACKSTOP`.
@@ -172,99 +161,6 @@ fn abandoned_collection() -> ProviderError {
 }
 
 impl ExchangeStop {
-    /// Project the retained owner stage without consuming native or host work.
-    pub(super) fn cancellation_progress(&self) -> (super::CancellationPhase, Option<ExchangeId>) {
-        use super::CancellationPhase;
-        let phase = match self.stage {
-            TransitionStage::Acquiring(_) | TransitionStage::Preparing { .. } => {
-                CancellationPhase::Acquiring
-            }
-            TransitionStage::Collecting { .. } => CancellationPhase::Collecting,
-            TransitionStage::Draining { .. } => CancellationPhase::Draining,
-            TransitionStage::Settling { .. } => CancellationPhase::Settling,
-            TransitionStage::Ready { .. } | TransitionStage::Consumed => CancellationPhase::Settled,
-            TransitionStage::Uncertain { .. } => CancellationPhase::Recovering,
-        };
-        let target = match &self.stage {
-            TransitionStage::Collecting { target, .. }
-            | TransitionStage::Draining { target, .. }
-            | TransitionStage::Settling { target, .. } => {
-                target.as_ref().map(|target| target.id().clone())
-            }
-            _ => None,
-        };
-        (
-            phase,
-            self.invocation
-                .as_ref()
-                .map(|invocation| invocation.scope.exchange_id.clone())
-                .or(target),
-        )
-    }
-
-    /// End response observation without abandoning collection or foreground settlement.
-    pub(super) fn expire_response(&mut self) {
-        self.reporting.response_expired = true;
-    }
-
-    pub(super) fn response_expired(&self) -> bool {
-        self.reporting.response_expired
-    }
-
-    /// Correlate retained cleanup evidence without exposing provider payloads or writable state.
-    pub(super) fn core_transition(
-        &self,
-        kind: super::core_log::CoreTransitionKind,
-        outcome: super::core_log::CoreOutcome,
-    ) -> super::core_log::CoreRecord {
-        super::core_log::CoreRecord::TransitionCommitted {
-            command: match &self.id {
-                TransitionIdentity::Command(id) => Some(id.clone()),
-                TransitionIdentity::Shutdown(_) | TransitionIdentity::Input(_) => None,
-            },
-            invocation: self
-                .invocation
-                .as_ref()
-                .map(|invocation| invocation.scope.clone()),
-            kind,
-            outcome,
-        }
-    }
-
-    /// Freeze the exact cancellation target before asynchronous control acquisition can time out.
-    pub(super) fn pin_cancellation_target(
-        &mut self,
-        foreground: &TurnStatus,
-        broker: &mut HarnessBroker,
-        session: &str,
-        input: forge_provider_api::operations::InterruptInput,
-    ) -> Result<(), TransitionFailure> {
-        self.target_capture = TargetCapture::Admission;
-        let owner = crate::provider::ThreadOwner::root(session);
-        let engine = broker
-            .execution_registry()
-            .existing_owner(&owner)
-            .map_err(|error| TransitionFailure::Domain(error.into()))?;
-        // A failing foreground closes its engine before settling, and its failure cleanup then
-        // owns the native work. Cancellation pins nothing and waits for that foreground to settle.
-        let Some(engine) = engine else {
-            return Ok(());
-        };
-        let scope = match foreground {
-            TurnStatus::Running(scope) => Some(scope.clone()),
-            TurnStatus::Local | TurnStatus::Idle | TurnStatus::Blocked => engine
-                .active_invocation_scope()
-                .map_err(|error| TransitionFailure::Domain(error.into()))?,
-        };
-        self.invocation = scope.map(|scope| InvocationCollection {
-            engine,
-            scope,
-            input,
-            collection: Default::default(),
-        });
-        Ok(())
-    }
-
     /// Authorize a configured successor only after this exact reconfiguration has drained.
     pub(super) fn authorize_replacement(
         &self,
@@ -448,13 +344,11 @@ impl ExchangeStop {
             Acquisition::Ready(ownership)
         });
         Self {
-            backstop: StopBackstop::new(services),
             id,
             intent,
             stage: TransitionStage::Acquiring(task),
             generation,
             invocation: None,
-            target_capture: TargetCapture::Acquisition,
             uncommitted: None,
             foreground_signals: std::collections::VecDeque::new(),
             reporting,
@@ -468,49 +362,6 @@ impl ExchangeStop {
 
     /// Await identified facts while the driver keeps processing native events and queued intent.
     pub(super) async fn next(&mut self, foreground: TurnStatus) -> TransitionEvent {
-        if self.reporting.response_expired {
-            if matches!(self.stage, TransitionStage::Draining { .. }) {
-                // A turn whose collection completed, including by termination, settles from its
-                // adapter's terminal report. One that has not settled two backstops after the
-                // deadline never will, and the stop fails so the provider restart ends it.
-                let unavailable_at = self.reporting.response_at() + 2 * STOP_COLLECTION_BACKSTOP;
-                return tokio::select! {
-                    biased;
-                    event = self.next_stage(foreground) => event,
-                    () = tokio::time::sleep_until(unavailable_at) => {
-                        TransitionEvent::ForegroundUnavailable
-                    }
-                };
-            }
-            if !matches!(self.stage, TransitionStage::Collecting { .. }) {
-                return self.next_stage(foreground).await;
-            }
-            // The command already answered at the stop deadline. Collection still pending a
-            // backstop later never returns by itself, so the binding is terminated and the
-            // collection gets one more backstop to observe that before it is abandoned. Both
-            // boundaries are absolute, because the driver re-polls this future after other wakes.
-            let terminate_at = self.reporting.response_at() + STOP_COLLECTION_BACKSTOP;
-            tokio::select! {
-                biased;
-                event = self.next_stage(foreground.clone()) => return event,
-                () = tokio::time::sleep_until(terminate_at) => {}
-            }
-            let terminated = self.backstop.terminate().await;
-            let event = tokio::select! {
-                biased;
-                event = self.next_stage(foreground) => event,
-                () = tokio::time::sleep_until(terminate_at + STOP_COLLECTION_BACKSTOP) => {
-                    TransitionEvent::Collected(Err(abandoned_collection()))
-                }
-            };
-            // Termination ends everything the binding owned, which is the collection the stop
-            // waited for, so the cancellation settles normally; the interrupt's own error then
-            // only reports that its binding is gone.
-            return match event {
-                TransitionEvent::Collected(_) if terminated => TransitionEvent::Collected(Ok(())),
-                event => event,
-            };
-        }
         let report_at = self.reporting.next_at();
         tokio::select! {
             biased;
@@ -594,11 +445,6 @@ impl ExchangeStop {
                 let view: crate::broker::ExchangeControlView =
                     broker.owner_control_view().map_err(transition_failure)?;
                 let input = match self.intent {
-                    StopIntent::Cancel(_)
-                        if matches!(self.target_capture, TargetCapture::Admission) =>
-                    {
-                        None
-                    }
                     StopIntent::Cancel(_) => {
                         let command = match &self.id {
                             TransitionIdentity::Command(id) => Some(id.as_str()),
@@ -633,23 +479,21 @@ impl ExchangeStop {
                         view.steering_scope.clone()
                     }
                 };
-                if matches!(self.target_capture, TargetCapture::Acquisition) {
-                    self.invocation = scope
-                        .map(|scope| {
-                            let engine = broker
-                                .execution_registry()
-                                .existing_owner(&scope.owner())
-                                .map_err(|error| TransitionFailure::Domain(error.into()))?
-                                .ok_or(TransitionFailure::Uncertain)?;
-                            Ok::<_, TransitionFailure>(InvocationCollection {
-                                engine,
-                                scope,
-                                input: forge_provider_api::operations::InterruptInput::Retain,
-                                collection: Default::default(),
-                            })
+                self.invocation = scope
+                    .map(|scope| {
+                        let engine = broker
+                            .execution_registry()
+                            .existing_owner(&scope.owner())
+                            .map_err(|error| TransitionFailure::Domain(error.into()))?
+                            .ok_or(TransitionFailure::Uncertain)?;
+                        Ok::<_, TransitionFailure>(InvocationCollection {
+                            engine,
+                            scope,
+                            input: forge_provider_api::operations::InterruptInput::Retain,
+                            collection: Default::default(),
                         })
-                        .transpose()?;
-                }
+                    })
+                    .transpose()?;
                 let children = self.intent.children();
                 let has_collection_work =
                     matches!(foreground, TurnStatus::Running(_) | TurnStatus::Local)
@@ -790,12 +634,6 @@ impl ExchangeStop {
                 })
             }
             TransitionEvent::CollectionDeadline => {
-                if self.reporting.response_expired {
-                    return Ok(TransitionProgress::Waiting {
-                        events: Vec::new(),
-                        input: None,
-                    });
-                }
                 self.report_collection_timeout(broker)?;
                 Err(TransitionFailure::Overdue)
             }
@@ -852,19 +690,15 @@ impl ExchangeStop {
                             .map(crate::broker::ExchangeControlSelection::id),
                     )
                     .map_err(transition_failure)?;
-                let completed = if prior.is_none() {
-                    Some(
-                        broker
-                            .owner_cancellation_outcome(
-                                target
-                                    .as_ref()
-                                    .map(crate::broker::ExchangeControlSelection::id),
-                            )
-                            .map_err(transition_failure)?,
-                    )
-                } else {
-                    None
-                };
+                if prior.is_none() {
+                    broker
+                        .owner_cancellation_outcome(
+                            target
+                                .as_ref()
+                                .map(crate::broker::ExchangeControlSelection::id),
+                        )
+                        .map_err(transition_failure)?;
+                }
                 let TransitionStage::Draining { ownership, .. } =
                     std::mem::replace(&mut self.stage, TransitionStage::Consumed)
                 else {
@@ -884,10 +718,7 @@ impl ExchangeStop {
                             _ownership: ownership,
                         };
                         return Ok(TransitionProgress::Finished {
-                            outcome: TransitionOutcome::Cancelled(
-                                completed
-                                    .expect("no prior work has a committed cancellation result"),
-                            ),
+                            outcome: TransitionOutcome::Cancelled,
                             events,
                         });
                     }
@@ -937,7 +768,7 @@ impl ExchangeStop {
                 };
                 match action {
                     PriorFinalizationAction::Ready => {
-                        let outcome = broker
+                        broker
                             .owner_cancellation_outcome(
                                 target
                                     .as_ref()
@@ -955,7 +786,7 @@ impl ExchangeStop {
                             _ownership: ownership,
                         };
                         Ok(TransitionProgress::Finished {
-                            outcome: TransitionOutcome::Cancelled(outcome),
+                            outcome: TransitionOutcome::Cancelled,
                             events,
                         })
                     }
@@ -1441,7 +1272,6 @@ struct TransitionReporting {
     admitted_at: tokio::time::Instant,
     policy: Option<forge_provider_api::CleanupPolicy>,
     pending_published: bool,
-    response_expired: bool,
 }
 
 impl TransitionReporting {
@@ -1456,7 +1286,6 @@ impl TransitionReporting {
             admitted_at,
             policy,
             pending_published: false,
-            response_expired: false,
         }
     }
 
@@ -1551,47 +1380,6 @@ enum SettlementJob {
 }
 
 impl TransitionEvent {
-    /// Identify lifecycle evidence independently of its diagnostic label.
-    pub(super) fn core_transition(
-        &self,
-    ) -> Option<(
-        super::core_log::CoreTransitionKind,
-        super::core_log::CoreOutcome,
-    )> {
-        use super::core_log::{CoreOutcome, CoreTransitionKind};
-        match self {
-            Self::Acquired(Acquisition::Ready(_)) => {
-                Some((CoreTransitionKind::CollectionStarted, CoreOutcome::Pending))
-            }
-            Self::Collected(Ok(())) => {
-                Some((CoreTransitionKind::Collected, CoreOutcome::Succeeded))
-            }
-            Self::Collected(Err(_)) | Self::ForegroundUnavailable => Some((
-                CoreTransitionKind::CollectionFailed,
-                CoreOutcome::ObservationLost,
-            )),
-            Self::CollectionPending => Some((
-                CoreTransitionKind::CancellationPending,
-                CoreOutcome::Pending,
-            )),
-            Self::CollectionDeadline => Some((
-                CoreTransitionKind::CancellationTimedOut,
-                CoreOutcome::TimedOut,
-            )),
-            Self::ForegroundSettled => Some((
-                CoreTransitionKind::ForegroundSettled,
-                CoreOutcome::Succeeded,
-            )),
-            Self::Acquired(
-                Acquisition::Unavailable | Acquisition::ObservationLost | Acquisition::Uncertain(_),
-            )
-            | Self::AdvanceSettlement
-            | Self::Observed(_)
-            | Self::Initial(_)
-            | Self::Final(_) => None,
-        }
-    }
-
     /// Get the finite log label without exposing provider or caller payloads.
     pub(super) fn name(&self) -> &'static str {
         match self {

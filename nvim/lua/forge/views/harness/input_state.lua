@@ -3,7 +3,8 @@ local client = require("forge.client")
 local notifications = require("forge.infra.notifications")
 local command = require("forge.command")
 
----How long a submission may stay unsettled before the status split shows it as a waiting row.
+---How long a submission may stay unsettled before the status split reports that it waits: an
+---undrawn submission gains its row, and a drawn one gains its progress label.
 M.submission_notice_delay_ms = 500
 
 ---@class ForgeInputViewState
@@ -14,9 +15,11 @@ M.submission_notice_delay_ms = 500
 ---@field confirmed table[] Committed host input; never optimistically edited.
 ---@field drafts table[] Unacknowledged or rejected editor drafts, never eligible for host delivery.
 ---@field entry_by_id table<string, table> Stable display objects for queue editing.
----@field retraction table<string, fun(check_only?: boolean): boolean>
 ---@field awaiting_claim table<string, true> Automatic submissions from this view that the host has
----  yet to claim, which no list draws until the notice delay passes.
+---  yet to claim and that no running turn was due to take as steering, which no list draws until
+---  the notice delay passes.
+---@field settling table<string, true> Submissions from this view younger than the notice delay,
+---  drawn without a progress label.
 ---@field follow_up table<string, true> Messages the status split has shown waiting. Membership
 ---  lasts until the message is accepted or removed, so a shown row never hides and returns.
 ---@field waiting_steer table<string, true> Automatic submissions still unclaimed after the notice
@@ -113,7 +116,9 @@ end
 -- active turn takes it as steering, and other work makes it wait. Guessing from the editor's view
 -- of the session drew such prompts as queued follow-ups for the moment before the host claimed them,
 -- after a cancellation and for every steer. An automatic submission from this view therefore awaits
--- its claim undrawn, in `awaiting_claim`, until the notice delay shows that it waits. The queue draws
+-- its claim undrawn, in `awaiting_claim`, until the notice delay shows that it waits, unless a
+-- running turn will take it as steering: `M.perform` lists that one under steering from the start.
+-- The queue draws
 -- every other unsettled message: one the user queued, one that failed or is reserved for an edit,
 -- any message while the queue is paused, and messages another view submitted. Input the host
 -- produces for a task, such as its planning or continuation input, is claimed as promptly as an
@@ -127,8 +132,8 @@ end
 
 -- Place every unsettled message in exactly one list, moving it only forward.
 --
--- An automatic submission still unclaimed after the notice delay while a turn runs is listed in
--- `pending_steer` as waiting, because the host steers it into that turn once the provider can take
+-- An automatic submission that a running turn will take is listed in `pending_steer` from the
+-- moment it is submitted, because the host steers it into that turn once the provider can take
 -- it. It moves to `queue` only when the owner starts holding input, and keeps its row through a
 -- hand-off when the turn ended first and the host starts it as its own turn.
 --
@@ -154,6 +159,7 @@ local function render(state)
     if destination then
       local displayed = display_entry(input, entry)
       displayed.saved_text = saved and saved.text
+      displayed.settling = input.settling[entry.id]
       destination[#destination + 1] = displayed
     end
     retained[entry.id] = true
@@ -203,29 +209,43 @@ local function render(state)
       input.entry_by_id[id] = nil
     end
   end
-  for _, placement in ipairs({ input.awaiting_claim, input.follow_up, input.waiting_steer, input.running_steer,
-    input.saved_edit }) do
+  for _, placement in ipairs({ input.awaiting_claim, input.settling, input.follow_up, input.waiting_steer,
+    input.running_steer, input.saved_edit }) do
     for id in pairs(placement) do if not retained[id] then placement[id] = nil end end
   end
   state.queue, state.pending_steer, state.pending_handoff, state.pending_submit = queue, steering, handoff, submitting
   input.changed()
 end
 
--- Show a submission that is still unsettled once the notice delay has passed.
+-- Report a submission that is still unsettled once the notice delay has passed.
 --
 -- The composer is cleared before the request leaves, and an owner that is holding commands, as it
--- does through a stop or a provider restart, answers minutes later. Until then the prompt would
--- exist nowhere on screen. The delay keeps an ordinary submission, answered and claimed at once,
--- from opening the status split for one frame.
+-- does through a stop or a provider restart, answers minutes later. Until then a prompt awaiting
+-- its claim would exist nowhere on screen. The delay keeps an ordinary submission, answered and
+-- claimed at once, from opening the status split for one frame. A submission that is already
+-- drawn gains its `[submitting]` or `[waiting]` label here, for the same reason.
+--
+-- Only a message no owner has claimed waits. A claimed message belongs to its turn, whose exchange
+-- shows the prompt in the transcript, so it stays unstaged while the provider takes its time to
+-- accept it. Staging it here handed the host a follow-up row that the host hid only for as long as
+-- that exchange existed: a Stop that removed the exchange to return the prompt to the composer
+-- then drew the row under the queue heading until the editor's next staging update arrived. The
+-- delay has still passed for a claimed message, so one that later returns to the queue unsent
+-- is drawn there at once.
 notice_overdue = function(state, input, id)
   vim.defer_fn(function()
     if state.input ~= input or not owns_input(state, input) then return end
     local confirmed = input.confirmed[index_of(input.confirmed, id) or 0]
     local unsettled = index_of(input.drafts, id) ~= nil or (confirmed ~= nil and confirmed.delivery ~= "accepted")
-    if not unsettled or not input.awaiting_claim[id] then return end
-    input.awaiting_claim[id] = nil
-    local entry = confirmed or input.drafts[index_of(input.drafts, id)]
-    if awaits_steering(state, input, entry) then input.waiting_steer[id] = true else input.follow_up[id] = true end
+    if not unsettled then return end
+    local settling, awaiting = input.settling[id], input.awaiting_claim[id]
+    input.settling[id], input.awaiting_claim[id] = nil, nil
+    if awaiting and not (confirmed and confirmed.delivery == "delivering") then
+      local entry = confirmed or input.drafts[index_of(input.drafts, id)]
+      if awaits_steering(state, input, entry) then input.waiting_steer[id] = true else input.follow_up[id] = true end
+    elseif not settling then
+      return
+    end
     render(state)
   end, M.submission_notice_delay_ms)
 end
@@ -244,8 +264,10 @@ local function project(state, input, update)
   if type(update.snapshot) == "table" and update.snapshot.revision >= (input.required_revision or input.revision) then
     input.confirmed = vim.deepcopy(update.snapshot.messages)
     input.revision = update.snapshot.revision
-    input.suspended = update.snapshot.suspended
-    input.control_revision = update.snapshot.control_revision or input.control_revision
+    if (update.snapshot.control_revision or 0) >= input.control_revision then
+      input.suspended = update.snapshot.suspended
+      input.control_revision = update.snapshot.control_revision or input.control_revision
+    end
     input.required_revision = nil
     for _, entry in ipairs(input.confirmed) do discard_draft(input, entry.id) end
   elseif update.revision > input.revision then
@@ -266,64 +288,29 @@ local function project(state, input, update)
       elseif update.prepend then table.insert(input.confirmed, 1, vim.deepcopy(message))
       else input.confirmed[#input.confirmed + 1] = vim.deepcopy(message) end
       discard_draft(input, message.id)
-      -- A claimed or accepted submission stays retractable until its exchange proves output.
-      -- Only the newest submission can be retracted, so a newer acceptance retires older callbacks.
-      if message.delivery == "accepted" then
-        for id in pairs(input.retraction) do
-          if id ~= message.id then input.retraction[id] = nil end
-        end
-      end
     end
-    input.revision, input.suspended = update.revision, update.suspended
-    input.control_revision = update.control_revision or input.control_revision
+    input.revision = update.revision
+    if (update.control_revision or 0) >= input.control_revision then
+      input.suspended = update.suspended
+      input.control_revision = update.control_revision or input.control_revision
+    end
   end
   render(state)
 end
 
----Receive one host input observation and take back a retracted prompt.
+---Receive one host input observation.
 ---
----The host keeps a retracted prompt as an unsent queue entry, because the editor can exit before
----it restores the text. Once the composer holds the text, that entry would duplicate the draft, so
----the editor claims it by removing the host's copy first. A composer holding newer work leaves
----the entry in the queue. If the composer fills during the claim, the editor retains the removed
----text as an unsent draft.
+---A prompt that a Stop returns unsent stays where the host put it: an unsent entry in the paused
+---queue, which `<M-r>` sends again and `<M-s>` opens for editing. The editor once moved that text
+---back into the composer by removing the host's copy in a second request. The text then existed
+---only in editor memory between the two steps, the row flashed in the queue, and a composer that
+---filled in the meantime needed a third, local copy.
 ---@param state table
 ---@param update table
 function M.receive(state, update)
   local input = state.input
   if not input or type(update.revision) ~= "number" then return end
-  -- A retraction answers its editor-owned callback even if a snapshot already superseded its delta.
-  local restore = type(update.retracted) == "string" and input.retraction[update.retracted] or nil
-  local unsent
-  if restore then
-    input.retraction[update.retracted] = nil
-    local candidate = (update.upsert or {})[1]
-    local current = candidate and input.confirmed[index_of(input.confirmed, candidate.id) or 0]
-    if candidate and (update.revision >= input.revision or current and current.revision == candidate.revision)
-      and restore(true) then unsent = candidate end
-  end
-  -- Do not flash the host's copy while the editor is claiming it for the composer.
-  if unsent then input.removing[unsent.id] = (input.removing[unsent.id] or 0) + 1 end
   project(state, input, update)
-  if unsent and restore then
-    if state.input == input then
-      M.perform(state, { kind = "remove", id = unsent.id, revision = unsent.revision }, function(failure, detail)
-        local uncertain = detail and detail.code == "outcome_unknown"
-        if failure and not uncertain or not failure and restore() then return end
-        local owner = state.input
-        if not owner or owner.session_id ~= input.session_id then return end
-        local draft = vim.deepcopy(unsent)
-        draft.id = uncertain and unsent.id or command.identity()
-        draft.local_only, draft.draft_state = true, uncertain and "unknown" or "rejected"
-        draft.pickup_unconfirmed = uncertain
-        if uncertain then draft.error = failure end
-        -- If the host still owns the unsent entry, its row covers this recovery copy.
-        owner.drafts[#owner.drafts + 1] = draft
-        render(state)
-      end)
-    end
-    M.release_removal(state, input, unsent.id)
-  end
 end
 
 ---Release one removal mark; a message whose removal did not happen is drawn again.
@@ -362,8 +349,8 @@ function M.attach(state, changed)
   state.input = {
     session_id = state.session.id, runtime_epoch = state.runtime_epoch,
     host_generation = client.host_get_generation(), revision = 0, control_revision = 0,
-    confirmed = {}, drafts = {}, entry_by_id = {}, retraction = {}, suspended = false, changed = changed,
-    awaiting_claim = {}, follow_up = {}, waiting_steer = {}, running_steer = {},
+    confirmed = {}, drafts = {}, entry_by_id = {}, suspended = false, changed = changed,
+    awaiting_claim = {}, settling = {}, follow_up = {}, waiting_steer = {}, running_steer = {},
     committing = {}, removing = {}, commit_waiters = {}, saved_edit = {},
   }
   M.refresh(state)
@@ -421,10 +408,20 @@ function M.perform(state, action, callback, target, restore)
     draft = vim.deepcopy(action.message)
     draft.local_only, draft.draft_state = true, "pending"
     draft.operation_id, draft.submission_target = id, vim.deepcopy(target)
+    -- A running turn takes an automatic submission as steering, so the steering section lists it
+    -- from the start: awaiting its claim undrawn, a steer sent while the provider was still
+    -- starting its turn was on screen nowhere for the whole notice delay. Every other automatic
+    -- submission awaits its claim undrawn, because the host may start it as a turn at once, as it
+    -- does for a prompt sent while idle or while a stop settles.
     if draft.intent ~= "queue" then
-      input.awaiting_claim[draft.id] = true
-      notice_overdue(state, input, draft.id)
+      if awaits_steering(state, input, draft) then
+        input.waiting_steer[draft.id] = true
+      else
+        input.awaiting_claim[draft.id] = true
+      end
     end
+    input.settling[draft.id] = true
+    notice_overdue(state, input, draft.id)
     input.drafts[#input.drafts + 1] = draft
     render(state)
   end
@@ -575,6 +572,13 @@ function M.clear_queue(state)
 end
 
 ---Retry explicitly rejected content, keeping uncertain delivery blocked for inspection.
+---
+---A message the host holds is retried by the host, which also resumes a paused queue. A draft only
+---the editor holds, such as a prompt a Stop returned while the composer was busy, has no host entry
+---to retry, so it is submitted again. That submission keeps the draft's intent, and a follow-up does
+---not resume the queue the Stop paused: the retried draft then sat in the paused queue until a
+---second key press resumed it. A retry asks to send the message now, so once the host has queued
+---the draft this resumes a queue that is still paused, as the host does for its own retry.
 function M.retry(state, entry)
   if not entry.local_only then
     M.perform(state, { kind = "retry", id = entry.id, revision = entry.revision })
@@ -589,7 +593,10 @@ function M.retry(state, entry)
   state.input.follow_up[entry.id] = true
   local message = { id = entry.id, text = entry.text, attachments = entry.attachments or {},
     purpose = entry.purpose, config = entry.config, intent = entry.intent }
-  M.perform(state, { kind = "submit", message = message }, nil, entry.submission_target)
+  local input = state.input
+  M.perform(state, { kind = "submit", message = message }, function(failure)
+    if not failure and state.input == input and input.suspended then M.resume(state) end
+  end, entry.submission_target)
 end
 
 ---Resume delivery of a queue an interrupt paused, keeping its order.
@@ -629,13 +636,12 @@ end
 
 ---Retain the editor draft until the host acknowledges this submission.
 ---
----`restore` puts the text back into the composer when the composer is still free. It answers both a
----retraction and a rejected submission.
+---`restore` puts the text back into the composer when the host rejects the submission and the
+---composer is still free.
 ---@param restore? fun(check_only?: boolean): boolean
 function M.submit(state, text, attachments, intent, config, callback, restore, target)
   local message = { id = command.identity(), text = text, attachments = attachments,
     purpose = { kind = "user" }, config = config, intent = intent }
-  if restore then state.input.retraction[message.id] = restore end
   M.perform(state, { kind = "submit", message = message }, callback, target, restore)
   return message.id
 end

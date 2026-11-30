@@ -695,6 +695,14 @@ impl SessionTaskController {
     }
 
     /// Apply a real native receipt after the same invocation's logical effects advance task state.
+    ///
+    /// The receipt journal is the delivery record of a task input, and `delivery` on the entry or
+    /// continuation mirrors it. Acceptance is a fact about one input identity, so it is recorded
+    /// whenever the same task still holds that identity, including after a pause or resume rotated
+    /// the observation fence the receipt was bound to. A dropped acknowledgement left the entry
+    /// pending beside an accepted receipt; resume then reused the entry, delivery completed it as
+    /// already accepted without running a turn, and the task stayed active with nothing running.
+    /// A replaced task or another input identity records nothing.
     pub(crate) fn acknowledge_dispatched_input(
         &self,
         store: &mut SqliteStore,
@@ -706,14 +714,9 @@ impl SessionTaskController {
         let Some(current) = self.current()? else {
             return Ok(false);
         };
-        let permit = match receipt.permit_for(&current) {
-            Ok(permit) => permit,
-            Err(error) if error.is::<super::StaleTask>() => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        let result = store.commit_task_observation(&self.session_id, &permit, now_ms, |active| {
+        let acknowledge = |active: &mut Option<Task>| -> Result<bool> {
             let task = active.as_mut().context("dispatched task disappeared")?;
-            let acknowledged = task.edit(|task| {
+            task.edit(|task| {
                 let input = match kind {
                     super::TaskReceiptInput::Continuation => task
                         .turn
@@ -731,13 +734,29 @@ impl SessionTaskController {
                 *delivery = super::TaskInputDelivery::Accepted;
                 task.updated_at_ms = now_ms;
                 Ok(true)
-            })?;
-            Ok((acknowledged, crate::storage::TaskEffects::default()))
-        });
+            })
+        };
+        let result = match receipt.permit_for(&current) {
+            Ok(permit) => store
+                .commit_task_observation(&self.session_id, &permit, now_ms, |active| {
+                    Ok((acknowledge(active)?, crate::storage::TaskEffects::default()))
+                })
+                .map(|acknowledged| acknowledged.unwrap_or(false)),
+            // User control rotated the observation fence. The same task keeps the input identity,
+            // so the acknowledgement commits under the task revision read above.
+            Err(error) if error.is::<super::StaleTask>() && receipt.names(&current) => store
+                .commit_task_change(
+                    &self.session_id,
+                    Some(&current.revision),
+                    now_ms,
+                    acknowledge,
+                ),
+            Err(error) if error.is::<super::StaleTask>() => return Ok(false),
+            Err(error) => return Err(error),
+        };
         match result {
-            Ok(result) => Ok(result.unwrap_or(false)),
             Err(error) if error.is::<super::StaleTask>() => Ok(false),
-            Err(error) => Err(error),
+            result => result,
         }
     }
 
@@ -2288,6 +2307,16 @@ impl SessionTaskController {
                     ),
                     "the task is not paused, blocked, or failed, so there is nothing to resume"
                 );
+                // A stop can leave the entry's earlier send in any state: unsent, sending, or
+                // accepted with an acknowledgement the pause fenced out. The resume sends the
+                // entry again under a fresh identity instead of deciding which it was, because
+                // a task instruction the provider reads twice is harmless and one it never
+                // reads strands the task.
+                if let Some(entry) = task.entry.as_mut()
+                    && entry.delivery == super::TaskInputDelivery::Pending
+                {
+                    entry.id = super::TaskInputId::fresh();
+                }
                 match &mut task.workflow {
                     WorkflowSnapshot::Goal { goal } => {
                         goal.state = GoalState::Active;
@@ -2635,6 +2664,36 @@ mod tests {
         Ok(())
     }
 
+    /// A resume sends a pending entry again under a fresh identity.
+    ///
+    /// A stop can leave the entry's earlier send unsent, in flight, or accepted with an
+    /// acknowledgement the pause fenced out. Reusing the identity let delivery complete the
+    /// input from its old receipt without running a turn, which stranded the task as running.
+    #[test]
+    fn resume_reissues_an_entry_the_pause_left_unsettled() -> Result<()> {
+        let mut draft = Task::goal("Finish".into(), ContinuationBudget::default(), 1).draft();
+        draft.request_entry(
+            crate::plan::task_step(forge_provider_api::forge::TaskStep::GoalResume),
+            1,
+        )?;
+        let mut active = Some(Task::try_from(draft)?);
+        SessionTaskController::apply_change(&mut active, TaskChange::Pause, 2)?;
+        let stopped = active
+            .as_ref()
+            .and_then(|task| task.entry.clone())
+            .context("the pause dropped the entry")?;
+        assert_eq!(stopped.delivery, crate::task::TaskInputDelivery::Pending);
+        SessionTaskController::apply_change(&mut active, TaskChange::Resume, 3)?;
+        let reissued = active
+            .as_ref()
+            .and_then(|task| task.entry.clone())
+            .context("the resume dropped the entry")?;
+        assert_ne!(stopped.id, reissued.id);
+        assert_eq!(stopped.instruction, reissued.instruction);
+        assert_eq!(reissued.delivery, crate::task::TaskInputDelivery::Pending);
+        Ok(())
+    }
+
     #[test]
     fn pause_resume_and_clear_invalidate_admitted_task_controls() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -2690,6 +2749,57 @@ mod tests {
             store.load_session(&session.id)?.unwrap().approval_mode,
             session.approval_mode
         );
+        Ok(())
+    }
+
+    /// A Stop that pauses the task before the owner observes the provider's acceptance still
+    /// records that acceptance on the entry.
+    ///
+    /// The pause rotated the observation fence the receipt was bound to, so the acknowledgement
+    /// was dropped and the entry stayed pending beside an accepted receipt. The next resume then
+    /// reused the entry's input identity, delivery completed it as already accepted without
+    /// running a turn, and every later resume failed the same way.
+    #[test]
+    fn entry_acceptance_observed_after_a_pause_is_recorded() -> Result<()> {
+        let (_root, mut store, controller) = SessionTaskController::test_goal();
+        let task = controller.current()?.unwrap();
+        let paused = controller
+            .change(&mut store, Some(&task.revision), TaskChange::Pause, 2)?
+            .unwrap();
+        let resumed = controller
+            .change(
+                &mut store,
+                Some(&paused.revision),
+                TaskChange::ResumeWithEntry(crate::plan::task_step(
+                    forge_provider_api::forge::TaskStep::GoalResume,
+                )),
+                3,
+            )?
+            .unwrap();
+        let entry = resumed.entry.as_ref().unwrap().id.clone();
+        let receipt = resumed.permit().receipt();
+        controller.change(&mut store, Some(&resumed.revision), TaskChange::Pause, 4)?;
+        assert!(controller.acknowledge_dispatched_input(
+            &mut store,
+            &receipt,
+            &entry,
+            crate::task::TaskReceiptInput::Entry,
+            5,
+        )?);
+        let stopped = controller.current()?.unwrap();
+        assert_eq!(stopped.status(), TaskStatus::Paused);
+        assert_eq!(
+            stopped.entry.as_ref().map(|entry| entry.delivery),
+            Some(crate::task::TaskInputDelivery::Accepted)
+        );
+        // A receipt for another input identity still changes nothing.
+        assert!(!controller.acknowledge_dispatched_input(
+            &mut store,
+            &receipt,
+            &crate::task::TaskInputId::fresh(),
+            crate::task::TaskReceiptInput::Entry,
+            6,
+        )?);
         Ok(())
     }
 }

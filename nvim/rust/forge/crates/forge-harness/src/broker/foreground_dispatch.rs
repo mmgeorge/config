@@ -199,6 +199,88 @@ impl TurnTransaction {
         }
     }
 
+    /// Retire the opening user prompt if the submission journal proves it never sent.
+    pub(crate) fn stop_unsent_prompt(
+        &self,
+    ) -> Result<Option<(String, forge_provider_api::SubmissionId)>> {
+        let submission = match self {
+            Self::Admitting(admission) => admission
+                .staged_interaction
+                .as_ref()
+                .map(|staged| &staged.submission)
+                .or(admission.input_submission.as_ref()),
+            Self::Running { transaction, .. } | Self::Finalizing { transaction, .. }
+                if self.output_free() || self.dispatch_stage() == DispatchStage::Unsent =>
+            {
+                transaction.request.submission.as_ref()
+            }
+            Self::Running { .. }
+            | Self::Finalizing { .. }
+            | Self::Done(_)
+            | Self::Transitioning => None,
+        };
+        let Some(submission) = submission else {
+            return Ok(None);
+        };
+        let record = submission.record()?;
+        if !record.is_user_input() || record.task_receipt.is_some() {
+            return Ok(None);
+        }
+        let Some(input_id) = record.input_message_id else {
+            return Ok(None);
+        };
+        let retirement = submission.retire_prepared_for_restoration(&record.attempt_id)?;
+        Ok(
+            (retirement == crate::provider::submission::SubmissionRetirement::Cancelled)
+                .then(|| (input_id, submission.receipt_id().clone())),
+        )
+    }
+
+    /// Report whether the exchange may own processes that only a termination ends.
+    ///
+    /// A provider's interrupt ends the wrapper it launched for a command and can leave the
+    /// command itself running, so a Stop with a tool call in progress terminates the provider
+    /// and sweeps its process tree. Codex, interrupted during a shell command, kept the
+    /// provider and left the command to write its file 25 seconds later. A finished command
+    /// counts as well, because a provider can end the call and leave the command running:
+    /// Antigravity moved a slow command to the background, reported the call over, and an
+    /// interrupt-path Stop then left that command alive.
+    pub(crate) fn may_own_processes(&self) -> bool {
+        match self {
+            Self::Running { transaction, .. } | Self::Finalizing { transaction, .. } => {
+                transaction.state.interaction.tools().any(|(_, tool)| {
+                    tool.kind == "command" || tool.state() == crate::turn::ToolState::Running
+                })
+            }
+            Self::Admitting(_) | Self::Done(_) | Self::Transitioning => false,
+        }
+    }
+
+    /// Name the opening user input whose acceptance a terminating Stop cannot rely on.
+    ///
+    /// An adapter confirms an input when it hands it to the provider, which can be a moment
+    /// before the provider begins the turn. A Stop that ends the provider process in that
+    /// moment loses the input although its receipt says `Accepted`: Copilot, stopped 80 ms
+    /// after a queued prompt started, restarted without it. The input is unproven until the
+    /// provider reports the turn's start or any output for it.
+    pub(crate) fn stop_unproven_prompt(&self) -> Result<Option<String>> {
+        let (Self::Running { transaction, .. } | Self::Finalizing { transaction, .. }) = self
+        else {
+            return Ok(None);
+        };
+        if !self.output_free() || self.dispatch_stage() != DispatchStage::InFlight {
+            return Ok(None);
+        }
+        let Some(submission) = transaction.request.submission.as_ref() else {
+            return Ok(None);
+        };
+        let record = submission.record()?;
+        Ok(record
+            .input_message_id
+            .clone()
+            .filter(|_| record.is_user_input() && record.task_receipt.is_none()))
+    }
+
     /// Get how far this turn's provider send has progressed.
     pub(crate) fn dispatch_stage(&self) -> DispatchStage {
         match self {
@@ -227,9 +309,12 @@ impl TurnTransaction {
                     // the provider, which may still be taking it in: Copilot begins the turn a
                     // moment after it accepts the input, and an abort in that moment reaches it
                     // before the turn it then runs anyway. Only the native start the provider
-                    // reports for this invocation, or the end of native work, settles the send.
+                    // reports for this invocation, output of the turn, or the end of native
+                    // work settles the send. Claude Code reports reasoning before the turn's
+                    // start, so output counts.
                     Ok(Some(_))
                         if matches!(self, Self::Running { .. })
+                            && self.output_free()
                             && !self.invocation_scope().ok().flatten().is_some_and(|scope| {
                                 transaction
                                     .state
@@ -247,6 +332,26 @@ impl TurnTransaction {
             }
             Self::Done(_) | Self::Transitioning => DispatchStage::Settled,
         }
+    }
+
+    /// Determine whether Stop leaves this foreground with a possible native send but no checkpoint.
+    pub(crate) fn stop_unrecorded_provider_work(&self) -> bool {
+        if self.dispatch_stage() == DispatchStage::Unsent {
+            return false;
+        }
+        let (Self::Running { transaction, .. } | Self::Finalizing { transaction, .. }) = self
+        else {
+            return true;
+        };
+        let Some(scope) = self.invocation_scope().ok().flatten() else {
+            return true;
+        };
+        !transaction.state.interaction.turn.iter().any(|turn| {
+            turn.provider().scope == scope
+                && turn
+                    .completed()
+                    .is_some_and(|completed| completed.result().checkpoint_id().is_some())
+        })
     }
 
     /// Get the scoped handoff observer once native request preparation has an invocation identity.

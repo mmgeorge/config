@@ -1639,6 +1639,43 @@ impl Provider for EventFixtureProvider {
             .await
     }
 
+    /// End the fixture binding and its tasks even if its interrupt handler is held.
+    async fn thread_terminate(
+        &self,
+        context: OperationContext,
+        binding: &BindingId,
+    ) -> Result<(), ProviderError> {
+        context.check_admission(ProviderOperation::ThreadClose)?;
+        let Some(session) = self.sessions.lock().await.get(binding).cloned() else {
+            return Ok(());
+        };
+        session.closed.store(true, Ordering::Release);
+        session.sink.fail(events::EventDeliveryError::Closed);
+        let invocations = {
+            let mut state = session.state.lock().await;
+            state.active = None;
+            std::mem::take(&mut state.invocations)
+        };
+        for invocation in invocations.into_values() {
+            invocation.cancelled.send_replace(true);
+            invocation
+                .settlement
+                .send_replace(Some(Err(ProviderError::Cancelled)));
+            let task = invocation.task.lock().await.take();
+            if let Some(task) = task {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+        self.closed_bindings.lock().await.insert(binding.clone());
+        self.sessions.lock().await.remove(binding);
+        let mut owners = self.owners.lock().await;
+        if owners.get(&session.owner) == Some(binding) {
+            owners.remove(&session.owner);
+        }
+        Ok(())
+    }
+
     async fn turn_interrupt(
         &self,
         context: OperationContext,

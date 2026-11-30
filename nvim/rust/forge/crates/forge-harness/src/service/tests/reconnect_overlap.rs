@@ -36,8 +36,7 @@ async fn owner_reconnect_captures_latest_input_after_held_cancellation_publicati
             .await?;
         let (initial_state, held_publication) = initial.into_parts();
         let cursor = initial_state["owner_publication"]["high_water"].as_u64();
-        // A cancel pauses the queue only when it stops something, so an unfinished task gives
-        // each idle cancel a task to pause and a pause to publish.
+        // The first Stop pauses live task work. Later Stops find the task and queue paused.
         controller.task_controller.change(
             &mut crate::storage::SqliteStore::open(&controller.data_root)?,
             None,
@@ -64,10 +63,10 @@ async fn owner_reconnect_captures_latest_input_after_held_cancellation_publicati
         }
         let cancelled = controller.coordinator.submissions.snapshot()?;
         assert!(cancelled.suspended);
-        assert_eq!(cancelled.control_revision, before.control_revision + 3);
+        assert_eq!(cancelled.control_revision, before.control_revision + 1);
         assert_eq!(
             cancelled.control_operation_id.as_deref(),
-            Some("reconnect-cancel-2")
+            Some("reconnect-cancel-0")
         );
         controller
             .exchange_owner
@@ -109,7 +108,7 @@ async fn owner_reconnect_captures_latest_input_after_held_cancellation_publicati
             .exchange_owner
             .execute_identified(
                 CommandRequest {
-                    id: CommandId::new("reconnect-cancel-2")?,
+                    id: CommandId::new("reconnect-cancel-0")?,
                     command: Command::CancelExchange(CancelExchangeRequest::default()),
                     input_control: InputControl::AtExecution,
                 },

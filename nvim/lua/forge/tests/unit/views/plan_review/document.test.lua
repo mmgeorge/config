@@ -116,6 +116,9 @@ T["document"] = function()
     local method = request_specification.method
     local params = request_specification.params or {}
 
+    -- The plan buffer attaches text correction, whose initialization arrives whenever its word
+    -- list finishes loading; leaving its requests pending keeps it out of this fixture.
+    if vim.startswith(method, "text.") then return end
     callback = encode_delivery(callback)
     assert(method == "session.document" or method == "session.plan.entity.rename")
     requests[#requests + 1] = { method = method, params = params, callback = callback }

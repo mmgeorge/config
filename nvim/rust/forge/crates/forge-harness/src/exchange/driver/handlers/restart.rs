@@ -107,6 +107,8 @@ impl ExchangeDriver {
             ..
         } = env;
         state.failed_work = None;
+        self.command_residue = false;
+        services.cancellation.arm();
         self.execution_reopen(services);
         trace.record(
             session_id,
@@ -122,6 +124,14 @@ impl ExchangeDriver {
         step: u64,
         error: crate::exchange::provider_lifecycle::ProviderLifecycleFailure,
     ) {
+        if matches!(
+            error,
+            crate::exchange::provider_lifecycle::ProviderLifecycleFailure::ControllerClosed
+        ) {
+            self.observation_recovery.finish(Err(error));
+            self.execution_fail(&env.services);
+            return;
+        }
         let DriverEnv {
             trace,
             session_id,

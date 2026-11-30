@@ -311,20 +311,30 @@ impl BrokerObserver {
             if execution.record.phase == crate::plan::PlanPhase::Checking)
         {
             let store = crate::storage::HistoryReader::current(&self.data_root)?;
-            let exchange = store
-                .latest_exchange(&self.session_id)?
-                .context("execution checks require a completed source exchange")?;
-            anyhow::ensure!(exchange.is_finished(), "source exchange is not finalized");
-            return Ok(TaskChange::ResumeWithChecks(crate::task::TaskTurnId {
-                exchange_ordinal: exchange.ordinal,
-                turn_ordinal: exchange.turn.len(),
-            }));
+            let source = task
+                .turn
+                .as_ref()
+                .map(|turn| &turn.id)
+                .or(task.observed_turn.as_ref())
+                .context("execution checks require a completed task turn")?;
+            // A stop at the Implement-to-Check boundary leaves a cancelled source turn, which
+            // has no finished work to check. The resume then continues the execution with an
+            // ordinary entry, and the agent ends the phase again.
+            if store.continuation_source_complete(&self.session_id, source)? {
+                return Ok(TaskChange::ResumeWithChecks(source.clone()));
+            }
         }
         if matches!(&task.workflow,WorkflowSnapshot::Plan { plan } if matches!(plan.artifact.state,PlanState::AwaitingInput | PlanState::AwaitingReview))
             && request.message.is_none()
             && request.continuation.is_none()
         {
             return Ok(TaskChange::Resume);
+        }
+        if request.message.is_none()
+            && request.continuation.is_none()
+            && let Some(instruction) = task.unobserved_entry()
+        {
+            return Ok(TaskChange::ResumeWithEntry(instruction.clone()));
         }
         use forge_provider_api::forge::TaskStep;
         let step = match &task.workflow {

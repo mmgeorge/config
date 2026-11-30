@@ -14,6 +14,8 @@ pub(super) enum ExecutionState {
     /// A stop is collecting native and host work; execution reopens when it proves the provider
     /// idle, or the provider restarts when it cannot.
     Stopping,
+    /// Explicit Stop committed. The retired provider still owns cleanup and replacement.
+    Retiring,
     /// The provider is restarting after a failure left its state unknown.
     Restarting,
     /// A restart or owner storage failed; execution never reopens for this session.
@@ -32,10 +34,19 @@ impl ExchangeDriver {
         }
     }
 
+    /// Fence execution after Stop without keeping the retired work visible as busy.
+    pub(super) fn execution_retire(&mut self, services: &OwnerServices) {
+        services.execution.fence_collection_pending();
+        self.execution_state = ExecutionState::Retiring;
+    }
+
     /// Pause execution admission while the provider restarts.
     pub(super) fn execution_restart_begin(&mut self, services: &OwnerServices) {
         services.execution.fence_collection_pending();
-        if self.execution_state != ExecutionState::Failed {
+        if !matches!(
+            self.execution_state,
+            ExecutionState::Failed | ExecutionState::Retiring
+        ) {
             self.execution_state = ExecutionState::Restarting;
         }
     }

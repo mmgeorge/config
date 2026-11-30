@@ -61,6 +61,24 @@ pub struct AcpSessionState {
     unsupported_updates: Mutex<HashSet<String>>,
     /// Notice text already surfaced on this binding; agents repeat startup notices every turn.
     reported_notices: Mutex<HashSet<String>>,
+    /// Whether the agent has reported root-turn activity since the current prompt was published.
+    prompt_delivery: tokio::sync::watch::Sender<PromptDelivery>,
+}
+
+/// Order a root prompt's publication against the agent's first activity for its turn.
+///
+/// ACP v1 answers `session/prompt` only when the turn ends, so the reply cannot show that a
+/// running prompt was delivered. Forge publishes a root prompt only to an idle session, so
+/// root-turn activity that follows the publication shows that the agent took that prompt.
+/// Activity before the publication proves nothing and is not counted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PromptDelivery {
+    /// No prompt of the current invocation has reached the native writer.
+    Unpublished,
+    /// The native writer took the prompt and the agent has reported nothing since.
+    Published,
+    /// The agent reported root-turn activity after the prompt was published.
+    Observed,
 }
 
 /// Capture immutable callback routing for the admitted provider turn.
@@ -186,6 +204,7 @@ impl AcpSessionState {
             usage_owner: Mutex::new(HashMap::new()),
             unsupported_updates: Mutex::new(HashSet::new()),
             reported_notices: Mutex::new(HashSet::new()),
+            prompt_delivery: tokio::sync::watch::Sender::new(PromptDelivery::Unpublished),
         }
     }
 
@@ -221,6 +240,8 @@ impl AcpSessionState {
         self.children.lock().await.begin(session_id.into(), scope);
         let mut active = self.active.write().await;
         self.ensure_admission(ProviderOperation::TurnStart)?;
+        self.prompt_delivery
+            .send_replace(PromptDelivery::Unpublished);
         *active = Some(ActiveTurn {
             generation: Arc::new(()),
             revocation: tokio_util::sync::CancellationToken::new(),
@@ -257,7 +278,12 @@ impl AcpSessionState {
         }
     }
 
-    /// Record positive processing evidence independently of input acceptance.
+    /// Record positive processing evidence for the active root turn.
+    ///
+    /// The evidence starts the turn. When it follows the publication of the turn's prompt, it
+    /// also shows that the agent took that prompt, which [`PromptObservation::observed`] reports.
+    ///
+    /// [`PromptObservation::observed`]: super::submission::PromptObservation::observed
     pub(super) async fn observe_native_start(
         &self,
         observed_at_ms: i64,
@@ -271,6 +297,13 @@ impl AcpSessionState {
             active.execution_started = true;
             (active.native_start.clone(), first)
         };
+        self.prompt_delivery.send_if_modified(|delivery| {
+            let observed = *delivery == PromptDelivery::Published;
+            if observed {
+                *delivery = PromptDelivery::Observed;
+            }
+            observed
+        });
         if let Some(start) = start {
             start.observed(observed_at_ms).await?;
         }
@@ -1919,6 +1952,27 @@ impl AcpHandler for AcpSessionState {
                 Err(AcpConnectionError::Callback(Box::new(cause)))
             }
         }
+    }
+}
+
+#[async_trait]
+impl super::submission::PromptObservation for AcpSessionState {
+    fn published(&self) {
+        self.prompt_delivery.send_if_modified(|delivery| {
+            let first = *delivery == PromptDelivery::Unpublished;
+            if first {
+                *delivery = PromptDelivery::Published;
+            }
+            first
+        });
+    }
+
+    async fn observed(&self) {
+        let mut delivery = self.prompt_delivery.subscribe();
+        // The state owns the sender, so the wait ends only on an observation.
+        let _ = delivery
+            .wait_for(|delivery| *delivery == PromptDelivery::Observed)
+            .await;
     }
 }
 

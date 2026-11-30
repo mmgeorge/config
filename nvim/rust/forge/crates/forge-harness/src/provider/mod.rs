@@ -12,6 +12,7 @@ pub type ProviderCompactionRequest =
     forge_provider_api::compaction::ProviderCompactionRequest<ProviderRequest>;
 mod bridge;
 mod context_delivery;
+pub(crate) mod process_scope;
 mod session_opening;
 pub(crate) use bridge::{
     ConfigurationResources, ConfigureReceipt, ConfiguredBindingReceipt, NativeBindingStatus,

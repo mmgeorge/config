@@ -649,7 +649,7 @@ pub struct InputUpdate {
     pub error: Option<String>,
     pub prepend: bool,
     /// Identity of the input this update retracted. A retracted user prompt's unsent copy is the
-    /// update's only upsert, which the editor removes once its composer holds the text.
+    /// update's only upsert, and it stays in the queue for the user to retry, edit, or remove.
     pub retracted: Option<String>,
 }
 ```

@@ -453,6 +453,11 @@ pub struct ClaudeProvider {
     launcher: Arc<dyn ClaudeLauncher>,
     cleanup: ResourceCleanup,
     runtime_root: PathBuf,
+    opening_cleanup: Arc<
+        tokio::sync::Mutex<
+            HashMap<forge_provider_api::OperationId, crate::resource_cleanup::ResourceCleanup>,
+        >,
+    >,
     bindings: Arc<std::sync::Mutex<HashMap<BindingId, Arc<ClaudeBinding>>>>,
     owners: Arc<Mutex<HashMap<ThreadId, BindingId>>>,
     preparation: Arc<Mutex<HashMap<ThreadId, Arc<Mutex<()>>>>>,
@@ -487,6 +492,7 @@ impl ClaudeProvider {
             launcher,
             cleanup: ResourceCleanup::default(),
             runtime_root,
+            opening_cleanup: Default::default(),
             bindings: Arc::new(std::sync::Mutex::new(HashMap::new())),
             owners: Arc::new(Mutex::new(HashMap::new())),
             preparation: Arc::new(Mutex::new(HashMap::new())),
@@ -2320,7 +2326,13 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         let provider = self.clone();
         let worker_context = context.clone();
         let payload = request.identity();
-        let cleanup = self.cleanup.scope();
+        let cleanup = self
+            .opening_cleanup
+            .lock()
+            .await
+            .entry(context.id().clone())
+            .or_insert_with(|| self.cleanup.scope())
+            .clone();
         let interrupt_cleanup = cleanup.clone();
         self.operations
             .open
@@ -2527,6 +2539,9 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
             active.cancelled = true;
             active.cancellation.cancel();
         }
+        // Success proves the process and its readers are gone, which is what releases native
+        // history. A profile that could not be removed yet stays retained for the next open's
+        // history reservation check or provider shutdown to retry.
         session.cleanup.terminate().await?;
         session.state.mark_collected();
         session.history_released.store(true, Ordering::Release);
@@ -2535,6 +2550,34 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
             owners.remove(&session.owner);
         }
         Ok(())
+    }
+
+    async fn thread_terminate_opening(
+        &self,
+        context: OperationContext,
+        thread: &forge_provider_api::ThreadId,
+        opening: &forge_provider_api::OperationId,
+    ) -> Result<bool, ProviderError> {
+        context.check_admission(ProviderOperation::ThreadClose)?;
+        let cleanup = self.opening_cleanup.lock().await.get(opening).cloned();
+        if let Some(cleanup) = &cleanup {
+            cleanup.terminate().await?;
+        }
+        self.operations.open.join_operation(opening).await?;
+        if let Some(cleanup) = cleanup {
+            let binding = self.owners.lock().await.get(thread).cloned();
+            if let Some(binding) = binding
+                && self
+                    .binding(&binding, ProviderOperation::ThreadClose)
+                    .is_ok_and(|session| session.cleanup.same_scope(&cleanup))
+            {
+                self.thread_terminate(context, &binding).await?;
+            } else {
+                cleanup.terminate().await?;
+            }
+            self.opening_cleanup.lock().await.remove(opening);
+        }
+        Ok(true)
     }
 
     async fn turn_interrupt(

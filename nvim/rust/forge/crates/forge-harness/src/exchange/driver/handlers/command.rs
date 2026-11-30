@@ -1,7 +1,6 @@
 //! Apply command wakes for the exchange driver loop.
 
 use super::super::*;
-use crate::exchange::transition::TransitionEvent;
 
 impl ExchangeDriver {
     /// Apply one active-command fact.
@@ -448,16 +447,24 @@ impl ExchangeDriver {
                         *command = Some(ActiveCommand::Task(run));
                     }
                     Ok(TaskCommandProgress::Finished { outcome, events }) => {
-                        // Check-only resume has no provider-input handoff to reopen the queue.
-                        if matches!(
-                            &outcome,
-                            Ok(crate::exchange::command::TaskCommandOutcome::Resumed { .. })
-                        ) && matches!(
-                            run.checkpoint(),
-                            Some(crate::exchange::command::TaskCommandCheckpoint::Control { .. })
-                        ) {
-                            match services.input.suspend(false, Some(id.as_str())) {
-                                Ok(update) => publish_input_observation(
+                        // A failed creation cannot become an implicit readiness retry after releasing its command slot.
+                        if outcome.is_err()
+                            && matches!(
+                                run.checkpoint(),
+                                Some(
+                                    crate::exchange::command::TaskCommandCheckpoint::InputPending { .. }
+                                )
+                            )
+                        {
+                            let suspension = services.input.snapshot().and_then(|input| {
+                                if input.suspended {
+                                    Ok(None)
+                                } else {
+                                    services.input.suspend(true, Some(id.as_str())).map(Some)
+                                }
+                            });
+                            match suspension {
+                                Ok(Some(update)) => publish_input_observation(
                                     update,
                                     command_messages.as_ref(),
                                     services,
@@ -465,6 +472,7 @@ impl ExchangeDriver {
                                     session_id,
                                     step,
                                 ),
+                                Ok(None) => {}
                                 Err(_) => {
                                     self.commands.uncommitted(
                                         run.command,
@@ -477,25 +485,24 @@ impl ExchangeDriver {
                                 }
                             }
                         }
-                        // A failed creation cannot become an implicit readiness retry after releasing its command slot.
-                        if outcome.is_err()
-                            && matches!(
-                                run.checkpoint(),
-                                Some(
-                                    crate::exchange::command::TaskCommandCheckpoint::InputPending { .. }
-                                )
-                            )
-                        {
-                            match services.input.suspend(true, Some(id.as_str())) {
-                                Ok(update) => publish_input_observation(
-                                    update,
-                                    command_messages.as_ref(),
-                                    services,
-                                    trace,
-                                    session_id,
-                                    step,
-                                ),
-                                Err(_) => {
+                        // The command activated its task before scheduling the input that task
+                        // depends on. With no dispatch, the task returns to paused in this step,
+                        // so no snapshot shows a working task that has no turn.
+                        if matches!(
+                            &outcome,
+                            Err(CommandFailure::TaskSynchronization {
+                                failure: crate::exchange::command::TaskSynchronizationFailure::InputPreparationUnavailable,
+                                ..
+                            })
+                        ) {
+                            match run.pause_undispatched_task(services) {
+                                Ok(paused) => trace.record(session_id, "exchange.command.task_activation_undone", serde_json::json!({
+                                        "command_id":id.as_str(),"paused":paused,"update_step":step,
+                                    })),
+                                Err(error) => {
+                                    trace.record(session_id, "exchange.command.task_activation_undo_failed", serde_json::json!({
+                                            "command_id":id.as_str(),"reason":error.to_string(),"update_step":step,
+                                        }));
                                     self.commands.uncommitted(
                                         run.command,
                                         CommandJournalError::DomainCommit,
@@ -549,6 +556,22 @@ impl ExchangeDriver {
                         let checkpoint = run.checkpoint().cloned();
                         let preparation_overdue =
                             run.preparing() && matches!(&error, OperationFailure::JobDeadline);
+                        // A dispatch lost after the task change committed leaves the same working
+                        // task with no turn that an unscheduled input does.
+                        if matches!(&error, OperationFailure::DispatchLost) {
+                            match run.pause_undispatched_task(services) {
+                                Ok(paused) => trace.record(
+                                    session_id,
+                                    "exchange.command.task_activation_undone",
+                                    serde_json::json!({
+                                        "command_id":id.as_str(),"paused":paused,"update_step":step,
+                                    }),
+                                ),
+                                Err(error) => {
+                                    tracing::error!(session_id, %error, "could not pause a task whose dispatch was lost")
+                                }
+                            }
+                        }
                         let (queued, retained) = run.into_retained();
                         self.execution_stop_begin(services);
                         if preparation_overdue {
@@ -851,139 +874,6 @@ impl ExchangeDriver {
                             }
                             stop_collect_spawn(running_stops, command_id, retained, services);
                         }
-                    }
-                }
-            }
-            CommandEvent::Cancel(event) => {
-                let Some(ActiveCommand::Cancel {
-                    command: mut queued,
-                    mut transition,
-                }) = command.take()
-                else {
-                    unreachable!("cancellation evidence belongs to the active cancellation command")
-                };
-                let command_id = queued.record.request.id.clone();
-                if matches!(event, TransitionEvent::CollectionDeadline) {
-                    self.execution_stop_begin(services);
-                    self.commands.finish_observers(
-                        &mut queued,
-                        Err(CommandFailure::StopTimedOut),
-                        trace,
-                        session_id,
-                        step,
-                    );
-                    transition.expire_response();
-                }
-                trace.record(
-                    session_id,
-                    "exchange.command.event",
-                    serde_json::json!({
-                        "command_id":command_id.as_str(),"sequence":queued.record.sequence,
-                        "update_step":step,"event":event.name(),
-                    }),
-                );
-                let core_transition = event.core_transition();
-                let mut progress = match self.input_receipts.observe_acceptance(services) {
-                    Ok(()) if !self.commands.storage_unavailable() => transition.update(
-                        event,
-                        foreground_status.clone(),
-                        &mut *broker.lock().await,
-                        services,
-                    ),
-                    Ok(()) => {
-                        transition.retain_uncommitted(event);
-                        Err(TransitionFailure::Domain(
-                            crate::exchange::failure::OwnerStorageUnavailable.into(),
-                        ))
-                    }
-                    Err(error) => {
-                        transition.retain_uncommitted(event);
-                        Err(TransitionFailure::Domain(error.into()))
-                    }
-                };
-                if let Some((kind, outcome)) = core_transition
-                    && let Err(error) = record_owner_core(
-                        &mut self.commands,
-                        &transition.core_transition(kind, outcome),
-                        trace,
-                        session_id,
-                        step,
-                    )
-                {
-                    progress = Err(error);
-                }
-                if let Ok(TransitionProgress::Finished { .. }) = &progress {
-                    let record = transition.core_transition(
-                        crate::exchange::core_log::CoreTransitionKind::SettlementCompleted,
-                        crate::exchange::core_log::CoreOutcome::Succeeded,
-                    );
-                    if let Err(error) =
-                        record_owner_core(&mut self.commands, &record, trace, session_id, step)
-                    {
-                        progress = Err(error);
-                    }
-                }
-                collection_signals_move(foreground.as_mut(), || {
-                    transition.take_collection_signal()
-                });
-                match progress {
-                    Ok(TransitionProgress::Waiting { events, input }) => {
-                        publish_control(events, input.as_deref(), env.context(step), &command_id);
-                        *command = Some(ActiveCommand::Cancel {
-                            command: queued,
-                            transition,
-                        });
-                    }
-                    Ok(TransitionProgress::Finished {
-                        outcome: TransitionOutcome::Cancelled(outcome),
-                        events,
-                    }) => {
-                        publish_control(events, None, env.context(step), &command_id);
-                        if transition.response_expired() {
-                            // The historical timeout response stays terminal; cleanup has now settled.
-                            self.execution_reopen(services);
-                        } else if self.commands.storage_unavailable() {
-                            let mut queued = queued;
-                            self.commands
-                                .lose_observation(&mut queued, trace, session_id, step);
-                        } else {
-                            self.commands.finish(
-                                queued,
-                                Ok(CommandOutcome::Cancelled(outcome)),
-                                trace,
-                                session_id,
-                                step,
-                            );
-                        }
-                    }
-                    Ok(TransitionProgress::Finished {
-                        outcome: TransitionOutcome::Reconfigured { .. },
-                        ..
-                    }) => {
-                        unreachable!(
-                            "explicit cancellation cannot finish as internal reconfiguration"
-                        )
-                    }
-                    Err(TransitionFailure::Rejected(error)) => {
-                        self.commands
-                            .finish(queued, Err(error), trace, session_id, step);
-                    }
-                    Err(failure) => {
-                        self.execution_stop_begin(services);
-                        let retained = transition.into_retained();
-                        let command_id = queued.record.request.id.clone();
-                        if let TransitionFailure::Domain(error) = &failure {
-                            trace.record(session_id, "exchange.command.commit_failed", serde_json::json!({
-                                    "command_id":command_id.as_str(),"update_step":step,"reason":error.to_string(),
-                                }));
-                        }
-                        self.stopped_command_finish(
-                            env,
-                            step,
-                            queued,
-                            OperationFailure::Transition(failure),
-                        );
-                        stop_collect_spawn(running_stops, command_id, retained, services);
                     }
                 }
             }

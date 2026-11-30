@@ -131,9 +131,30 @@ Exact planned-test attempts retain their full inventories, supplementary static 
 
 Check admission persists a running attempt with pending resolution in the execution record before the initial scan. The owner publishes it to check history before starting the scan, and carries its identity and absolute deadline through discovery, command execution, postscan, and report capture. Changed definitions, helpers, or task selection settings during the initial scan reject preparation instead of replacing that attempt's captured inputs. Postscan still collects failed attempts after expiry; a passed result must remain within budget through report capture. Preparation failures retain a terminal attempt and their original cause. Startup recovery marks unfinished execution attempts interrupted with a completion timestamp, including attempts that never started a command.
 
-Pausing a running Check collects its worker and processes before releasing ownership, then retains the interrupted run and completed case results in execution history. Collection updates history without retiring the waiting pause command's task authority. Late results cannot apply a prepared phase transition or resume the task. Explicit resume reopens input delivery for Check even though no provider turn is needed, and the new attempt performs fresh discovery and execution without cancellation suppression or reused command results.
+Pausing a running Check acknowledges the committed task pause before the check
+worker finishes collection. The worker retains process ownership through
+collection and keeps the interrupted run and completed cases in execution
+history. Its late results cannot change the task phase or resume it. Explicit
+resume reopens delivery from the task's retained completed source turn and
+runs fresh discovery and execution.
 
 Startup recovery reconciles execution-owned attempts with their separately persisted check history. The execution record owns admission and committed outcomes; matching check history supplies newer collected results for an unfinished attempt. Recovery validates the owner, revision, start time, configuration, task settings, and planned request before combining them. It preserves completed cases, leaves unfinished case outcomes unset, and marks uncommitted attempts interrupted even when their commands finished successfully. Missing history is reconstructed from the execution record. Invalid or incompatible referenced history rejects session initialization with its cause. Recovered history is durable before the execution transaction commits, so a failed commit can be retried without losing the collected record or implicitly rerunning commands.
+
+Stopping Check retires its active attempt and pauses the task. Resuming the task starts a new
+attempt from the retained Implement exchange. A paused composer queue stays paused as the
+resumed Check and subsequent task phases run. A fresh prompt or explicit queue resume controls
+delivery of composer input.
+
+A task resume never depends on what happened to the send a stop interrupted.
+`TaskChange::Resume` in `task/controller.rs` gives a pending entry a fresh input
+identity, so the entry is sent again whether its earlier send was unsent, in
+flight, or accepted with an acknowledgement the pause fenced out. The agent can
+therefore read a task instruction twice, which is harmless, and never misses
+one, which stranded the task as running with no turn. A stop at the
+Implement-to-Check boundary leaves a cancelled source turn with no finished work
+to check, so `prepare_resume` in `broker/plan_entry.rs` continues the execution
+with an ordinary entry in that case instead of refusing the resume, and the
+agent ends the phase again.
 
 The reviewer changes each test check's Tests field in the plan checks picker. Omitted `DesignDocument.test_scopes` entries mean Planned; `whole_suite` requests every test from that enabled check. Choices survive plan revisions, remain independent of enablement, and are validated against test-adapter definitions. Scope edits use the same review version and digest guards as check enablement and are delivered with the other review edits. Saved Check attempts retain the scopes, so changing them invalidates prior execution evidence.
 

@@ -409,6 +409,11 @@ pub struct AcpProvider {
     runtime: Arc<AcpRuntime>,
     cleanup: crate::resource_cleanup::ResourceCleanup,
     runtime_root: PathBuf,
+    opening_cleanup: Arc<
+        tokio::sync::Mutex<
+            HashMap<forge_provider_api::OperationId, crate::resource_cleanup::ResourceCleanup>,
+        >,
+    >,
     bindings: Arc<std::sync::Mutex<HashMap<BindingId, Arc<AcpBinding>>>>,
     owners: Arc<Mutex<HashMap<ThreadId, BindingId>>>,
     preparation: Arc<Mutex<HashMap<ThreadId, Arc<Mutex<()>>>>>,
@@ -456,6 +461,7 @@ impl AcpProvider {
             runtime: Arc::new(runtime),
             cleanup: crate::resource_cleanup::ResourceCleanup::default(),
             runtime_root,
+            opening_cleanup: Default::default(),
             bindings: Arc::new(std::sync::Mutex::new(HashMap::new())),
             owners: Arc::new(Mutex::new(HashMap::new())),
             preparation: Arc::new(Mutex::new(HashMap::new())),
@@ -662,7 +668,9 @@ impl AcpProvider {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             pending.check_admission(ProviderOperation::TurnStart)?;
             context.check_admission(ProviderOperation::TurnStart)?;
-            session.state.ensure_admission(ProviderOperation::TurnStart)?;
+            session
+                .state
+                .ensure_admission(ProviderOperation::TurnStart)?;
             if active.is_some() {
                 return Err(failure(
                     ProviderOperation::TurnStart,
@@ -1219,7 +1227,10 @@ impl AcpProvider {
                 )
             })
         {
-            return Err(failure(ProviderOperation::TurnSteer, ProviderFailureKind::WrongInvocation));
+            return Err(failure(
+                ProviderOperation::TurnSteer,
+                ProviderFailureKind::WrongInvocation,
+            ));
         }
         let response = session
             .conversation
@@ -1248,7 +1259,12 @@ impl AcpProvider {
         let active = active
             .as_mut()
             .filter(|active| active.scope == request.scope)
-            .ok_or_else(|| failure(ProviderOperation::TurnSteer, ProviderFailureKind::WrongInvocation))?;
+            .ok_or_else(|| {
+                failure(
+                    ProviderOperation::TurnSteer,
+                    ProviderFailureKind::WrongInvocation,
+                )
+            })?;
         active.steering_end = Some(
             active
                 .steering_end
@@ -1261,7 +1277,9 @@ impl AcpProvider {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get_mut(&request.scope)
-                .ok_or_else(|| failure(ProviderOperation::TurnSteer, ProviderFailureKind::Protocol))?
+                .ok_or_else(|| {
+                    failure(ProviderOperation::TurnSteer, ProviderFailureKind::Protocol)
+                })?
                 .push(covered);
             Ok(forge_provider_api::SteeringAcceptance::Journaled { submission_id })
         } else {
@@ -1594,10 +1612,11 @@ impl AcpProvider {
         workspace: &str,
         cleanup: &crate::resource_cleanup::ResourceCleanup,
     ) -> Result<Vec<forge_provider_api::ProviderModel>, ProviderError> {
-        let runtime = self.runtime.resolve()
+        let runtime = self
+            .runtime
+            .resolve()
             .map_err(|error| runtime_unavailable(ProviderOperation::ModelList, error))?;
-        let profile =
-            cleanup.retain_profile(super::profile::discovery(&self.runtime_root)?);
+        let profile = cleanup.retain_profile(super::profile::discovery(&self.runtime_root)?);
         let requirement = super::conversation::runtime_requirement(self.kind, &runtime.command);
         let connection = super::AcpConnection::launch_retained(
             super::AcpLaunch {
@@ -1623,7 +1642,8 @@ impl AcpProvider {
                 &connection,
                 &requirement,
                 ProviderOperation::ModelList,
-            ).await?;
+            )
+            .await?;
             let parameter = serde_json::json!({"cwd":workspace,"mcpServers":[]});
             let session = connection
                 .request("session/new", parameter)
@@ -1663,7 +1683,13 @@ impl forge_provider_api::provider::Provider for AcpProvider {
         let provider = self.clone();
         let worker_context = context.clone();
         let payload = request.identity();
-        let cleanup = self.cleanup.scope();
+        let cleanup = self
+            .opening_cleanup
+            .lock()
+            .await
+            .entry(context.id().clone())
+            .or_insert_with(|| self.cleanup.scope())
+            .clone();
         let interrupt_cleanup = cleanup.clone();
         self.operations
             .open
@@ -1828,11 +1854,15 @@ impl forge_provider_api::provider::Provider for AcpProvider {
                 binding.clone(),
                 async move {
                     worker_context.check_admission(ProviderOperation::ThreadClose)?;
-                    let Ok(session) = provider.binding(&binding, ProviderOperation::ThreadClose) else {
+                    let Ok(session) = provider.binding(&binding, ProviderOperation::ThreadClose)
+                    else {
                         return Ok(());
                     };
                     session.close_prompt_admission();
                     drop(provider.pending_inputs.fence_binding(&binding));
+                    // Success proves the process and its readers are gone, which is what releases
+                    // native history. A profile that could not be removed yet stays retained for
+                    // the next open's history reservation check or provider shutdown to retry.
                     session.cleanup.terminate().await?;
                     session.state.mark_collected();
                     session.history_released.store(true, Ordering::Release);
@@ -1854,6 +1884,34 @@ impl forge_provider_api::provider::Provider for AcpProvider {
                 },
             )
             .await
+    }
+
+    async fn thread_terminate_opening(
+        &self,
+        context: OperationContext,
+        thread: &forge_provider_api::ThreadId,
+        opening: &forge_provider_api::OperationId,
+    ) -> Result<bool, ProviderError> {
+        context.check_admission(ProviderOperation::ThreadClose)?;
+        let cleanup = self.opening_cleanup.lock().await.get(opening).cloned();
+        if let Some(cleanup) = &cleanup {
+            cleanup.terminate().await?;
+        }
+        self.operations.open.join_operation(opening).await?;
+        if let Some(cleanup) = cleanup {
+            let binding = self.owners.lock().await.get(thread).cloned();
+            if let Some(binding) = binding
+                && self
+                    .binding(&binding, ProviderOperation::ThreadClose)
+                    .is_ok_and(|session| session.cleanup.same_scope(&cleanup))
+            {
+                self.thread_terminate(context, &binding).await?;
+            } else {
+                cleanup.terminate().await?;
+            }
+            self.opening_cleanup.lock().await.remove(opening);
+        }
+        Ok(true)
     }
 
     async fn turn_interrupt(
@@ -2292,15 +2350,21 @@ async fn close_binding(session: Arc<AcpBinding>) -> Result<(), ProviderError> {
     {
         errors.push(error);
     }
+    // Only an uncollected transport has an agent to ask. A forced termination collects the
+    // transport while a profile it could not remove stays retained, so the whole graph reads
+    // uncollected for a binding whose process is gone, and `session/close` sent there would
+    // report the dead transport as this close's failure.
     if scope.is_none()
-        && !session.cleanup.is_collected()
+        && !session.cleanup.natives_collected()
         && session.state.binding_failure().await.is_none()
     {
         // Configuration can hold the operation lock until transport cleanup unblocks its RPC.
         // Bound the entire graceful attempt so this close always reaches that cleanup.
         let graceful = tokio::time::timeout(NATIVE_CLOSE_GRACE, async {
             let _operation = session.operation.lock().await;
-            if session.state.binding_failure().await.is_none() && !session.cleanup.is_collected() {
+            if session.state.binding_failure().await.is_none()
+                && !session.cleanup.natives_collected()
+            {
                 session.conversation.close_native().await?;
             }
             Ok(())
@@ -2308,7 +2372,10 @@ async fn close_binding(session: Arc<AcpBinding>) -> Result<(), ProviderError> {
         match graceful.await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => errors.push(error),
-            Err(_) => errors.push(failure(ProviderOperation::ThreadClose, ProviderFailureKind::Timeout)),
+            Err(_) => errors.push(failure(
+                ProviderOperation::ThreadClose,
+                ProviderFailureKind::Timeout,
+            )),
         }
     }
     // Explicit binding close owns the entire transport, including unresponsive prompts.
@@ -2585,7 +2652,12 @@ fn resolve_native_model(
         } else {
             ProviderFeature::ReasoningDefaultReset
         };
-        resolved.model = Some(initial.model.clone().ok_or(UnsupportedCapability(feature))?);
+        resolved.model = Some(
+            initial
+                .model
+                .clone()
+                .ok_or(UnsupportedCapability(feature))?,
+        );
     }
     if resetting_effort
         && let Some(model) = models
@@ -2825,7 +2897,10 @@ fn parse_checkpoint(
 fn runtime_unavailable(operation: ProviderOperation, error: anyhow::Error) -> ProviderError {
     let cause = failure(operation, ProviderFailureKind::Runtime);
     match forge_provider_api::diagnostic::SanitizedMessage::new(error.to_string()) {
-        Ok(explanation) => ProviderError::Explained { cause: Box::new(cause), explanation },
+        Ok(explanation) => ProviderError::Explained {
+            cause: Box::new(cause),
+            explanation,
+        },
         Err(_) => cause,
     }
 }
@@ -3089,8 +3164,8 @@ mod tests {
                 requested
             );
         }
-        let reset = resolve_native_model(&initial, &ModelSelection::default(), &initial, &models)
-            .unwrap();
+        let reset =
+            resolve_native_model(&initial, &ModelSelection::default(), &initial, &models).unwrap();
         assert_eq!(reset.model, initial.model);
         assert_eq!(reset.reasoning, ReasoningSelection::Default);
     }
@@ -3161,12 +3236,12 @@ mod tests {
             cancellation: cancellation.clone(),
             task: None,
         });
-        let queued_scope = forge_provider_api::InvocationScope::new(binding.owner.clone(), "queued");
-        let pending = provider.pending_inputs.register(
-            binding_id,
-            &queued_scope,
-            operation_context().id(),
-        );
+        let queued_scope =
+            forge_provider_api::InvocationScope::new(binding.owner.clone(), "queued");
+        let pending =
+            provider
+                .pending_inputs
+                .register(binding_id, &queued_scope, operation_context().id());
 
         let mut close = Box::pin(provider.close_session(binding_id));
         assert!(futures_util::poll!(&mut close).is_pending());
@@ -3175,7 +3250,9 @@ mod tests {
         assert!(!binding.state.is_admitting());
 
         // A force-collected transport can still leave the active prompt's delivery uncertain.
-        settlement.complete(Err(ProviderError::DeliveryUncertain)).await;
+        settlement
+            .complete(Err(ProviderError::DeliveryUncertain))
+            .await;
         drop(pending);
         close.await.unwrap();
         assert!(binding.history_released.load(Ordering::Acquire));

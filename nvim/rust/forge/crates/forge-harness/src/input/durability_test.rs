@@ -34,6 +34,526 @@ fn submission_store(root: &std::path::Path) -> Result<Arc<SubmissionStore>> {
     SubmissionStore::open(root, Arc::new(crate::trace::TraceStore::open(root)?))
 }
 
+#[test]
+fn resumed_task_continuation_passes_a_parked_composer_input() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let submissions = submission_store(root.path())?;
+    let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
+    queue.apply(queued_operation("older-draft"))?;
+    queue.suspend(true, Some("stop"))?;
+
+    let id = crate::task::TaskInputId::fresh();
+    let task = crate::task::Task::goal("Fixture task".into(), Default::default(), 1);
+    queue.reconcile_task_input(InputMessage::queued(InputDraft {
+        id: id.as_str().into(),
+        text: "Verify the plan".into(),
+        purpose: InputPurpose::TaskContinuation {
+            revision: task.revision.clone(),
+            id: id.clone(),
+            completed_turn_id: crate::task::TaskTurnId {
+                exchange_ordinal: 1,
+                turn_ordinal: 1,
+            },
+            reason: "Checks passed".into(),
+        },
+        attachments: Vec::new(),
+        config: None,
+        intent: InputIntent::Auto,
+    }))?;
+    let questions = crate::question::QuestionController::open(root.path(), "session")?;
+    let snapshot = queue.snapshot()?;
+    let crate::exchange::PendingInput::Ready(selected) = crate::exchange::select_pending_input(
+        snapshot,
+        &questions,
+        crate::exchange::InputQueuePolicy::Ordered,
+    )?
+    else {
+        anyhow::bail!("the task continuation was held behind the composer draft");
+    };
+    let (message, _) = selected.into_parts();
+    assert_eq!(message.id, id.as_str());
+    assert!(
+        queue
+            .claim(&message.id, message.revision, InputRoute::Turn)?
+            .is_some()
+    );
+    let snapshot = queue.snapshot()?;
+    assert!(snapshot.suspended);
+    assert_eq!(snapshot.messages[0].id, "older-draft");
+    assert_eq!(snapshot.messages[0].delivery(), InputDelivery::Queued);
+    Ok(())
+}
+
+/// A Stop removes a task input whose send the provider had not accepted.
+///
+/// The Stop pauses the task and its resume schedules a new input. The stopped input used to
+/// settle as delivery unknown, where it blocked that new input, so `/goal resume` failed with
+/// "initial task input could not be prepared for dispatch" after Antigravity was stopped
+/// during a goal turn's start.
+#[test]
+fn stop_removes_a_task_input_the_provider_had_not_accepted() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let submissions = submission_store(root.path())?;
+    let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
+    let id = crate::task::TaskInputId::fresh();
+    let task = crate::task::Task::goal("Fixture task".into(), Default::default(), 1);
+    queue.reconcile_task_input(InputMessage::queued(InputDraft {
+        id: id.as_str().into(),
+        text: "Goal started".into(),
+        purpose: InputPurpose::TaskEntry {
+            revision: task.revision.clone(),
+            id: id.clone(),
+            start: None,
+        },
+        attachments: Vec::new(),
+        config: None,
+        intent: InputIntent::Auto,
+    }))?;
+    let message = queue
+        .claim(id.as_str(), 1, InputRoute::Turn)?
+        .context("claim the task input")?;
+    let mut request = fixture_request();
+    request.input = crate::provider::ProviderInput::from_message(&message);
+    let submission = submissions.prepare_input_request(
+        &request,
+        forge_providers::registry::default_id(),
+        crate::provider::submission::SubmissionOrigin::QueuedInput(
+            crate::exchange::command::InputId::new(id.as_str())?,
+        ),
+    )?;
+    queue.delivery(
+        id.as_str(),
+        Some(InputDelivery::Delivering),
+        Some(submission.id().into()),
+        None,
+    )?;
+    submission.sending(None)?;
+    let update = queue.suspend_for_stop("stop", None)?;
+    assert_eq!(update.removed, vec![id.as_str().to_owned()]);
+    assert!(queue.snapshot()?.messages.is_empty());
+    assert!(submission.record()?.retired_for_stop());
+    Ok(())
+}
+
+/// A Stop returns a claimed prompt to the queue when its receipt was retired unsent.
+///
+/// The Stop first retires the foreground's prepared receipt for restoration and then retracts
+/// the queue entry. When that retraction declines, the entry stays `Delivering` beside a
+/// `Cancelled` receipt whose intent names neither a resend nor a queue return. The Stop once
+/// kept such an entry in the cancelled exchange, although no provider ever received it, so a
+/// queued prompt stopped a moment after it started was shown as sent and never ran.
+#[test]
+fn stop_requeues_a_claimed_prompt_whose_receipt_was_retired_unsent() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let submissions = submission_store(root.path())?;
+    let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
+    queue.apply(queued_operation("unsent"))?;
+    let message = queue
+        .claim("unsent", 1, InputRoute::Turn)?
+        .context("claim the queued prompt")?;
+    let mut request = fixture_request();
+    request.input = crate::provider::ProviderInput::from_message(&message);
+    let submission = submissions.prepare_input_request(
+        &request,
+        forge_providers::registry::default_id(),
+        crate::provider::submission::SubmissionOrigin::QueuedInput(
+            crate::exchange::command::InputId::new("unsent")?,
+        ),
+    )?;
+    queue.delivery(
+        "unsent",
+        Some(InputDelivery::Delivering),
+        Some(submission.id().into()),
+        None,
+    )?;
+    let attempt = submission.record()?.attempt_id;
+    submission.retire_prepared_for_restoration(&attempt)?;
+    queue.suspend_for_stop("stop", None)?;
+    let stopped = queue.snapshot()?;
+    assert!(stopped.suspended);
+    assert_eq!(stopped.messages.len(), 1);
+    assert_eq!(stopped.messages[0].delivery(), InputDelivery::Queued);
+    Ok(())
+}
+
+/// A terminating Stop queues a resend for an input whose acceptance is unproven.
+///
+/// The receipt says `Accepted` from the moment the adapter hands the input over. Ending the
+/// provider process before the provider began the turn lost that input, while the cancelled
+/// exchange still showed it as sent.
+#[test]
+fn stop_queues_a_resend_for_an_accepted_input_the_provider_never_started() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let submissions = submission_store(root.path())?;
+    let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
+    queue.apply(queued_operation("unproven"))?;
+    let message = queue
+        .claim("unproven", 1, InputRoute::Turn)?
+        .context("claim the queued prompt")?;
+    let mut request = fixture_request();
+    request.input = crate::provider::ProviderInput::from_message(&message);
+    let submission = submissions.prepare_input_request(
+        &request,
+        forge_providers::registry::default_id(),
+        crate::provider::submission::SubmissionOrigin::QueuedInput(
+            crate::exchange::command::InputId::new("unproven")?,
+        ),
+    )?;
+    queue.delivery(
+        "unproven",
+        Some(InputDelivery::Delivering),
+        Some(submission.id().into()),
+        None,
+    )?;
+    submission.sending(None)?;
+    submission.accepted(None)?;
+    // Without the unproven mark the accepted input stays in its exchange.
+    queue.suspend_for_stop("stop-1", None)?;
+    assert_eq!(queue.snapshot()?.messages[0].id, "unproven");
+    queue.suspend_for_stop("stop-2", Some("unproven"))?;
+    let stopped = queue.snapshot()?;
+    assert_eq!(stopped.messages.len(), 1);
+    assert_eq!(
+        stopped.messages[0].id,
+        format!("resend:{}", submission.id())
+    );
+    assert_eq!(stopped.messages[0].delivery(), InputDelivery::Queued);
+    Ok(())
+}
+
+/// A crash after receipt retirement recovers a single resend in the original queue position.
+#[test]
+fn stop_recovers_the_resend_from_a_retired_receipt() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let submissions = submission_store(root.path())?;
+    let open =
+        || SessionInputQueue::open(root.path(), "session", &submissions, &Default::default());
+    let queue = open()?;
+    for id in ["uncertain", "next", "last"] {
+        queue.apply(queued_operation(id))?;
+    }
+    let message = queue
+        .claim("uncertain", 1, InputRoute::Turn)?
+        .context("claim the uncertain draft")?;
+    let mut request = fixture_request();
+    request.input = crate::provider::ProviderInput::from_message(&message);
+    let submission = submissions.prepare_input_request(
+        &request,
+        forge_providers::registry::default_id(),
+        crate::provider::submission::SubmissionOrigin::QueuedInput(
+            crate::exchange::command::InputId::new("uncertain")?,
+        ),
+    )?;
+    queue.delivery(
+        "uncertain",
+        Some(InputDelivery::Delivering),
+        Some(submission.id().into()),
+        None,
+    )?;
+    submission.sending(None)?;
+    assert!(submission.retire_for_stop()?.resends_after_stop());
+    assert!(submission.accepted(None).is_err());
+    drop(queue);
+
+    let resend_id = format!("resend:{}", submission.id());
+    for _ in 0..2 {
+        let recovered = open()?.snapshot()?;
+        assert!(recovered.suspended);
+        assert_eq!(
+            recovered
+                .messages
+                .iter()
+                .map(|message| message.id.as_str())
+                .collect::<Vec<_>>(),
+            [resend_id.as_str(), "next", "last"]
+        );
+        let resend = &recovered.messages[0];
+        assert_eq!(resend.delivery(), InputDelivery::Queued);
+        assert_eq!(resend.text, message.text);
+        assert_eq!(resend.attachments, message.attachments);
+        assert_eq!(resend.config, message.config);
+        assert_eq!(serde_json::to_value(resend)?["resend_of"], submission.id());
+    }
+    Ok(())
+}
+
+/// Create the submission of an automatic prompt, as the composer's send key makes it.
+///
+/// `after_control` names the Stop the prompt follows, which lets it resume the queue that Stop
+/// paused.
+fn automatic_operation(id: &str, after_control: Option<&str>) -> InputOperation {
+    let mut operation = queued_operation(id);
+    operation.after_control = after_control.map(str::to_owned);
+    let InputAction::Submit { message } = &mut operation.action else {
+        unreachable!("queued operations submit")
+    };
+    message.intent = InputIntent::Auto;
+    operation
+}
+
+/// Claim the queued message `id` for a turn and journal its send as in flight, which a Stop
+/// cannot prove unsent.
+fn send_in_flight(
+    queue: &SessionInputQueue,
+    submissions: &Arc<SubmissionStore>,
+    id: &str,
+) -> Result<Arc<crate::provider::submission::Submission>> {
+    let revision = queue
+        .snapshot()?
+        .messages
+        .iter()
+        .find(|message| message.id == id)
+        .context("message to send is not queued")?
+        .revision;
+    let message = queue
+        .claim(id, revision, InputRoute::Turn)?
+        .context("the queue refused the claim")?;
+    let mut request = fixture_request();
+    request.input = crate::provider::ProviderInput::from_message(&message);
+    let submission = submissions.prepare_input_request(
+        &request,
+        forge_providers::registry::default_id(),
+        crate::provider::submission::SubmissionOrigin::QueuedInput(
+            crate::exchange::command::InputId::new(id)?,
+        ),
+    )?;
+    queue.delivery(
+        id,
+        Some(InputDelivery::Delivering),
+        Some(submission.id().into()),
+        None,
+    )?;
+    submission.sending(None)?;
+    Ok(submission)
+}
+
+/// List the queue's message texts in delivery order; a resend copy keeps its prompt's text.
+fn queued_texts(queue: &SessionInputQueue) -> Result<Vec<String>> {
+    Ok(queue
+        .snapshot()?
+        .messages
+        .into_iter()
+        .map(|message| message.text)
+        .collect())
+}
+
+/// Prompts that successive Stops return wait in the order they were submitted, ahead of an
+/// explicitly queued follow-up, although each ran ahead of the queue as a new prompt.
+#[test]
+fn successive_stops_keep_returned_prompts_in_submission_order() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let submissions = submission_store(root.path())?;
+    let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
+
+    queue.apply(automatic_operation("first", None))?;
+    send_in_flight(&queue, &submissions, "first")?;
+    queue.suspend_for_stop("stop-1", None)?;
+    queue.apply(queued_operation("follow-up"))?;
+    assert_eq!(queued_texts(&queue)?, ["draft first", "draft follow-up"]);
+
+    // The next prompt resumes the paused queue and runs first, ahead of the first prompt's copy.
+    queue.apply(automatic_operation("second", Some("stop-1")))?;
+    send_in_flight(&queue, &submissions, "second")?;
+    // A steer sent while it runs is still unclaimed when the user stops again.
+    queue.apply(automatic_operation("steer", Some("stop-1")))?;
+    assert_eq!(
+        queued_texts(&queue)?,
+        [
+            "draft second",
+            "draft steer",
+            "draft first",
+            "draft follow-up"
+        ]
+    );
+    queue.suspend_for_stop("stop-2", None)?;
+    let stopped = queue.snapshot()?;
+    assert!(stopped.suspended);
+    assert_eq!(
+        queued_texts(&queue)?,
+        [
+            "draft first",
+            "draft second",
+            "draft steer",
+            "draft follow-up"
+        ]
+    );
+    assert!(
+        stopped.messages[..2]
+            .iter()
+            .all(|message| message.id.starts_with("resend:")
+                && message.delivery() == InputDelivery::Queued)
+    );
+
+    // A resend copy stopped again while it runs in queue order keeps its place.
+    queue.apply(InputOperation {
+        id: "resume".into(),
+        control_revision: stopped.control_revision,
+        after_control: None,
+        action: InputAction::Resume,
+    })?;
+    send_in_flight(&queue, &submissions, &stopped.messages[0].id)?;
+    queue.suspend_for_stop("stop-3", None)?;
+    assert_eq!(
+        queued_texts(&queue)?,
+        [
+            "draft first",
+            "draft second",
+            "draft steer",
+            "draft follow-up"
+        ]
+    );
+    Ok(())
+}
+
+/// A queue entry stopped before the provider takes it keeps its place among the entries behind it.
+///
+/// The Stop retracts the entry's unsent send and keeps its content as a failed copy. Appended at
+/// the back, the copy of a resend at the head of the queue moved behind the follow-ups that were
+/// submitted after it, so the next retry ran them first.
+#[test]
+fn stopped_queue_entry_keeps_its_place_when_its_send_is_retracted() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let submissions = submission_store(root.path())?;
+    let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
+    queue.apply(automatic_operation("first", None))?;
+    send_in_flight(&queue, &submissions, "first")?;
+    queue.suspend_for_stop("stop-1", None)?;
+    queue.apply(queued_operation("second"))?;
+    queue.apply(queued_operation("third"))?;
+    let paused = queue.snapshot()?;
+    assert!(paused.messages[0].id.starts_with("resend:"));
+
+    queue.apply(InputOperation {
+        id: "resume".into(),
+        control_revision: paused.control_revision,
+        after_control: None,
+        action: InputAction::Resume,
+    })?;
+    let resend = queue
+        .claim(
+            &paused.messages[0].id,
+            paused.messages[0].revision,
+            InputRoute::Turn,
+        )?
+        .context("the queue refused the resend's claim")?;
+    queue
+        .retract(&resend.id, InputDeliveryGuard::Claimed(resend.revision))?
+        .context("the Stop could not retract the unsent resend")?;
+    queue.suspend_for_stop("stop-2", None)?;
+
+    let stopped = queue.snapshot()?;
+    assert_eq!(
+        queued_texts(&queue)?,
+        ["draft first", "draft second", "draft third"]
+    );
+    assert!(stopped.messages[0].id.starts_with("retracted:"));
+    assert_eq!(stopped.messages[0].delivery(), InputDelivery::Failed);
+
+    // An automatic prompt ran ahead of the queue, so its copy waits behind the follow-ups.
+    let direct = SessionInputQueue::default();
+    direct.apply(queued_operation("follow-up"))?;
+    direct.apply(automatic_operation("prompt", None))?;
+    let prompt = direct
+        .claim("prompt", 1, InputRoute::Turn)?
+        .context("the queue refused the prompt's claim")?;
+    direct
+        .retract("prompt", InputDeliveryGuard::Claimed(prompt.revision))?
+        .context("the Stop could not retract the unsent prompt")?;
+    assert_eq!(queued_texts(&direct)?, ["draft follow-up", "draft prompt"]);
+    Ok(())
+}
+
+/// A crash between a Stop's receipt retirement and its queue update recovers the returned prompt
+/// behind the resend copy of the earlier Stop, where the Stop itself would have placed it.
+#[test]
+fn recovered_stop_places_the_resend_behind_an_older_resend() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let submissions = submission_store(root.path())?;
+    let open =
+        || SessionInputQueue::open(root.path(), "session", &submissions, &Default::default());
+    let queue = open()?;
+    queue.apply(automatic_operation("first", None))?;
+    send_in_flight(&queue, &submissions, "first")?;
+    queue.suspend_for_stop("stop-1", None)?;
+    queue.apply(queued_operation("follow-up"))?;
+    queue.apply(automatic_operation("second", Some("stop-1")))?;
+    let submission = send_in_flight(&queue, &submissions, "second")?;
+    assert!(submission.retire_for_stop()?.resends_after_stop());
+    drop(queue);
+
+    let recovered = open()?;
+    assert!(recovered.snapshot()?.suspended);
+    assert_eq!(
+        queued_texts(&recovered)?,
+        ["draft first", "draft second", "draft follow-up"]
+    );
+    Ok(())
+}
+
+/// Restore the unsent draft when the host exits between receipt retirement and queue retraction.
+#[test]
+fn stop_recovers_the_unsent_draft_before_the_retraction_commits() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let submissions = submission_store(root.path())?;
+    let exchanged = std::collections::HashSet::from(["opening".into()]);
+    let open = || SessionInputQueue::open(root.path(), "session", &submissions, &exchanged);
+    let queue = open()?;
+    queue.apply(queued_operation("opening"))?;
+    let message = queue
+        .claim("opening", 1, InputRoute::Turn)?
+        .context("claim opening")?;
+    let mut request = fixture_request();
+    request.input = crate::provider::ProviderInput::from_message(&message);
+    let submission = submissions.prepare_input_request(
+        &request,
+        forge_providers::registry::default_id(),
+        crate::provider::submission::SubmissionOrigin::QueuedInput(
+            crate::exchange::command::InputId::new("opening")?,
+        ),
+    )?;
+    queue.delivery(
+        "opening",
+        Some(InputDelivery::Delivering),
+        Some(submission.id().into()),
+        None,
+    )?;
+    submission.retire_prepared_for_restoration(&submission.record()?.attempt_id)?;
+    drop(queue);
+    let recovered = open()?.snapshot()?;
+    assert!(recovered.suspended);
+    assert_eq!(recovered.messages.len(), 1);
+    let unsent = &recovered.messages[0];
+    assert_ne!(unsent.id, "opening");
+    assert_eq!(unsent.delivery(), InputDelivery::Failed);
+    assert_eq!(unsent.text, message.text);
+    assert_eq!(unsent.attachments, message.attachments);
+    assert!(unsent.submission_id().is_none());
+    assert_eq!(open()?.snapshot()?.messages[0].id, unsent.id);
+    Ok(())
+}
+
+/// A recovered retraction leaves the unsent copy of a queue entry ahead of the entries behind it,
+/// where the Stop itself would have left it.
+#[test]
+fn recovered_retraction_keeps_the_queue_entry_in_place() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let submissions = submission_store(root.path())?;
+    let open =
+        || SessionInputQueue::open(root.path(), "session", &submissions, &Default::default());
+    let queue = open()?;
+    let submission = claim_with_submission(&queue, &submissions)?;
+    queue.apply(queued_operation("later"))?;
+    submission.retire_prepared_for_restoration(&submission.record()?.attempt_id)?;
+    drop(queue);
+
+    let recovered = open()?;
+    assert_eq!(queued_texts(&recovered)?, ["draft message", "draft later"]);
+    let unsent = &recovered.snapshot()?.messages[0];
+    assert!(unsent.id.starts_with("retracted:"));
+    assert_eq!(unsent.delivery(), InputDelivery::Failed);
+    Ok(())
+}
+
 /// Commit internal evidence independently of user publication and retain its receipt after delivery.
 #[test]
 fn check_inbox_commits_without_user_publication_and_preserves_receipt() -> Result<()> {

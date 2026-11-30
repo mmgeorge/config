@@ -76,7 +76,9 @@
       "args": [
         "-y",
         "@ellery/terminal-mcp",
-        "--headless"
+        "--headless",
+        "--max-sessions",
+        "24"
       ],
       "default_tools_approval_mode": "approve"
     }

@@ -143,7 +143,29 @@ impl SubmissionRecord {
 
     /// Check whether retirement committed an instruction to retain the unsent draft.
     pub(crate) fn returns_to_queue(&self) -> bool {
-        self.retirement == Some(RetirementIntent::ReturnToQueue)
+        matches!(
+            self.retirement,
+            Some(RetirementIntent::ReturnToQueue | RetirementIntent::ReturnAfterStop)
+        )
+    }
+
+    pub(crate) fn retired_for_stop(&self) -> bool {
+        matches!(
+            self.retirement,
+            Some(
+                RetirementIntent::ReturnAfterStop
+                    | RetirementIntent::ResendAfterStop
+                    | RetirementIntent::RestoreDraftAfterStop
+            )
+        )
+    }
+
+    pub(crate) fn resends_after_stop(&self) -> bool {
+        self.retirement == Some(RetirementIntent::ResendAfterStop)
+    }
+
+    pub(crate) fn restores_draft_after_stop(&self) -> bool {
+        self.retirement == Some(RetirementIntent::RestoreDraftAfterStop)
     }
 }
 
@@ -152,6 +174,9 @@ impl SubmissionRecord {
 #[serde(rename_all = "snake_case")]
 enum RetirementIntent {
     ReturnToQueue,
+    ReturnAfterStop,
+    ResendAfterStop,
+    RestoreDraftAfterStop,
 }
 
 /// Bind steering evidence to the invocation and attempt whose transcript can record it.
@@ -629,6 +654,39 @@ impl SubmissionStore {
                     .input)
             })
             .transpose()
+    }
+
+    /// Find opening inputs whose newest receipt requires restoration after a Stop.
+    pub(crate) fn stop_restored_inputs(
+        &self,
+        session_id: &str,
+    ) -> Result<std::collections::HashSet<String>> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("submission journal lock poisoned"))?;
+        let mut statement = connection.prepare(
+            "SELECT retired.payload FROM submission AS retired
+             WHERE json_extract(retired.payload,'$.request.harness_session_id')=?1
+             AND json_extract(retired.payload,'$.retirement')='restore_draft_after_stop'
+             AND NOT EXISTS (
+                SELECT 1 FROM submission AS successor
+                WHERE successor.rowid > retired.rowid AND successor.runtime = retired.runtime
+                AND json_extract(successor.payload,'$.input_message_id') =
+                    json_extract(retired.payload,'$.input_message_id')
+             )",
+        )?;
+        let mut inputs = std::collections::HashSet::new();
+        for payload in statement.query_map([session_id], |row| row.get::<_, String>(0))? {
+            let record: SubmissionRecord = serde_json::from_str(&payload?)?;
+            if record.is_user_input()
+                && record.task_receipt.is_none()
+                && let Some(input) = record.input_message_id
+            {
+                inputs.insert(input);
+            }
+        }
+        Ok(inputs)
     }
 
     /// Reads all unfinished inputs for the same execution owner and provider in admission order.
@@ -1473,6 +1531,42 @@ impl Submission {
         })
     }
 
+    /// Revoke this attempt and durably authorize a new draft if delivery is uncertain.
+    pub(crate) fn retire_for_stop(&self) -> Result<SubmissionRecord> {
+        self.update(|record| {
+            match record.delivery {
+                SubmissionState::Prepared => {
+                    record.delivery = SubmissionState::Cancelled;
+                    record.retirement = Some(RetirementIntent::ReturnAfterStop);
+                }
+                SubmissionState::Sending { .. } => {
+                    record.delivery = SubmissionState::Discarded;
+                    record.retirement = Some(RetirementIntent::ResendAfterStop);
+                }
+                SubmissionState::Accepted { .. }
+                | SubmissionState::Cancelled
+                | SubmissionState::Discarded => {}
+            }
+            Ok(record.clone())
+        })
+    }
+
+    /// Revoke an attempt whose acceptance a terminating Stop cannot rely on.
+    ///
+    /// The adapter recorded `Accepted` when it handed the input to a provider process that the
+    /// Stop ends before that process showed it took the input. The record becomes the same
+    /// uncertain, resendable state as a send still in flight.
+    pub(crate) fn retire_unproven_for_stop(&self) -> Result<SubmissionRecord> {
+        self.update(|record| {
+            if matches!(record.delivery, SubmissionState::Accepted { .. }) {
+                record.delivery = SubmissionState::Discarded;
+                record.retirement = Some(RetirementIntent::ResendAfterStop);
+            }
+            Ok(())
+        })?;
+        self.retire_for_stop()
+    }
+
     /// Excludes explicitly cancelled input from automatic recovery.
     pub fn cancel(&self) -> Result<()> {
         self.retire_prepared().map(drop).map_err(Into::into)
@@ -1498,6 +1592,14 @@ impl Submission {
         attempt: &DeliveryAttemptId,
     ) -> std::result::Result<SubmissionRetirement, super::ProviderError> {
         self.retire_attempt(Some(attempt), None)
+    }
+
+    /// Preserve the unsent draft if Stop exits before it can publish the retraction.
+    pub(crate) fn retire_prepared_for_restoration(
+        &self,
+        attempt: &DeliveryAttemptId,
+    ) -> std::result::Result<SubmissionRetirement, super::ProviderError> {
+        self.retire_attempt(Some(attempt), Some(RetirementIntent::RestoreDraftAfterStop))
     }
 
     /// Validate attempt authority and commit prepared retirement in one journal transaction.

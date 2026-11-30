@@ -289,6 +289,14 @@ impl InputDeliveryRun {
         )
     }
 
+    /// Capture an ordinary opening prompt whose preparation has not reached native delivery.
+    pub(super) fn preparing_user_prompt(&self) -> Option<&InputRevision> {
+        (self.preparing()
+            && self.message.is_direct_prompt()
+            && matches!(self.destination, InputDestination::Foreground))
+        .then_some(&self.input)
+    }
+
     /// Prevent later input from overtaking this input's initial native handoff.
     pub(super) fn blocks_input_admission(&self) -> bool {
         self.preparing()
@@ -571,7 +579,7 @@ impl InputDeliveryRun {
                         })
                     }
                     TransitionProgress::Finished {
-                        outcome: TransitionOutcome::Cancelled(_),
+                        outcome: TransitionOutcome::Cancelled,
                         ..
                     } => unreachable!("input preparation does not issue user cancellation"),
                 }
@@ -1030,7 +1038,10 @@ impl InputDeliveryRun {
                         )
                     })?;
                 let activity = self.destination.receipt_activity(&record.delivery)?;
+                // A Stop retires the steers it meets and returns or resends them, so the failure
+                // of a steer that the Stop's own termination ended is not news to the user.
                 if let Some(error) = steering_failure
+                    && !record.retired_for_stop()
                     && !(matches!(record.delivery, SubmissionState::Prepared)
                         && matches!(activity, InputDispatchActivity::Idle))
                 {
@@ -1392,12 +1403,7 @@ impl InputDeliveryRun {
         if owner_closed {
             return Ok(Some(InputAbandonment::Shutdown));
         }
-        if snapshot.suspended
-            && !matches!(
-                self.message.purpose,
-                crate::input::InputPurpose::Question { .. }
-            )
-        {
+        if snapshot.suspended && !self.message.purpose.runs_while_queue_paused() {
             return Ok(Some(InputAbandonment::Paused));
         }
         if !crate::input::input_purpose_is_current(

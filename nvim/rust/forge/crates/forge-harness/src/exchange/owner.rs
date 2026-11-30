@@ -450,14 +450,34 @@ impl ExchangeOwner {
         &self,
         inbox: Arc<crate::provider::session_execution::SessionObservationInbox>,
     ) -> Result<(), super::provider_lifecycle::ProviderLifecycleFailure> {
+        self.request_observation_recovery(inbox).await?.await
+    }
+
+    /// Enqueue a recovery of the selected observation generation and return its pending result.
+    ///
+    /// The request is in the owner's inbox when this returns, ahead of any event the caller
+    /// sends afterwards, so a caller that must not wait for the recovery can still order its
+    /// own command behind it.
+    pub(crate) async fn request_observation_recovery(
+        &self,
+        inbox: Arc<crate::provider::session_execution::SessionObservationInbox>,
+    ) -> Result<
+        impl std::future::Future<
+            Output = Result<(), super::provider_lifecycle::ProviderLifecycleFailure>,
+        > + Send
+        + 'static,
+        super::provider_lifecycle::ProviderLifecycleFailure,
+    > {
         let (reply, response) = oneshot::channel();
         self.sender
             .send(OwnerEvent::RecoverObservation { inbox, reply })
             .await
             .map_err(|_| super::provider_lifecycle::ProviderLifecycleFailure::ControllerClosed)?;
-        response.await.map_err(|_| {
-            super::provider_lifecycle::ProviderLifecycleFailure::ObservationUnavailable
-        })?
+        Ok(async move {
+            response.await.map_err(|_| {
+                super::provider_lifecycle::ProviderLifecycleFailure::ObservationUnavailable
+            })?
+        })
     }
 
     /// Commit provider observations without requiring a live subscriber or output transport.

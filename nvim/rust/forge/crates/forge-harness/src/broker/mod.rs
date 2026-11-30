@@ -77,7 +77,7 @@ mod new_session;
 mod observation;
 mod owner_control;
 pub(crate) use checkpoint_settlement::FinalCheckpointResult;
-pub(crate) use owner_control::{ExchangeControlSelection, ExchangeControlView, interrupt_pauses};
+pub(crate) use owner_control::{ChildStopTarget, ExchangeControlSelection, ExchangeControlView};
 pub(crate) use prior_finalization::PriorFinalization;
 pub(crate) mod plan_entry;
 mod project_checks;
@@ -264,9 +264,6 @@ fn preview_lines(timeline: &[TimelineEntry], now_ms: i64) -> Result<Vec<String>>
 /// Represents the complete client-visible state for one active session.
 #[derive(Clone, Debug, Serialize)]
 pub struct BrokerSnapshot {
-    /// Last durable cancellation operation, independent of its caller's response deadline.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cancellation: Option<crate::exchange::CancellationProgress>,
     /// Latest activity committed by the session owner, independent of request callbacks.
     pub activity: crate::exchange::ActivitySnapshot,
     pub(crate) questions: crate::question::QuestionSnapshot,
@@ -423,6 +420,20 @@ pub(crate) struct ProviderSteering {
     pub(crate) deferred: std::collections::VecDeque<crate::provider::SteerCommand>,
     pub(crate) pending_deliveries: Arc<SteeringDeliveries>,
     pub(crate) refresh_readiness: bool,
+}
+
+impl ProviderSteering {
+    /// Close the lane and answer every input the turn admitted but will never deliver.
+    ///
+    /// A turn that failed or was stopped starts no continuation, yet the owner may retain it
+    /// until its provider restarts, and that restart waits for each input's delivery to settle.
+    /// Dropping an input answers its delivery from the durable receipt, so the delivery returns
+    /// an unsent message to the queue instead of waiting on the retained turn.
+    pub(crate) fn release_undelivered(&mut self) {
+        self.active.retire();
+        self.deferred.clear();
+        while self.active.try_receive().is_some() {}
+    }
 }
 
 /// Track steering work until its result is applied or its unlaunched owner is dropped.
@@ -637,7 +648,7 @@ pub(crate) struct ForegroundTransaction {
     pub(crate) engine: Arc<crate::provider::session_execution::SessionExecution>,
     pub(crate) steering: ProviderSteering,
     pub(crate) agent_revision: tokio::sync::watch::Receiver<u64>,
-    pub(crate) _agent_foreground_claim: crate::agent::AgentForegroundClaim,
+    pub(crate) agent_foreground_claim: Option<crate::agent::AgentForegroundClaim>,
     pub(crate) question_changes: tokio::sync::watch::Receiver<u64>,
     pub(crate) execution_receiver:
         tokio::sync::mpsc::Receiver<crate::plan::execution::ExecutionControl>,
@@ -669,6 +680,10 @@ pub(crate) struct ForegroundTransaction {
     /// Holds a deferred root result while a cancellation collects this exchange's children.
     /// Only child activity re-exposes it, because the collection itself is already under way.
     pub(crate) native_ready_awaits_children: bool,
+    /// Records that a collection began while this turn's result was parked for its children.
+    /// The parked flag and the wait projection both clear as the collection settles those
+    /// children, so neither still says what the collection met when the result wakes.
+    pub(crate) collection_met_parked_result: bool,
     pub(crate) withdrawn_input: Option<forge_provider_api::CoveredInput>,
     pub(crate) retraction_boundary: Option<(
         crate::provider::InvocationScope,
@@ -844,10 +859,7 @@ pub(crate) enum ForegroundSignal {
     PriorObservationReady(Result<()>),
     PriorInitialCompleted(Result<crate::checkpoint::CheckpointRecord>),
     PriorFinalCompleted(Result<checkpoint_settlement::FinalCheckpointResult>),
-    UserDeliverySettled(
-        Option<crate::provider::SteerCommand>,
-        SteeringDeliveryGuard,
-    ),
+    UserDeliverySettled(Option<crate::provider::SteerCommand>, SteeringDeliveryGuard),
 }
 
 impl ForegroundSignal {
@@ -2827,9 +2839,26 @@ impl HarnessBroker {
             startup_started.elapsed().as_secs_f64() * 1000.0,
         );
         store.lock_session(&session.id)?;
+        crate::provider::process_scope::recover(&data_root, &session.id)?;
         let submission_store =
             crate::provider::submission::SubmissionStore::open(&data_root, trace.clone())?;
-        let exchanges = store.list_exchange(&session.id)?;
+        let mut exchanges = store.list_exchange(&session.id)?;
+        let restored = submission_store.stop_restored_inputs(&session.id)?;
+        let restores_opening = |exchange: &Exchange| {
+            exchange.agent_id == session.primary_agent_id
+                && exchange.is_provisional_user_opening()
+                && exchange
+                    .input_message_id
+                    .as_ref()
+                    .is_some_and(|input| restored.contains(input))
+        };
+        for exchange in exchanges
+            .iter()
+            .filter(|exchange| restores_opening(exchange))
+        {
+            store.delete_exchange(&exchange.id)?;
+        }
+        exchanges.retain(|exchange| !restores_opening(exchange));
         let input_ids: Option<Vec<_>> = exchanges
             .iter()
             .map(|exchange| {
@@ -4560,6 +4589,9 @@ impl HarnessBroker {
         )
         .expect("registered session and agent identities are nonempty");
         let cancelled = self.agent_coordinator.interrupt(target, source)?;
+        if source == crate::agent::AgentSource::User {
+            self.owner_mark_child_stopped(&agent.id)?;
+        }
         self.cancel_agent_approvals(&owner, event).await?;
         for task in cancelled {
             self.persist_queued_cancellation(
@@ -4791,6 +4823,7 @@ impl HarnessBroker {
                 request,
                 task_id: admission.task_id().to_string(),
                 cancellation,
+                coordinator: self.agent_coordinator.clone(),
                 sender: self.agent_coordinator.sender(),
                 lsp_lease,
             })
@@ -4995,6 +5028,20 @@ impl HarnessBroker {
         observation: OwnerObservation,
         _events: &mut Vec<SessionEvent>,
     ) -> Result<AppliedProviderEvent> {
+        if matches!(
+            &observation,
+            OwnerObservation::Event(HarnessEvent::Native { .. })
+        ) && self
+            .agent_coordinator
+            .interruption(owner.agent_id().as_str(), task_id)
+            .is_some()
+            && self
+                .store
+                .load_exchange(task_id)?
+                .is_some_and(|exchange| exchange.cancellation_requested)
+        {
+            return Ok(AppliedProviderEvent::None);
+        }
         let observation = match observation {
             OwnerObservation::HostFileChange {
                 binding_id,
@@ -5395,7 +5442,11 @@ impl HarnessBroker {
                 }
             }
         }
-        task.state = if output.is_err() {
+        task.state = if exchange.cancellation_requested {
+            task.cancelled_by = interrupted_by;
+            task.error = interrupted_by.map(|source| source.cancellation_reason().to_owned());
+            ExchangeState::Cancelled
+        } else if output.is_err() {
             if provider_cancelled || interrupted {
                 ExchangeState::Cancelled
             } else {
@@ -7451,6 +7502,9 @@ impl HarnessBroker {
                 .expect("registered session and agent identities are nonempty");
                 let interrupted_by = request.request.source;
                 let cancelled = self.agent_coordinator.interrupt(&target, interrupted_by)?;
+                if interrupted_by == crate::agent::AgentSource::User {
+                    self.owner_mark_child_stopped(&agent.id)?;
+                }
                 let cleanup = self.agent_coordinator.cleanup_task(&agent.id);
                 let provider = if cleanup.is_some() {
                     Some(
@@ -9763,11 +9817,10 @@ impl HarnessBroker {
             self.active_wait_projection.as_ref(),
             interaction,
         );
-        if status == crate::session::state_machine::SessionPhase::Idle
-            && self.agent_coordinator.active_count() > 0
-        {
+        let running_children = self.agent_coordinator.visible_active_count();
+        if status == crate::session::state_machine::SessionPhase::Idle && running_children > 0 {
             status = crate::session::state_machine::SessionPhase::WaitingForAgent {
-                agent_count: self.agent_coordinator.active_count(),
+                agent_count: running_children,
             };
         }
         if let Some(task) = &runtime.active_task {
@@ -9928,6 +9981,7 @@ impl HarnessBroker {
                 finalization_error: None,
                 collection: None,
                 cancellation_requested: false,
+                stop_unrecorded_provider_work: false,
                 check_owner: None,
                 output_store: None,
                 archived_output: Default::default(),
@@ -11083,7 +11137,10 @@ impl HarnessBroker {
             .and_then(|context| context.plan_authoring.as_ref())
         {
             let directory = authoring.directory().to_string_lossy().into_owned();
-            let baseline = authoring.readable_directory().to_string_lossy().into_owned();
+            let baseline = authoring
+                .readable_directory()
+                .to_string_lossy()
+                .into_owned();
             request.access.effective_write_roots = Some(Arc::new(vec![directory.clone()]));
             request.access.effective_read_roots = Some(Arc::new(vec![directory, baseline]));
         }

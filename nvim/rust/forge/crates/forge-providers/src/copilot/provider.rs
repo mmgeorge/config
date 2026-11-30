@@ -1423,6 +1423,7 @@ struct BindingState {
     binding: SessionBinding,
     open_operation: forge_provider_api::OperationId,
     owner: forge_provider_api::ThreadId,
+    runtime: Arc<CopilotRuntime>,
     session: RwLock<Arc<CopilotSession>>,
     request: Mutex<SessionRequest>,
     reported_event_types: super::event_decoder::ReportedEventTypes,
@@ -1912,7 +1913,9 @@ impl NativeCallbackRouter for NoopNativeCallbacks {
 /// Own Copilot SDK sessions, callback routers, and normalized event streams.
 #[derive(Clone)]
 pub struct CopilotProvider {
+    /// Read-only catalog and persisted-history operations use a separate client.
     runtime: Arc<CopilotRuntime>,
+    binding_runtimes: Arc<Mutex<HashMap<forge_provider_api::ThreadId, Arc<CopilotRuntime>>>>,
     sessions: Arc<CopilotSessions<RetainedResources>>,
     runtime_root: PathBuf,
     profiles: Arc<std::sync::Mutex<Vec<ProfileSlot>>>,
@@ -1933,6 +1936,7 @@ impl CopilotProvider {
         let trace: Arc<dyn forge_provider_api::trace::ProviderTrace> = Arc::new(NullTrace);
         Ok(Self {
             runtime: Arc::new(CopilotRuntime::new(command)),
+            binding_runtimes: Default::default(),
             sessions: Arc::new(CopilotSessions::new(trace)),
             runtime_root,
             profiles: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1970,9 +1974,40 @@ impl CopilotProvider {
         state.ok_or_else(|| failure(operation, ProviderFailureKind::SessionMissing))
     }
 
-    /// Collect a failed shared process before permitting replacement sessions.
-    async fn collect_failed_runtime(&self) -> Result<(), ProviderError> {
-        let Some(failed) = self.runtime.failed_generation().await else {
+    /// Reserve one process owner before a binding opens, including provisional resources.
+    ///
+    /// A runtime that a stopped or failed open closed refuses every later open. Its entry
+    /// leaves the cache only after the whole collection of that open succeeds, so a collection
+    /// that failed part way once left the closed runtime here and the next open of the
+    /// conversation was rejected at once. A closed entry is therefore replaced, and its
+    /// shutdown finishes in the background.
+    async fn binding_runtime(&self, owner: &forge_provider_api::ThreadId) -> Arc<CopilotRuntime> {
+        let mut runtimes = self.binding_runtimes.lock().await;
+        if let Some(closed) = runtimes
+            .get(owner)
+            .filter(|runtime| runtime.admission_closed())
+            .cloned()
+        {
+            runtimes.remove(owner);
+            tokio::spawn(async move {
+                if let Err(error) = closed.shutdown().await {
+                    tracing::warn!(%error, "closed Copilot runtime did not shut down cleanly");
+                }
+            });
+        }
+        runtimes
+            .entry(owner.clone())
+            .or_insert_with(|| Arc::new(self.runtime.cleanup_runtime()))
+            .clone()
+    }
+
+    /// Collect a failed process and its local work before permitting a replacement binding.
+    async fn collect_failed_runtime(
+        &self,
+        runtime: &Arc<CopilotRuntime>,
+    ) -> Result<(), ProviderError> {
+        let _recovery = runtime.recovery.lock().await;
+        let Some(failed) = runtime.failed_generation().await else {
             return Ok(());
         };
         self.sessions.fail_generation(&failed).await?;
@@ -1981,6 +2016,7 @@ impl CopilotProvider {
             .lock()
             .await
             .values()
+            .filter(|state| Arc::ptr_eq(&state.runtime, runtime))
             .cloned()
             .collect::<Vec<_>>();
         let mut bindings = Vec::new();
@@ -1994,7 +2030,7 @@ impl CopilotProvider {
                 bindings.push(state);
             }
         }
-        let client = self.runtime.collect_failed_client(&failed).await?;
+        let client = runtime.collect_failed_client(&failed).await?;
         let sessions = self.sessions.collect_failed_generation(&client).await?;
         for state in &bindings {
             // The failed native RPC generation is joined before waiting for preparation handoff.
@@ -2014,14 +2050,24 @@ impl CopilotProvider {
                 })?;
             // The observer already published terminal failure; only collection itself can block recovery.
             let _terminal = state.collect_execution().await?;
+            if let Some(shell) = state.callbacks.shell() {
+                shell.start_close().await.await?;
+            }
+            if let Some(resources) = state.retained_resources.lock().await.as_ref() {
+                resources._profile.close(ProviderOperation::ThreadClose)?;
+            }
+            state
+                .collect_retired_profiles(ProviderOperation::ThreadClose)
+                .await?;
         }
-        self.runtime.finish_recovery(sessions).await?;
+        runtime.finish_recovery(sessions).await?;
         for state in bindings {
             self.closed_bindings
                 .lock()
                 .expect("closed binding registry is not poisoned")
                 .insert(state.binding.id.clone());
             self.bindings.lock().await.remove(&state.binding.id);
+            self.binding_runtimes.lock().await.remove(&state.owner);
             self.owners.lock().await.remove(&state.owner);
         }
         Ok(())
@@ -2054,7 +2100,27 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         let (finished, mut completed) = tokio::sync::watch::channel(false);
         let work = async move {
             let result = admission
-                .scope(async move { provider.open_binding(request).await })
+                .scope(async move {
+                    let owner = request.thread_id.clone();
+                    match provider.open_binding(request).await {
+                        Ok(opened) => Ok(opened),
+                        Err(error) => match provider.retire_unbound_runtime(&owner).await {
+                            Ok(()) => Err(match error {
+                                ProviderError::Failure(failure) => failure
+                                    .at_phase(
+                                        forge_provider_api::ProviderPhase::Collection,
+                                        forge_provider_api::FailureDisposition::Closed,
+                                    )
+                                    .into(),
+                                error => error,
+                            }),
+                            Err(cleanup) => Err(ProviderError::Combined {
+                                primary: Box::new(error),
+                                secondary: vec![cleanup],
+                            }),
+                        },
+                    }
+                })
                 .await;
             finished.send_replace(true);
             result
@@ -2197,6 +2263,27 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
     ) -> Result<(), ProviderError> {
         context.check_admission(ProviderOperation::ThreadClose)?;
         self.terminate_binding(binding).await
+    }
+
+    async fn thread_terminate_opening(
+        &self,
+        context: OperationContext,
+        thread: &forge_provider_api::ThreadId,
+        opening: &forge_provider_api::OperationId,
+    ) -> Result<bool, ProviderError> {
+        context.check_admission(ProviderOperation::ThreadClose)?;
+        let runtime = self.binding_runtimes.lock().await.get(thread).cloned();
+        if let Some(runtime) = &runtime {
+            runtime.terminate_opening().await?;
+        }
+        self.operations.open.join_operation(opening).await?;
+        self.cleanup_interrupted(InterruptedResource::Opening {
+            owner: thread.clone(),
+            operation: opening.clone(),
+        })
+        .await?;
+        self.retire_unbound_runtime(thread).await?;
+        Ok(true)
     }
 
     async fn turn_interrupt(
@@ -2719,6 +2806,16 @@ impl CopilotProvider {
         self.operations.identities.close_admission();
         self.closed.store(true, Ordering::Release);
         self.runtime.close_admission();
+        let runtimes: Vec<_> = self
+            .binding_runtimes
+            .lock()
+            .await
+            .values()
+            .cloned()
+            .collect();
+        for runtime in &runtimes {
+            runtime.close_admission();
+        }
         let bindings = self
             .bindings
             .lock()
@@ -2739,10 +2836,17 @@ impl CopilotProvider {
             }
         }
         let runtime_result = self.runtime.shutdown().await;
+        let mut binding_collection_failed = false;
+        for runtime in runtimes {
+            if let Err(error) = runtime.shutdown().await {
+                binding_collection_failed = true;
+                failures.push(error);
+            }
+        }
         if let Err(error) = self.operations.collect(&operation_id).await {
             failures.push(error);
         }
-        let collection = if runtime_result.is_ok() {
+        let collection = if runtime_result.is_ok() && !binding_collection_failed {
             super::sessions::ClientShutdown::Collected
         } else {
             super::sessions::ClientShutdown::Uncertain
@@ -2818,8 +2922,12 @@ impl CopilotProvider {
         let workspace = self
             .query_workspace(context, ProviderOperation::McpList)
             .await?;
-        let client = self.runtime.client(&workspace).await?;
-        let mut definitions = client.discover_mcp(&workspace).await?;
+        let runtime = state.as_ref().map_or(&self.runtime, |state| &state.runtime);
+        let mut definitions = runtime
+            .client(&workspace)
+            .await?
+            .discover_mcp(&workspace)
+            .await?;
         let Some(state) = state else {
             return Ok(definitions);
         };
@@ -2949,7 +3057,8 @@ impl CopilotProvider {
             .capability
             .validate_access(&request.configuration.access)
             .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Rejected))?;
-        self.collect_failed_runtime().await?;
+        let runtime = self.binding_runtime(&request.thread_id).await;
+        self.collect_failed_runtime(&runtime).await?;
         if self.owners.lock().await.contains_key(&request.thread_id) {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
@@ -2994,12 +3103,18 @@ impl CopilotProvider {
             shell.set_cleanup_runtime(self.runtime.cleanup_runtime());
             let _ = callbacks.shell.set(shell);
         }
-        let client_runtime = self.runtime.clone();
+        let client_runtime = runtime.clone();
         let workspace = request.workspace.clone();
+        let process_owner = request
+            .resource_lease
+            .as_ref()
+            .and_then(|lease| lease.process_owner());
         let model_selection = request.configuration.model.clone();
         let capability = self.descriptor().capability;
         let client = async move {
-            let client = client_runtime.client(&workspace).await?;
+            let client = client_runtime
+                .client_with_process_owner(&workspace, process_owner.as_deref())
+                .await?;
             let models = client.models().await?;
             let (_, reasoning) = resolve_model_selection(&model_selection, &models, &capability)?;
             Ok((client, reasoning))
@@ -3125,6 +3240,7 @@ impl CopilotProvider {
             binding: binding.clone(),
             open_operation: super::operation::id()?,
             owner: request.thread_id.clone(),
+            runtime,
             session: RwLock::new(session),
             request: Mutex::new(request.clone()),
             reported_event_types: Default::default(),
@@ -3266,7 +3382,7 @@ impl CopilotProvider {
         {
             // Model selection changes neither native resource ownership nor the
             // permission scope of independently running helper terminals.
-            let client = self.runtime.client(&next_request.workspace).await?;
+            let client = state.runtime.client(&next_request.workspace).await?;
             let models = client.models().await?;
             let (model, reasoning) = resolve_model_selection(
                 &configuration.model,
@@ -3406,7 +3522,7 @@ impl CopilotProvider {
             .path()
             .to_owned();
         let worker_profile = profile.clone();
-        let client_runtime = self.runtime.clone();
+        let client_runtime = state.runtime.clone();
         let workspace = next_request.workspace.clone();
         let model_selection = next_request.configuration.model.clone();
         let capability = self.descriptor().capability;
@@ -3782,7 +3898,10 @@ impl CopilotProvider {
         // A force-stopped client cannot answer terminal or session teardown, and every native
         // RPC on it reports the generation's sticky observation failure. Its bindings are
         // collected with the failed generation instead, which also removes this one.
-        self.collect_failed_runtime().await?;
+        let bound = self.bindings.lock().await.get(binding).cloned();
+        if let Some(state) = bound {
+            self.collect_failed_runtime(&state.runtime).await?;
+        }
         let pending_preparation = self.pending_inputs.fence_binding(binding);
         let Some(state) = self.bindings.lock().await.get(binding).cloned() else {
             return super::operation::wait(pending_preparation)
@@ -3973,57 +4092,50 @@ impl CopilotProvider {
                 }
             });
         }
+        state.runtime.shutdown().await?;
         state.retained_resources.lock().await.take();
         self.closed_bindings
             .lock()
             .expect("closed binding registry is not poisoned")
             .insert(binding.clone());
+        self.binding_runtimes.lock().await.remove(&state.owner);
         self.bindings.lock().await.remove(binding);
         self.owners.lock().await.remove(&state.owner);
         Ok(())
     }
 
-    /// Sever one binding from the shared CLI without awaiting its native settlement.
-    ///
-    /// One CLI process serves every binding of this provider, so termination detaches only this
-    /// binding's native session: it revokes the binding's callbacks, stops its event delivery,
-    /// requests an abort, and disconnects the session. When the disconnect does not finish within
-    /// `SEVER_BOUND`, the shared client generation is failed instead, which force-stops the CLI and
-    /// moves its sibling bindings through ordinary generation recovery; a binding that cannot be
-    /// detached otherwise could keep writing to the conversation a replacement resumes.
+    /// Terminate the binding's own CLI and collect its retained resources.
     async fn terminate_binding(&self, binding: &BindingId) -> Result<(), ProviderError> {
-        /// Bound each native request a severed binding still sends to the shared CLI.
-        const SEVER_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
         let Some(state) = self.bindings.lock().await.get(binding).cloned() else {
             return Ok(());
         };
         state.closing.store(true, Ordering::Release);
         state.callbacks.close_admission();
         drop(self.pending_inputs.fence_binding(binding));
-        state.callbacks.retire_all(&state.binding.id).await?;
-        state.sink.fail(events::EventDeliveryError::Closed);
-        let session = state.session.read().await.clone();
-        let _ = tokio::time::timeout(SEVER_BOUND, session.abort()).await;
-        let detached = matches!(
-            tokio::time::timeout(SEVER_BOUND, self.sessions.retire(&state.owner)).await,
-            Ok(Ok(()))
-        );
-        if !detached {
-            tracing::error!(target: "forge::provider", event_name = "provider.terminate.client_stopped",
-                provider = "copilot",
-                "A terminated binding did not detach, so the shared client generation was stopped");
-            session
-                .generation
-                .fail(forge_provider_api::ObservationFailure::LifecycleUnavailable);
+        state
+            .session
+            .read()
+            .await
+            .generation
+            .fail(forge_provider_api::ObservationFailure::LifecycleUnavailable);
+        self.collect_failed_runtime(&state.runtime).await
+    }
+
+    /// Collect a failed initialization whose runtime never installed a binding.
+    async fn retire_unbound_runtime(
+        &self,
+        thread: &forge_provider_api::ThreadId,
+    ) -> Result<(), ProviderError> {
+        let _initialization = self.initialization_lock.lock().await;
+        if self.owners.lock().await.contains_key(thread) {
+            return Ok(());
         }
-        self.closed_bindings
-            .lock()
-            .expect("closed binding registry is not poisoned")
-            .insert(binding.clone());
-        self.bindings.lock().await.remove(binding);
-        let mut owners = self.owners.lock().await;
-        if owners.get(&state.owner) == Some(binding) {
-            owners.remove(&state.owner);
+        let runtime = self.binding_runtimes.lock().await.get(thread).cloned();
+        if let Some(runtime) = runtime {
+            runtime.terminate_opening().await?;
+            self.collect_failed_runtime(&runtime).await?;
+            runtime.shutdown().await?;
+            self.binding_runtimes.lock().await.remove(thread);
         }
         Ok(())
     }
@@ -4204,7 +4316,10 @@ impl CopilotProvider {
                 .require_native_idle(ProviderOperation::ThreadFork)
                 .await?;
         }
-        let client = self.runtime.client(&workspace).await?;
+        let runtime = source
+            .as_ref()
+            .map_or(&self.runtime, |state| &state.runtime);
+        let client = runtime.client(&workspace).await?;
         let unknown = ProviderError::Failure(
             ProviderFailure::new(
                 ProviderOperation::ThreadFork,
@@ -4686,7 +4801,7 @@ impl CopilotProvider {
         // The SDK session's own workspace path is Copilot's session-state directory, so the
         // project directory comes from the request that opened this binding.
         let workspace = state.request.lock().await.workspace.clone();
-        let client = self.runtime.client(&workspace).await?;
+        let client = state.runtime.client(&workspace).await?;
         let models = tokio::select! {
             biased;
             _ = pending.cancelled() => {
@@ -6009,7 +6124,7 @@ mod retained_recovery_tests {
             result.is_err(),
             "missing terminal evidence became successful cancellation"
         );
-        assert!(provider.runtime.failed_generation().await.is_some());
+        assert!(state.runtime.failed_generation().await.is_some());
         assert!(!state.turn.is_active());
         loop {
             match events.try_next() {
@@ -6064,7 +6179,10 @@ mod retained_recovery_tests {
             vec![super::super::test_peer::response(request, result)]
         });
         provider
-            .runtime
+            .binding_runtime(&forge_provider_api::testing::root_thread(
+                "lifecycle-fixture",
+            ))
+            .await
             .attach_streams(reader, writer, root.path().to_owned())
             .await
             .unwrap();
@@ -6232,7 +6350,7 @@ mod retained_recovery_tests {
             "the stop after the native start failed: {interrupt_result:?}"
         );
         assert!(
-            provider.runtime.failed_generation().await.is_none(),
+            state.runtime.failed_generation().await.is_none(),
             "the stop failed the client generation"
         );
         let mut outcome = None;
@@ -6646,7 +6764,10 @@ mod retained_recovery_tests {
         });
         let provider = CopilotProvider::new(Vec::new(), root.path().to_owned()).unwrap();
         provider
-            .runtime
+            .binding_runtime(&forge_provider_api::testing::root_thread(
+                "lifecycle-fixture",
+            ))
+            .await
             .attach_streams(reader, writer, root.path().to_owned())
             .await
             .unwrap();
@@ -6679,6 +6800,94 @@ mod retained_recovery_tests {
             .await
             .unwrap();
         (provider, opened, root, peer)
+    }
+
+    /// Force termination must close only the addressed conversation's native connection.
+    #[tokio::test]
+    async fn terminating_a_binding_preserves_the_sibling_client() {
+        let root = tempfile::tempdir().unwrap();
+        let provider = CopilotProvider::new(Vec::new(), root.path().to_owned()).unwrap();
+        let mut opened = Vec::new();
+        let mut peers = Vec::new();
+        for name in ["stopped", "sibling"] {
+            let (reader, writer, peer) = super::super::test_peer::streams(|request| {
+                let result = match request["method"].as_str().unwrap() {
+                    "status.get" => json!({"version":"1.0.103"}),
+                    "models.list" => {
+                        json!({"models":[{"id":"auto","name":"Auto","capabilities":{}}]})
+                    }
+                    "mcp.discover" | "session.mcp.listConfigured" => json!({"servers":[]}),
+                    "session.skills.list" => json!({"skills":[]}),
+                    "session.create" => {
+                        json!({"sessionId":request["params"]["sessionId"],"workspacePath":std::env::temp_dir()})
+                    }
+                    "session.tasks.list" => json!({"tasks":[]}),
+                    "session.skills.reload"
+                    | "session.queue.setDrainPaused"
+                    | "session.tasks.refresh" => json!({}),
+                    "session.detach" | "session.options.update" => json!({"success":true}),
+                    method => panic!("unexpected binding request: {method}"),
+                };
+                vec![super::super::test_peer::response(request, result)]
+            });
+            peers.push(peer);
+            let thread_id = forge_provider_api::testing::root_thread(name);
+            let runtime = provider.binding_runtime(&thread_id).await;
+            runtime
+                .attach_streams(reader, writer, root.path().to_owned())
+                .await
+                .unwrap();
+            let binding = provider
+                .thread_open(
+                    context(name),
+                    SessionRequest {
+                        thread_id,
+                        mode: forge_provider_api::SessionMode::Interactive,
+                        workspace: root.path().to_string_lossy().into_owned(),
+                        history: SessionHistory::Durable { resume: None },
+                        configuration: SessionConfiguration {
+                            model: ModelSelection::default(),
+                            access: forge_provider_api::access::AccessPolicy {
+                                sandbox: false,
+                                ..Default::default()
+                            },
+                            approval: forge_provider_api::approval::ApprovalMode::Deny,
+                            resources: Default::default(),
+                        },
+                        resource_lease: None,
+                        tools: Vec::new(),
+                        tool_endpoint: None,
+                        system_instructions: String::new(),
+                        trace: Arc::new(NullTrace),
+                    },
+                )
+                .await
+                .unwrap();
+            opened.push((binding, runtime));
+        }
+        let [(stopped, stopped_runtime), (sibling, sibling_runtime)] = opened.as_slice() else {
+            unreachable!("fixture opens two bindings");
+        };
+        assert!(!Arc::ptr_eq(stopped_runtime, sibling_runtime));
+        provider
+            .thread_terminate(context("stop-first"), &stopped.binding.id)
+            .await
+            .unwrap();
+        assert!(
+            !provider
+                .bindings
+                .lock()
+                .await
+                .contains_key(&stopped.binding.id)
+        );
+        let inventory = provider
+            .terminal_list(context("sibling-terminals"), &sibling.binding.id)
+            .await
+            .unwrap();
+        assert!(inventory.complete);
+        assert!(sibling_runtime.failed_generation().await.is_none());
+        provider.shutdown(context("shutdown")).await.unwrap();
+        drop(peers);
     }
 
     /// Recovery reads a pinned journal after process loss and never resumes or certifies absence.

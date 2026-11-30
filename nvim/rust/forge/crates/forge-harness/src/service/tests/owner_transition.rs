@@ -368,8 +368,18 @@ async fn owner_cancel_before_first_acceptance_allows_immediate_new_input() -> Re
     let controller = SessionController::new(broker).await?;
     *owner.lock().unwrap() = Arc::downgrade(&controller);
     let (sink, mut output) = forge_protocol::outbound::channel();
+    let diagnostics = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = diagnostics.clone();
     let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
+        while let Some(frame) = output.recv().await? {
+            let event: serde_json::Value = serde_json::from_slice(frame.bytes())?;
+            if event["event"] == "provider_event" && event["payload"]["kind"] == "error" {
+                captured
+                    .lock()
+                    .unwrap()
+                    .push(event["payload"]["text"].clone());
+            }
+        }
         Ok::<(), anyhow::Error>(())
     });
     let scenario = async {
@@ -383,23 +393,37 @@ async fn owner_cancel_before_first_acceptance_allows_immediate_new_input() -> Re
             .context("first input never reached pre-acceptance preparation")?;
         controller.exchange_owner.execute_command(Command::CancelExchange(CancelExchangeRequest {
             input: CancelledInputPolicy::RestoreIfUnconsumed,
+            foreground: Default::default(),
         })).await?;
         prompt::apply(&controller, Request {
             id: 701, method: "session.prompt.submit".into(),
             params: json!({"operation_id":"new-after-early-cancel","text":"New prompt after cancellation"}),
         }, &sink).await?;
-        let received = dispatches.recv().await;
+        let received = tokio::time::timeout(Duration::from_secs(2), dispatches.recv())
+            .await
+            .with_context(|| {
+                format!(
+                    "replacement input did not dispatch, input queue: {:?}, activity: {:?}, errors: {:?}",
+                    controller.coordinator.submissions.snapshot(),
+                    controller.observer.activity.read().unwrap(),
+                    diagnostics.lock().unwrap(),
+                )
+            })?;
         assert!(matches!(received, Some(Some(forge_provider_api::input::PromptInput::Text(text)))
             if text == "New prompt after cancellation"));
         Ok::<(), anyhow::Error>(())
     }.await;
     controller.input_stopping.store(true, Ordering::Release);
     controller.coordinator.submissions.changed.notify_one();
-    controller.finish_exchange_owner().await?;
-    provider.provider_handle().shutdown().await?;
-    controller.finish_session_events().await?;
+    let shutdown = tokio::time::timeout(Duration::from_secs(2), async {
+        controller.finish_exchange_owner().await?;
+        provider.provider_handle().shutdown().await?;
+        controller.finish_session_events().await
+    })
+    .await;
     reader.abort();
-    scenario
+    scenario?;
+    shutdown.context("early Stop test owner did not shut down")?
 }
 
 /// Closing one session must preserve a sibling invocation owned by the shared runtime.

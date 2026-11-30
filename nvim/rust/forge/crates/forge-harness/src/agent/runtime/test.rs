@@ -162,6 +162,7 @@ impl RuntimeFixture {
             crate::agent::coordinator_test::admit(&coordinator, &format!("{name}-operation"), name);
         let owner = admitted.owner().clone();
         let runtime = AgentRuntime {
+            coordinator: coordinator.clone(),
             execution_registry: Arc::new(
                 crate::provider::session_execution::SessionExecutionRegistry::new(
                     provider.clone(),

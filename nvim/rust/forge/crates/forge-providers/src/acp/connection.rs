@@ -188,7 +188,9 @@ pub enum AcpRemoteFailure {
 /// Classify launch output with fixed text that excludes provider paths and arguments.
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 pub enum AcpStartupFailure {
-    #[error("Antigravity rejected a launch option. Check the configured command and run agy acp --help.")]
+    #[error(
+        "Antigravity rejected a launch option. Check the configured command and run agy acp --help."
+    )]
     UnsupportedOption,
     #[error("Antigravity exited before completing ACP initialization.")]
     ExitedBeforeInitialize,
@@ -647,7 +649,10 @@ impl AcpConnection {
         parameter: Value,
     ) -> Result<Value, AcpConnectionError> {
         let message = request_message(method, parameter)?;
-        response_value(method, self.connection.send_request(message).block_task().await)
+        response_value(
+            method,
+            self.connection.send_request(message).block_task().await,
+        )
     }
 
     /// Preserve the safe launch diagnosis when the native process closes the protocol at startup.
@@ -699,6 +704,7 @@ impl AcpConnection {
 
     /// Hand a prompt to the native driver and stamp its reply before later replies can pass it.
     /// A missing response means prompt admission closed before the request published.
+    /// `observation` learns of the publication before any reply or later activity is awaited.
     pub(super) async fn request_prompt(
         &self,
         method: &str,
@@ -706,6 +712,7 @@ impl AcpConnection {
         session_id: &str,
         dispatch: Option<&forge_provider_api::submission::DispatchReporter>,
         cancellation: Option<&PromptCancellation>,
+        observation: Option<&dyn super::submission::PromptObservation>,
     ) -> Result<Option<super::response::NativePromptEnd>, AcpConnectionError> {
         let message = request_message(method, parameter)?;
         let prepared = self.connection.prepare_request(message);
@@ -747,6 +754,9 @@ impl AcpConnection {
         })?;
         if !published {
             return Ok(None);
+        }
+        if let Some(observation) = observation {
+            observation.published();
         }
         if let Some(dispatch) = dispatch {
             dispatch.confirm();
@@ -833,7 +843,8 @@ mod tests {
     #[tokio::test]
     async fn startup_diagnostics_keep_only_a_fixed_explanation() {
         let (sender, diagnostics) = watch::channel(None);
-        let stderr = b"private local path\r\nError: flags provided but not defined: private-option\r\n";
+        let stderr =
+            b"private local path\r\nError: flags provided but not defined: private-option\r\n";
         read_startup_diagnostics(&stderr[..], sender).await;
         assert!(matches!(
             *diagnostics.borrow(),

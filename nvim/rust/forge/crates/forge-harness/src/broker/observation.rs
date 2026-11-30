@@ -533,11 +533,10 @@ impl BrokerObserver {
             active_wait.as_ref(),
             interaction.last(),
         );
-        if status == crate::session::state_machine::SessionPhase::Idle
-            && self.agent_coordinator.active_count() > 0
-        {
+        let running_children = self.agent_coordinator.visible_active_count();
+        if status == crate::session::state_machine::SessionPhase::Idle && running_children > 0 {
             status = crate::session::state_machine::SessionPhase::WaitingForAgent {
-                agent_count: self.agent_coordinator.active_count(),
+                agent_count: running_children,
             };
         }
         // Children that still run keep the session from reading Paused, as in the live status,
@@ -592,17 +591,6 @@ impl BrokerObserver {
                     })
                     .map(|question| question.exchange_id.clone()),
             };
-        }
-        let cancellation = store.cancellation_progress(&source_session.id)?;
-        // The owner commits the cancelled exchange inside a command step but records the settled
-        // phase only when its next step begins. The exchange heading reads that committed record,
-        // so a phase that only settles the target exchange yields to the record once it finishes;
-        // provider recovery still stops the session after the exchange has settled.
-        if let Some(stopping) = cancellation
-            .as_ref()
-            .and_then(|progress| cancellation_stopping(progress, &interaction))
-        {
-            status = stopping;
         }
         let status = self
             .hand_off_phase(store, task, status)?
@@ -672,7 +660,6 @@ impl BrokerObserver {
             })
             .collect();
         Ok(BrokerSnapshot {
-            cancellation,
             activity: self
                 .activity
                 .read()
@@ -1175,73 +1162,4 @@ struct PlanChoice {
     implemented: bool,
     state: PlanState,
     digest: Option<String>,
-}
-
-/// Get the stopping phase a cancellation operation imposes on the session, if any.
-///
-/// An operation that only settles its target exchange yields once that exchange has settled or
-/// been withdrawn, as a cancelled output-free prompt is; provider recovery still stops the
-/// session after the exchange has settled.
-fn cancellation_stopping(
-    progress: &crate::exchange::CancellationProgress,
-    interaction: &[Exchange],
-) -> Option<crate::session::state_machine::SessionPhase> {
-    use crate::exchange::CancellationPhase;
-    let target_settled = progress.exchange_id.as_ref().is_some_and(|target| {
-        interaction
-            .iter()
-            .find(|exchange| exchange.id == target.as_str())
-            .is_none_or(Exchange::is_finished)
-    });
-    (progress.phase.active()
-        && (progress.phase == CancellationPhase::Recovering || !target_settled))
-        .then_some(crate::session::state_machine::SessionPhase::Stopping {
-            collection: match progress.phase {
-                CancellationPhase::Acquiring | CancellationPhase::Collecting => {
-                    crate::exchange::ExchangeCollection::Pending
-                }
-                _ => crate::exchange::ExchangeCollection::Settling,
-            },
-        })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn progress(
-        phase: crate::exchange::CancellationPhase,
-        exchange_id: &str,
-    ) -> crate::exchange::CancellationProgress {
-        crate::exchange::CancellationProgress {
-            operation_id: crate::exchange::command::CommandId::new("cancel").unwrap(),
-            exchange_id: Some(exchange_id.into()),
-            revision: 1,
-            phase,
-            response_timed_out: false,
-            started_at_ms: 1,
-            updated_at_ms: 1,
-            blockers: Default::default(),
-        }
-    }
-
-    /// A cancellation that withdrew its output-free prompt stops nothing once the exchange is
-    /// gone. The owner deletes the exchange inside a command step but records the settled phase
-    /// only when its next step begins, and the missing exchange read as unfinished, so `Stopping`
-    /// stayed for about half a second after the prompt had returned to the composer.
-    #[test]
-    fn withdrawn_cancellation_target_stops_nothing() {
-        use crate::exchange::CancellationPhase;
-        for phase in [CancellationPhase::Draining, CancellationPhase::Settling] {
-            assert_eq!(
-                cancellation_stopping(&progress(phase, "withdrawn"), &[]),
-                None
-            );
-        }
-        assert!(
-            cancellation_stopping(&progress(CancellationPhase::Recovering, "withdrawn"), &[])
-                .is_some(),
-            "provider recovery outlives the exchange it settled"
-        );
-    }
 }

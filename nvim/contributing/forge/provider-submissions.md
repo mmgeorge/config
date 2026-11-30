@@ -37,7 +37,7 @@ A successful local write is not evidence of acceptance. Each adapter relies on w
 | Codex | Successful native `turn/start` or `turn/steer` response | Exact client UUID in fully paginated native history. |
 | Copilot | Native `session.send` message ID | One exact unclaimed primary user message after the saved history cursor. |
 | Claude Code stream-json | `command_lifecycle` reports the input `uuid` as queued or later | Exact previously accepted receipt; otherwise keep the uncertainty and block replay. |
-| Antigravity ACP v1 | Valid prompt completion | Keep the uncertainty and block replay. |
+| Antigravity ACP v1 | For a root prompt, the session's first root-turn activity after the prompt is published, or else a valid prompt completion. For a steer, its own valid prompt completion. | Keep the uncertainty and block replay. |
 
 Mock has no remote delivery boundary, and records local acceptance before processing.
 
@@ -62,6 +62,10 @@ Steering writes another user frame into the running process. The CLI either fold
 ### ACP
 
 Antigravity uses [ACP v1 prompt turns](https://agentclientprotocol.com/protocol/v1/prompt-turn). The `session/prompt` response ends the turn, so it is not an early acceptance receipt, and v1 has no mandatory client-assigned ID to prove delivery. Forge commits the session ID and method as `Sending` immediately before the transport call. Startup and attachment failures leave input `Prepared`. Bundled Antigravity steers by sending another prompt on the same session. The first reply can arrive before the second prompt finishes, so all admitted requests settle under the same Forge invocation. Each journaled steer requires its own valid response for acceptance.
+
+A receipt that stayed `Sending` until the reply made every stop of a running turn an uncertain delivery: a Stop kills the agent, the reply never arrives, and Harness queued a `delivery unknown` copy of a prompt the agent had been answering for seconds, which the next prompt then ran a second time. A root prompt is therefore accepted at the first evidence that the agent took it. Forge publishes a root prompt only to an idle session, and a v1 agent reports a turn's output through `session/update` notifications before it answers the request, so the first root-turn activity after the publication belongs to that prompt. `AcpSessionState` implements `PromptObservation` (`acp/submission.rs`): `AcpConnection::request_prompt` marks the publication, `AcpSessionState::observe_native_start` records the first activity that follows it, and `AcpConnection::submit` then commits `Accepted` while the request is still running. The activity is the one that starts the turn: reasoning or answer text, a tool call or tool update, a plan, or a child the root spawned. Activity before the publication is not counted, and neither are notices, usage, mode, and configuration updates, which an agent can send unprompted. The reply still commits acceptance when no activity preceded it, and it retries an early commit that failed. A Stop that discarded the receipt first keeps its decision, because the journal refuses to accept a discarded entry.
+
+A prompt the agent received but had not yet answered with any activity stays `Sending`. Killing the agent in that window leaves the delivery unknown, which is the truth: nothing on the wire shows whether the agent recorded the message. A steer also stays `Sending` until its own reply. It is a second `session/prompt` on a turn that already reports activity, and a `session/update` names no prompt, so output that follows a steer can still answer the original prompt.
 
 The [ACP v2 draft](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle) makes `session/prompt` return when the message enters the conversation. Forge negotiates v1, and must not apply v2 semantics to a v1 connection.
 

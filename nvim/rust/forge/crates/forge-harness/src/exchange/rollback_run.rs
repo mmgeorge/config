@@ -175,7 +175,7 @@ impl RollbackRun {
                         Ok(RollbackProgress::Waiting { events, input })
                     }
                     TransitionProgress::Finished {
-                        outcome: TransitionOutcome::Cancelled(_),
+                        outcome: TransitionOutcome::Cancelled,
                         events,
                     } => {
                         self.stage = RollbackStage::Prepare;

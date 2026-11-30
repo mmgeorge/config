@@ -380,6 +380,10 @@ impl InputReceipts {
                     .pending
                     .get_mut(&submission)
                     .ok_or(InputReceiptError::Unknown)?;
+                if tracked.retired_by_stop(services)? {
+                    self.pending.remove(&submission);
+                    return Ok(None);
+                }
                 let retirement = tracked
                     .submission
                     .retire_prepared()
@@ -442,7 +446,15 @@ impl InputReceipts {
                 let update = if matches!(result, InputExecutionResult::Cancelled)
                     && retirement == SubmissionRetirement::Cancelled
                 {
-                    tracked.commit_retraction(services)?
+                    match tracked.commit_retraction(services) {
+                        Ok(update) => update,
+                        Err(InputReceiptError::StaleInput) => {
+                            // Stop can restore the unsent prompt before its worker exits.
+                            self.pending.remove(&submission);
+                            return Ok(None);
+                        }
+                        Err(error) => return Err(error),
+                    }
                 } else {
                     tracked.commit_delivery(services, delivery, error)?
                 };
@@ -459,6 +471,10 @@ impl InputReceipts {
                     .pending
                     .get_mut(&submission)
                     .ok_or(InputReceiptError::Unknown)?;
+                if tracked.retired_by_stop(services)? {
+                    self.pending.remove(&submission);
+                    return Ok(None);
+                }
                 let retirement = match reason {
                     InputAbandonment::Paused
                     | InputAbandonment::Reconfigured
@@ -719,6 +735,31 @@ enum ReceiptBinding {
 }
 
 impl TrackedInput {
+    /// A transport worker can finish after Stop has retired its queue authority.
+    fn retired_by_stop(&self, services: &OwnerServices) -> Result<bool, InputReceiptError> {
+        match self.purpose {
+            // A Stop removes a task input it retired, so no queue entry is left to settle.
+            InputPurpose::User
+            | InputPurpose::TaskEntry { .. }
+            | InputPurpose::TaskContinuation { .. } => Ok(self
+                .submission
+                .record()
+                .map_err(InputReceiptError::Receipt)?
+                .retired_for_stop()),
+            InputPurpose::CheckResult { .. } => {
+                let snapshot = services
+                    .check_inbox
+                    .snapshot()
+                    .map_err(InputReceiptError::Queue)?;
+                Ok(snapshot
+                    .messages
+                    .iter()
+                    .all(|message| message.id != self.input.id.as_str()))
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Keep the queue copy until the exchange owns the accepted user's text.
     fn awaiting_transcript(&self) -> Result<bool, InputReceiptError> {
         if self.route != InputRoute::Steering || !matches!(self.purpose, InputPurpose::User) {

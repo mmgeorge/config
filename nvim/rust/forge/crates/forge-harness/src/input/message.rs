@@ -28,6 +28,7 @@ pub struct InputMessage {
     pub attachments: Vec<Value>,
     pub config: Option<Value>,
     pub intent: InputIntent,
+    resend_of: Option<SubmissionId>,
     /// Typed Harness input for messages Harness produces, such as task entries; `text` is then
     /// only its display label. User messages carry none. Boxed so queue events stay small.
     turn: Option<Box<forge_provider_api::forge::TurnInput>>,
@@ -76,6 +77,8 @@ struct InputRecord {
     #[serde(default)]
     intent: InputIntent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    resend_of: Option<SubmissionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     turn: Option<Box<forge_provider_api::forge::TurnInput>>,
     #[serde(default)]
     delivery: InputDelivery,
@@ -121,6 +124,7 @@ impl InputMessage {
             attachments,
             config,
             intent,
+            resend_of: None,
             turn: None,
             state: DeliveryState::Queued { reservation: None },
         }
@@ -163,6 +167,16 @@ impl InputMessage {
         message
     }
 
+    /// Report whether a Stop that retracts this message leaves its unsent copy at its position.
+    ///
+    /// A follow-up, or the resend copy of a stopped prompt, runs in queue order, so the entries
+    /// behind it were submitted after it and its copy stays ahead of them. Like any failed
+    /// entry at the head, the copy holds them until the user retries, edits, or removes it. An
+    /// automatic prompt ran ahead of the queue instead, and holds no place among its entries.
+    pub(super) fn keeps_queue_place(&self) -> bool {
+        self.intent == InputIntent::Queue
+    }
+
     /// Create the unsent entry that keeps a retracted prompt's content under a new identity.
     ///
     /// The provider journal answers a later preparation of an identity it has seen with that
@@ -180,6 +194,7 @@ impl InputMessage {
             attachments,
             config,
             intent: _,
+            resend_of: _,
             turn,
             state: _,
         } = self;
@@ -191,6 +206,7 @@ impl InputMessage {
             attachments: attachments.clone(),
             config: config.clone(),
             intent: InputIntent::Queue,
+            resend_of: None,
             turn: turn.clone(),
             state: DeliveryState::Failed {
                 route: None,
@@ -199,6 +215,19 @@ impl InputMessage {
                 error: "Interrupted before the model replied. Retry to send it again.".into(),
             },
         }
+    }
+
+    /// Give an uncertain send a fresh identity while retaining its previous receipt.
+    pub(super) fn queue_resend(&mut self, previous: SubmissionId) {
+        self.id = format!("resend:{}", previous.as_str());
+        self.intent = InputIntent::Queue;
+        self.resend_of = Some(previous);
+        self.queue();
+    }
+
+    /// Get whether this entry is the unsent copy a Stop queued for a prompt of unknown delivery.
+    pub(super) fn awaits_resend(&self) -> bool {
+        self.resend_of.is_some() && matches!(self.state, DeliveryState::Queued { .. })
     }
 
     /// Consume content independently of the queue's delivery authority.
@@ -211,6 +240,7 @@ impl InputMessage {
             attachments,
             config,
             intent,
+            resend_of: _,
             turn: _,
             state: _,
         } = self;
@@ -353,6 +383,7 @@ impl TryFrom<InputRecord> for InputMessage {
             attachments,
             config,
             intent,
+            resend_of,
             turn,
             delivery,
             route,
@@ -417,6 +448,7 @@ impl TryFrom<InputRecord> for InputMessage {
             attachments,
             config,
             intent,
+            resend_of,
             turn,
             state,
         })
@@ -438,6 +470,7 @@ impl From<InputMessage> for InputRecord {
             attachments,
             config,
             intent,
+            resend_of,
             turn,
             state: _,
         } = message;
@@ -449,6 +482,7 @@ impl From<InputMessage> for InputRecord {
             attachments,
             config,
             intent,
+            resend_of,
             turn,
             delivery,
             route,

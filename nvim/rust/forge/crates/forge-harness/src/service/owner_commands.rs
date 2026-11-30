@@ -57,6 +57,7 @@ pub(super) async fn apply(
         Command::Agent(AgentCommand::capture(
             operation,
             &controller.agent_coordinator,
+            request.params["task_id"].as_str(),
         )?)
     } else {
         let command = capture_rollback(controller, method, request).await?;

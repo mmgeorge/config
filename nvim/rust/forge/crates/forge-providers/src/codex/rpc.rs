@@ -591,6 +591,31 @@ mod tests {
         }
     }
 
+    /// A resume of a thread Codex never saved is the one failure that opens a new thread.
+    ///
+    /// A Stop that ended the app-server during a thread's first turn left an id with no
+    /// rollout, and every later open of that session failed with this response.
+    #[test]
+    fn only_a_missing_rollout_lets_a_resume_open_a_new_thread() {
+        let resume = |message: &str| {
+            decode_result(
+                &json!({"id":17,"error":{"code":-32600,"message":message}}),
+                ProviderOperation::ThreadOpen,
+                "thread/resume",
+            )
+            .unwrap_err()
+        };
+        assert!(super::super::provider::lacks_saved_conversation(&resume(
+            "no rollout found for thread id 01a22c6c-0000-7000-8000-000000000000"
+        )));
+        assert!(!super::super::provider::lacks_saved_conversation(&resume(
+            "thread private-native-id already has an active writer"
+        )));
+        assert!(!super::super::provider::lacks_saved_conversation(&resume(
+            "private-native-error"
+        )));
+    }
+
     /// Keep method-specific missing-session recognition inside the native response decoder.
     #[test]
     fn response_errors_are_typed_and_never_retain_native_text() {

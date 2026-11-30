@@ -154,7 +154,6 @@ Any change to a payload the host sends to Lua must keep its recordings current i
 | `plan-review-behavior-signature.json` | `forge-harness` `behavior_only_edits_show_one_modified_signature` | `integration/views/plan_review/plan_review.test.lua` |
 | `review-commit-semantic.json` | `forge-review` `commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_refresh` | `unit/review_document.test.lua` |
 | `notification.json` | none | `unit/notifications.test.lua` |
-| `cancellation-progress.json` | `forge-harness` `cancellation_progress_is_durable_and_recorded` | `unit/views/harness/cleanup_progress.test.lua`, `unit/views/harness/snapshot.test.lua` |
 | `status-layout.json` | `forge-harness` `selected_check_tree_matches_editor_recording` | `integration/views/harness/harness.test.lua` |
 | `lsp-lua-selection.json` | `forge-harness` `lua_selection_matches_editor_recording` | `integration/lsp/lsp.test.lua` |
 

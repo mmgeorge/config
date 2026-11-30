@@ -421,6 +421,7 @@ async fn user_interrupt_signals_the_child_when_its_command_is_captured() {
             target: work.agent.id.clone(),
         },
         &coordinator,
+        Some(&work.task.id),
     )
     .unwrap();
     assert!(*cancellation.borrow());
@@ -446,6 +447,7 @@ async fn user_interrupt_of_every_child_signals_each_when_captured() {
     crate::exchange::agent_command::AgentCommand::capture(
         AgentOperation::InterruptAll,
         &coordinator,
+        None,
     )
     .unwrap();
     assert!(*first_cancellation.borrow());
@@ -488,7 +490,7 @@ fn stale_user_interrupt_target_signals_nothing() {
         .unwrap()
         .commit()
         .unwrap();
-    coordinator.signal_user_interrupt(&stale);
+    assert!(!coordinator.signal_user_interrupt(&stale, None));
     assert!(!*cancellation.borrow());
 }
 

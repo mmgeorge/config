@@ -455,6 +455,8 @@ Submitting another prompt preserves Markdown formatting in earlier responses whi
 exchange starts.
 
 An interrupted response disappears from the transcript when Forge records its interruption.
+Ctrl-C records it at once on every provider, so the partial answer leaves the transcript in
+the frame that shows `Cancelled`, while reasoning, commentary, and tool rows stay.
 Its text remains in session history. Completed responses remain visible, including those
 completed before the provider consumes a steering message.
 
@@ -698,6 +700,8 @@ turn shows it in the conversation. A prompt sent while nothing is running goes s
 to the conversation and never appears as a queued message. If Harness cannot start it
 within half a second, as during a stop or a provider restart, it appears in status,
 marked `[submitting]` until Harness confirms it, and stays there until its turn starts.
+A message queued with `Ctrl-Q` appears in status at once, and gains the same mark only if
+Harness has not confirmed it within half a second.
 Check progress, queued messages, pending steering,
 and local notices share the status split. Paused queues remain visible.
 Normal window cycling skips status. Its viewport stays fixed at the first row,
@@ -735,17 +739,25 @@ approval or question popup waits for you and resumes when you answer, so the sta
 and the exchange's final duration can read lower than the time since you submitted the
 prompt. An exchange cut off because Forge itself stopped reports the active time at its
 last recorded event.
-When interruption begins, the execution timer stops and status changes to **Stopping**,
-which stays unchanged until the stop settles. Running children stay listed beneath it until
-each is cancelled. The status area shrinks as those rows disappear and shows at most 12 screen
-lines. Open status details with `oS` to see the full list. A turn that runs while its task is
-paused, such as a prompt sent to a session whose plan a restart paused, shows its own **Working**
-status with its time and interrupt key. **Paused** appears only while nothing runs.
-If cleanup outlives its response deadline, **Cleanup timed out - provider state uncertain**
-replaces the spinner. Harness retains ownership until cleanup settles; the timeout does not
-authorize another turn against uncertain provider state. Copilot force-stops its shared native
-runtime if the interrupted prompt does not settle within ten seconds, which also interrupts
-other sessions using that runtime.
+Ctrl-C stops the execution timer and commits the interrupted exchange as
+**Cancelled**. When a task has active work, Forge pauses the task at its current
+phase. The command returns after the exchange owner commits the decision.
+Forge then asks the provider to interrupt the turn, and the provider keeps
+running for the next prompt. If the provider has not confirmed the interrupt
+within two seconds, Forge ends the provider's processes and starts the
+provider again before the next prompt runs. Forge also ends them at once when
+the stopped work includes child agents or background terminals, or a prompt the
+provider had not yet started. A prompt you send in the meantime waits for the
+provider. Checks can still be closing. An ordinary prompt sent
+while a task is paused runs as conversation. **Paused** appears while the
+session has no foreground work.
+On Windows, a Stop that ends the provider's processes on a Codex, Claude Code, or
+Antigravity turn also ends a shell command's own processes when the provider ran it through the Microsoft Store build of
+PowerShell, which Windows keeps outside the provider's process group. A command such as
+`nu -c "sleep 25sec"` under Codex's PowerShell wrapper stops with the turn, and the next
+prompt does not wait for it. If Forge cannot end such a process, the session reports
+that it could not confirm cleanup of the stopped work. A process the command had already
+detached from its wrapper before the Stop can keep running.
 Interrupting a turn also stops a Copilot shell command that the turn is still waiting on,
 including the processes the command started, such as `nu -c "sleep 60sec"` under
 Copilot's PowerShell wrapper, and the command leaves the background-terminal count.
@@ -855,47 +867,53 @@ queue: drafts and queued follow-ups remain unsent, and the status split shows
 `Queued follow-up inputs · paused · <M-r> resume`, with the configured retry key. Press
 it to resume the queue in its order. Submitting a new prompt also resumes the queue;
 that prompt runs first, ahead of the explicitly queued follow-ups and of any message the
-interrupt returned to the queue. A message you sent before pressing `Ctrl-C`, even one
-still being sent when the interrupt lands, stays in the paused queue and does not run
-by itself. The heading keeps `paused` in every frame until the queue resumes, also while
-the stop settles, while such a message still reads `[submitting]`, and while a `/compact`
-or a rollback runs. `Ctrl-C` with
-nothing running pauses nothing. With a child timeline selected, it interrupts
-that child without sending the draft. A message or follow-up sent to a selected child
-leaves the composer at once and returns to it only if the child rejects it.
-Interrupting a prompt before the model shows any reply, reasoning, or tool activity
-removes that exchange and returns the prompt to the composer; the provider's echo of
-your own prompt does not count as activity. If the composer already holds newer text,
-the prompt stays in the queue as an unsent message that you can retry or edit instead.
-The prompt also survives leaving Neovim before the interrupt finishes: Harness keeps it
-in the session's queue as an unsent message, and reopening the session shows it there
-with the queue paused. After visible activity, the exchange stays in history as
-cancelled.
-Removing an exchange the provider has already accepted requires a provider that can
-drop a turn from its own history. Codex and Copilot can. Claude Code and Antigravity
-cannot, so with them the prompt returns only when the interrupt arrives before the
-provider accepts it, which is a moment after you submit; once the provider has
-accepted the prompt, the exchange stays in history as cancelled even when nothing was
-shown.
-The exchange that `/goal <objective>` or `/plan <request>` started is never removed this
-way: interrupting its first turn before any reply keeps the exchange with its
-`Goal started` or `Plan started` row and a `Cancelled` heading, and the task stays paused
-until you resume it.
-A task command such as `/goal clear`, `/goal pause`, or `/task clear` sent while a turn is
-**Stopping** waits for the stop to finish and then applies to the task as the stop left it.
-Cancellation remains pending until native work and host settlement finish. Repeated
-`Ctrl-C` presses share the pending request. A stop that settles promptly shows only
-**Stopping**. If it is still pending after ten seconds, or its response times out, cleanup
-continues and a notice directly below the status line identifies the phase still running;
-another cancel is not required. The response times out after thirty seconds. If the
-provider still has not stopped twenty seconds after that, Harness force-ends the provider
-process or connection for this session and the exchange settles as cancelled, so a stop
-never needs an editor restart to leave **Stopping**. Work the provider was doing at that
-moment has an unknown outcome. `Ctrl-C` with nothing running changes no status.
-A reopened view restores that progress from the host snapshot.
+interrupt returned to the queue. If you interrupt that prompt too, it joins the queue behind
+the messages earlier interrupts returned: they wait in the order you sent them, ahead of
+the explicitly queued follow-ups, and a resume runs the oldest first. Ctrl-C with nothing running leaves the queue in its current state, including a steer an earlier Ctrl-C returned to it unsent. A queued message that is interrupted before the provider takes it stays at its place in the queue marked `[failed]`, ahead of the messages queued after it, and the retry key sends it first. With a child
+timeline selected, Ctrl-C interrupts that child and leaves the composer draft in place.
+A message sent to a selected child returns to the composer if the child rejects it.
+
+If Forge can prove the opening prompt never reached the provider, it removes the
+provisional exchange and keeps the prompt in the paused queue as an unsent entry you
+can retry or edit, without waiting for the provider to restart. The composer keeps
+whatever you typed meanwhile. A prompt the provider accepted stays in the
+cancelled exchange. When the delivery of a prompt or steer is unknown, Forge queues
+one copy marked `delivery unknown · queued for resend`. That includes a prompt the
+provider had accepted but shown no sign of starting when the Stop ended its process. Sending a new prompt or resuming
+the queue also releases that copy. You can edit or remove it first.
+
+Ctrl-C keeps the provider process when no turn has run a shell command on it, so the
+next prompt starts without a provider restart. Once a turn has run a shell command, the
+next Ctrl-C ends the provider process and every process it started, then restarts the
+provider, because a command can outlive the turn that ran it. Ctrl-C also restarts the
+provider when it lands while a tool call is running, before the provider has answered the
+prompt, or while a steering message is unanswered. That includes Ctrl-C with
+nothing running: it ends a command the provider left in the background. The first prompt
+after such a restart takes a few seconds longer. Ctrl-C does not interrupt a context
+compaction that the provider has already begun, which runs to its end.
+
+Antigravity confirms a prompt only when its turn ends. Forge therefore treats a prompt as
+accepted once Antigravity shows activity for it, such as reasoning, answer text, or a tool
+call, and a Stop after that point keeps the prompt in the cancelled exchange without a
+copy. A Stop before the first activity leaves the delivery unknown, and so does a Stop
+while a steering message is still unanswered, because Antigravity does not say which
+message its output answers.
+
+Stopping the first turn of a goal or plan preserves its start row. A goal or plan
+stopped before its first turn begins has no row yet, and the row appears when you
+resume it. Resuming a task sends its instruction again, even when the stopped
+attempt may already have reached the provider, and leaves a paused composer queue
+paused. Ctrl-C,
+`/goal pause`, and `/task pause` pause the current task at its retained phase. The
+exchange owner acknowledges the decision before native cleanup finishes. Already
+committed output, check records, and worktree changes remain. Forge holds execution
+ownership through cleanup and reports a cleanup failure if it cannot confirm what stopped.
+A stopped exchange can lack a provider checkpoint. Conversation undo can still use
+an earlier exchange with a recorded checkpoint.
+
 When a turn fails in a way that leaves the provider's state unknown, such as a send
 that ends without confirmation, Harness restarts the provider before it runs anything
-else. Commands, including `Ctrl-C`, wait until the restart finishes. If the provider
+else. New turns wait until the restart finishes. If the provider
 cannot restart, the session shows an error, later commands fail immediately, and the
 session must be reopened. Commands and prompts that were waiting for the restart fail
 at that moment with the same error rather than when you leave Neovim. To reopen the
@@ -910,20 +928,16 @@ A prompt Harness refuses before it reaches the provider, such as a bare `/read` 
 typed answer while a question needs its own reply, stays in the queue marked failed with
 the reason. No turn runs or fails and the provider is not restarted; edit, retry, or
 remove the entry there.
-An interrupt that Harness cannot confirm restarts the provider the same way and ends
-the interrupted exchange as failed. A prompt interrupted before it was sent stays in
-the queue marked failed, and Harness never resends it on its own; retry or edit it
-there.
 Pending steering appears above queued follow-ups in the status split, under
-"Steering active turn". A steer the provider cannot take yet, because it is still
-starting the turn, is listed there marked `[waiting]` until the provider takes it.
+"Steering active turn", from the moment it is sent. A steer the provider cannot take
+yet, because it is still starting the turn, is marked `[waiting]` once it has waited half
+a second, until the provider takes it.
 A steered message stays there after the provider accepts it, until the provider reports that the message joined the running turn; it then moves
 into the transcript at that point, before the output that used it. If the exchange ends
 without that report, for example after an interruption, the message appears in the
 transcript as `Steering (not confirmed read)`. Harness never resends such a message,
 because the provider did accept it. Once the exchange settles and its heading folds,
-a steered message stays visible directly below that heading. A message still waiting
-for the provider when you stop the turn moves to the paused queue, unsent. Explicitly
+a steered message stays visible directly below that heading. An unsent message still waiting to steer moves to the paused queue. Explicitly
 queued messages remain visible while execution is paused or idle. Direct submissions
 enter exchange history. The lower prompt buffer contains only the draft being edited.
 The prompt grows with visual wrapped rows up to its configured maximum height.

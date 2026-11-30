@@ -128,6 +128,47 @@ T["unavailable_owner_shows_failure_and_preserves_prompt"] = function()
   eq(opened, true)
 end
 
+-- The host replaces a failed session owner without restarting, and the replacement holds none of
+-- the documents its predecessor opened. The view compared only the session and the host
+-- generation, so it kept synchronizing the presentation of the owner that no longer existed.
+T["render_reopens_the_presentation_when_the_host_replaces_the_session_owner"] = function()
+  local state = require("forge.session").harness
+  local controller = require("forge.views.harness.controller")
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local client = require("forge.client")
+  stub(client, "host_get_generation", function() return 1 end)
+  stub(require("forge.shared.keymaps"), "apply_view_winbar", function() end)
+  local opened = {}
+  stub(require("forge.views.harness.presentation"), "open", function(options)
+    local presentation = { session_id = options.session_id, host_generation = client.host_get_generation(),
+      runtime_epoch = options.runtime_epoch and options.runtime_epoch(), closed = false, sync_count = 0 }
+    function presentation.sync() presentation.sync_count = presentation.sync_count + 1 end
+    function presentation.close(close_options)
+      presentation.closed, presentation.close_options = true, close_options
+      return true
+    end
+    opened[#opened + 1] = presentation
+    return presentation
+  end)
+  state.session = { id = "reopened", provider = "mock", model = "test" }
+  state.runtime_epoch = "failed-owner"
+  state.transcript_buf, state.composer_buf = buffer.scratch(), buffer.scratch()
+  vim.api.nvim_win_set_buf(0, state.transcript_buf)
+  state.transcript_win = vim.api.nvim_get_current_win()
+
+  controller.render()
+  controller.render()
+  eq({ #opened, opened[1].sync_count, opened[1].closed }, { 1, 1, false })
+
+  -- A state read or a resumed session reports the owner that replaced the failed one.
+  state.runtime_epoch = "replacement-owner"
+  controller.render()
+  eq(#opened, 2)
+  eq({ opened[1].closed, opened[1].close_options, opened[1].sync_count }, { true, { preserve_buffer = true }, 1 })
+  assert(state.presentation == opened[2], "the view kept the presentation of the replaced owner")
+  eq(opened[2].runtime_epoch, "replacement-owner")
+end
+
 -- A submit while the view's host is being replaced cannot run, and it used to keep the draft
 -- without a word, in a live view and in one returning to its own provider alike.
 T["submit_during_a_provider_switch_says_why_and_keeps_the_draft"] = function()
@@ -922,8 +963,7 @@ T["mode_restart"] = function()
     activity_fixture.set_busy(state, true)
     state.execution_notice, state.host_error = nil, nil
     state.cancel_requested = false
-    state.cleanup_operation_id, state.cleanup_epoch, state.cleanup_notice = nil, nil, nil
-    state.cleanup_request_id, state.cleanup_request_epoch = nil, nil
+    state.stop_request_id, state.cleanup_notice = nil, nil
     state.sync_error, state.connection_error = nil, nil
     state.state_sync_pending, state.state_sync_again, state.state_sync_callback = nil, nil, nil
     state.queue, state.pending_steer, state.capability = {}, {}, {}
@@ -961,7 +1001,7 @@ T["mode_restart"] = function()
     local latest_cancellation = last("session.turn.cancel")
     eq(latest_cancellation, cancellation)
     cancellation.callback({ cancel_requested = true })
-    assert(not state.cleanup_operation_id and activity.busy(state), "cancellation reply manufactured idle activity")
+    assert(not state.stop_request_id and activity.busy(state), "cancellation reply manufactured idle activity")
     assert(activity.receive(state, { revision = 3, phase = "idle" }, state.runtime_epoch))
     assert(not activity.busy(state) and #requests == 2 and #failures == 0)
   end

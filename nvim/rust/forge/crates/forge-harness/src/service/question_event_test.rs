@@ -13,6 +13,7 @@ pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionControlle
         finalization_error: None,
         collection: None,
         cancellation_requested: false,
+        stop_unrecorded_provider_work: false,
         check_owner: None,
         output_store: None,
         archived_output: Default::default(),

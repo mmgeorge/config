@@ -117,6 +117,14 @@ Required prerequisites always join the selection. The change set compares the cu
 
 ## Execution
 
+An explicit conversation Stop requests cancellation of tool-started checks,
+automatic completion checks, and task verification owned by that conversation.
+Each check owner retains its run and process ownership through collection.
+The exchange owner acknowledges Stop before that collection completes. The
+open-time system prompt tells the model that an interrupt stops the check runs
+its turn started and that no `<check_result>` follows, because a model once
+treated its stopped run as still in progress and waited for it.
+
 One Rust runner serves the automatic gate and `check_run`. Ordinary completion and successful goal completion enter the gate, while intermediate goal turns, questions, approvals, cancellation, and active children do not. The gate defaults to `after_queue`, which checks the entire queued batch, and `/config` can select `between_work`. Automatic completion checks are off until the user enables them. The broker checks that setting before capture, admission, revalidation, and result-driven retries. A check already running may finish, but disabling automatic checks prevents another run or repair from being scheduled.
 
 Checks run serially. Command checks use the shell selected in `/config`; script adapters use their fixed argv and receive a protocol request on stdin. Admission derives command purpose from the custom runner's `prepare` flag or the explicitly requested adapter operation. `CheckConfig::order_preparing` runs that request's preparation commands and their prerequisites first, then orders typecheck, test, read-only format, lint, build, and custom, breaking ties by check ID. Explicit dependencies take precedence. Dependency-only adapters remain read-only, and an apply batch rejects implicit custom preparation. Independent checks continue after a verification failure; dependents of a failed prerequisite are skipped, and an apply batch stops after a selected prerequisite or fix fails.

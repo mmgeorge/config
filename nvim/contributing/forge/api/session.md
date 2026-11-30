@@ -25,7 +25,7 @@ Requires nonempty `target` and `message` strings. The target resolves within thi
 Interrupt an explicitly identified agent.
 
 - **Context:** Explicit existing session/provider.
-- **Input:** target.
+- **Input:** Target agent and optional captured task identity.
 - **Result and effects:** Returns the interruption operation result.
 - **Boundary:** Interrupting does not erase the agent's recorded history.
 - **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/service.rs`](../../../rust/forge/crates/forge-harness/src/service.rs).
@@ -34,7 +34,7 @@ Interrupt an explicitly identified agent.
 
 ### Contract
 
-Requires nonempty `target` (string). Returns `{ "status": "interrupting", "target": target }` after requesting interruption within the selected root session. This acknowledges the interruption request, not provider cleanup completion. Unknown targets and cancellation failures are explicit. The operation does not erase saved child history. Supply a stable `operation_id` string for recovery. Omission generates a new UUID, so a repeated request without that identity cannot establish replay equivalence.
+Requires nonempty `target` (string). Pass the captured `task_id` to bind the operation to the selected child task. The service rejects a stale task identity and leaves the successor running. Returns `{ "status": "interrupting", "target": target }` after recording the interruption within the selected root session. Provider cleanup can continue after acknowledgement. Committed child history remains visible. Unknown targets and cancellation failures are explicit. Supply a stable `operation_id` string for recovery. Omission generates a new UUID, so a repeated request without that identity cannot establish replay equivalence.
 
 ## `session.agent.interrupt_all`
 
@@ -221,7 +221,7 @@ Apply a session command through its typed owner.
 - **Context:** Explicit existing session.
 - **Input:** operation_id, action, and variant fields. Task actions include goal, plan, execute, attach_plan, fork, replan, pause, resume, clear, and continue. The typed review variants include execute, request_changes, and cancel_plan. Existing configuration/compaction/rollback actions retain their separate service contracts.
 - **Result and effects:** Task state commands return their completed receipt. Review variants return their defined snapshot/receipt response. Configuration and execution controls retain their operation lifecycle. Document each surviving action and response variant explicitly rather than assigning one shape to the whole dispatcher.
-- **Boundary:** Task commands commit state and pending delivery. Pause suspends queued input but lets current execution finish. Explicit cancellation uses `session.turn.cancel` after pausing. With no live task, pause preserves the task slot rather than failing. Capture revision before preparation and validate task/artifact authority at commit. Configuration and explicit execution controls remain separate from task ownership.
+- **Boundary:** Task commands commit state and pending delivery. Pause commits the task and input controls and retires active execution through the root Stop path. With no live task, pause preserves the task slot rather than failing. Capture revision before preparation and validate task/artifact authority at commit. Configuration and explicit execution controls remain separate from task ownership.
 - **Inspected source:** [task/command.rs](../../../rust/forge/crates/forge-harness/src/task/command.rs), [service/task_state.rs](../../../rust/forge/crates/forge-harness/src/service/task_state.rs), and [broker/configuration.rs](../../../rust/forge/crates/forge-harness/src/broker/configuration.rs).
 
 **Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `control`. Recovery: `session_command`.
@@ -238,7 +238,7 @@ Supply a stable `operation_id` string. If absent, the service uses `_command.id`
 
 Task commands return `id`, `state: "completed"`, their typed `outcome`, and `command_result` with the command identity, FIFO sequence, revision, and outcome. Review adapters can add their captured plan/document projection. Completion reports the finite owner boundary, not the eventual provider answer. ExecutePlan can complete with `AwaitingInput` while required review decisions remain. Duplicate IDs with identical normalized intent return the retained outcome; conflicting reuse fails.
 
-The owner publishes committed session state and owns collection, preparation, and any exact input dispatch required by the command. Entry commands retain their generated input and finish at their finite dispatch boundary. Pause suspends future input admission without cancelling the current provider turn. Empty or terminal task slots remain valid when pausing ordinary chat. Stale source revisions, invalid plan identities/digests, missing artifacts, and invalid transitions fail. Pause, clear, resume, and `plan_accept` require only that the task they captured is still the session's task (`TaskCommand::validate_target`): a stop or a settled turn that advanced its revision while the command waited in the owner FIFO does not refuse them, so a `/goal clear` sent while a turn is stopping applies once the stop settles. Every other task command still requires the exact captured revision. Provider work can continue after command acknowledgement, so observe the originating session rather than treating the callback as final task completion.
+The owner publishes committed session state and owns collection, preparation, and any exact input dispatch required by the command. Entry commands retain their generated input and finish at their finite dispatch boundary. Pause suspends future input admission and commits the same Stop decision for the task's ongoing work. Empty or terminal task slots remain valid when pausing ordinary chat. Stale source revisions, invalid plan identities/digests, missing artifacts, and invalid transitions fail. Pause, clear, resume, and `plan_accept` require only that the task they captured is still the session's task (`TaskCommand::validate_target`): a stop or a settled turn that advanced its revision while the command waited in the owner FIFO does not refuse them, so a `/goal clear` sent while a turn is stopping applies once the stop settles. Every other task command still requires the exact captured revision. Provider work can continue after command acknowledgement, so observe the originating session rather than treating the callback as final task completion.
 
 ## `session.command.operation.get`
 
@@ -527,14 +527,14 @@ Apply Pause to the session task slot through the retained goal alias.
 - **Context:** Explicit existing session.
 - **Input:** operation_id when supplied.
 - **Result and effects:** Returns the completed command receipt while preserving task input and questions.
-- **Boundary:** Pauses a live task and suspends queued input through the shared command owner without stopping current execution. With no live task, the task slot remains unchanged. Preserve the shared task command contract and response variant.
+- **Boundary:** Pauses a live task, suspends queued input, and stops its execution through the shared command owner. With no live task, the task slot remains unchanged. Preserve the shared task command contract and response variant.
 - **Inspected source:** [task/command.rs](../../../rust/forge/crates/forge-harness/src/task/command.rs), [service/task_state.rs](../../../rust/forge/crates/forge-harness/src/service/task_state.rs).
 
 **Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
 
 ### Contract
 
-No action-specific fields. Supply optional `operation_id` for reliable recovery. This is the `action = "pause"` form of [session.command.apply](#sessioncommandapply), returning its transition receipt. It pauses the live task and suspends queued input admission. An empty or terminal task slot remains valid. It does not interrupt the current turn; explicit cancellation uses `session.turn.cancel`. It emits the canonical session/task events and no request progress.
+No action-specific fields. Supply optional `operation_id` for reliable recovery. This is the `action = "pause"` form of [session.command.apply](#sessioncommandapply), returning its transition receipt. It pauses the live task, suspends queued input admission, and stops its current execution. A terminal task slot preserves its state. It emits the canonical session/task events and no request progress.
 
 ## `session.goal.resume`
 
@@ -1288,7 +1288,21 @@ Cancel the selected session's current execution.
 
 ### Contract
 
-Accepts optional root `target` and `restore_prompt_if_no_output` (boolean, default false). It validates root control ownership, quiesces managed children, cancels root approvals, and collects provider cleanup before acknowledging cancellation. Returns `{ "cancel_requested": true }` for an active provider turn, or the settled broker cancellation result when already idle. Prompt restoration only applies when the turn can be retracted before output. Cleanup failure remains an error and prevents pretending the provider stopped. A cancel that stops foreground work or pauses a task with an attempt to stop (`broker::interrupt_pauses`: ready, running, stopping, or already paused) also pauses queued input; a task waiting for an answer or plan review, or blocked, keeps its status, at cancellation and at shutdown alike; one that finds neither leaves the queue running, so an interrupt sent while the status still read `Working` cannot strand queued messages. Pausing the selected task/input queue is a separate state action used by the UI before cancellation.
+Accepts optional root `target`, `operation_id`, and
+`restore_prompt_if_no_output`. Pass the observed activity's `foreground_id`
+to bind Stop to that exact foreground. For a checks-only view, pass the
+visible `check_run_id` with any known foreground ID. Between turns, pass a
+null `foreground_id` plus the observed `runtime_epoch` and
+`last_foreground_id`. When the editor still holds the last foreground ID
+and sees its live terminal, set `terminals_visible` and include the same
+epoch and last foreground ID to select the terminal after the turn settles.
+These scopes keep a delayed Stop from selecting new
+work. The response contains the command identity, sequence, revision,
+cancellation outcome, and effective input suspension, control revision, and
+operation identity. `input` holds the input queue snapshot as the Stop
+committed it, and the editor applies it before it treats the Stop as settled,
+because the matching `input_changed` event can arrive after the response.
+Resource collection continues after acknowledgement.
 
 The retired `session.turn.restart` method is unsupported. Configuration commands
 own any required collection and replacement dispatch through the session FIFO.

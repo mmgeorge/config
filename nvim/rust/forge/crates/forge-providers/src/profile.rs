@@ -16,8 +16,8 @@ pub(crate) enum ProfileError {
     MissingSkillDirectory,
     #[error("invalid resource destination")]
     InvalidDestination,
-    #[error("resource links could not be collected")]
-    IncompleteCleanup,
+    #[error("resource links could not be collected: {0}")]
+    IncompleteCleanup(#[source] std::io::Error),
 }
 
 impl ProfileError {
@@ -31,7 +31,7 @@ impl ProfileError {
             Self::Io(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
                 ProviderFailureKind::Authorization
             }
-            Self::Io(_) | Self::IncompleteCleanup => ProviderFailureKind::Runtime,
+            Self::Io(_) | Self::IncompleteCleanup(_) => ProviderFailureKind::Runtime,
             Self::InvalidSkillName
             | Self::DuplicateSkillName
             | Self::MissingSkillSource
@@ -41,6 +41,18 @@ impl ProfileError {
         forge_provider_api::ProviderError::Failure(forge_provider_api::ProviderFailure::new(
             operation, kind,
         ))
+    }
+
+    /// Get the OS condition behind a filesystem failure, which the typed provider error drops.
+    pub(crate) fn io_kind(&self) -> Option<std::io::ErrorKind> {
+        match self {
+            Self::Io(error) | Self::IncompleteCleanup(error) => Some(error.kind()),
+            Self::InvalidSkillName
+            | Self::DuplicateSkillName
+            | Self::MissingSkillSource
+            | Self::MissingSkillDirectory
+            | Self::InvalidDestination => None,
+        }
     }
 }
 
@@ -109,18 +121,22 @@ impl ResourceProfile {
     /// Collect links and the private directory while retaining failed cleanup for retry.
     pub(crate) fn close(&mut self) -> Result<(), ProfileError> {
         let mut failed = Vec::new();
+        let mut cause = None;
         for link in self.links.drain(..).rev() {
             #[cfg(windows)]
             let result = junction::delete(&link);
             #[cfg(unix)]
             let result = std::fs::remove_file(&link);
-            if result.is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound) {
+            if let Err(error) = result
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
                 failed.push(link);
+                cause.get_or_insert(error);
             }
         }
         self.links = failed;
-        if !self.links.is_empty() {
-            return Err(ProfileError::IncompleteCleanup);
+        if let Some(cause) = cause {
+            return Err(ProfileError::IncompleteCleanup(cause));
         }
         if let Some(directory) = &self.directory {
             match std::fs::remove_dir_all(directory.path()) {
@@ -150,24 +166,30 @@ pub(crate) fn selected_skill_paths(
     skills: &[SkillDefinition],
 ) -> impl Iterator<Item = Result<(&str, &Path), ProfileError>> {
     let mut names = std::collections::HashSet::new();
-    skills.iter().filter(|skill| skill.enabled).map(move |skill| {
-        let name = skill.name.as_str();
-        if name.is_empty()
-            || name == "."
-            || name == ".."
-            || name.ends_with('.')
-            || !name
-                .chars()
-                .all(|character| character.is_ascii_alphanumeric() || "-_.".contains(character))
-        {
-            return Err(ProfileError::InvalidSkillName);
-        }
-        if !names.insert(name) {
-            return Err(ProfileError::DuplicateSkillName);
-        }
-        let path = skill.path.as_deref().ok_or(ProfileError::MissingSkillSource)?;
-        Ok((name, Path::new(path)))
-    })
+    skills
+        .iter()
+        .filter(|skill| skill.enabled)
+        .map(move |skill| {
+            let name = skill.name.as_str();
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || name.ends_with('.')
+                || !name
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || "-_.".contains(character))
+            {
+                return Err(ProfileError::InvalidSkillName);
+            }
+            if !names.insert(name) {
+                return Err(ProfileError::DuplicateSkillName);
+            }
+            let path = skill
+                .path
+                .as_deref()
+                .ok_or(ProfileError::MissingSkillSource)?;
+            Ok((name, Path::new(path)))
+        })
 }
 
 #[cfg(test)]

@@ -105,6 +105,7 @@ struct CheckStateStore {
 struct ActiveCheck {
     run_id: String,
     cancellation: Arc<CheckCancellation>,
+    retired: bool,
 }
 
 /// Release exclusive discovery admission only after its worker has collected every process.
@@ -467,7 +468,11 @@ impl CheckSupervisor {
             .revision();
         Ok(CheckSnapshot {
             history,
-            active_run: state.active.as_ref().map(|active| active.run_id.clone()),
+            active_run: state
+                .active
+                .as_ref()
+                .filter(|active| !active.retired)
+                .map(|active| active.run_id.clone()),
             revision,
         })
     }
@@ -567,6 +572,19 @@ impl CheckSupervisor {
             "check run is not owned by this active request"
         );
         active.cancellation.cancel();
+        Ok(())
+    }
+
+    /// Remove the active run from the conversation while retaining its process and history.
+    pub(crate) fn retire_active(&self) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+        if let Some(active) = state.active.as_mut() {
+            active.retired = true;
+            active.cancellation.cancel();
+        }
         Ok(())
     }
 
@@ -1083,6 +1101,7 @@ impl CheckSupervisor {
         state.active = Some(ActiveCheck {
             run_id: run.id.clone(),
             cancellation: Arc::clone(&cancelled),
+            retired: false,
         });
         Ok(AdmittedCheckRun {
             run,
@@ -2297,6 +2316,16 @@ impl CheckSupervisor {
             return Ok(());
         }
         state.records.insert(run.id.clone(), run.clone());
+        if run.state == CheckState::Running
+            && state
+                .active
+                .as_ref()
+                .is_some_and(|active| active.retired && active.run_id == run.id)
+        {
+            drop(state);
+            self.changed.notify_waiters();
+            return Ok(());
+        }
         if run.state != CheckState::Running
             && state
                 .active

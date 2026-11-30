@@ -703,6 +703,9 @@ pub(crate) enum TaskCommandFailure {
     /// planning directory that changed after submission.
     #[error("task preparation failed: {reason}")]
     PreparationRefused { reason: String },
+    /// The user stopped this command before it could commit.
+    #[error("task preparation stopped")]
+    PreparationStopped,
     /// A retained preparation worker did not settle within its observation deadline.
     #[error("task preparation exceeded its observation deadline")]
     PreparationTimedOut,
@@ -847,6 +850,7 @@ impl TaskCommandFailure {
             Self::PreparationUnavailable | Self::PreparationRefused { .. } => {
                 "task_preparation_unavailable"
             }
+            Self::PreparationStopped => "task_preparation_stopped",
             Self::PreparationTimedOut => "task_preparation_timeout",
             Self::MissingTask => "task_missing",
             Self::Changed => "task_changed",
@@ -862,6 +866,9 @@ impl TaskCommandFailure {
 #[derive(Clone, Debug, Deserialize, Serialize, thiserror::Error)]
 #[serde(tag = "failure", rename_all = "snake_case")]
 pub(crate) enum TaskSynchronizationFailure {
+    /// Explicit Stop retired this task command's pending provider handoff.
+    #[error("Stop retired the committed task's pending input")]
+    Stopped,
     /// Task/input authority or compatibility resources prevented initial delivery after task commit.
     #[error("initial task input could not be prepared for dispatch")]
     InputPreparationUnavailable,

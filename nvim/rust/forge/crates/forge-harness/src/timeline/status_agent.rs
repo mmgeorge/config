@@ -102,7 +102,10 @@ fn collect<'source>(
                 agent,
                 ..
             } => {
-                for child in exchange.iter().filter(|exchange| !exchange.is_finished()) {
+                for child in exchange
+                    .iter()
+                    .filter(|exchange| !exchange.is_finished() && !exchange.cancellation_requested)
+                {
                     if !seen.insert(child.id.as_str()) {
                         continue;
                     }

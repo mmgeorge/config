@@ -2590,16 +2590,9 @@ async fn child_settlement_orders_every_refresh_around_its_stop_instant() -> Resu
     Ok(())
 }
 
-/// A cancelled child's backlog is recorded without being presented.
-///
-/// The child's observations share one channel with its interrupt and completion, so after a
-/// cancel the broker still applies every event the child produced before the interrupt reached
-/// it. Publishing each one rebuilt and sent the whole agent snapshot, which kept the cancelled
-/// child's tool count climbing and held its settlement back for as long as the backlog took. Once
-/// the cancellation is recorded the events still enter the child's durable transcript, so it
-/// stays truthful, but nothing is published until the child settles.
+/// A managed child's Stop freezes its committed transcript while cleanup drains the old stream.
 #[tokio::test]
-async fn cancelled_child_backlog_is_recorded_without_publication() -> Result<()> {
+async fn cancelled_child_keeps_committed_output_and_drops_late_publications() -> Result<()> {
     let repository = repository();
     let data = tempfile::tempdir()?;
     let mut broker = planning_question_broker(repository.path(), data.path(), false);
@@ -2625,6 +2618,19 @@ async fn cancelled_child_backlog_is_recorded_without_publication() -> Result<()>
         )
         .await?;
     assert!(!event.is_empty(), "a running child's events are published");
+    broker
+        .observe_child_fixture(
+            owner.clone(),
+            &admission.task.id,
+            child_message(
+                &address,
+                "before-stop",
+                crate::provider::TestMessageContent::Commentary,
+                "Committed before Stop",
+            ),
+            &mut event,
+        )
+        .await?;
     broker
         .interrupt_managed_agent(
             &admission.agent.id,
@@ -2658,7 +2664,7 @@ async fn cancelled_child_backlog_is_recorded_without_publication() -> Result<()>
             .flat_map(|turn| turn.messages())
             .map(|message| message.text().to_owned())
             .collect::<Vec<_>>(),
-        ["Produced before the interrupt arrived"]
+        ["Committed before Stop"]
     );
     broker
         .complete_managed_agent(
@@ -2896,7 +2902,10 @@ async fn managed_children_inherit_active_plan_access_roots() -> Result<()> {
         broker.session.access.write_access,
     );
     let expected_dir = authoring.directory().to_string_lossy().into_owned();
-    let expected_baseline = authoring.readable_directory().to_string_lossy().into_owned();
+    let expected_baseline = authoring
+        .readable_directory()
+        .to_string_lossy()
+        .into_owned();
     assert_eq!(broker.child_access_mode()?, PromptMode::Plan);
 
     let root = broker.provider_request(
@@ -2904,11 +2913,17 @@ async fn managed_children_inherit_active_plan_access_roots() -> Result<()> {
         broker.child_access_mode()?,
     )?;
     assert_eq!(
-        root.access.effective_write_roots.as_deref().map(Vec::as_slice),
+        root.access
+            .effective_write_roots
+            .as_deref()
+            .map(Vec::as_slice),
         Some(&[expected_dir.clone()][..])
     );
     assert_eq!(
-        root.access.effective_read_roots.as_deref().map(Vec::as_slice),
+        root.access
+            .effective_read_roots
+            .as_deref()
+            .map(Vec::as_slice),
         Some(&[expected_dir.clone(), expected_baseline.clone()][..])
     );
 
@@ -2937,7 +2952,9 @@ async fn managed_children_inherit_active_plan_access_roots() -> Result<()> {
         crate::session::WriteScope::Workspace
     );
     assert_eq!(
-        writer_request.access.writable_roots(&broker.session.workspace),
+        writer_request
+            .access
+            .writable_roots(&broker.session.workspace),
         vec![expected_dir.clone()]
     );
     assert_eq!(

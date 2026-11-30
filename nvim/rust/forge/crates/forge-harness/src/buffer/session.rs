@@ -45,6 +45,12 @@ struct OpenPresentation {
     status: super::status::StatusDocument,
     display: super::identity::DisplayRegistry,
     history_input_id: HashSet<String>,
+    /// Inputs whose exchange left the timeline while editor staging could still list them.
+    ///
+    /// Only a Stop that returns a prompt removes its exchange, and the input queue retires the
+    /// prompt's identity in that Stop, so staging that lists one describes the queue before the
+    /// Stop. `set_staging` forgets an identity once the editor no longer lists it.
+    retired_input_id: HashSet<String>,
     /// Acknowledged steering whose provider has not reported consumption, in timeline order.
     awaiting_steering: Vec<PresentedInput>,
     unsettled_exchange: Vec<String>,
@@ -913,6 +919,7 @@ impl SessionPresentation {
             status,
             display,
             history_input_id: history_input_ids(self.timeline.entry_list()),
+            retired_input_id: HashSet::new(),
             awaiting_steering: awaiting_steering(self.timeline.entry_list()),
             unsettled_exchange: unsettled,
             syntax_done: HashSet::new(),
@@ -1061,6 +1068,14 @@ impl SessionPresentation {
             return Ok(());
         }
         let previous = open.staging.clone();
+        let previous_retired = open.retired_input_id.clone();
+        open.retired_input_id.retain(|retired| {
+            staging
+                .queue
+                .iter()
+                .chain(&staging.steering)
+                .any(|input| input.id.as_ref() == Some(retired))
+        });
         open.staging = if staging.queue.is_empty() && staging.steering.is_empty() {
             None
         } else {
@@ -1068,6 +1083,7 @@ impl SessionPresentation {
         };
         if let Err(error) = update_staging_block(open) {
             open.staging = previous;
+            open.retired_input_id = previous_retired;
             return Err(error);
         }
         open.staging_sequence = sequence;
@@ -1455,7 +1471,24 @@ impl SessionPresentation {
             .iter()
             .any(|operation| matches!(operation, TimelineOperation::Remove { .. }))
         {
-            open.history_input_id = history_input_ids(self.timeline.entry_list());
+            let previous = std::mem::replace(
+                &mut open.history_input_id,
+                history_input_ids(self.timeline.entry_list()),
+            );
+            // The staging block is rebuilt below, so a row that was hidden while its exchange
+            // showed the prompt must not surface from staging that predates the removal.
+            let staged = open.staging.iter().flat_map(|staging| {
+                staging
+                    .queue
+                    .iter()
+                    .chain(&staging.steering)
+                    .filter_map(|input| input.id.as_ref())
+            });
+            let retired = staged
+                .filter(|id| previous.contains(*id) && !open.history_input_id.contains(*id))
+                .cloned()
+                .collect::<Vec<_>>();
+            open.retired_input_id.extend(retired);
         } else {
             for operation in &patch.operation {
                 if let TimelineOperation::Insert { entry, .. }
@@ -2487,11 +2520,14 @@ fn update_staging_block(open: &mut OpenPresentation) -> Result<()> {
         values
             .iter()
             .filter_map(|value| {
-                let in_history = value
-                    .id
-                    .as_ref()
-                    .is_some_and(|id| open.history_input_id.contains(id));
-                if !in_history {
+                let Some(id) = value.id.as_ref() else {
+                    return Some(value.clone());
+                };
+                // A Stop retired this identity, and the queue that Stop left has not been staged.
+                if open.retired_input_id.contains(id) {
+                    return None;
+                }
+                if !open.history_input_id.contains(id) {
                     return Some(value.clone());
                 }
                 // The transcript owns the prompt, but its delivery can still hold the queue.
@@ -3646,6 +3682,7 @@ mod tests {
             finalization_error: None,
             collection: None,
             cancellation_requested: false,
+            stop_unrecorded_provider_work: false,
             check_owner: None,
             output_store: None,
             archived_output: Default::default(),
@@ -4034,6 +4071,111 @@ mod tests {
         let running = status(&owner)?;
         assert!(running.contains("Queued follow-up inputs"), "{running}");
         assert!(!running.contains("paused"), "{running}");
+        Ok(())
+    }
+
+    /// A queue row that handed over to its turn stays hidden when a Stop removes that turn.
+    ///
+    /// The editor keeps a claimed follow-up staged until the provider accepts it, and the row is
+    /// hidden while the turn's exchange shows the prompt. A Stop that returned the prompt to the
+    /// composer removed the exchange, and the staging sent before the Stop then listed the
+    /// follow-up in the paused queue until the editor's next staging arrived.
+    #[test]
+    fn staged_entry_stays_hidden_when_a_stop_removes_its_exchange() -> Result<()> {
+        let exchange: Exchange = serde_json::from_value(serde_json::json!({
+            "id": "north-turn", "session_id": "session", "agent_id": "primary", "ordinal": 1,
+            "prompt": "Reply north", "state": "running", "created_at_ms": 0,
+            "input_message_id": "north", "attributed_matches_checkpoint": false, "node_list": []
+        }))?;
+        let mut owner = SessionPresentation::new("session".into());
+        owner.initialize(vec![TimelineEntry::Exchange {
+            id: exchange.id.clone(),
+            created_at_ms: 0,
+            agent_by_id: HashMap::new(),
+            exchange: exchange.into(),
+        }])?;
+        let document = DocumentId("timeline:retired-staging".into());
+        owner.open(
+            document.clone(),
+            ViewId("timeline:retired-staging:view".into()),
+            WidthProfile::default(),
+        )?;
+        let staged = |ids: &[&str]| -> Result<Vec<StagedInput>> {
+            ids.iter()
+                .map(|id| {
+                    Ok(serde_json::from_value(serde_json::json!({
+                        "id": id, "text": format!("Reply {id}"), "failed": false,
+                        "content": {"kind": "message"},
+                    }))?)
+                })
+                .collect()
+        };
+        let status = |owner: &SessionPresentation| -> Result<String> {
+            Ok(owner
+                .open
+                .as_ref()
+                .context("open")?
+                .status
+                .snapshot()
+                .block
+                .iter()
+                .flat_map(|block| block.text.wire_rows())
+                .collect::<Vec<_>>()
+                .join(
+                    "
+",
+                ))
+        };
+        owner.set_staging(
+            &document,
+            1,
+            staged(&["north", "south"])?,
+            Vec::new(),
+            None,
+            &Default::default(),
+        )?;
+        let handed_over = status(&owner)?;
+        assert!(handed_over.contains("Reply south"), "{handed_over}");
+        assert!(!handed_over.contains("Reply north"), "{handed_over}");
+
+        // The Stop removes the exchange before the editor has staged the queue it left.
+        owner.reconcile(Vec::new())?;
+        let stopped = status(&owner)?;
+        assert!(stopped.contains("Reply south"), "{stopped}");
+        assert!(!stopped.contains("Reply north"), "{stopped}");
+
+        // Staging the editor sent before it heard of the Stop still lists the row.
+        owner.set_staging(
+            &document,
+            2,
+            staged(&["north", "south"])?,
+            Vec::new(),
+            Some("<M-r> resume".into()),
+            &Default::default(),
+        )?;
+        let paused = status(&owner)?;
+        assert!(paused.contains("paused"), "{paused}");
+        assert!(!paused.contains("Reply north"), "{paused}");
+
+        // Once the editor stops listing the identity, a later entry that carries it is drawn.
+        owner.set_staging(
+            &document,
+            3,
+            staged(&["south"])?,
+            Vec::new(),
+            None,
+            &Default::default(),
+        )?;
+        owner.set_staging(
+            &document,
+            4,
+            staged(&["north", "south"])?,
+            Vec::new(),
+            None,
+            &Default::default(),
+        )?;
+        let listed = status(&owner)?;
+        assert!(listed.contains("Reply north"), "{listed}");
         Ok(())
     }
 

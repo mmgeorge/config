@@ -1675,6 +1675,11 @@ impl MockProvider {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&session.owner);
+        self.control
+            .held_steer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&session.owner);
         self.closed_bindings
             .lock()
             .await
@@ -1770,6 +1775,28 @@ impl MockProvider {
         request: SteeringRequest,
     ) -> Result<session::SteeringAcceptance, ProviderError> {
         let session = self.binding(binding, ProviderOperation::TurnSteer).await?;
+        // A held steer answers only once termination has removed its binding, as a killed
+        // process ends the requests still waiting on it.
+        if self
+            .control
+            .held_steer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&session.owner)
+        {
+            loop {
+                let terminated = self.control.terminated.notified();
+                tokio::pin!(terminated);
+                terminated.as_mut().enable();
+                if !self.bindings.lock().await.contains_key(binding) {
+                    return Err(failure(
+                        ProviderOperation::TurnSteer,
+                        ProviderFailureKind::BindingClosed,
+                    ));
+                }
+                terminated.await;
+            }
+        }
         let _admission = session.admission.lock().await;
         ensure_open(&session, ProviderOperation::TurnSteer)?;
         {
@@ -2528,6 +2555,7 @@ struct MockControl {
     failing_close: std::sync::Mutex<HashSet<ThreadId>>,
     /// Owners whose turn interrupt never settles.
     held_interrupt: std::sync::Mutex<HashSet<ThreadId>>,
+    held_steer: std::sync::Mutex<HashSet<ThreadId>>,
     /// Owners whose next native compaction is declined, with the words the decline carries.
     declined_compaction: std::sync::Mutex<HashMap<ThreadId, String>>,
     /// Wake held interrupts when a binding is terminated, as a killed process ends its requests.
@@ -2715,6 +2743,10 @@ impl ProviderTestControl for MockControl {
             }
             TestControlCommand::HoldInterrupt => {
                 self.held_interrupt.lock().unwrap().insert(owner.clone());
+                Ok(TestControlResult::Configured)
+            }
+            TestControlCommand::HoldSteer => {
+                self.held_steer.lock().unwrap().insert(owner.clone());
                 Ok(TestControlResult::Configured)
             }
             TestControlCommand::DeclineCompaction { explanation } => {

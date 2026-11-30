@@ -59,16 +59,46 @@ pub fn command_descendants(
     if !launcher_owned {
         return Vec::new();
     }
+    descendants(table, &[wrapper.identity])
+}
+
+/// Select the live processes descended from any of `ancestors`, deepest first.
+///
+/// The ancestors themselves are excluded, and an ancestor need not be alive: a child row keeps
+/// its parent's id after the parent exits, so a tree stays findable from the identities captured
+/// while its roots were running. This is what reaches a process that left its launcher's job
+/// object, which Windows does to a packaged application such as the Store build of `pwsh` and
+/// to everything that application starts.
+///
+/// A row counts as a child only when its creation time is not earlier than its parent's, and,
+/// when the parent's id now names a younger process, only when it was created before that
+/// process: the operating system reuses ids, and the later rows belong to the new holder.
+pub fn descendants(table: &[ProcessRecord], ancestors: &[ProcessIdentity]) -> Vec<ProcessIdentity> {
+    let live = table
+        .iter()
+        .map(|record| (record.identity.id, record.identity.started))
+        .collect::<HashMap<_, _>>();
     let mut children = HashMap::<u32, Vec<&ProcessRecord>>::new();
     for record in table {
         children.entry(record.parent_id).or_default().push(record);
     }
     let mut selected = Vec::new();
-    let mut visited = HashSet::from([wrapper.identity.id]);
-    let mut frontier = vec![(wrapper.identity, 0_usize)];
+    let mut visited = ancestors.iter().copied().collect::<HashSet<_>>();
+    let mut frontier = ancestors
+        .iter()
+        .map(|ancestor| (*ancestor, 0_usize))
+        .collect::<Vec<_>>();
     while let Some((parent, depth)) = frontier.pop() {
+        let reused = live
+            .get(&parent.id)
+            .copied()
+            .filter(|started| *started != parent.started);
         for child in children.get(&parent.id).into_iter().flatten() {
-            if child.identity.started < parent.started || !visited.insert(child.identity.id) {
+            let created = child.identity.started;
+            if created < parent.started
+                || reused.is_some_and(|reused| created >= reused)
+                || !visited.insert(child.identity)
+            {
                 continue;
             }
             selected.push((child.identity, depth + 1));
@@ -79,6 +109,66 @@ pub fn command_descendants(
     selected.into_iter().map(|(identity, _)| identity).collect()
 }
 
+/// Extend `roots` with every process descended from them in `table`.
+///
+/// A later sweep finds a process only through an unbroken chain of known ancestors. A chain
+/// breaks at an ancestor that is neither known nor alive: a provider that ends its command
+/// wrapper leaves the wrapper's children with a parent id that names nothing. Capturing the
+/// whole tree while it runs keeps every such wrapper known, so its children stay findable
+/// after it exits. Copilot's stopped shell commands outlived their Stop for this reason.
+pub fn with_descendants(
+    table: &[ProcessRecord],
+    roots: Vec<ProcessIdentity>,
+) -> Vec<ProcessIdentity> {
+    let mut tree = descendants(table, &roots);
+    tree.extend(roots);
+    tree
+}
+
+/// Identify one running process by id, or report that it exited or cannot be inspected.
+pub fn identity(id: u32) -> io::Result<Option<ProcessIdentity>> {
+    Ok(snapshot()?
+        .into_iter()
+        .map(|record| record.identity)
+        .find(|identity| identity.id == id))
+}
+
+/// End every process in `known` that still runs and every process descended from one.
+///
+/// `known` holds identities captured while their processes ran. The table is read again until
+/// it shows no new descendant, so a process started during the sweep is also ended. A process
+/// that cannot be stopped is reported as an error after the rest has been ended.
+pub fn terminate_tree(known: &[ProcessIdentity]) -> io::Result<()> {
+    let mut refused = Vec::new();
+    for process in known {
+        if let Err(error) = terminate(*process) {
+            refused.push(format!("{} ({error})", process.id));
+        }
+    }
+    let mut known = known.to_vec();
+    loop {
+        let table = snapshot()?;
+        let escaped = descendants(&table, &known);
+        if escaped.is_empty() {
+            break;
+        }
+        for process in &escaped {
+            if let Err(error) = terminate(*process) {
+                refused.push(format!("{} ({error})", process.id));
+            }
+        }
+        known.extend(escaped);
+    }
+    if refused.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "processes started by the stopped work are still running: {}",
+            refused.join(", ")
+        )))
+    }
+}
+
 /// Read the current process table, omitting processes this user cannot inspect.
 pub fn snapshot() -> io::Result<Vec<ProcessRecord>> {
     platform::snapshot()
@@ -87,27 +177,36 @@ pub fn snapshot() -> io::Result<Vec<ProcessRecord>> {
 /// Stop one process only if its id still names the same process.
 ///
 /// Returns whether this call stopped it; a process that already exited, or whose id now names a
-/// different process, is left alone and reported as not stopped.
+/// different process, is left alone and reported as not stopped. An error means the process is
+/// still running and this user could not stop it.
 pub fn terminate(identity: ProcessIdentity) -> io::Result<bool> {
     platform::terminate(identity)
+}
+
+/// Identify one running process by id, or report that it exited or cannot be inspected.
+#[cfg(windows)]
+pub(crate) fn identify(id: u32) -> Option<(platform::OwnedHandle, ProcessIdentity)> {
+    use windows::Win32::System::Threading::PROCESS_ACCESS_RIGHTS;
+    platform::open(id, PROCESS_ACCESS_RIGHTS(0))
+        .map(|(handle, started)| (handle, ProcessIdentity { id, started }))
 }
 
 #[cfg(windows)]
 mod platform {
     use super::{ProcessIdentity, ProcessRecord};
     use std::io;
-    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, STILL_ACTIVE};
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
     use windows::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_TERMINATE, TerminateProcess,
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
     };
 
     /// Close one kernel handle when its owner leaves scope.
-    struct OwnedHandle(HANDLE);
+    pub(crate) struct OwnedHandle(pub(crate) HANDLE);
 
     impl Drop for OwnedHandle {
         fn drop(&mut self) {
@@ -116,8 +215,15 @@ mod platform {
         }
     }
 
+    /// Report whether the process behind an open handle has not exited yet.
+    fn running(handle: &OwnedHandle) -> bool {
+        let mut code = 0_u32;
+        // SAFETY: the handle holds query access and `code` is a live local.
+        unsafe { GetExitCodeProcess(handle.0, &mut code) }.is_ok() && code == STILL_ACTIVE.0 as u32
+    }
+
     /// Open a process and read its creation time, or report that it cannot be inspected.
-    fn open(id: u32, access: PROCESS_ACCESS_RIGHTS) -> Option<(OwnedHandle, u64)> {
+    pub(super) fn open(id: u32, access: PROCESS_ACCESS_RIGHTS) -> Option<(OwnedHandle, u64)> {
         // SAFETY: OpenProcess has no memory preconditions; failure returns an error.
         let handle = OwnedHandle(
             unsafe { OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION, false, id) }.ok()?,
@@ -163,15 +269,31 @@ mod platform {
 
     pub(super) fn terminate(identity: ProcessIdentity) -> io::Result<bool> {
         let Some((handle, started)) = open(identity.id, PROCESS_TERMINATE) else {
-            return Ok(false);
+            // Without terminate access the same process may still be running. Anything else
+            // that fails to open here has exited or belongs to a later holder of the id.
+            return match open(identity.id, PROCESS_ACCESS_RIGHTS(0)) {
+                Some((inspected, started))
+                    if started == identity.started && running(&inspected) =>
+                {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("process {} denies termination", identity.id),
+                    ))
+                }
+                _ => Ok(false),
+            };
         };
         if started != identity.started {
             return Ok(false);
         }
         // SAFETY: the handle holds PROCESS_TERMINATE for the process whose identity matched, and
         // an open handle keeps that id from being reused until it closes.
-        unsafe { TerminateProcess(handle.0, 1) }.map_err(io::Error::other)?;
-        Ok(true)
+        match unsafe { TerminateProcess(handle.0, 1) } {
+            Ok(()) => Ok(true),
+            // Windows refuses to terminate a process that has already exited.
+            Err(_) if !running(&handle) => Ok(false),
+            Err(error) => Err(io::Error::other(error)),
+        }
     }
 }
 
@@ -327,6 +449,58 @@ mod tests {
         assert_eq!(
             command_descendants(&table, WRAPPER, OWNER),
             vec![identity(41, 6)]
+        );
+    }
+
+    /// A command stays findable after its wrapper exits only when the wrapper was captured
+    /// while it ran: the job's members alone lose the chain at the dead wrapper.
+    #[test]
+    fn captured_tree_reaches_a_command_whose_wrapper_exited() {
+        // The runtime started a wrapper outside its job, and the wrapper started a command.
+        let running = vec![
+            row(OWNER, 1, 1),
+            row(RUNTIME, 2, OWNER),
+            row(40, 6, RUNTIME),
+            row(50, 7, 40),
+        ];
+        let captured = with_descendants(&running, vec![identity(RUNTIME, 2)]);
+        // The provider then ended its runtime and the wrapper; only the command remains.
+        let stopped = vec![row(OWNER, 1, 1), row(50, 7, 40)];
+        assert!(descendants(&stopped, &[identity(RUNTIME, 2)]).is_empty());
+        // The capture names the command itself, so the sweep ends it without the chain.
+        assert!(captured.contains(&identity(50, 7)) && captured.contains(&identity(40, 6)));
+    }
+
+    /// A tree stays findable from ancestors that have exited, such as a job's members after the
+    /// job ended them, and the ancestors themselves are never selected.
+    #[test]
+    fn selects_descendants_of_exited_ancestors() {
+        // The runtime and a helper it started are gone; a shell the runtime started remains.
+        let table = vec![
+            row(OWNER, 1, 1),
+            row(40, 6, RUNTIME),
+            row(50, 7, 40),
+            row(60, 3, 31),
+        ];
+        let ancestors = [identity(RUNTIME, 2), identity(31, 4)];
+        assert_eq!(
+            descendants(&table, &ancestors),
+            vec![identity(50, 7), identity(40, 6)]
+        );
+    }
+
+    /// An exited ancestor's id may name a later process, whose children are not the ancestor's.
+    #[test]
+    fn excludes_children_of_a_process_that_reused_an_ancestor_id() {
+        let table = vec![
+            row(40, 6, RUNTIME),
+            // A younger process took the runtime's id and started its own child.
+            row(RUNTIME, 8, 1),
+            row(41, 9, RUNTIME),
+        ];
+        assert_eq!(
+            descendants(&table, &[identity(RUNTIME, 2)]),
+            vec![identity(40, 6)]
         );
     }
 

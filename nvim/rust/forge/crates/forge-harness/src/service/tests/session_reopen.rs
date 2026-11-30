@@ -305,6 +305,121 @@ async fn reopening_a_failed_session_accepts_a_prompt() -> Result<()> {
     fixture.finish(scenario).await
 }
 
+/// Read one transcript document request through the service, as the editor's presentation does.
+async fn document(
+    fixture: &FailingSession,
+    request: crate::buffer::session::PresentationRequest,
+) -> Result<Value> {
+    fixture
+        .service
+        .document(Some(fixture.session.clone()), request, &fixture.sink)
+        .await
+}
+
+/// Reopening replaces the session owner, so the editor must open its transcript again.
+///
+/// The transcript document the editor opened lives in the failed owner and closes with it. The
+/// replacement owner refuses every request for that document, and nothing but the resumed
+/// snapshot tells the editor so: it carries a new runtime epoch. An editor that kept the old
+/// document read "session presentation is not open" forever while the reopened session ran its
+/// prompts unseen. A document opened under the replacement owner shows the transcript the failed
+/// owner committed and the exchange of a prompt sent after the reopen.
+#[tokio::test(start_paused = true)]
+async fn reopening_a_failed_session_requires_a_new_transcript_document() -> Result<()> {
+    use crate::buffer::session::PresentationRequest;
+    use forge_buffer::identity::{DocumentId, ViewId};
+    let fixture = FailingSession::start(json!([]), FAILED_TURN.clone()).await?;
+    let scenario = async {
+        let failed_document = DocumentId("harness:failed-owner".into());
+        document(
+            &fixture,
+            PresentationRequest::Open {
+                document: failed_document.clone(),
+                view: ViewId("view:failed-owner".into()),
+                width: forge_buffer::width::WidthProfile::default(),
+            },
+        )
+        .await?;
+        submit_input(
+            &fixture.service,
+            &fixture.controller,
+            &fixture.session,
+            2,
+            "failing-input",
+            "This turn fails",
+            &fixture.sink,
+        )
+        .await?;
+        fixture.unavailable().await?;
+        let failed_epoch = fixture.controller.observer.runtime_epoch().to_owned();
+
+        let reopened = fixture.resume(3).await?;
+        let resumed = fixture.output.response(3).await?;
+        let reopened_epoch = resumed["result"]["runtime_epoch"]
+            .as_str()
+            .context("the resumed snapshot names no runtime epoch")?;
+        assert_eq!(reopened_epoch, reopened.observer.runtime_epoch());
+        assert_ne!(
+            reopened_epoch, failed_epoch,
+            "the resumed snapshot does not tell the editor that the owner was replaced"
+        );
+        let refused = document(
+            &fixture,
+            PresentationRequest::Snapshot {
+                document: failed_document.clone(),
+            },
+        )
+        .await
+        .expect_err("the replacement owner served the failed owner's document");
+        assert!(
+            format!("{refused:#}").contains("session presentation is not open"),
+            "{refused:#}"
+        );
+
+        let reopened_document = DocumentId("harness:replacement-owner".into());
+        let opened = document(
+            &fixture,
+            PresentationRequest::Open {
+                document: reopened_document.clone(),
+                view: ViewId("view:replacement-owner".into()),
+                width: forge_buffer::width::WidthProfile::default(),
+            },
+        )
+        .await?;
+        assert!(
+            opened["transcript"].to_string().contains("This turn fails"),
+            "the reopened transcript lost the failed owner's exchange: {opened}"
+        );
+        reopened.start_provider(&fixture.sink).await;
+        reopened.attach_input(&fixture.sink).await?;
+        submit_input(
+            &fixture.service,
+            &reopened,
+            &fixture.session,
+            4,
+            "after-reopen",
+            "Answer after the reopen",
+            &fixture.sink,
+        )
+        .await?;
+        fixture.exchange_finished(&reopened, "after-reopen").await?;
+        let presented = document(
+            &fixture,
+            PresentationRequest::Snapshot {
+                document: reopened_document,
+            },
+        )
+        .await?;
+        assert!(
+            presented.to_string().contains("Answer after the reopen"),
+            "the reopened transcript does not show the prompt sent after the reopen: {presented}"
+        );
+        Ok(())
+    }
+    .await;
+    fixture.finish(scenario).await
+}
+
 /// Reopening keeps the transcript and the input the failed owner left queued, and the queue
 /// delivers once the user resumes it.
 #[tokio::test(start_paused = true)]

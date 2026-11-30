@@ -3,8 +3,8 @@ mod child_turn;
 mod connection;
 mod kind;
 mod resources;
-pub(crate) use resources::mcp_launch_incompatibility;
 pub(crate) use kind::AcpKind;
+pub(crate) use resources::mcp_launch_incompatibility;
 mod profile;
 mod response;
 

@@ -500,6 +500,11 @@ impl TaskReceiptPermit {
         }
         Ok(task.permit())
     }
+
+    /// Report whether this receipt belongs to `task`, whatever control has changed since.
+    pub(crate) fn names(&self, task: &Task) -> bool {
+        task.id == self.id
+    }
 }
 
 #[derive(Debug)]
@@ -666,6 +671,24 @@ impl TaskSnapshot {
             entry.resumed = true;
         }
         Ok(())
+    }
+
+    /// Get the task's first instruction while no turn of the task has been observed.
+    ///
+    /// A provider can accept an entry and lose it to a Stop before it acts on it: Claude Code,
+    /// interrupted two seconds into a plan's first turn, kept no record of the request. A
+    /// resume that sent only its resume step then left the model asking which plan to
+    /// continue, until planning stopped for lack of progress. Until a turn is observed, the
+    /// resume sends this instruction again, because a request delivered twice costs less than
+    /// one the model never saw. A resume's own entry is not the first instruction.
+    pub(crate) fn unobserved_entry(&self) -> Option<&forge_provider_api::forge::TurnInput> {
+        if self.turn.is_some() || self.observed_turn.is_some() {
+            return None;
+        }
+        self.entry
+            .as_ref()
+            .filter(|entry| !entry.resumed && entry.delivery == TaskInputDelivery::Accepted)
+            .map(|entry| &entry.instruction)
     }
 
     pub(crate) fn entry_accepted(&self) -> bool {

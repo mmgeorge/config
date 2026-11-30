@@ -272,7 +272,7 @@ impl ExchangeDriver {
                 observed = async { match steering_ready.take() { Some(observed) => observed, None => next_steering(&mut self.steering, input_status.clone()).await } } => {
                     DriverWake::InputDelivery(InputDeliveryTarget::Steering(observed.0), observed.1)
                 },
-                event = self.observation_recovery.next(), if self.observation_recovery.started() => DriverWake::ObservationRecovery(event),
+                event = self.observation_recovery.next(), if self.observation_recovery.active() => DriverWake::ObservationRecovery(event),
                 event = async { match self.input_delivery.as_mut() {
                     Some(run) => run.next(input_status.clone()).await,
                     None => std::future::pending().await,

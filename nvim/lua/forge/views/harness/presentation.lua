@@ -42,10 +42,23 @@ function M.open(options, callback)
   local identity = "harness:" .. options.session_id .. ":" .. tostring(vim.uv.hrtime())
   ---@class HarnessPresentation
   ---@field status_view HarnessStatusView
+  ---@field runtime_epoch? string Runtime epoch of the host session owner that holds the documents,
+  ---  when `options.runtime_epoch` reports one.
   local owner = { document = identity, closed = false, syncing = false, pending = false, output = {},
     session_id = options.session_id, host_generation = client.host_get_generation(), views = {},
+    runtime_epoch = options.runtime_epoch and options.runtime_epoch() or nil,
     timeline_key = "main", timeline_view = {}, epoch = 0,
     staging = { queue = {}, steering = {} }, applied_staging = { queue = {}, steering = {} } }
+  ---Whether the host can still hold this presentation's documents. They live in the session owner
+  ---that opened them. A new host generation starts without them, and so does the owner that
+  ---replaces a failed one when its session is reopened, which reports a new runtime epoch. That
+  ---replacement refuses every request for a document its predecessor held. A presentation opened
+  ---before its view knew an epoch has none to compare.
+  ---@return boolean
+  local function host_owner_current()
+    return owner.host_generation == client.host_get_generation()
+      and (owner.runtime_epoch == nil or options.runtime_epoch() == owner.runtime_epoch)
+  end
   local response_reveal = require("forge.views.harness.response_reveal").new(options.composer_window)
   local exchange_preview_update
   ---Callers of `owner.when_rendered` waiting for the first rendered transcript, and whether the
@@ -67,7 +80,7 @@ function M.open(options, callback)
     end
   end
   local function alive()
-    return not owner.closed and owner.host_generation == client.host_get_generation()
+    return not owner.closed and host_owner_current()
       and client.host_is_accepting() and options.is_alive()
   end
   local function notice(message)
@@ -247,8 +260,8 @@ function M.open(options, callback)
       failed = function(failure) fail("Presentation completion failed: " .. failure) end,
       finally = function() active = false dispatch_next() end,
     })
-    if owner.host_generation ~= client.host_get_generation() or not client.host_is_accepting() then
-      receive(current.params.operation == "close" and {} or nil, current.params.operation ~= "close" and "Harness host generation changed" or nil)
+    if not host_owner_current() or not client.host_is_accepting() then
+      receive(current.params.operation == "close" and {} or nil, current.params.operation ~= "close" and "Harness session owner changed" or nil)
     else
       local dispatched, failure = pcall(function()
         if options.request then options.request(current.params, receive)
@@ -258,8 +271,8 @@ function M.open(options, callback)
     end
   end
   local function request(params, done, valid, cancel)
-    if owner.host_generation ~= client.host_get_generation() or not client.host_is_accepting() then
-      done(params.operation == "close" and {} or nil, params.operation ~= "close" and "Harness host generation changed" or nil)
+    if not host_owner_current() or not client.host_is_accepting() then
+      done(params.operation == "close" and {} or nil, params.operation ~= "close" and "Harness session owner changed" or nil)
       return
     end
     queued[#queued + 1] = { params = params, done = done, queued_at = perf.now(), epoch = owner.epoch,
@@ -1242,7 +1255,7 @@ function M.open(options, callback)
   function owner.close(close_options)
     if owner.closed then return true end
     if startup then startup.finish("closed_before_redraw") end
-    local collected = owner.host_generation ~= client.host_get_generation()
+    local collected = not host_owner_current()
       or not vim.api.nvim_buf_is_valid(options.composer_buffer) or not vim.api.nvim_buf_is_valid(options.transcript_buffer)
     owner.closed = true
     owner.settle_selection("Harness presentation closed")
@@ -1266,7 +1279,8 @@ function M.open(options, callback)
       vim.api.nvim_buf_delete(options.composer_buffer, { force = true })
     end
     request({ operation = "close", document = identity }, function(_, failure)
-      if failure and owner.host_generation == client.host_get_generation() and client.host_is_accepting() then notice(failure) end
+      -- An owner that replaced this one while the close was in flight never held the document.
+      if failure and host_owner_current() and client.host_is_accepting() then notice(failure) end
     end)
     return true
   end

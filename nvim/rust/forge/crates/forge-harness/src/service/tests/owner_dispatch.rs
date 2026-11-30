@@ -297,12 +297,6 @@ impl HeldDispatch {
         self.end_send(end);
     }
 
-    /// End the held send after a cancel, which may start but must not interrupt a send in flight.
-    fn release_after_cancel(&mut self, end: HeldSendEnd) {
-        self.assert_send_uninterrupted();
-        self.end_send(end);
-    }
-
     /// Prove that nothing interrupted the turn while its send was in flight.
     fn assert_send_uninterrupted(&self) {
         assert!(
@@ -352,6 +346,7 @@ fn model_change() -> Result<Command> {
 fn cancel() -> Command {
     Command::CancelExchange(CancelExchangeRequest {
         input: CancelledInputPolicy::RestoreIfUnconsumed,
+        foreground: Default::default(),
     })
 }
 
@@ -377,29 +372,39 @@ async fn model_change_during_dispatch_waits_and_applies() -> Result<()> {
     scenario
 }
 
-/// Cancel sent while the first prompt is mid-send waits for dispatch, then stops the turn.
+/// Stop acknowledges during a held send and queues one resend behind the next explicit prompt.
 #[tokio::test]
-async fn cancel_during_dispatch_waits_and_stops_the_turn() -> Result<()> {
+async fn stop_during_dispatch_acknowledges_before_the_send_releases() -> Result<()> {
     let mut fixture = HeldDispatch::start(HoldPoint::DuringSend).await?;
     let scenario = async {
         let cancelled = fixture.spawn_command(cancel());
-        fixture.settle().await;
-        fixture.release_after_cancel(HeldSendEnd::Confirm);
-        cancelled
-            .await?
-            .context("cancel failed after an in-flight dispatch")?;
+        tokio::time::timeout(std::time::Duration::from_secs(2), cancelled)
+            .await
+            .context("Stop waited for the in-flight send")???;
+        let stopped = fixture.controller.coordinator.submissions.snapshot()?;
+        assert!(stopped.suspended);
+        assert_eq!(stopped.messages.len(), 1);
+        let resend = &stopped.messages[0];
+        assert_eq!(resend.text, "First prompt");
+        assert_eq!(resend.delivery(), crate::input::InputDelivery::Queued);
+        assert!(serde_json::to_value(resend)?["resend_of"].is_string());
+
+        fixture.end_send(HeldSendEnd::Fail);
         fixture.submit(801, "after-cancel", "Second prompt").await?;
-        let mut sent = Vec::new();
-        while let Some(text) = fixture.dispatches.recv().await {
-            sent.push(text);
-            if sent.last().is_some_and(|text| text == "Second prompt") {
-                break;
-            }
-        }
-        assert_eq!(sent.last().map(String::as_str), Some("Second prompt"));
+        assert_eq!(
+            fixture.dispatches.recv().await.as_deref(),
+            Some("Second prompt")
+        );
+        assert_eq!(
+            fixture.dispatches.recv().await.as_deref(),
+            Some("First prompt")
+        );
         Ok::<(), anyhow::Error>(())
     }
     .await;
+    if fixture.release.is_some() {
+        fixture.end_send(HeldSendEnd::Fail);
+    }
     fixture.finish().await?;
     scenario
 }

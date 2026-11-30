@@ -154,6 +154,9 @@ pub struct Exchange {
     /// an exchange the user stopped reopens cancelled rather than interrupted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) cancellation_requested: bool,
+    /// Stop may have cut off a provider turn before recording its checkpoint.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) stop_unrecorded_provider_work: bool,
     /// Persistent agent identity that owns this exchange.
     pub agent_id: String,
     pub id: String,
@@ -239,6 +242,9 @@ struct ExchangeRecord {
     pub(crate) collection: Option<ExchangeCollection>,
     #[serde(default)]
     pub(crate) cancellation_requested: bool,
+    /// Stop may have cut off a provider turn before recording its checkpoint.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) stop_unrecorded_provider_work: bool,
     /// Persistent agent identity that owns this exchange.
     pub agent_id: String,
     pub id: String,
@@ -439,6 +445,9 @@ impl Exchange {
     /// copies it into `provider_checkpoint_id`, so the newest turn result is the authority and the
     /// settled field covers records whose turns carry none.
     pub fn native_checkpoint(&self) -> Option<&str> {
+        if self.stop_unrecorded_provider_work {
+            return None;
+        }
         self.turn
             .iter()
             .rev()
@@ -511,6 +520,7 @@ impl Exchange {
             finalization_error: None,
             collection: None,
             cancellation_requested: false,
+            stop_unrecorded_provider_work: false,
             check_owner: None,
             output_store: None,
             archived_output: Default::default(),
@@ -569,6 +579,7 @@ impl Exchange {
             finalization_error: None,
             collection: None,
             cancellation_requested: false,
+            stop_unrecorded_provider_work: false,
             check_owner: None,
             output_store: None,
             archived_output: Default::default(),
@@ -1178,6 +1189,7 @@ impl Exchange {
         // A requested stop belongs to the turn it stopped; recovery must not read it as the
         // user's intent for a later turn of the same exchange.
         self.cancellation_requested = false;
+        self.stop_unrecorded_provider_work = false;
         Ok(())
     }
 
@@ -1351,6 +1363,14 @@ impl Exchange {
         ) && self.is_output_free()
     }
 
+    /// Only an unsent user opening with no completed work can disappear during draft recovery.
+    pub(crate) fn is_provisional_user_opening(&self) -> bool {
+        matches!(self.opening, super::ExchangeOpening::User { .. })
+            && !self.is_finished()
+            && self.turn.is_empty()
+            && self.is_output_free()
+    }
+
     /// Report a Harness-authored task exchange that settled without showing anything beneath
     /// its notice.
     ///
@@ -1365,7 +1385,8 @@ impl Exchange {
         ) && matches!(
             self.state(),
             ExchangeState::Complete | ExchangeState::Cancelled
-        ) && self.turn.iter().all(|turn| turn.errors().is_empty())
+        ) && !self.cancellation_requested
+            && self.turn.iter().all(|turn| turn.errors().is_empty())
             && self.is_output_free()
     }
 
@@ -1821,16 +1842,19 @@ impl Exchange {
         // Only journaled provider steering can report consumption; other input is part of the
         // exchange as soon as Harness records it.
         let steering = match (&admission, &submission_id) {
-            (InputAppend::Acknowledged(invocation) | InputAppend::RecoveredSteering(invocation), Some(submission))
-                if matches!(intent, InputIntent::User { .. }) =>
-            {
-                Some((invocation, submission))
-            }
+            (
+                InputAppend::Acknowledged(invocation) | InputAppend::RecoveredSteering(invocation),
+                Some(submission),
+            ) if matches!(intent, InputIntent::User { .. }) => Some((invocation, submission)),
             _ => None,
         };
         let dispatched_invocation = match &admission {
-            InputAppend::Dispatched(invocation) | InputAppend::RecoveredPrompt(invocation) => Some(invocation),
-            InputAppend::User | InputAppend::Acknowledged(_) | InputAppend::RecoveredSteering(_) => None,
+            InputAppend::Dispatched(invocation) | InputAppend::RecoveredPrompt(invocation) => {
+                Some(invocation)
+            }
+            InputAppend::User
+            | InputAppend::Acknowledged(_)
+            | InputAppend::RecoveredSteering(_) => None,
         };
         let anchor = steering
             .or(dispatched_invocation.zip(submission_id.as_ref()))
@@ -1840,7 +1864,8 @@ impl Exchange {
             Some(_) if anchor.is_some() => InputConsumption::Consumed,
             Some((invocation, _))
                 if matches!(admission, InputAppend::RecoveredSteering(_))
-                    || self.closed_input_consumption.contains(invocation) => {
+                    || self.closed_input_consumption.contains(invocation) =>
+            {
                 InputConsumption::Unconfirmed
             }
             Some((invocation, _)) => InputConsumption::AwaitingConsumption {
@@ -2294,6 +2319,7 @@ mod test {
             finalization_error: None,
             collection: None,
             cancellation_requested: false,
+            stop_unrecorded_provider_work: false,
             check_owner: None,
             output_store: None,
             archived_output: Default::default(),

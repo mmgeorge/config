@@ -184,6 +184,66 @@ pub(crate) enum CancelledInputPolicy {
 pub(crate) struct CancelExchangeRequest {
     /// Draft restoration policy, independent of native cancellation evidence.
     pub(crate) input: CancelledInputPolicy,
+    /// The foreground visible to the editor when it requested Stop.
+    #[serde(default)]
+    pub(crate) foreground: StopForeground,
+}
+
+/// Preserve the editor's observed scope even when it was between foreground turns.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StopForeground {
+    #[default]
+    Unspecified,
+    Absent,
+    Exact(uuid::Uuid),
+    ObservedIdle {
+        runtime_epoch: String,
+        last_foreground_id: Option<uuid::Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        foreground_with_terminals: Option<uuid::Uuid>,
+    },
+    Checks {
+        foreground: Option<uuid::Uuid>,
+        run: String,
+    },
+}
+
+impl StopForeground {
+    pub(crate) fn admits(
+        &self,
+        active: Option<uuid::Uuid>,
+        observer: &crate::broker::BrokerObserver,
+        checks: &crate::checks::CheckSupervisor,
+    ) -> bool {
+        match self {
+            Self::Unspecified => true,
+            Self::Absent => active.is_none(),
+            Self::Exact(id) => active == Some(*id),
+            Self::ObservedIdle {
+                runtime_epoch,
+                last_foreground_id,
+                foreground_with_terminals,
+            } => {
+                observer.runtime_epoch() == runtime_epoch
+                    && (active.is_some() && active == *foreground_with_terminals
+                        || active.is_none()
+                            && observer
+                                .activity
+                                .read()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .last_foreground_id
+                                == *last_foreground_id
+                            && matches!(checks.active(), Ok(None)))
+            }
+            Self::Checks { foreground, run } => {
+                (active.is_none() || active == *foreground)
+                    && checks
+                        .active()
+                        .is_ok_and(|current| current.as_deref() == Some(run))
+            }
+        }
+    }
 }
 
 /// Select one input operation without caller-controlled delivery or provider state.
@@ -776,8 +836,8 @@ pub(crate) enum CommandFailure {
     /// Input content or delivery authority changed before the command could apply.
     #[error(transparent)]
     Input(#[from] InputRejection),
-    /// A prior process exited before this admitted operation's result committed.
-    #[error("command was interrupted by a host restart; inspect retained state before retrying")]
+    /// Stop superseded the operation, or the prior owner exited before committing its result.
+    #[error("the command was interrupted; inspect retained state before retrying")]
     Interrupted,
     /// Native delivery remains uncertain and cannot be replayed.
     #[error("the provider may have received this message, so it was not sent again")]
@@ -845,6 +905,10 @@ impl CommandFailure {
             Self::Agent(failure) => failure.code(),
             // The editor keeps a submitted draft out of the composer only when it knows the task
             // change committed, so this variant has one code whatever stage failed after it.
+            Self::TaskSynchronization {
+                failure: TaskSynchronizationFailure::Stopped,
+                ..
+            } => "task_handoff_stopped",
             Self::TaskSynchronization { .. } => "task_change_committed_dispatch_failed",
             Self::Compaction(failure) => failure.code(),
             Self::Input(_) => "input_rejected",
@@ -913,7 +977,9 @@ pub(crate) enum CommandOutcome {
 pub(crate) enum CancellationOutcome {
     /// No current root exchange required cancellation; terminal history is unchanged.
     NoWork,
-    /// The selected exchange reached its cancelled, collected postcondition.
+    /// Owned work was stopped between foreground exchanges.
+    Stopped,
+    /// The selected exchange's cancelled outcome committed before cleanup.
     Cancelled {
         exchange: crate::provider::ExchangeId,
     },

@@ -497,6 +497,103 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
     Ok(())
 }
 
+/// A held background terminal still gives an idle conversation work for Stop to retire.
+#[tokio::test]
+async fn stop_from_idle_retires_the_background_terminal_binding() -> Result<()> {
+    use crate::exchange::command::{
+        CancelExchangeRequest, CancellationOutcome, Command, CommandOutcome,
+    };
+    use forge_provider_api::terminal::{BackgroundTerminal, TerminalId, TerminalInventory};
+
+    let fixture = tempfile::tempdir()?;
+    crate::checks::configure_fixture(fixture.path());
+    let mut broker = HarnessBroker::initialize(serde_json::from_value(json!({
+        "workspace":fixture.path(), "data_root":fixture.path().join("data"),
+        "client_id":"stop-terminal", "provider":{"kind":"mock","command":[]},
+    }))?)?;
+    let session = broker.snapshot()?.session.id;
+    let owner = ThreadOwner::root(&session);
+    let native = observation_provider(None);
+    let provider_fixture =
+        crate::provider::test_support::ProviderTestSession::from_native(native.clone())?;
+    let provider = provider_fixture.provider_handle();
+    broker.set_provider_for_test(provider.clone());
+    let controller = SessionController::new(broker).await?;
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    let reader = tokio::spawn(async move {
+        while output.recv().await?.is_some() {}
+        Ok::<_, anyhow::Error>(())
+    });
+    controller.attach_session_events(&sink).await?;
+    open_root_binding_through_first_prompt(&controller, &native, &owner, &sink).await?;
+    let old_binding = provider
+        .ready_binding(&owner)
+        .context("root binding was not opened")?;
+    let native_events = native.event_sink(&owner).await?;
+    native_events
+        .send_wait(forge_provider_api::AdapterActivity::Thread {
+            thread_id: owner.thread_id(),
+            event: forge_provider_api::ThreadEvent::TerminalsUpdated(Ok(
+                TerminalInventory::observed(vec![BackgroundTerminal {
+                    id: TerminalId::new("held-terminal")?,
+                    command: "fixture background shell".into(),
+                }]),
+            )),
+        })
+        .await?;
+    let bound = std::time::Duration::from_secs(2);
+    tokio::time::timeout(bound, async {
+        while !provider.terminals_present(&owner).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("terminal inventory never reached the owner")?;
+
+    let result = tokio::time::timeout(
+        bound,
+        controller
+            .exchange_owner
+            .execute_command(Command::CancelExchange(CancelExchangeRequest::default())),
+    )
+    .await
+    .context("Stop did not acknowledge terminal work")??;
+    assert!(matches!(
+        result.outcome,
+        CommandOutcome::Cancelled(CancellationOutcome::Stopped)
+    ));
+    let snapshot = controller.observer.snapshot()?;
+    assert!(
+        snapshot
+            .exchange
+            .iter()
+            .all(|exchange| exchange.state() == crate::exchange::ExchangeState::Complete)
+    );
+    assert!(controller.coordinator.submissions.snapshot()?.suspended);
+    tokio::time::timeout(bound, async {
+        loop {
+            let terminal_cleared = controller
+                .publications
+                .after(None, std::num::NonZeroU16::new(100).unwrap())?
+                .iter()
+                .any(|publication| {
+                    let payload = &publication.event().payload;
+                    payload["kind"] == "terminals_changed"
+                        && payload["data"]["terminal"] == json!([])
+                });
+            if terminal_cleared && provider.ready_binding(&owner).as_ref() != Some(&old_binding) {
+                break Ok::<_, anyhow::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("the stopped terminal remained in the live inventory")??;
+    controller.finish_exchange_owner().await?;
+    reader.abort();
+    Ok(())
+}
+
 /// Drain shutdown evidence through the real collector and store before releasing its lease.
 #[tokio::test]
 async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -> Result<()> {

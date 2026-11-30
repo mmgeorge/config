@@ -3,6 +3,7 @@
 use super::*;
 use crate::exchange::command::{
     CancelExchangeRequest, CancelledInputPolicy, Command, CommandId, CommandRequest, InputControl,
+    StopForeground,
 };
 
 /// Recognize supported root cancellation aliases at the transport boundary.
@@ -12,7 +13,7 @@ pub(super) fn handles(request: &Request) -> bool {
             && matches!(request.params["action"].as_str(), Some("cancel" | "stop"))
 }
 
-/// Submit one cancellation and reply only after collection and host settlement complete.
+/// Acknowledge the committed Stop outcome.
 pub(super) async fn apply(
     controller: &SessionController,
     request: &Request,
@@ -28,26 +29,69 @@ pub(super) async fn apply(
         Some(Value::Bool(true)) => CancelledInputPolicy::RestoreIfUnconsumed,
         Some(_) => anyhow::bail!("restore_prompt_if_no_output must be a boolean"),
     };
+    let supplied = request.params.get("foreground_id");
+    let exact = supplied
+        .filter(|value| !value.is_null())
+        .map(|value| serde_json::from_value(value.clone()).context("invalid foreground_id"))
+        .transpose()?;
+    let foreground = if let Some(run) = request.params.get("check_run_id").and_then(Value::as_str) {
+        StopForeground::Checks {
+            foreground: exact,
+            run: run.to_owned(),
+        }
+    } else if let Some(epoch) = request.params.get("runtime_epoch").and_then(Value::as_str)
+        && (matches!(supplied, Some(Value::Null)) || request.params["terminals_visible"] == true)
+    {
+        StopForeground::ObservedIdle {
+            runtime_epoch: epoch.to_owned(),
+            last_foreground_id: request
+                .params
+                .get("last_foreground_id")
+                .filter(|value| !value.is_null())
+                .map(|value| {
+                    serde_json::from_value(value.clone()).context("invalid last_foreground_id")
+                })
+                .transpose()?,
+            foreground_with_terminals: exact,
+        }
+    } else if let Some(id) = exact {
+        StopForeground::Exact(id)
+    } else if supplied.is_none() {
+        StopForeground::Unspecified
+    } else {
+        StopForeground::Absent
+    };
     let result = controller
         .exchange_owner
         .execute_identified(
             CommandRequest {
                 id,
-                command: Command::CancelExchange(CancelExchangeRequest { input }),
+                command: Command::CancelExchange(CancelExchangeRequest { input, foreground }),
                 input_control: InputControl::default(),
             },
             messages.clone(),
         )
         .await;
     let response = match result {
-        Ok(result) => Response::success(
-            request.id,
-            json!({
-                "cancel_requested":true,"collected":true,
-                "command_id":result.id.as_str(),"sequence":result.sequence,"revision":result.revision,
-                "outcome":result.outcome,
-            }),
-        )?,
+        Ok(result) => {
+            let input = controller.coordinator.submissions.snapshot()?;
+            Response::success(
+                request.id,
+                json!({
+                    "cancel_requested":true,
+                    "command_id":result.id.as_str(),"sequence":result.sequence,"revision":result.revision,
+                    "outcome":result.outcome,
+                    "input_control_revision":input.control_revision,
+                    "input_control_operation_id":input.control_operation_id,
+                    "input_suspended":input.suspended,
+                    // The reply carries the queue as the Stop committed it, so the editor shows
+                    // the stopped inputs' dispositions in the same step that ends the Stop. The
+                    // `input_changed` event travels on the publication stream, which can
+                    // deliver after this reply.
+                    "input":input,
+                }),
+            )?
+        }
         Err(error) => Response::failure(request.id, error.code(), error.to_string()),
     };
     messages.send_control_response(response).await?;
@@ -73,6 +117,7 @@ mod tests {
             id: CommandId::new(id)?,
             command: Command::CancelExchange(CancelExchangeRequest {
                 input: CancelledInputPolicy::Retain,
+                foreground: Default::default(),
             }),
             input_control: InputControl::default(),
         })
@@ -102,6 +147,7 @@ mod tests {
         let mut request = command("cancel-unclaimed")?;
         request.command = Command::CancelExchange(CancelExchangeRequest {
             input: CancelledInputPolicy::RestoreIfUnconsumed,
+            foreground: Default::default(),
         });
         controller
             .exchange_owner
@@ -125,7 +171,7 @@ mod tests {
         Ok(())
     }
 
-    /// Report no cancellation for a cancel that finds nothing to stop.
+    /// Keep an idle cancellation out of the running status.
     ///
     /// An idle cancel still runs, because it pauses the queue and retracts an unclaimed prompt.
     /// Recording its progress made every observer render `Stopping` for work that never existed.
@@ -150,11 +196,9 @@ mod tests {
                 }));
             }
         }
-        let stored = crate::storage::HistoryReader::current(&controller.data_root)?
-            .cancellation_progress(controller.observer.session_id())?;
         assert!(
-            stored.is_none() && reported.is_empty(),
-            "an idle cancel reported cancellation: stored {stored:?}, published {reported:#?}"
+            reported.is_empty(),
+            "an idle cancel reported cancellation: published {reported:#?}"
         );
         Ok(())
     }

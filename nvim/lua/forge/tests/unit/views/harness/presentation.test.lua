@@ -335,12 +335,15 @@ T["presentation"] = function()
   host.complete(submission)
   retract("stale-message")
   assert(buffer.line(composer, 1) == "", "stale retraction restored a draft")
+  local retracted_requests = #host.requests
   retract()
+  -- The returned prompt stays in the host's queue; the composer is not written.
   eq(buffer.line(composer, 1), "")
-  eq(host.requests[#host.requests].parameters.action.kind, "remove")
+  eq(#host.requests, retracted_requests)
   host.flush()
-  eq(buffer.line(composer, 1), "first typed prompt")
+  eq(buffer.line(composer, 1), "")
 
+  buffer.set(composer, { "first typed prompt" })
   submit(function() end)
   submission = host.requests[#host.requests]
   buffer.set(composer, { "newer draft", "λ" })
@@ -1938,6 +1941,58 @@ T["markdown_pass_reapplies_scroll_boundary_after_render"] = function()
   for _, settle in ipairs(settle_list) do settle(true) end
   MiniTest.expect.equality(clamped, { window })
   owner.close()
+end
+
+-- A presentation's documents live in the host session owner that opened them. Reopening a session
+-- whose owner failed replaces that owner inside the same host, which the view learns from the
+-- session's new runtime epoch. A presentation opened under the failed owner stayed ready then, so
+-- the composer accepted prompts for a transcript that could no longer be read, and every read was
+-- retried against the replacement owner, which never held the document.
+T["presentation_ends_with_the_host_owner_that_opened_it"] = function()
+  local client = require("forge.client")
+  local requests, notices = {}, {}
+  local transcript, composer = buffer.scratch(), buffer.scratch()
+  local window = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(window, transcript)
+  client.host_is_accepting = function() return true end
+  client.request = function(request_specification, callback)
+    local params = request_specification.params or {}
+    callback = dofile("nvim/lua/forge/tests/support/presentation_status.lua")(params, callback)
+    requests[#requests + 1] = params
+    if params.operation == "background_terminals" then callback({ supported = false })
+    elseif params.operation == "open" then
+      vim.schedule(function()
+        callback({ transcript = { document = params.document, revision = 0, block = { { id = "body",
+          text = { "transcript" }, metadata = { target = {}, decoration = {}, editable_region = {} } } } } })
+      end)
+    elseif params.operation == "sync" then callback({ patch = {} })
+    else callback({}) end
+  end
+  local runtime_epoch = "failed-owner"
+  local owner = require("forge.views.harness.presentation").open({
+    session_id = "reopened", transcript_buffer = transcript, composer_buffer = composer,
+    transcript_window = window, is_alive = function() return true end,
+    runtime_epoch = function() return runtime_epoch end,
+    notice = function(message) notices[#notices + 1] = message end,
+  }, function() end)
+  MiniTest.finally(function() pcall(owner.close, { preserve_buffer = true }) end)
+  wait_until(function() return owner.ready end, "the presentation did not become ready",
+    { context = function() return table.concat(notices, "\n") end })
+  eq(owner.runtime_epoch, "failed-owner")
+  assert(owner.capture_prompt(), "a ready presentation refused the composer's prompt")
+
+  runtime_epoch = "replacement-owner"
+  local context, failure = owner.capture_prompt()
+  eq(context, nil)
+  eq(failure, "Harness documents are not ready")
+  -- Neither a read nor the close reaches the replacement owner, which would refuse both.
+  local sent = #requests
+  owner.sync()
+  assert(owner.close({ preserve_buffer = true }))
+  eq(#requests, sent)
+  eq(notices, {})
+  assert(vim.api.nvim_buf_is_valid(transcript) and vim.api.nvim_buf_is_valid(composer),
+    "closing a presentation whose owner was replaced deleted the view's buffers")
 end
 
 return T

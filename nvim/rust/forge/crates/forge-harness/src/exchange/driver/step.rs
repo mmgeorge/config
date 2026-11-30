@@ -1,6 +1,7 @@
 //! Run the driver's per-step phases between intake and wake selection.
 
 use super::*;
+use crate::exchange::queue::QueuedCommand;
 
 /// Report how the driver continues after a step phase.
 pub(super) enum StepGate {
@@ -160,6 +161,7 @@ impl ExchangeDriver {
         // Read admission again, because the turn started above changes its facts.
         let run_turn_effects = self.admission(services, state, closed).run_turn_effects;
         if let Some(runtime) = state.foreground.as_mut() {
+            self.command_residue |= runtime.transaction.may_own_processes();
             let gate = if run_turn_effects {
                 ForegroundEffectGate::Open
             } else {
@@ -369,7 +371,6 @@ impl ExchangeDriver {
         event_status: &TurnStatus,
     ) {
         let DriverEnv {
-            broker,
             trace,
             session_id,
             services,
@@ -512,15 +513,12 @@ impl ExchangeDriver {
         let DriverState {
             foreground,
             command,
-            tasks:
-                RunningTasks {
-                    stops: running_stops,
-                    ..
-                },
             ..
         } = state;
         // Start only one command per update step, including immediate rejection.
-        if !command_at_entry
+        if (!command_at_entry
+            || admission.bypass_stop.is_some()
+                && command.as_ref().is_some_and(ActiveCommand::can_stop))
             && admission.start_command
             && let Some(queued) =
                 self.commands
@@ -573,14 +571,35 @@ impl ExchangeDriver {
                                 .configuration_availability(),
                         });
                     }
-                    if let Some(target) = queued.stop_target.as_ref()
-                        && foreground.as_ref().is_none_or(|turn| {
-                            turn.id != target.foreground
-                                || target.invocation.as_ref().is_some_and(|scope| {
-                                    turn.transaction.invocation_scope().ok().flatten().as_ref()
-                                        != Some(scope)
+                    let foreground_changed = matches!(
+                        &queued.record.request.command,
+                        Command::CancelExchange(request) if !request.foreground.admits(
+                            foreground.as_ref().map(|turn| turn.id), &services.observer, &services.checks
+                        )
+                    );
+                    let accepts_settled_foreground = matches!(
+                        &queued.record.request.command,
+                        Command::CancelExchange(request)
+                            if matches!(request.foreground,
+                                crate::exchange::command::StopForeground::Checks { .. }
+                                | crate::exchange::command::StopForeground::ObservedIdle { .. }
+                            )
+                    );
+                    if foreground_changed
+                        || (!accepts_settled_foreground || foreground.is_some())
+                            && queued.stop_target.as_ref().is_some_and(|target| {
+                                foreground.as_ref().is_none_or(|turn| {
+                                    turn.id != target.foreground
+                                        || target.invocation.as_ref().is_some_and(|scope| {
+                                            turn.transaction
+                                                .invocation_scope()
+                                                .ok()
+                                                .flatten()
+                                                .as_ref()
+                                                != Some(scope)
+                                        })
                                 })
-                        })
+                            })
                     {
                         self.commands.finish(
                             queued,
@@ -593,65 +612,15 @@ impl ExchangeDriver {
                         );
                         return;
                     }
-                    let mut active = ActiveCommand::start(queued, services);
-                    let pin = active
-                        .pin_cancellation_target(
-                            event_status,
-                            foreground.as_mut().map(|runtime| &mut runtime.transaction),
-                            broker,
-                            services,
-                        )
-                        .await;
-                    match pin {
-                        Ok((events, input)) => {
-                            let id = active.queued_mut().record.request.id.clone();
-                            publish_control(events, input.as_ref(), env.context(step), &id);
-                            *command = Some(active);
-                        }
-                        Err(TransitionFailure::Domain(error))
-                            if super::super::failure::storage_failure(&error) =>
-                        {
-                            self.execution_fail(services);
-                            self.commands.retention_failed(trace, session_id, step);
-                            *command = Some(active);
-                        }
-                        // Only storage failure fences the session. Any other pin failure rejects
-                        // this cancel, but the cancel may already have marked the foreground as
-                        // collecting and started acquiring control, so its stop is collected as
-                        // a failed one: success reopens execution and failure restarts the
-                        // provider.
-                        Err(failure) => {
-                            let ActiveCommand::Cancel {
-                                command: queued,
-                                transition,
-                            } = active
-                            else {
-                                unreachable!("only cancellation pins a target")
-                            };
-                            let id = queued.record.request.id.clone();
-                            trace.record(session_id, "exchange.command.pin_failed", serde_json::json!({
-                                "command_id":id.as_str(),"update_step":step,"reason":failure.to_string(),
-                            }));
-                            if let TransitionFailure::Rejected(failure) = failure {
-                                self.commands
-                                    .finish(queued, Err(failure), trace, session_id, step);
-                            } else {
-                                self.execution_stop_begin(services);
-                                self.stopped_command_finish(
-                                    env,
-                                    step,
-                                    queued,
-                                    OperationFailure::Transition(failure),
-                                );
-                                stop_collect_spawn(
-                                    running_stops,
-                                    id,
-                                    transition.into_retained(),
-                                    services,
-                                );
-                            }
-                        }
+                    if matches!(
+                        &queued.record.request.command,
+                        Command::CancelExchange(_)
+                            | Command::Task(crate::exchange::command::TaskCommand::Pause(_))
+                    ) {
+                        self.commit_explicit_stop(env, state, queued, step).await;
+                        return;
                     }
+                    *command = Some(ActiveCommand::start(queued, services));
                 } else {
                     let mut queued = queued;
                     self.commands
@@ -659,6 +628,366 @@ impl ExchangeDriver {
                 }
             }
         }
+    }
+
+    /// Acknowledge explicit Stop once the exchange and input state are committed.
+    async fn commit_explicit_stop(
+        &mut self,
+        env: &DriverEnv,
+        state: &mut DriverState,
+        queued: QueuedCommand,
+        step: u64,
+    ) {
+        use crate::exchange::command::{CancelledInputPolicy, TaskCommand, TaskCommandFailure};
+
+        let DriverEnv {
+            broker,
+            services,
+            trace,
+            session_id,
+            ..
+        } = env;
+        let id = queued.record.request.id.clone();
+        let (restore, pause) = match &queued.record.request.command {
+            Command::CancelExchange(request) => (
+                request.input == CancelledInputPolicy::RestoreIfUnconsumed,
+                None,
+            ),
+            Command::Task(command @ TaskCommand::Pause(_)) => (false, Some(command)),
+            _ => unreachable!("only explicit stop and task pause reach this boundary"),
+        };
+        let provider = broker.lock().await.provider_handle();
+        let owner = crate::provider::ThreadOwner::root(session_id);
+        let (terminals, opening) = tokio::join!(
+            provider.terminals_present(&owner),
+            provider.opening_pending(&owner),
+        );
+        // Commands of earlier turns can still run on this provider, reported or not.
+        let terminals = terminals || self.command_residue;
+        let mut provider_work = state.foreground.is_some()
+            || self.input_delivery.is_some()
+            || !self.steering.is_empty()
+            || terminals
+            || opening;
+        let child_work = services.children.collection_count().has_work();
+        let active = provider_work
+            || child_work
+            || !state.pending.is_empty()
+            || !state.check_runs.is_empty()
+            || state.task_verification.is_some()
+            || state.automatic_checks.is_some()
+            || state.automatic_repair.is_some()
+            || !state.pending_automatic_checks.is_empty()
+            || !state.pending_check_tools.is_empty()
+            || !self.question_tools.is_empty()
+            || !self.question_waits.is_idle()
+            || self.pending_approval_timeout.is_some()
+            || state.command.as_ref().is_some_and(ActiveCommand::can_stop);
+        let mut broker = broker.lock().await;
+        let mut stops_work = false;
+        let mut quiescence = None;
+        // A root interrupt reaches only the root turn. Terminals, an opening provider, and
+        // child agents are outside it, so their presence selects termination. So does a send
+        // the provider has not answered with the turn's start: an interrupt cannot prove that
+        // such a send was withdrawn, and a provider can run it after reporting the abort. An
+        // unsent turn terminates too, because its send can start between this commit and the
+        // interrupt, which then meets the same in-flight send. A running tool call
+        // or any command of the exchange terminates as well, because an interrupt can leave
+        // the command's own processes alive. A steer the provider has not answered
+        // terminates too: the interrupt aborts that send, Antigravity then fails both
+        // requests, and the Stop would end in a provider failure notice and a restart anyway.
+        let mut interrupt = !terminals
+            && !opening
+            && !child_work
+            && self.steering.is_empty()
+            && state.foreground.as_ref().is_some_and(|runtime| {
+                !runtime.transaction.may_own_processes()
+                    && runtime.transaction.dispatch_stage() == crate::broker::DispatchStage::Settled
+            });
+        let result = (|| -> anyhow::Result<_> {
+            let native_children = broker.live_native_child_parents();
+            let native_child_work = native_children
+                .as_ref()
+                .is_ok_and(|children| !children.is_empty());
+            provider_work |= native_child_work;
+            interrupt &= !native_child_work;
+            let task = services.tasks.current();
+            if let Some(pause) = pause {
+                let task = task
+                    .as_ref()
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+                pause.validate_target(task.as_ref())?;
+            }
+            let selected = task.as_ref().ok().and_then(Option::as_ref);
+            let task_has_work = selected.is_some_and(|task| {
+                matches!(
+                    task.status(),
+                    crate::task::TaskStatus::Ready | crate::task::TaskStatus::Running
+                )
+            });
+            let can_stop =
+                pause.is_none() || selected.is_some_and(|task| !task.status().terminal());
+            stops_work = can_stop
+                && self.execution_state == ExecutionState::Ready
+                && (active
+                    || provider_work
+                    || task_has_work
+                    || !services.check_inbox.snapshot()?.messages.is_empty());
+            if stops_work {
+                let checks = services.checks.retire_active();
+                if provider_work || child_work {
+                    services.cancellation.request();
+                    let hold = services.children.begin_quiescence();
+                    quiescence = Some((hold, Vec::new()));
+                    let (_, children) = quiescence.as_mut().expect("termination owns quiescence");
+                    *children = broker.owner_stop_child_targets()?;
+                    broker.owner_stop_children()?;
+                }
+                state.check_runs.retire_results()?;
+                services.check_inbox.retire_stopped_check_inputs(None)?;
+                checks?;
+            }
+            let task = task?;
+            let native_children = native_children?;
+            let mut input = Vec::new();
+            let mut restored_input = None;
+            if restore && self.execution_state == ExecutionState::Ready {
+                if let Some((input_id, submission)) = state
+                    .foreground
+                    .as_ref()
+                    .map(|runtime| runtime.transaction.stop_unsent_prompt())
+                    .transpose()?
+                    .flatten()
+                {
+                    if let Some(retracted) = services.input.retract(
+                        &input_id,
+                        crate::input::InputDeliveryGuard::Receipt(&submission),
+                    )? {
+                        restored_input = Some(input_id);
+                        input.push(retracted);
+                    }
+                } else if state.foreground.is_none()
+                    && let Some(preparing) = self
+                        .input_delivery
+                        .as_ref()
+                        .and_then(InputDeliveryRun::preparing_user_prompt)
+                {
+                    if let Some(retracted) = services.input.retract(
+                        preparing.id.as_str(),
+                        crate::input::InputDeliveryGuard::Claimed(preparing.revision),
+                    )? {
+                        input.push(retracted);
+                    }
+                } else if state.foreground.is_none()
+                    && self.input_delivery.is_none()
+                    && let Some(retracted) =
+                        services.input.retract_unclaimed_submission(id.as_str())?
+                {
+                    stops_work = true;
+                    input.push(retracted);
+                }
+            }
+            if stops_work {
+                let unproven = state
+                    .foreground
+                    .as_ref()
+                    .map(|runtime| runtime.transaction.stop_unproven_prompt())
+                    .transpose()?
+                    .flatten();
+                input.push(
+                    services
+                        .input
+                        .suspend_for_stop(id.as_str(), unproven.as_deref())?,
+                );
+            }
+            let (outcome, mut events) = if stops_work {
+                let unrecorded_provider_work = state
+                    .foreground
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.transaction.stop_unrecorded_provider_work());
+                broker.owner_commit_stop(
+                    restored_input.as_deref(),
+                    unrecorded_provider_work,
+                    native_children,
+                )?
+            } else {
+                (
+                    crate::exchange::command::CancellationOutcome::NoWork,
+                    Vec::new(),
+                )
+            };
+            let outcome = if let Some(pause) = pause {
+                let task = task.as_ref().ok_or(TaskCommandFailure::MissingTask)?;
+                CommandOutcome::Task(broker.owner_commit_task_pause(
+                    &id,
+                    pause,
+                    task,
+                    &mut events,
+                )?)
+            } else {
+                if stops_work {
+                    let (prior, paused) = broker.owner_cancel_local(None)?;
+                    debug_assert!(prior.is_none());
+                    events.extend(paused);
+                }
+                CommandOutcome::Cancelled(outcome)
+            };
+            Ok((outcome, events, input))
+        })();
+        interrupt &= quiescence
+            .as_ref()
+            .is_some_and(|(_, children)| children.is_empty());
+        let mut engine = None;
+        if quiescence.is_some() {
+            match broker
+                .execution_registry()
+                .existing_owner(&crate::provider::ThreadOwner::root(session_id))
+            {
+                // An interrupted actor keeps running; the collection fences it only when the
+                // interrupt falls back to termination.
+                Ok(Some(actor)) if interrupt => engine = Some(actor),
+                Ok(Some(actor)) => actor.begin_forced_stop(),
+                Ok(None) => interrupt = false,
+                Err(error) => {
+                    interrupt = false;
+                    tracing::error!(session_id, %error, "could not fence stopped execution actor")
+                }
+            }
+        }
+        let settlement = broker.host_settlement();
+        drop(broker);
+        if stops_work {
+            self.execution_retire(services);
+        }
+        if let Some((quiescence, children)) = quiescence {
+            if let Some(runtime) = state.foreground.as_mut() {
+                // The stop already returned each staged steer to the paused queue, so the
+                // stopped turn answers their deliveries before the acknowledgment.
+                runtime.release_steering();
+                if let TurnTransaction::Running { transaction, .. }
+                | TurnTransaction::Finalizing { transaction, .. } = &mut runtime.transaction
+                {
+                    transaction.agent_foreground_claim.take();
+                }
+            }
+            state.tasks.failed_turns.spawn(collect_failed_foreground(
+                state.foreground.take(),
+                crate::broker::TurnCancelled.into(),
+                ForegroundRetirement::Stop {
+                    interrupt,
+                    engine,
+                    provider,
+                    settlement,
+                    children,
+                    quiescence,
+                },
+                services.permissions.clone(),
+                session_id.clone(),
+                trace.clone(),
+            ));
+        }
+        let mut cleanup_events = Vec::new();
+        if stops_work {
+            if let Some(ActiveCommand::Task(run)) = state.command.as_mut() {
+                run.stop();
+            }
+            if matches!(&state.command, Some(ActiveCommand::NativeCommand(run)) if run.can_stop())
+                && let Some(ActiveCommand::NativeCommand(run)) = state.command.take()
+            {
+                let (interrupted, retained) = run.into_retained();
+                let interrupted_id = interrupted.record.request.id.clone();
+                stop_collect_spawn(&mut state.tasks.stops, interrupted_id, retained, services);
+                self.commands.finish(
+                    interrupted,
+                    Err(CommandFailure::Interrupted),
+                    trace,
+                    session_id,
+                    step,
+                );
+            }
+            queued_turns_reject(
+                &mut state.pending,
+                "the conversation was stopped",
+                env.context(step),
+            );
+            self.pending_approval_timeout = None;
+            state.check_scope = None;
+            for question in self.question_tools.drain(..) {
+                question.reject();
+            }
+            for check in state.pending_check_tools.drain(..) {
+                check.reject(crate::checks::owner::CheckOwnerFailure::StaleScope);
+            }
+            for check in state.pending_automatic_checks.drain(..) {
+                check.reject();
+            }
+            let mut failures = Vec::new();
+            if let Err(error) = state.check_runs.cancel_all() {
+                failures.push(error.to_string());
+            }
+            if let Some(checks) = state.task_verification.as_mut()
+                && let Err(error) = checks.cancel()
+            {
+                failures.push(format!("task checks: {error:#}"));
+            }
+            if let Some(checks) = state.automatic_checks.as_mut()
+                && let Err(error) = checks.cancel()
+            {
+                failures.push(format!("automatic checks: {error:#}"));
+            }
+            if !failures.is_empty() {
+                cleanup_events.push(forge_protocol::message::SessionEvent {
+                    session_id: session_id.clone(),
+                    event: "provider_event".into(),
+                    payload: serde_json::json!({
+                        "kind":"error",
+                        "code":"stop_check_cleanup_failed",
+                        "text":format!("Forge could not stop every check. {}", failures.join(". ")),
+                    }),
+                });
+            }
+        }
+        let (outcome, mut events, input) = match result {
+            Ok(committed) => committed,
+            Err(error) => {
+                publish_control(cleanup_events, None, env.context(step), &id);
+                if let Some(failure) = error.downcast_ref::<TaskCommandFailure>() {
+                    self.commands.finish(
+                        queued,
+                        Err(CommandFailure::Task(failure.clone())),
+                        trace,
+                        session_id,
+                        step,
+                    );
+                    return;
+                }
+                self.stopped_command_finish(
+                    env,
+                    step,
+                    queued,
+                    OperationFailure::Transition(TransitionFailure::Domain(error)),
+                );
+                return;
+            }
+        };
+        events.extend(cleanup_events);
+        publish_control(events, &input, env.context(step), &id);
+        if stops_work
+            && let Err(error) = publish_activity(
+                crate::exchange::ActivityPhase::Idle,
+                None,
+                None,
+                state.command_messages.as_ref(),
+                services,
+                trace,
+                session_id,
+                step,
+            )
+        {
+            tracing::error!(session_id, %error, "could not publish Stop activity");
+        }
+        self.commands
+            .finish(queued, Ok(outcome), trace, session_id, step);
     }
 
     /// Advance a provider restart once the owner is idle.
@@ -707,7 +1036,12 @@ impl ExchangeDriver {
             match progress {
                 // The request finished without restarting. For a failed turn this means another
                 // restart already replaced its generation, so execution may reopen.
-                Ok(true) if self.execution_state == ExecutionState::Restarting => {
+                Ok(true)
+                    if matches!(
+                        self.execution_state,
+                        ExecutionState::Restarting | ExecutionState::Retiring
+                    ) =>
+                {
                     self.restart_succeeded(env, state, step)
                 }
                 Ok(true) => {}
@@ -720,6 +1054,8 @@ impl ExchangeDriver {
                 Ok(false) => {}
                 Err(error) => self.restart_failed(env, step, error),
             }
+        } else if self.execution_state == ExecutionState::Retiring && admission.restart_idle {
+            self.execution_reopen(services);
         }
     }
 
@@ -822,7 +1158,10 @@ impl ExchangeDriver {
         // sees it idle.
         if closed
             && self.observation_recovery.close_pending()
-            && self.execution_state == ExecutionState::Restarting
+            && matches!(
+                self.execution_state,
+                ExecutionState::Restarting | ExecutionState::Retiring
+            )
         {
             self.execution_fail(services);
         }
@@ -919,14 +1258,11 @@ impl ExchangeDriver {
                 }
             }
             self.execution_stop_begin(services);
-            let (provider, permissions) = {
-                let broker = broker.lock().await;
-                (broker.provider_handle(), broker.permission_coordinator())
-            };
+            let permissions = broker.lock().await.permission_coordinator();
             failed_foregrounds.spawn(collect_failed_foreground(
-                runtime,
+                Some(runtime),
                 anyhow::anyhow!("foreground state cannot be committed after owner storage failure"),
-                provider,
+                ForegroundRetirement::Interrupt,
                 permissions,
                 session_id.clone(),
                 trace.clone(),
@@ -1089,9 +1425,6 @@ impl ExchangeDriver {
         step: u64,
         closed: bool,
     ) {
-        if let Err(error) = self.cancellation_publish(env, state, step) {
-            self.startup_fail(&env.services, "Record cancellation progress", &error);
-        }
         // A fenced command queue can never certify another outcome, so the owner fails for good
         // and reopening the session from `/sessions` replaces it, instead of the owner refusing
         // every later command while it still looks usable.
@@ -1133,6 +1466,7 @@ impl ExchangeDriver {
         } = state;
         let activity = match self.execution_state {
             ExecutionState::Failed => crate::exchange::ActivityPhase::Unavailable,
+            ExecutionState::Retiring => crate::exchange::ActivityPhase::Idle,
             ExecutionState::Stopping | ExecutionState::Restarting => {
                 crate::exchange::ActivityPhase::Working
             }
@@ -1158,6 +1492,7 @@ impl ExchangeDriver {
         };
         if let Err(error) = publish_activity(
             activity,
+            foreground.as_ref().map(|turn| turn.id),
             self.failure_reason.clone(),
             command_messages.as_ref(),
             services,

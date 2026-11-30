@@ -1871,6 +1871,43 @@ impl SessionController {
         self.attach_session_events(message_sink).await
     }
 
+    /// Request owner-controlled recovery for an input the owner will queue, without waiting.
+    ///
+    /// The input reaches the owner's durable queue while the provider recovers, so a prompt
+    /// sent during a stop's cleanup or a restart is never held outside the owner, where an
+    /// editor exit would lose it and where it would block the requests behind it. The owner
+    /// starts no delivery until the recovery ends, and a failed recovery leaves the input
+    /// queued beside the reported cause.
+    async fn recover_session_events_for_queued_input(
+        self: &Arc<Self>,
+        message_sink: &MessageSender,
+    ) -> Result<()> {
+        let selected = self.observer.session_events();
+        if !selected.is_closed() && !self.task_controller.configuration_is_uncertain() {
+            return Ok(());
+        }
+        let recovery = self
+            .exchange_owner
+            .request_observation_recovery(selected)
+            .await?;
+        let controller = self.clone();
+        let message_sink = message_sink.clone();
+        tokio::spawn(async move {
+            let attached = match recovery.await {
+                Ok(()) => controller.attach_session_events(&message_sink).await,
+                Err(error) => Err(error.into()),
+            };
+            if let Err(error) = attached {
+                tracing::warn!(
+                    session_id = controller.observer.session_id(),
+                    %error,
+                    "provider recovery behind a queued input did not finish"
+                );
+            }
+        });
+        Ok(())
+    }
+
     async fn attach_timeout(self: &Arc<Self>, _message_sink: &MessageSender) -> Result<()> {
         let mut task = self.timeout_task.lock().await;
         if task.is_some() {
@@ -2823,8 +2860,11 @@ async fn route_request(
             .await_provider_fork(&session_id, &controller, message_sink)
             .await?;
     }
-    if method == RuntimeMethod::SessionPromptSubmit
-        || starts_delivery
+    if starts_delivery {
+        controller
+            .recover_session_events_for_queued_input(message_sink)
+            .await?;
+    } else if method == RuntimeMethod::SessionPromptSubmit
         || (method == RuntimeMethod::SessionConfigure
             && controller.task_controller.configuration_is_uncertain())
     {

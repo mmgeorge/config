@@ -177,6 +177,21 @@ where
         self.join_selected(None).await
     }
 
+    /// Join one retained operation after revoking its admission and stopping its producers.
+    pub async fn join_operation(&self, id: &OperationId) -> Result<(), ProviderError> {
+        let record = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .records
+            .get(id)
+            .cloned();
+        match record {
+            Some(record) => record.join().await,
+            None => Ok(()),
+        }
+    }
+
     /// Join retained workers while excluding the shutdown operation which owns this await.
     /// As with join_all, success proves future ownership was joined, not native resource release;
     /// historical operation failures remain accessible through their exact recorded outcomes.

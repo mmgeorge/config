@@ -354,16 +354,19 @@ end
 ---@field transcript_win integer The visible transcript window, which the rebuilt one replaces.
 ---@field window integer The hidden window the rebuilt transcript renders in.
 
----Whether `state` still draws a presentation that an earlier host generation opened for
----`session_id`. A view the host stopped serving keeps such a presentation on screen, with its
----decorations, until its session comes back on a new host.
+---Whether `state` still draws a presentation that an earlier host session owner opened for the
+---session `result` activates. A view the host stopped serving keeps such a presentation on
+---screen, with its decorations, until its session comes back on a new host. A session whose
+---owner failed comes back in the same host under a replacement owner, which `result` reports as
+---a new runtime epoch and which holds none of the failed owner's documents.
 ---@param state ForgeHarnessPresentationState
----@param session_id string
+---@param result table The host's snapshot of the session being activated.
 ---@return boolean
-local function stale_presentation(state, session_id)
+local function stale_presentation(state, result)
   local owner = state.presentation
-  return owner ~= nil and not owner.closed and owner.ready == true and owner.session_id == session_id
-    and owner.host_generation ~= client.host_get_generation()
+  if owner == nil or owner.closed or owner.ready ~= true or owner.session_id ~= result.session.id then return false end
+  return owner.host_generation ~= client.host_get_generation()
+    or (owner.runtime_epoch ~= nil and result.runtime_epoch ~= nil and owner.runtime_epoch ~= result.runtime_epoch)
 end
 
 ---Give a view whose presentation belongs to an earlier host a fresh transcript buffer in a
@@ -536,12 +539,12 @@ function M.activate(result, options)
   if not state then
     state = options.open_mode == "current" and source_state or create_view(next_session.id)
   end
-  -- A view returning to its own session on a new host renders the new host's presentation behind
-  -- the one it still shows.
+  -- A view returning to its own session on a new host, or under the owner that replaced a failed
+  -- one, renders the new owner's presentation behind the one it still shows.
   local rebuild = valid_view(state) and state.transcript_win and vim.api.nvim_win_is_valid(state.transcript_win)
     and not vim.api.nvim_win_get_config(state.transcript_win).hide
     and state.composer_win and vim.api.nvim_win_is_valid(state.composer_win)
-    and stale_presentation(state, next_session.id) and begin_rebuild(state) or nil
+    and stale_presentation(state, result) and begin_rebuild(state) or nil
   attach_activation(state)
   register(state, next_session.id)
   state.ready = source_state.ready

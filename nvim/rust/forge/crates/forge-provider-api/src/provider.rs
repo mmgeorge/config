@@ -127,8 +127,11 @@ pub trait Provider: Send + Sync + 'static {
     /// can resume the same native conversation without two live writers. Each adapter documents
     /// whether it reaches that by ending a process the binding owns alone or, where a native
     /// process serves several bindings, by severing only this binding's session from it. Durable
-    /// native history is retained; work the native side was doing has an unknown outcome. Removes
-    /// the binding, so a later close of it succeeds without native effects.
+    /// native history is retained; work the native side was doing has an unknown outcome. Success
+    /// can leave cleanup that needs no native side, such as a private profile that could not be
+    /// removed yet, retained for a later collection. Removes the binding's native side, so a
+    /// later close of it has no native effects: it retries that retained cleanup and reports its
+    /// failure, and succeeds once nothing remains.
     async fn thread_terminate(
         &self,
         context: OperationContext,
@@ -137,6 +140,20 @@ pub trait Provider: Send + Sync + 'static {
         context.check_admission(ProviderOperation::ThreadClose)?;
         let _ = binding;
         Err(UnsupportedCapability(ProviderFeature::ForcedTermination).into())
+    }
+
+    /// End any provisional process owned by an open cancelled before it returned a binding.
+    ///
+    /// Return true only after the exact cancelled open has joined and all its resources ended.
+    /// Adapters can leave collection to their existing opening operation.
+    async fn thread_terminate_opening(
+        &self,
+        context: OperationContext,
+        _thread: &ThreadId,
+        _opening: &crate::OperationId,
+    ) -> Result<bool, ProviderError> {
+        context.check_admission(ProviderOperation::ThreadClose)?;
+        Ok(false)
     }
 
     /// Interrupt the exact invocation and await its retained native foreground settlement.

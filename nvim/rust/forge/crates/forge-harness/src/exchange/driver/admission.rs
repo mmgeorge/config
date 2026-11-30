@@ -13,10 +13,41 @@ use crate::exchange::task_command::TaskDeliveryGate;
 pub(super) enum NextCommand {
     /// The next command cancels the exchange.
     Cancel,
-    /// The next command adds a prompt to the input queue.
-    Submission,
+    /// The next command commits only to the input queue: it adds a prompt, resumes delivery, or
+    /// edits, releases, or removes queued input.
+    QueueOnly,
     /// The next command is any other kind.
     Other,
+}
+
+impl NextCommand {
+    /// Classify `command` for the dispatch hold and the cleanup hold.
+    ///
+    /// An input retry is not queue-only, although it ends in a queue commit: before it re-enables
+    /// uncertain input it asks the provider whether the earlier send arrived, so it waits for a
+    /// provider that is being collected or replaced like any other command.
+    pub(super) fn classify(command: &Command) -> Self {
+        use crate::exchange::command::{InputCommand, TaskCommand};
+        match command {
+            Command::CancelExchange(_) | Command::Task(TaskCommand::Pause(_)) => Self::Cancel,
+            Command::Input(
+                InputCommand::Submit(_)
+                | InputCommand::ResumeDelivery
+                | InputCommand::BeginEdit(_)
+                | InputCommand::CommitEdit(_)
+                | InputCommand::CancelEdit(_)
+                | InputCommand::ReleaseInput(_)
+                | InputCommand::Remove(_),
+            ) => Self::QueueOnly,
+            Command::Input(InputCommand::Retry(_))
+            | Command::Agent(_)
+            | Command::ContinueWorkflow(_)
+            | Command::Rollback(_)
+            | Command::ConfigureSession(_)
+            | Command::CompactContext(_)
+            | Command::Task(_) => Self::Other,
+        }
+    }
 }
 
 /// Record the active turn's facts that admission rules read.
@@ -134,22 +165,41 @@ impl Admission {
         // its delivery unknown, and stopping an unsent turn makes the exchange restart and the
         // input queue both send the prompt again. Cancel prevents an unsent prompt and waits
         // inside the provider runtime for a send in flight, so it is exempt from that wait.
-        // A submission only adds a prompt to the input queue, which neither stops nor replaces the
-        // send, so it is exempt too: holding it left the editor's request unanswered until the
-        // provider accepted the turn, and a prompt sent then to steer that turn was drawn as an
-        // unconfirmed submission for as long as the provider took to start it.
+        // A queue-only command commits only to the input queue, which neither stops nor replaces
+        // the send, so it is exempt too: holding a submission left the editor's request unanswered
+        // until the provider accepted the turn, and a prompt sent then to steer that turn was
+        // drawn as an unconfirmed submission for as long as the provider took to start it.
         // A failed owner never reopens execution, and `command_start` rejects every command it
         // starts, so its commands start at once rather than waiting for a restart or a stream
         // that will never recover.
         let failed_rejection = facts.execution == ExecutionState::Failed
             && !facts.command_active
             && facts.next_command.is_some();
+        // A queue-only command needs no provider, so it also runs while a stopped or failed
+        // provider is collected and replaced. The user sends the next prompt during that time,
+        // and the editor removes the unsent copy of a prompt that Stop returned before it restores
+        // the composer: held until the replacement provider started, that removal left the prompt
+        // nowhere on screen for the length of the restart.
+        let queue_during_cleanup = !facts.command_active
+            && !facts.storage_failed
+            && matches!(
+                facts.execution,
+                ExecutionState::Stopping | ExecutionState::Retiring | ExecutionState::Restarting
+            )
+            && matches!(
+                facts.next_command,
+                Some(NextCommand::QueueOnly | NextCommand::Cancel)
+            );
         let start_command = failed_rejection
+            || queue_during_cleanup
             || (!facts.command_active
                 && !facts.restart_active
                 && !facts.observation_closed
-                && facts.execution != ExecutionState::Stopping
-                && !facts.delivery_preparing
+                && !matches!(
+                    facts.execution,
+                    ExecutionState::Stopping | ExecutionState::Retiring
+                )
+                && (!facts.delivery_preparing || facts.next_command == Some(NextCommand::Cancel))
                 && match (facts.next_command, facts.turn) {
                     (None, _) => false,
                     (Some(_), None) => true,
@@ -158,7 +208,7 @@ impl Admission {
                         DispatchStage::Settled => true,
                         DispatchStage::Lost => false,
                         DispatchStage::Unsent | DispatchStage::InFlight => {
-                            matches!(next, NextCommand::Cancel | NextCommand::Submission)
+                            matches!(next, NextCommand::Cancel | NextCommand::QueueOnly)
                         }
                     },
                 });
@@ -269,21 +319,21 @@ impl ExchangeDriver {
                 command.closes_tool_admission() && !command.authorizes_foreground(turn.id)
             }),
         });
-        let head = self.commands.next_command().map(|next| match next {
-            Command::CancelExchange(_) => NextCommand::Cancel,
-            Command::Input(crate::exchange::command::InputCommand::Submit(_)) => {
-                NextCommand::Submission
-            }
-            _ => NextCommand::Other,
-        });
-        let bypass_stop = if head == Some(NextCommand::Other)
+        let head = self.commands.next_command().map(NextCommand::classify);
+        let stop_active_command = !closed
+            && self.execution_state == ExecutionState::Ready
+            && command.is_some_and(ActiveCommand::can_stop);
+        let bypass_stop = if stop_active_command {
+            self.commands.pending_stop().cloned()
+        } else if head == Some(NextCommand::Other)
             && self.execution_state != ExecutionState::Failed
             && turn.is_some_and(|facts| {
                 matches!(
                     facts.dispatch,
                     DispatchStage::Unsent | DispatchStage::InFlight
                 ) && !facts.dispatch_lost
-            }) {
+            })
+        {
             state
                 .foreground
                 .as_ref()
@@ -329,6 +379,8 @@ impl ExchangeDriver {
                 || !self.question_tools.is_empty(),
         };
         let mut admission = Admission::evaluate(&facts);
+        admission.start_command |=
+            stop_active_command && bypass_stop.is_some() && !facts.storage_failed;
         admission.bypass_stop = bypass_stop;
         if self.pending_plan_acceptance.is_some() {
             admission.start_turn = false;
@@ -388,23 +440,23 @@ mod tests {
         })
     }
 
-    /// Hold every command except cancel and a queue submission while a send is unsettled, and
+    /// Hold every command except cancel and a queue-only command while a send is unsettled, and
     /// every command once it is lost.
     #[test]
     fn command_start_follows_the_dispatch_hold() {
         let rows = [
             (DispatchStage::Unsent, NextCommand::Other, false),
             (DispatchStage::Unsent, NextCommand::Cancel, true),
-            (DispatchStage::Unsent, NextCommand::Submission, true),
+            (DispatchStage::Unsent, NextCommand::QueueOnly, true),
             (DispatchStage::InFlight, NextCommand::Other, false),
             (DispatchStage::InFlight, NextCommand::Cancel, true),
-            (DispatchStage::InFlight, NextCommand::Submission, true),
+            (DispatchStage::InFlight, NextCommand::QueueOnly, true),
             (DispatchStage::Lost, NextCommand::Other, false),
             (DispatchStage::Lost, NextCommand::Cancel, false),
-            (DispatchStage::Lost, NextCommand::Submission, false),
+            (DispatchStage::Lost, NextCommand::QueueOnly, false),
             (DispatchStage::Settled, NextCommand::Other, true),
             (DispatchStage::Settled, NextCommand::Cancel, true),
-            (DispatchStage::Settled, NextCommand::Submission, true),
+            (DispatchStage::Settled, NextCommand::QueueOnly, true),
         ];
         for (dispatch, next, expected) in rows {
             let facts = AdmissionFacts {
@@ -422,17 +474,13 @@ mod tests {
 
     /// Hold commands while the provider is stopping, restarting, or its stream has failed.
     #[test]
-    fn command_start_waits_for_stops_and_restarts() {
+    fn stopped_execution_still_admits_stop_and_queue_controls() {
         let waiting = AdmissionFacts {
             next_command: Some(NextCommand::Cancel),
             ..idle()
         };
         assert!(Admission::evaluate(&waiting).start_command);
         let rows = [
-            AdmissionFacts {
-                execution: ExecutionState::Stopping,
-                ..waiting
-            },
             AdmissionFacts {
                 restart_active: true,
                 ..waiting
@@ -446,10 +494,6 @@ mod tests {
                 ..waiting
             },
             AdmissionFacts {
-                delivery_preparing: true,
-                ..waiting
-            },
-            AdmissionFacts {
                 turn: Some(TurnFacts {
                     dispatch_lost: true,
                     ..turn(DispatchStage::Settled).unwrap()
@@ -459,6 +503,49 @@ mod tests {
         ];
         for facts in rows {
             assert!(!Admission::evaluate(&facts).start_command, "{facts:?}");
+        }
+        assert!(
+            Admission::evaluate(&AdmissionFacts {
+                delivery_preparing: true,
+                ..waiting
+            })
+            .start_command
+        );
+        for execution in [
+            ExecutionState::Stopping,
+            ExecutionState::Retiring,
+            ExecutionState::Restarting,
+        ] {
+            for (next_command, expected) in [
+                (NextCommand::Cancel, true),
+                (NextCommand::QueueOnly, true),
+                (NextCommand::Other, false),
+            ] {
+                let facts = AdmissionFacts {
+                    execution,
+                    // The owner enters `Restarting` only once a restart is requested.
+                    restart_active: execution == ExecutionState::Restarting,
+                    next_command: Some(next_command),
+                    turn_queued: true,
+                    ..idle()
+                };
+                let admission = Admission::evaluate(&facts);
+                assert_eq!(admission.start_command, expected, "{facts:?}");
+                assert!(!admission.start_turn, "{facts:?}");
+                // A command already running, or failed owner storage, still holds the next one.
+                for held in [
+                    AdmissionFacts {
+                        command_active: true,
+                        ..facts
+                    },
+                    AdmissionFacts {
+                        storage_failed: true,
+                        ..facts
+                    },
+                ] {
+                    assert!(!Admission::evaluate(&held).start_command, "{held:?}");
+                }
+            }
         }
         // A failed owner still starts every command, so it fails immediately instead of
         // waiting for a restart or a stream that will never recover.
@@ -493,6 +580,68 @@ mod tests {
                 ..failed
             })
             .start_command
+        );
+    }
+
+    /// Classify every input command as queue-only except a retry, which may consult the provider.
+    #[test]
+    fn input_commands_are_queue_only_except_retry() {
+        use crate::exchange::command::{
+            Command, InputCommand, InputEditCommit, InputEditId, InputEditRelease,
+            InputEditRequest, InputId, InputRevision, InputSubmission,
+        };
+        let input = || InputId::new("input").unwrap();
+        let revision = || InputRevision {
+            id: input(),
+            revision: 1,
+        };
+        let edit = || InputEditId::new("edit").unwrap();
+        let rows = [
+            (
+                InputCommand::Submit(InputSubmission {
+                    target: Default::default(),
+                    id: input(),
+                    text: "prompt".into(),
+                    attachments: Vec::new(),
+                    config: None,
+                    intent: crate::input::InputIntent::Auto,
+                    turn: None,
+                }),
+                NextCommand::QueueOnly,
+            ),
+            (InputCommand::ResumeDelivery, NextCommand::QueueOnly),
+            (
+                InputCommand::BeginEdit(InputEditRequest {
+                    input: revision(),
+                    edit: edit(),
+                }),
+                NextCommand::QueueOnly,
+            ),
+            (
+                InputCommand::CommitEdit(InputEditCommit {
+                    edit: edit(),
+                    edits: Vec::new(),
+                }),
+                NextCommand::QueueOnly,
+            ),
+            (InputCommand::CancelEdit(edit()), NextCommand::QueueOnly),
+            (
+                InputCommand::ReleaseInput(InputEditRelease {
+                    input: input(),
+                    edit: edit(),
+                }),
+                NextCommand::QueueOnly,
+            ),
+            (InputCommand::Remove(revision()), NextCommand::QueueOnly),
+            (InputCommand::Retry(revision()), NextCommand::Other),
+        ];
+        for (command, expected) in rows {
+            let command = Command::Input(command);
+            assert_eq!(NextCommand::classify(&command), expected, "{command:?}");
+        }
+        assert_eq!(
+            NextCommand::classify(&Command::CancelExchange(Default::default())),
+            NextCommand::Cancel
         );
     }
 

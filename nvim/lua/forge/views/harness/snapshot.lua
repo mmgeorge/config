@@ -66,15 +66,13 @@ function HarnessSnapshot.apply(state, result)
       state.question_saving, state.question_failure = nil, nil
     end
     state.restore_applying, state.activity = nil, nil
-    require("forge.views.harness.cleanup_progress").settled(state)
-    state.cancellation = nil
+    state.stop_request_id, state.cleanup_notice = nil, nil
     if state.presentation and state.presentation.transcript then
       state.presentation.status_view:resize()
     end
   end
   state.runtime_epoch, state.snapshot_revision = result.runtime_epoch, result.snapshot_revision
   if session_changed or runtime_changed then HarnessSnapshot.receive_publication(state, result) end
-  require("forge.views.harness.cleanup_progress").apply(state, result.cancellation)
   if result.activity then activity.receive(state, result.activity, result.runtime_epoch) end
   if state.host_error then state.host_error, state.execution_notice = nil, nil end
   local previous_session_id = state.session and state.session.id or nil
@@ -111,6 +109,7 @@ function HarnessSnapshot.apply(state, result)
   state.checks_deferred = result.checks_deferred == true
   state.active_check_run = result.active_check_run
   state.timeline_revision = result.timeline_revision or 0
+  state.status_revision = state.timeline_revision
   state.status = result.status or { kind = "idle" }
   state.artifact = vim.deepcopy(result.artifact or {})
   state.no_checkpoint = result.no_checkpoint == true

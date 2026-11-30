@@ -492,12 +492,31 @@ impl Turn {
     }
 
     /// Permanently settle execution while accepting an identical completion replay.
+    ///
+    /// Settlement also fixes the role of prose that is still streaming without one. An adapter
+    /// that learns a role late, as Claude Code and ACP do, assigns it when its own turn ends:
+    /// the last pending prose is the response and earlier pending prose is commentary. A turn
+    /// the host settles, such as one whose provider a stop killed, never receives that event,
+    /// so the same rule applies here. Without it an interrupted reply kept no role, and the
+    /// transcript, which hides only an interrupted response, kept showing it.
     pub(crate) fn finish(&mut self, outcome: TurnOutcome, now_ms: i64) -> Result<()> {
         match self.state {
             TurnState::Finished { outcome: previous } => {
                 ensure!(previous == outcome, "completed turn outcome cannot change");
             }
             TurnState::Running => {
+                use super::message::MessageContent;
+                use forge_provider_api::{AgentMessageRole, MessageClassification};
+                let mut pending_role = AgentMessageRole::Response;
+                for message in self.message.iter_mut().rev() {
+                    if message.state == MessageState::Streaming
+                        && let MessageContent::Agent { classification } = &mut message.content
+                        && *classification == MessageClassification::Unclassified
+                    {
+                        *classification = MessageClassification::Known(pending_role);
+                        pending_role = AgentMessageRole::Commentary;
+                    }
+                }
                 for message in &mut self.message {
                     if message.state == MessageState::Streaming {
                         message.state = MessageState::Interrupted;
@@ -795,6 +814,70 @@ mod tests {
         assert_eq!(
             restored.messages()[0].classification(),
             MessageClassification::Known(AgentMessageRole::Commentary)
+        );
+        Ok(())
+    }
+
+    /// Settling a turn assigns the roles a late-classifying adapter never reported.
+    ///
+    /// The last prose still streaming without a role becomes the response and earlier ones
+    /// commentary, which is the rule those adapters apply at their own turn end. Roles the
+    /// adapter did report, and prose it completed, keep what the adapter said.
+    #[test]
+    fn settlement_classifies_prose_left_streaming_without_a_role() -> Result<()> {
+        let mut turn = super::Turn::new("local".into(), address(), 0);
+        let mut event = |id: &str, event: &ItemEvent| -> Result<()> {
+            turn.record_item_message(&ItemId::new(id)?, event)?;
+            Ok(())
+        };
+        event("completed", &message("completed without a role", None))?;
+        event("completed", &message_end("completed without a role"))?;
+        event(
+            "known",
+            &message("known commentary", Some(AgentMessageRole::Commentary)),
+        )?;
+        event("earlier", &message("earlier pending prose", None))?;
+        event("last", &message("partial reply", None))?;
+        turn.finish(TurnOutcome::Interrupted, 5)?;
+        let settled = turn
+            .messages()
+            .iter()
+            .map(|message| (message.text(), message.role(), message.state()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            settled,
+            [
+                ("completed without a role", None, MessageState::Completed),
+                (
+                    "known commentary",
+                    Some(AgentMessageRole::Commentary),
+                    MessageState::Interrupted
+                ),
+                (
+                    "earlier pending prose",
+                    Some(AgentMessageRole::Commentary),
+                    MessageState::Interrupted
+                ),
+                (
+                    "partial reply",
+                    Some(AgentMessageRole::Response),
+                    MessageState::Interrupted
+                ),
+            ],
+        );
+        // The adapter's own late report of the same role is a replay, not a conflict.
+        turn.record_item_message(
+            &ItemId::new("last")?,
+            &ItemEvent::Message {
+                event: MessageItemEvent::Classified(MessageClassification::Known(
+                    AgentMessageRole::Response,
+                )),
+            },
+        )?;
+        let restored: super::Turn = serde_json::from_value(serde_json::to_value(&turn)?)?;
+        assert_eq!(
+            restored.messages()[3].role(),
+            Some(AgentMessageRole::Response)
         );
         Ok(())
     }

@@ -242,15 +242,12 @@ impl ExchangeDriver {
                             // Fence replacement immediately, but keep reading owner inputs while
                             // the retained worker collects native work and already-started effects.
                             self.execution_stop_begin(services);
-                            let (provider, permissions) = {
-                                let broker = broker.lock().await;
-                                (broker.provider_handle(), broker.permission_coordinator())
-                            };
+                            let permissions = broker.lock().await.permission_coordinator();
                             let session = session_id.clone();
                             failed_foregrounds.spawn(collect_failed_foreground(
-                                runtime,
+                                Some(runtime),
                                 error,
-                                provider,
+                                ForegroundRetirement::Interrupt,
                                 permissions,
                                 session,
                                 trace.clone(),
@@ -275,6 +272,7 @@ impl ExchangeDriver {
         wake: Option<Result<FailedForeground, tokio::task::JoinError>>,
     ) -> WakeEnd {
         let DriverEnv {
+            broker,
             trace,
             session_id,
             services,
@@ -288,12 +286,31 @@ impl ExchangeDriver {
         match wake {
             Some(Ok(collected)) => {
                 let FailedForeground {
-                    mut runtime,
+                    runtime,
                     original,
                     cleanup,
                     catalog,
                     unpublished,
+                    stop,
+                    stopped_settlement,
+                    collected_children,
                 } = collected;
+                if let Some(settlement) = stopped_settlement
+                    && let Err(error) = broker
+                        .lock()
+                        .await
+                        .release_failed_host_settlement(&settlement)
+                {
+                    tracing::error!(session_id, %error, "could not release stopped host settlement");
+                }
+                if !collected_children.is_empty() {
+                    let mut broker = broker.lock().await;
+                    for (owner, task) in collected_children {
+                        if let Err(error) = broker.owner_release_stopped_child(&owner, &task) {
+                            tracing::error!(session_id, %error, "could not release stopped child ownership");
+                        }
+                    }
+                }
                 publish_updates(
                     deferred_publications,
                     &mut self.commands,
@@ -305,20 +322,61 @@ impl ExchangeDriver {
                 if let Some(catalog) = catalog {
                     *services.catalog.write().await = *catalog;
                 }
+                if stop == Some(StopCollection::Terminated) {
+                    let payload = match &cleanup {
+                        Ok(()) => crate::broker::publication::encode_session_update(
+                            &crate::broker::publication::SessionUpdate::Terminals {
+                                inventory:
+                                    forge_provider_api::terminal::TerminalInventory::observed(
+                                        Vec::new(),
+                                    ),
+                            },
+                        )
+                        .expect("terminal notification is serializable"),
+                        Err(error) => serde_json::json!({
+                            "kind":"error",
+                            "code":"stop_cleanup_failed",
+                            "text":format!("Forge could not confirm cleanup of stopped work. {error}"),
+                        }),
+                    };
+                    let event = forge_protocol::message::SessionEvent {
+                        session_id: session_id.clone(),
+                        event: "provider_event".into(),
+                        payload,
+                    };
+                    if let Err(error) = services
+                        .publications
+                        .publish(event, command_messages.as_ref())
+                    {
+                        tracing::error!(session_id, %error, "could not publish stop cleanup result");
+                    }
+                }
                 let error = match cleanup {
                     Ok(()) => original,
                     Err(error) => original.context(error),
                 };
-                let completion =
-                    std::mem::replace(&mut runtime.completion, ForegroundCompletion::Notified);
-                notify(completion, runtime.id, Err(error), trace, session_id, step);
-                self.restart_after_failure(
-                    env,
-                    state,
-                    step,
-                    FailedWork::Turn(Box::new(runtime)),
-                    "turn_failed",
-                );
+                let failed = if let Some(mut runtime) = runtime {
+                    let completion =
+                        std::mem::replace(&mut runtime.completion, ForegroundCompletion::Notified);
+                    notify(completion, runtime.id, Err(error), trace, session_id, step);
+                    FailedWork::Turn(Box::new(runtime))
+                } else {
+                    FailedWork::Unknown
+                };
+                if stop == Some(StopCollection::Interrupted) {
+                    // The provider settled its own interrupt, so its process and conversation
+                    // are in a known state and nothing is restarted. Releasing the stopped
+                    // turn lets `restart_advance` reopen execution once the owner is idle.
+                    drop(failed);
+                    services.cancellation.arm();
+                    trace.record(
+                        session_id,
+                        "exchange.stop.interrupted",
+                        serde_json::json!({"update_step":step}),
+                    );
+                } else {
+                    self.restart_after_failure(env, state, step, failed, "turn_failed");
+                }
             }
             // The collection task ended without its result, so the provider state is unknown.
             Some(Err(_)) => {

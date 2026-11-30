@@ -335,6 +335,10 @@ function M.finish(state, draft, unqueue)
 end
 
 ---Mark the reserved entry in the status split without changing queued payloads.
+---
+---`[submitting]` and `[waiting]` report a submission that is slow to settle. An entry that
+---`input_state` marks `settling` was submitted within the notice delay and is drawn without them,
+---so a submission the host confirms and claims promptly never shows a label for one frame.
 ---@param state table
 ---@param draft? string
 ---@return ForgeStagedInput[]
@@ -346,9 +350,11 @@ function M.staging(state, draft, entries)
     local failure_notice
     if edit and entry == edit.entry then text = "[editing] " .. (draft or edit.drafts[entry] or queued_text(entry))
     elseif entry.local_only and entry.draft_state == "pending" then
-      text = "[submitting] " .. text
-    elseif entry.awaiting_steer then
+      if not entry.settling then text = "[submitting] " .. text end
+    elseif entry.awaiting_steer and not entry.settling then
       text = "[waiting] " .. text
+    elseif entry.resend_of and entry.delivery == "queued" then
+      text = "[delivery unknown · queued for resend] " .. text
     elseif entry.error then
       local keys = require("forge.shared.keymaps").view_keys_for("harness", "retry_input")
       local retry = keys[1] and (" " .. keys[1] .. " retry") or ""

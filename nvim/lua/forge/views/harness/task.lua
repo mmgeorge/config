@@ -92,6 +92,16 @@ function M.transition(state, action, refresh, settled, method)
       settled(failure or "The session changed before command completion", true)
       return
     end
+    if detail and detail.code == "task_handoff_stopped" then
+      settled(nil, nil, detail)
+      refresh()
+      return
+    end
+    if detail and detail.code == "task_preparation_stopped" then
+      settled(failure or "Task preparation stopped", nil, detail)
+      refresh()
+      return
+    end
     if not failure and not result then failure = "Task command returned no result" end
     if failure then
       diagnostic.set(state, "execution_notice", failure, { owner = action.operation_id,

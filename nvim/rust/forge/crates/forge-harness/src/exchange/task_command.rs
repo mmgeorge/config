@@ -203,6 +203,52 @@ impl TaskCommandRun {
         self.checkpoint.as_ref()
     }
 
+    /// Pause the task this command activated when its input was never dispatched.
+    ///
+    /// The task change commits before the input it schedules, because input delivery reads the
+    /// committed task to authorize that input. When scheduling then ends without a dispatch, the
+    /// committed task would read as working with no turn, no exchange, and no provider process,
+    /// and a second resume would be refused because the task is not paused. Pausing restores the
+    /// state the command found, so the failure leaves a task the user can resume or clear.
+    /// Returns whether the task was paused; a task that a Stop already paused, or that another
+    /// change replaced or revised, is left as it is.
+    pub(super) fn pause_undispatched_task(&self, services: &OwnerServices) -> anyhow::Result<bool> {
+        let committed = match &self.checkpoint {
+            Some(TaskCommandCheckpoint::InputPending { task, .. }) => task,
+            Some(TaskCommandCheckpoint::WorkflowInputPending {
+                task: Some(task), ..
+            }) => task,
+            Some(
+                TaskCommandCheckpoint::WorkflowInputPending { task: None, .. }
+                | TaskCommandCheckpoint::Control { .. },
+            )
+            | None => return Ok(false),
+        };
+        let Some(current) = services.tasks.current()? else {
+            return Ok(false);
+        };
+        if committed.validate(Some(&current)).is_err()
+            || !matches!(
+                current.status(),
+                crate::task::TaskStatus::Ready | crate::task::TaskStatus::Running
+            )
+        {
+            return Ok(false);
+        }
+        let mut store = crate::storage::writer::HistoryWriter::lease_for(&services.root)?;
+        let now_ms = owner_now_ms().map_err(|error| anyhow::anyhow!(error.diagnostic()))?;
+        match services.tasks.change(
+            &mut store,
+            Some(committed.revision()),
+            crate::task::TaskChange::Pause,
+            now_ms,
+        ) {
+            Ok(_) => Ok(true),
+            Err(error) if error.is::<crate::task::StaleTask>() => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Trace captured task authority without changing the durable outer command kind.
     pub(super) fn captured_task(&self) -> Option<&super::command::TaskSelection> {
         match &self.command.record.request.command {
@@ -338,6 +384,45 @@ impl TaskCommandRun {
         {
             *deadline = tokio::time::Instant::now();
         }
+    }
+
+    /// Identify a committed task command whose only outstanding work is input handoff.
+    pub(super) fn waiting_for_handoff(&self) -> bool {
+        matches!(
+            self.stage,
+            TaskStage::AwaitingInput(_) | TaskStage::AwaitingDispatch { .. }
+        )
+    }
+
+    /// Allow Stop to bypass task preparation without cutting a plan-document edit in half.
+    pub(super) fn can_stop(&self) -> bool {
+        self.waiting_for_handoff()
+            || matches!(self.stage, TaskStage::Acquiring(_) | TaskStage::Preflight)
+            || (self.preparing()
+                && !matches!(
+                    &self.command.record.request.command,
+                    Command::Task(TaskCommand::EditPlan(_))
+                ))
+    }
+
+    /// Cancel preparation or finish a committed handoff with its original commit evidence.
+    pub(super) fn stop(&mut self) {
+        if !self.can_stop() {
+            return;
+        }
+        let failure = if self.waiting_for_handoff() {
+            self.failure(TaskSynchronizationFailure::Stopped)
+        } else {
+            match &self.stage {
+                TaskStage::Acquiring(task) => task.abort(),
+                TaskStage::PreparingCreation { task, .. } => task.abort(),
+                TaskStage::PreparingExecution { task, .. } => task.abort(),
+                TaskStage::PreparingOperation { task, .. } => task.abort(),
+                _ => {}
+            }
+            CommandFailure::Task(TaskCommandFailure::PreparationStopped)
+        };
+        self.stage = TaskStage::Ready(Box::new(Err(failure)));
     }
 
     /// Preserve task commit evidence when shared input work fails before confirmed dispatch.
@@ -506,7 +591,7 @@ impl TaskCommandRun {
                         })
                     }
                     TransitionProgress::Finished {
-                        outcome: TransitionOutcome::Cancelled(_),
+                        outcome: TransitionOutcome::Cancelled,
                         events,
                     } if matches!(self.stage, TaskStage::SettlingFinalization { .. }) => {
                         let TaskStage::SettlingFinalization { outcome } =
@@ -553,7 +638,7 @@ impl TaskCommandRun {
                         })
                     }
                     TransitionProgress::Finished {
-                        outcome: TransitionOutcome::Cancelled(_),
+                        outcome: TransitionOutcome::Cancelled,
                         ..
                     } => unreachable!(
                         "task controls use parked collection, not exchange-cancel outcomes"
@@ -1170,11 +1255,8 @@ impl TaskCommandRun {
                 self.stage = TaskStage::Commit(TaskCommit::Control(permit));
                 Ok(TaskCommandProgress::waiting())
             }
-            TaskCommand::Pause(_) if current.status().terminal() => {
-                self.stage = TaskStage::Commit(TaskCommit::Control(permit));
-                Ok(TaskCommandProgress::waiting())
-            }
-            TaskCommand::Pause(_) | TaskCommand::Clear(_) => {
+            TaskCommand::Pause(_) => unreachable!("Pause commits through Stop"),
+            TaskCommand::Clear(_) => {
                 self.begin_collection(TaskCollection::Control(permit), broker, services)
             }
             TaskCommand::Resume(_)
@@ -1433,19 +1515,6 @@ impl TaskCommandRun {
             .revoke_question_delivery()
             .map_err(OperationFailure::Domain)?;
         self.lost_questions.extend(lost);
-        let input = if matches!(
-            &self.command.record.request.command,
-            Command::Task(TaskCommand::Pause(_))
-        ) {
-            Some(
-                services
-                    .input
-                    .suspend(true, Some(self.command.record.request.id.as_str()))
-                    .map_err(OperationFailure::Domain)?,
-            )
-        } else {
-            None
-        };
         self.transition = Some(ExchangeStop::start(
             self.command.record.request.id.clone(),
             StopIntent::Reconfigure {
@@ -1456,10 +1525,7 @@ impl TaskCommandRun {
             self.control.take(),
         ));
         self.stage = TaskStage::Collecting(mutation);
-        Ok(TaskCommandProgress::Waiting {
-            events: Vec::new(),
-            input,
-        })
+        Ok(TaskCommandProgress::waiting())
     }
 
     /// Claim the committed task's original input and transfer capabilities into shared delivery.
@@ -1541,19 +1607,6 @@ impl TaskCommandRun {
                     .map_err(|_| TaskSynchronizationFailure::TargetChanged)?;
             }
             let mut updates = Vec::new();
-            if services
-                .input
-                .snapshot()
-                .map_err(|_| TaskSynchronizationFailure::StateUnavailable)?
-                .suspended
-            {
-                updates.push(
-                    services
-                        .input
-                        .suspend(false, Some(self.command.record.request.id.as_str()))
-                        .map_err(|_| TaskSynchronizationFailure::StateUnavailable)?,
-                );
-            }
             if !workflow {
                 match super::task_input::reconcile(services)
                     .map_err(|_| TaskSynchronizationFailure::StateUnavailable)?

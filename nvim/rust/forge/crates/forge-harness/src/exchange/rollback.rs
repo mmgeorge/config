@@ -27,7 +27,7 @@ impl NativeBoundary {
             if let Some(checkpoint) = exchange.native_checkpoint() {
                 return Self::Checkpoint(checkpoint.to_owned());
             }
-            if !exchange.turn.is_empty() {
+            if exchange.stop_unrecorded_provider_work || !exchange.turn.is_empty() {
                 return Self::Unrecorded {
                     ordinal: exchange.ordinal,
                 };

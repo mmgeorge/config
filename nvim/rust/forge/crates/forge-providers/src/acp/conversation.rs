@@ -63,7 +63,9 @@ impl AcpConversation {
         let profile = launch.profile;
         let transport = AcpConnection::launch_retained(launch, state.clone(), cleanup)
             .await
-            .map_err(|source| launch_failure(&requirement, ProviderOperation::ThreadOpen, source))?;
+            .map_err(|source| {
+                launch_failure(&requirement, ProviderOperation::ThreadOpen, source)
+            })?;
         let result: Result<(String, Value, ModelSelection, InstructionDelivery)> = async {
         let initialized = initialize(&transport, &requirement, ProviderOperation::ThreadOpen).await?;
         let mut servers = Vec::new();
@@ -187,6 +189,9 @@ impl AcpConversation {
     }
 
     /// Commit native prompt or steering evidence through the host's receipt.
+    ///
+    /// A root prompt is accepted at the session's first activity for its turn. A steer joins a
+    /// turn that is already reporting activity, so only its own reply accepts it.
     pub(super) async fn submit(
         &self,
         method: super::submission::AcpSubmission,
@@ -195,8 +200,19 @@ impl AcpConversation {
         dispatch: Option<&forge_provider_api::submission::DispatchReporter>,
         cancellation: Option<&super::connection::PromptCancellation>,
     ) -> Result<super::response::NativePromptEnd, ProviderError> {
+        let observation: Option<&dyn super::submission::PromptObservation> = match method {
+            super::submission::AcpSubmission::Prompt => Some(self.state.as_ref()),
+            super::submission::AcpSubmission::Steer => None,
+        };
         self.transport
-            .submit(method, parameter, receipt, dispatch, cancellation)
+            .submit(
+                method,
+                parameter,
+                receipt,
+                dispatch,
+                cancellation,
+                observation,
+            )
             .await
     }
 
@@ -285,7 +301,8 @@ impl AcpConversation {
                 ensure!(
                     option_selection(&response, &option["id"]) == Some(effort)
                         && find_option(&catalog, "model").is_none_or(|model| {
-                            option_selection(&response, &model["id"]) == model["currentValue"].as_str()
+                            option_selection(&response, &model["id"])
+                                == model["currentValue"].as_str()
                         }),
                     "ACP effort setter did not confirm the requested selection for the current model",
                 );
@@ -583,12 +600,15 @@ fn resume_failure(error: AcpConnectionError, id: &str) -> anyhow::Error {
         return error.into();
     };
     if native.code != agent_client_protocol::ErrorCode::InternalError
-        || native.message != format!("Failed to read session {id}; retry, or load it with session/load")
+        || native.message
+            != format!("Failed to read session {id}; retry, or load it with session/load")
     {
         return error.into();
     }
     ProviderError::Explained {
-        cause: Box::new(acp_failure(forge_provider_api::ProviderFailureKind::Initialization)),
+        cause: Box::new(acp_failure(
+            forge_provider_api::ProviderFailureKind::Initialization,
+        )),
         explanation: forge_provider_api::diagnostic::SanitizedMessage::new(
             "Antigravity could not read the saved conversation.",
         )
@@ -612,17 +632,17 @@ fn validate_initialization(
     let explanation = if initialized["protocolVersion"] != 1 {
         "Antigravity did not negotiate ACP version 1. Check the configured runtime."
     } else if !capabilities
-            .pointer("/sessionCapabilities/resume")
-            .is_some_and(Value::is_object)
+        .pointer("/sessionCapabilities/resume")
+        .is_some_and(Value::is_object)
         || !capabilities
             .pointer("/sessionCapabilities/close")
             .is_some_and(Value::is_object)
     {
         "Antigravity did not advertise ACP session resume and close. Check the configured runtime."
     } else if capabilities
-            .pointer("/mcpCapabilities/http")
-            .and_then(Value::as_bool)
-            != Some(true)
+        .pointer("/mcpCapabilities/http")
+        .and_then(Value::as_bool)
+        != Some(true)
     {
         "Antigravity did not advertise HTTP MCP. Launch it with agy acp --process-per-session."
     } else {
@@ -677,7 +697,9 @@ fn validate_config_options(response: &Value) -> Result<()> {
         !options.is_empty()
             && options.len() == parsed.config_options.len()
             && options.iter().all(|option| {
-                option["id"].as_str().is_some_and(|id| !id.is_empty() && ids.insert(id))
+                option["id"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty() && ids.insert(id))
             }),
         "ACP setter returned invalid configuration options",
     );
@@ -696,10 +718,10 @@ fn option_selection<'catalog>(catalog: &'catalog Value, id: &Value) -> Option<&'
 
 /// Accept either an exact model value or Antigravity's family and effort acknowledgement.
 fn confirm_model_selection(response: &Value, id: &Value, requested: &str) -> Result<()> {
-    let family = option_selection(response, id)
-        .context("ACP model setter omitted its model selection")?;
-    let effort = effort_option(response)
-        .and_then(|option| option_selection(response, &option["id"]));
+    let family =
+        option_selection(response, id).context("ACP model setter omitted its model selection")?;
+    let effort =
+        effort_option(response).and_then(|option| option_selection(response, &option["id"]));
     ensure!(
         family == requested
             || effort.is_some_and(|effort| variant_effort(requested, family) == Some(effort)),
@@ -728,7 +750,11 @@ mod tests {
         };
         assert!(matches!(*cause, ProviderError::Failure(failure)
             if failure.operation() == operation && failure.kind() == ProviderFailureKind::Protocol));
-        assert!(explanation.as_str().contains("agy acp --process-per-session"));
+        assert!(
+            explanation
+                .as_str()
+                .contains("agy acp --process-per-session")
+        );
 
         initialized["agentCapabilities"]["mcpCapabilities"] = json!({"http": true});
         validate_initialization(&requirement, operation, &initialized).unwrap();
@@ -753,11 +779,34 @@ mod tests {
                 }),
             );
             let conversation = configuration_fixture(&peer, directory.path()).await;
-            assert!(conversation.configure(Some("flash-low"), Some("high"), ExecutionMode::Default, None).await.is_err());
-            assert_eq!(current_model_id(&conversation.state.catalog().await), Some("neon"));
+            assert!(
+                conversation
+                    .configure(
+                        Some("flash-low"),
+                        Some("high"),
+                        ExecutionMode::Default,
+                        None
+                    )
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                current_model_id(&conversation.state.catalog().await),
+                Some("neon")
+            );
             let requests = peer.requests();
-            assert_eq!(requests.iter().filter(|request| request["method"] == "session/set_config_option").count(), 1);
-            assert!(requests.iter().all(|request| request["method"] != "session/set_mode"));
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|request| request["method"] == "session/set_config_option")
+                    .count(),
+                1
+            );
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| request["method"] != "session/set_mode")
+            );
             conversation.transport.shutdown().await.unwrap();
         }
     }
@@ -786,12 +835,27 @@ mod tests {
                 }),
             );
             let conversation = configuration_fixture(&peer, directory.path()).await;
-            let result = conversation.configure(Some("flash-low"), Some("high"), ExecutionMode::Default, None).await;
+            let result = conversation
+                .configure(
+                    Some("flash-low"),
+                    Some("high"),
+                    ExecutionMode::Default,
+                    None,
+                )
+                .await;
             assert_eq!(result.is_ok(), confirmed);
             let catalog = conversation.state.catalog().await;
-            assert_eq!(effort_option(&catalog).unwrap()["currentValue"], reported_effort);
+            assert_eq!(
+                effort_option(&catalog).unwrap()["currentValue"],
+                reported_effort
+            );
             let requests = peer.requests();
-            assert_eq!(requests.iter().any(|request| request["method"] == "session/set_mode"), confirmed);
+            assert_eq!(
+                requests
+                    .iter()
+                    .any(|request| request["method"] == "session/set_mode"),
+                confirmed
+            );
             conversation.transport.shutdown().await.unwrap();
         }
     }
@@ -808,7 +872,9 @@ mod tests {
                 let published = Arc::clone(&published);
                 let mut model_request = None;
                 Box::new(move |request| match request["method"].as_str() {
-                    Some("session/set_config_option") if request["params"]["configId"] == "model" => {
+                    Some("session/set_config_option")
+                        if request["params"]["configId"] == "model" =>
+                    {
                         model_request = Some(request["id"].clone());
                         published.notify_one();
                         Vec::new()
@@ -818,7 +884,9 @@ mod tests {
                         json!({"id":request["id"],"result":{}}),
                     ],
                     Some("session/set_config_option") => {
-                        vec![json!({"id":request["id"],"result":configuration_options("flash", "high")})]
+                        vec![
+                            json!({"id":request["id"],"result":configuration_options("flash", "high")}),
+                        ]
                     }
                     _ => configuration_fixture_reply(request),
                 })
@@ -826,7 +894,12 @@ mod tests {
         );
         let conversation = configuration_fixture(&peer, directory.path()).await;
         let cancellation = PromptCancellation::default();
-        let configuration = conversation.configure(Some("flash-low"), Some("high"), ExecutionMode::Default, Some(&cancellation));
+        let configuration = conversation.configure(
+            Some("flash-low"),
+            Some("high"),
+            ExecutionMode::Default,
+            Some(&cancellation),
+        );
         tokio::pin!(configuration);
         tokio::select! {
             _ = model_published.notified() => {},
@@ -834,17 +907,40 @@ mod tests {
         }
         cancellation.stop();
         assert!(futures_util::poll!(&mut configuration).is_pending());
-        conversation.transport.request("fixture/release", json!({})).await.unwrap();
-        assert!(matches!(configuration.await.unwrap(), ConfigurationOutcome::ModelOnly));
-        assert_eq!(current_model_id(&conversation.state.catalog().await), Some("flash"));
+        conversation
+            .transport
+            .request("fixture/release", json!({}))
+            .await
+            .unwrap();
+        assert!(matches!(
+            configuration.await.unwrap(),
+            ConfigurationOutcome::ModelOnly
+        ));
+        assert_eq!(
+            current_model_id(&conversation.state.catalog().await),
+            Some("flash")
+        );
         let requests = peer.requests();
-        assert_eq!(requests.iter().filter(|request| request["method"] == "session/set_config_option").count(), 1);
-        assert!(requests.iter().all(|request| request["method"] != "session/set_mode"));
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request["method"] == "session/set_config_option")
+                .count(),
+            1
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|request| request["method"] != "session/set_mode")
+        );
         conversation.transport.shutdown().await.unwrap();
     }
 
     /// Open ordinary ACP conversation state through the deterministic native-wire fixture.
-    async fn configuration_fixture(peer: &super::super::in_memory_peer::InMemoryPeer, directory: &std::path::Path) -> AcpConversation {
+    async fn configuration_fixture(
+        peer: &super::super::in_memory_peer::InMemoryPeer,
+        directory: &std::path::Path,
+    ) -> AcpConversation {
         let command = [peer.program()];
         let workspace = directory.to_str().unwrap();
         let kind = ProviderKind::Antigravity;
@@ -866,7 +962,9 @@ mod tests {
                 system_instructions: String::new(),
             },
             &Default::default(),
-        ).await.unwrap()
+        )
+        .await
+        .unwrap()
     }
 
     /// Supply the model and effort selectors advertised by the fixture peer.
@@ -910,8 +1008,10 @@ mod tests {
             remote_error("Failed to read session history-id; retry, or load it with session/load"),
             "history-id",
         );
-        assert!(matches!(error.downcast_ref::<ProviderError>(), Some(ProviderError::Explained { explanation, .. })
-            if explanation.as_str() == "Antigravity could not read the saved conversation."));
+        assert!(
+            matches!(error.downcast_ref::<ProviderError>(), Some(ProviderError::Explained { explanation, .. })
+            if explanation.as_str() == "Antigravity could not read the saved conversation.")
+        );
 
         for message in [
             "Internal error",
@@ -981,7 +1081,10 @@ mod tests {
         catalog["configOptions"][0]["currentValue"] = json!("orchestrator");
         catalog["configOptions"].as_array_mut().unwrap().pop();
         let models = decode_model_catalog(&catalog, false);
-        let fixed = models.iter().find(|model| model.id == "orchestrator").unwrap();
+        let fixed = models
+            .iter()
+            .find(|model| model.id == "orchestrator")
+            .unwrap();
         assert!(fixed.reasoning.is_empty());
         assert!(supports_effort(&catalog));
         let neon = models

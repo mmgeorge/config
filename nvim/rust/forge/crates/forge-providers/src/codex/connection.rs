@@ -49,9 +49,7 @@ enum Command {
         encoded: String,
         reply: oneshot::Sender<Result<(), CodexConnectionError>>,
     },
-    Close {
-        reply: oneshot::Sender<Result<(), CodexConnectionError>>,
-    },
+    Close,
 }
 
 impl CodexConnection {
@@ -117,22 +115,12 @@ impl CodexConnection {
         let Some(running) = task.as_mut() else {
             return Ok(());
         };
-        let (reply, response) = oneshot::channel();
-        let result = if self.commands.send(Command::Close { reply }).await.is_ok() {
-            response.await.unwrap_or_else(|_| {
-                Err(CodexConnectionError::Closed(
-                    "Codex socket owner closed during shutdown".into(),
-                ))
-            })
-        } else {
-            Ok(())
-        };
+        let _ = self.commands.send(Command::Close).await;
         let collected = running.await.map_err(|error| {
             CodexConnectionError::Closed(format!("Codex socket owner failed: {error}"))
         });
         task.take();
-        collected?;
-        result
+        collected
     }
 
     /// Get the sticky loss reason even when the ordinary data queue has no spare capacity.
@@ -173,11 +161,10 @@ async fn run_socket(
                     let _ = reply.send(result);
                     if let Some(error) = failure { return Err(error); }
                 },
-                Some(Command::Close { reply }) => {
-                    let result = socket.close(None).await.map_err(|source| CodexConnectionError::Transport {
-                        operation: "close shared Codex app-server", source: Arc::new(source),
-                    });
-                    let _ = reply.send(result);
+                Some(Command::Close) => {
+                    // The worker owns the socket. Its join proves collection even if
+                    // the peer already shut down and cannot receive a close frame.
+                    let _ = socket.close(None).await;
                     return Ok(());
                 },
                 None => return Ok(()),

@@ -1100,20 +1100,11 @@ async fn task_clear_never_publishes_paused_while_stopping() -> Result<()> {
     Ok(())
 }
 
-/// Pausing a running goal ends `Paused` and never returns to `Stopping` once it reads paused.
+/// Pausing a running goal leaves the task paused and the old exchange cancelled.
 #[tokio::test]
-async fn task_pause_settles_paused_without_reopening_stopping() -> Result<()> {
+async fn task_pause_cancels_the_exchange_without_a_stopping_heading() -> Result<()> {
     let phases = task_control_heading_phases("pause").await?;
-    assert_eq!(
-        phases.last().map(String::as_str),
-        Some("paused"),
-        "{phases:?}"
-    );
-    let first_pause = phases.iter().position(|phase| phase == "paused").unwrap();
-    assert!(
-        phases[first_pause..].iter().all(|phase| phase == "paused"),
-        "the pause flashed through another phase: {phases:?}"
-    );
+    assert_eq!(phases, ["working", "cancelled"]);
     Ok(())
 }
 
@@ -2280,6 +2271,409 @@ async fn a_turn_that_runs_while_its_task_is_paused_reads_as_working() -> Result<
     script
         .dispatch(&session_id, MockResponseCommand::Release { id: hold_id })
         .await?;
+    service.shutdown(Duration::from_secs(2)).await?;
+    drop(sink);
+    reader.abort();
+    let _ = reader.await;
+    Ok(())
+}
+
+/// Own a goal session on a scripted provider whose first prompt never leaves the host.
+///
+/// The first prompt waits before dispatch until its turn is stopped, as a prompt does while the
+/// provider is still opening its conversation. Every later prompt is accepted and then held until
+/// it is interrupted.
+struct StoppedGoalFixture {
+    provider: crate::provider::test_support::ProviderTestSession,
+    controller: Arc<SessionController>,
+    /// Keeps the session output channel open for the owner.
+    _sink: forge_protocol::outbound::MessageSender,
+    reader: tokio::task::JoinHandle<Result<()>>,
+    /// Signals each prompt that waits before dispatch.
+    unsent: tokio::sync::mpsc::UnboundedReceiver<()>,
+    /// Signals each prompt the provider accepted and now holds.
+    accepted: tokio::sync::mpsc::UnboundedReceiver<()>,
+    // Declared last: fields drop in order, and Windows cannot delete files still open.
+    _root: tempfile::TempDir,
+}
+
+impl StoppedGoalFixture {
+    /// Start the session with one paused goal and no provider work.
+    async fn start() -> Result<Self> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = tempfile::tempdir()?;
+        crate::checks::configure_fixture(root.path());
+        let (accepted_sender, accepted) = tokio::sync::mpsc::unbounded_channel();
+        let (unsent_sender, unsent) = tokio::sync::mpsc::unbounded_channel();
+        let descriptor = forge_providers::registry::descriptor(
+            &forge_providers::registry::nonselectable_id().unwrap(),
+        )
+        .unwrap();
+        let native = crate::provider::test_support::EventFixtureProvider::new(
+            descriptor,
+            move |request, _sink, start, mut cancelled| {
+                let accepted = accepted_sender.clone();
+                async move {
+                    start.observed(1).await?;
+                    let _ = accepted.send(());
+                    while !*cancelled.borrow() {
+                        cancelled
+                            .changed()
+                            .await
+                            .map_err(|_| crate::provider::ProviderError::Cancelled)?;
+                    }
+                    forge_provider_api::TurnResult::new(
+                        forge_provider_api::turn::TurnOutcome::Interrupted,
+                        2,
+                        None,
+                        vec![forge_provider_api::CoveredInput::new(
+                            request.submission_id.clone(),
+                            request.attempt_id.clone(),
+                        )],
+                        Vec::new(),
+                        None,
+                    )
+                    .map_err(|_| {
+                        crate::provider::ProviderError::Observation(
+                            forge_provider_api::ObservationFailure::Protocol,
+                        )
+                    })
+                }
+            },
+        );
+        let prompts = Arc::new(AtomicUsize::new(0));
+        native.with_pre_dispatch(move |_| {
+            let first = prompts.fetch_add(1, Ordering::AcqRel) == 0;
+            let unsent = unsent_sender.clone();
+            async move {
+                if first {
+                    let _ = unsent.send(());
+                    // Only the Stop ends this hold, so the prompt is never dispatched.
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }
+        });
+        native.with_models(vec![serde_json::from_value(json!({
+            "id":"fixture-model", "reasoning":["low","medium","high"],
+            "context_window":[], "vision":false, "is_default":true,
+        }))?]);
+        let provider = crate::provider::test_support::ProviderTestSession::from_native(native)?;
+        let mut broker = HarnessBroker::initialize(initialize(&root, "mock"))?;
+        broker.set_provider_for_test(provider.provider_handle());
+        let controller = SessionController::new(broker).await?;
+        controller
+            .trace
+            .configure_default(crate::trace::LogLevel::Trace)?;
+        let mut store = SqliteStore::open(&controller.data_root)?;
+        controller.task_controller.change(
+            &mut store,
+            None,
+            crate::task::TaskChange::Install(Box::new(crate::task::Task::goal(
+                "Resume the stopped goal".into(),
+                Default::default(),
+                1,
+            ))),
+            1,
+        )?;
+        let task = controller.task_controller.current()?.unwrap();
+        controller.task_controller.change(
+            &mut store,
+            Some(&task.revision),
+            crate::task::TaskChange::Pause,
+            1,
+        )?;
+        drop(store);
+        let (sink, mut output) = forge_protocol::outbound::channel();
+        let reader = tokio::spawn(async move {
+            while output.recv().await?.is_some() {}
+            Ok::<(), anyhow::Error>(())
+        });
+        controller.start_provider(&sink).await;
+        controller.attach_input(&sink).await?;
+        Ok(Self {
+            provider,
+            controller,
+            _sink: sink,
+            reader,
+            unsent,
+            accepted,
+            _root: root,
+        })
+    }
+
+    /// Send `/goal resume` and return the task that reports its command result.
+    fn resume(&self) -> Result<tokio::task::JoinHandle<ResumeResult>> {
+        use crate::exchange::command::{Command, TaskCommand, TaskResumeRequest};
+        let task = self
+            .controller
+            .task_controller
+            .current()?
+            .context("the goal disappeared")?;
+        let request = TaskResumeRequest::capture(&task, &Default::default())?;
+        let controller = self.controller.clone();
+        Ok(tokio::spawn(async move {
+            controller
+                .exchange_owner
+                .execute_command(Command::Task(TaskCommand::Resume(request)))
+                .await
+        }))
+    }
+
+    /// Press Stop and wait until the goal is paused and the owner holds no execution.
+    async fn stop(&self) -> Result<()> {
+        use crate::exchange::command::{CancelExchangeRequest, CancelledInputPolicy, Command};
+        self.controller
+            .exchange_owner
+            .execute_command(Command::CancelExchange(CancelExchangeRequest {
+                input: CancelledInputPolicy::RestoreIfUnconsumed,
+                foreground: Default::default(),
+            }))
+            .await
+            .context("Stop failed")?;
+        loop {
+            if self.status()? == Some(crate::task::TaskStatus::Paused)
+                && self.controller.coordinator.execution.available_permits() == 1
+            {
+                return Ok(());
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Get the committed status of the goal.
+    fn status(&self) -> Result<Option<crate::task::TaskStatus>> {
+        Ok(self
+            .controller
+            .task_controller
+            .current()?
+            .map(|task| task.status()))
+    }
+
+    /// Stop the owner and the provider, preserving the result of the scenario.
+    async fn finish(self, scenario: Result<()>) -> Result<()> {
+        self.controller
+            .input_stopping
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.controller.coordinator.submissions.changed.notify_one();
+        let failed = scenario.is_err();
+        let teardown = async {
+            self.controller.finish_exchange_owner().await?;
+            self.provider.provider_handle().shutdown().await?;
+            self.controller.finish_session_events().await
+        };
+        // A failed scenario can leave an owner that never stops, so its teardown is bounded.
+        let teardown = if failed {
+            tokio::time::timeout(Duration::from_secs(4), teardown)
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("the failed owner never stopped")))
+        } else {
+            teardown.await
+        };
+        self.reader.abort();
+        scenario?;
+        teardown
+    }
+}
+
+/// Name the result of one owner command as its caller receives it.
+type ResumeResult = std::result::Result<
+    crate::exchange::command::CommandResult,
+    crate::exchange::command::ExecuteCommandError,
+>;
+
+/// A goal whose first resumed turn was stopped before dispatch resumes again after a later Stop.
+///
+/// The stopped attempt left the entry of the goal pending and its receipt retired. The next resume
+/// reused that entry, the provider accepted it, and the acknowledgement was dropped because the
+/// revived receipt still carried the task authority of the stopped attempt. The entry therefore
+/// stayed pending beside an accepted receipt: after one more Stop, `/goal resume` reused the entry
+/// again, delivery completed it as already accepted without running a turn, and the command
+/// failed with "initial task input could not be prepared for dispatch" while the goal read as
+/// working.
+#[tokio::test(start_paused = true)]
+async fn goal_resumes_after_a_stop_that_followed_an_unsent_attempt() -> Result<()> {
+    use crate::exchange::command::{
+        CommandFailure, CommandOutcome, ExecuteCommandError, TaskCommandOutcome,
+        TaskSynchronizationFailure,
+    };
+    let mut fixture = StoppedGoalFixture::start().await?;
+    let scenario = async {
+        let unsent = fixture.resume()?;
+        fixture
+            .unsent
+            .recv()
+            .await
+            .context("the first resume never reached the provider")?;
+        fixture.stop().await?;
+        anyhow::ensure!(
+            matches!(
+                unsent.await?,
+                Err(ExecuteCommandError::Failed(
+                    CommandFailure::TaskSynchronization {
+                        failure: TaskSynchronizationFailure::Stopped,
+                        ..
+                    }
+                ))
+            ),
+            "Stop did not retire the pending input of the first resume"
+        );
+        let running = fixture.resume()?;
+        fixture
+            .accepted
+            .recv()
+            .await
+            .context("the second resume never ran a turn")?;
+        let running = running.await??;
+        anyhow::ensure!(
+            matches!(
+                running.outcome,
+                CommandOutcome::Task(TaskCommandOutcome::Started { .. })
+            ),
+            "the second resume reported {:?}",
+            running.outcome
+        );
+        anyhow::ensure!(
+            fixture
+                .controller
+                .coordinator
+                .submissions
+                .snapshot()?
+                .suspended,
+            "resuming the goal released the composer queue the Stop paused"
+        );
+        fixture.stop().await?;
+        let resumed = fixture.resume()?.await?;
+        anyhow::ensure!(
+            matches!(
+                &resumed,
+                Ok(result) if matches!(
+                    result.outcome,
+                    CommandOutcome::Task(TaskCommandOutcome::Started { .. })
+                )
+            ),
+            "the resume after the second Stop reported {:?} with the goal {:?}",
+            resumed.map(|result| result.outcome),
+            fixture.status()?
+        );
+        fixture
+            .accepted
+            .recv()
+            .await
+            .context("the resume after the second Stop never ran a turn")?;
+        fixture.stop().await
+    }
+    .await;
+    fixture.finish(scenario).await
+}
+
+/// A resume whose input cannot be scheduled leaves the goal paused and resumable.
+///
+/// The resume commits the task as active before it schedules the input that runs the task. When
+/// scheduling failed, the goal stayed active with no turn: the winbar read `goal · work`, the
+/// status row read `Working` with no clock, a second `/goal resume` was refused because the task
+/// was not paused, and only `/goal clear` recovered the session. Another owner holds execution
+/// here for longer than the command waits for it, which is one way scheduling fails.
+#[tokio::test(start_paused = true)]
+async fn resume_that_cannot_schedule_its_input_leaves_the_goal_paused() -> Result<()> {
+    use crate::exchange::command::{
+        Command, CommandFailure, CommandOutcome, ExecuteCommandError, TaskCommand,
+        TaskCommandOutcome, TaskResumeRequest, TaskSynchronizationFailure,
+    };
+    use crate::provider::mock_response::MockResponseCommand;
+    let root = tempfile::tempdir()?;
+    crate::checks::configure_fixture(root.path());
+    let service = service();
+    service.open_session(1, initialize(&root, "mock")).await?;
+    let registry = service.registry().await?;
+    let session_id = registry.initial_session_id().to_owned();
+    let controller = registry.resolve(&session_id).await?;
+    let mut store = SqliteStore::open(&controller.data_root)?;
+    controller.task_controller.change(
+        &mut store,
+        None,
+        crate::task::TaskChange::Install(Box::new(crate::task::Task::goal(
+            "Resume the paused goal".into(),
+            Default::default(),
+            1,
+        ))),
+        1,
+    )?;
+    let task = controller.task_controller.current()?.unwrap();
+    controller.task_controller.change(
+        &mut store,
+        Some(&task.revision),
+        crate::task::TaskChange::Pause,
+        1,
+    )?;
+    drop(store);
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    let reader = tokio::spawn(async move {
+        while output.recv().await?.is_some() {}
+        Ok::<(), anyhow::Error>(())
+    });
+    controller.attach_input(&sink).await?;
+    let resume = || -> Result<Command> {
+        let task = controller
+            .task_controller
+            .current()?
+            .context("the goal disappeared")?;
+        Ok(Command::Task(TaskCommand::Resume(
+            TaskResumeRequest::capture(&task, &Default::default())?,
+        )))
+    };
+    let held = controller
+        .coordinator
+        .execution
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| anyhow::anyhow!("execution admission closed"))?;
+    let failed = controller.exchange_owner.execute_command(resume()?).await;
+    assert!(
+        matches!(
+            failed,
+            Err(ExecuteCommandError::Failed(
+                CommandFailure::TaskSynchronization {
+                    failure: TaskSynchronizationFailure::InputPreparationUnavailable,
+                    ..
+                }
+            ))
+        ),
+        "the resume reported {:?}",
+        failed.map(|result| result.outcome)
+    );
+    assert_eq!(
+        controller
+            .task_controller
+            .current()?
+            .map(|task| task.status()),
+        Some(crate::task::TaskStatus::Paused),
+        "the failed resume left the goal active with nothing running"
+    );
+    drop(held);
+    let script = controller
+        .provider_handle()
+        .mock_response_control()
+        .unwrap();
+    script
+        .dispatch(
+            &session_id,
+            MockResponseCommand::Hold {
+                mode: None,
+                any_session: false,
+            },
+        )
+        .await?;
+    let resumed = controller.exchange_owner.execute_command(resume()?).await?;
+    assert!(
+        matches!(
+            resumed.outcome,
+            CommandOutcome::Task(TaskCommandOutcome::Started { .. })
+        ),
+        "the resume after the failure reported {:?}",
+        resumed.outcome
+    );
     service.shutdown(Duration::from_secs(2)).await?;
     drop(sink);
     reader.abort();

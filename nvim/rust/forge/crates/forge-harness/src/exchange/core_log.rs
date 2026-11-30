@@ -26,15 +26,6 @@ pub(crate) enum CoreRecord {
         command: CommandId,
         kind: CoreCommandKind,
     },
-    /// Attach a distinct cancellation receipt to the operation that already owns its target.
-    CommandJoined {
-        command: CommandId,
-        operation: CommandId,
-    },
-    /// Commit progress and its read projection together, including safe blocker evidence.
-    CancellationProgress {
-        progress: super::CancellationProgress,
-    },
     /// Record effect admission in the same transaction as the active command revision.
     CommandStarted { command: CommandId, revision: u64 },
     /// Record a committed outcome before attempting any response publication.
@@ -283,7 +274,8 @@ impl CoreOutcome {
         match result {
             Ok(CommandOutcome::Cancelled(
                 super::command::CancellationOutcome::Cancelled { .. }
-                | super::command::CancellationOutcome::Retracted { .. },
+                | super::command::CancellationOutcome::Retracted { .. }
+                | super::command::CancellationOutcome::Stopped,
             )) => Self::Cancelled,
             Ok(
                 CommandOutcome::Cancelled(super::command::CancellationOutcome::NoWork)

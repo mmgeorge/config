@@ -70,7 +70,12 @@ where
     /// Filter before formatting fields; retain correlation spans even at warning/error thresholds.
     fn enabled(&self, metadata: &Metadata<'_>, _context: Context<'_, RegistryType>) -> bool {
         if metadata.is_span() {
-            return true;
+            // SDK tasks retain contextual spans across unscoped Tokio workers. Their parent
+            // can only be released by its original registry; keep SDK events without these spans
+            // when Forge is using a per-store dispatcher.
+            let target = metadata.target();
+            return !matches!(self.destination, Destination::Store { .. })
+                || (target != "github_copilot_sdk" && !target.starts_with("github_copilot_sdk::"));
         }
         let Some(writer) = self.writer() else {
             return false;

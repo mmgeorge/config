@@ -2,7 +2,6 @@ use crate::provider::ScopeOwner;
 pub(crate) mod admission;
 mod agent_policy;
 mod archive;
-mod cancellation;
 pub(crate) mod configuration;
 mod current;
 pub mod database;
@@ -1558,6 +1557,7 @@ pub(crate) mod test {
             finalization_error: None,
             collection: None,
             cancellation_requested: false,
+            stop_unrecorded_provider_work: false,
             check_owner: None,
             output_store: None,
             archived_output: Default::default(),

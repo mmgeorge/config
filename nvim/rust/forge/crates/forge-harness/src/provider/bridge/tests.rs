@@ -26,6 +26,9 @@ struct BridgeFixtureProvider {
     fail_fence: bool,
     close_failed: std::sync::atomic::AtomicBool,
     retire_calls: AtomicUsize,
+    terminate_calls: AtomicUsize,
+    /// Fail every forced termination, as an adapter that cannot end its process does.
+    terminate_fails: std::sync::atomic::AtomicBool,
     close_contexts: Mutex<Vec<forge_provider_api::OperationId>>,
     close_failures: Mutex<HashMap<forge_provider_api::OperationId, ProviderError>>,
     close_event_count: AtomicUsize,
@@ -91,6 +94,8 @@ impl BridgeFixtureProvider {
             fail_fence,
             close_failed: std::sync::atomic::AtomicBool::new(false),
             retire_calls: AtomicUsize::new(0),
+            terminate_calls: AtomicUsize::new(0),
+            terminate_fails: std::sync::atomic::AtomicBool::new(false),
             close_contexts: Mutex::new(Vec::new()),
             close_failures: Mutex::new(HashMap::new()),
             close_event_count: AtomicUsize::new(0),
@@ -460,6 +465,24 @@ impl NativeProvider for BridgeFixtureProvider {
                     ))
                     .await?;
             }
+        }
+        self.close_native_stream(binding);
+        Ok(())
+    }
+
+    /// End the binding's native stream without any reply from the native side.
+    async fn thread_terminate(
+        &self,
+        operation: forge_provider_api::OperationContext,
+        binding: &BindingId,
+    ) -> Result<(), ProviderError> {
+        operation.check_admission(ProviderOperation::ThreadClose)?;
+        self.terminate_calls.fetch_add(1, Ordering::AcqRel);
+        if self.terminate_fails.load(Ordering::Acquire) {
+            return Err(provider_failure(
+                ProviderOperation::ThreadClose,
+                ProviderFailureKind::Transport,
+            ));
         }
         self.close_native_stream(binding);
         Ok(())
@@ -1303,5 +1326,118 @@ async fn close_watermark_ends_when_the_owner_refuses_or_drops_a_published_event(
         );
         let _ = provider.shutdown().await;
     }
+    Ok(())
+}
+
+/// Run a hard stop whose provider streams one event between the stop's two halves, then restart.
+///
+/// The exchange owner revokes its execution actor at once, and a spawned collection terminates
+/// the native binding afterwards. This replays that order with the event in between, when the
+/// relay's receiver is already gone, and returns the termination result, the restart failure, and
+/// the number of native closes issued up to the restart.
+async fn restart_after_forced_stop_with_a_streamed_event(
+    root: &std::path::Path,
+    native: &Arc<BridgeFixtureProvider>,
+) -> anyhow::Result<(Result<(), ProviderError>, Option<String>, usize)> {
+    let bound = std::time::Duration::from_secs(600);
+    let poll = std::time::Duration::from_secs(1);
+    let provider = Arc::new(bridge(root, native.clone()).await?);
+    let registry = crate::provider::session_execution::SessionExecutionRegistry::new(
+        provider.clone(),
+        Arc::new(crate::trace::TraceStore::open(root)?),
+    );
+    let request = provider_request(root);
+    let owner = request.owner()?;
+    let engine = registry.owner(owner.clone()).await?;
+    provider.thread_open(request).await?;
+    let host = provider.session(owner.clone()).await;
+    let binding = host.initialized.get().unwrap().binding.id.clone();
+    let sink = native.sinks.lock().unwrap().get(&binding).unwrap().clone();
+
+    // Stop revokes the actor first; joining it proves its event receiver is gone.
+    engine.begin_forced_stop();
+    engine.close().await?;
+    assert!(host.sender.is_closed());
+
+    // The provider streams one more event before the termination reaches the bridge.
+    sink.capabilities_changed(forge_provider_api::CapabilityManifest::from_descriptor(
+        native.descriptor(),
+    ))
+    .await?;
+    tokio::time::timeout(bound, async {
+        loop {
+            let relay = host.initialized.get().unwrap().relay.lock().await;
+            if relay.as_ref().is_none_or(|task| task.is_finished()) {
+                break;
+            }
+            drop(relay);
+            tokio::time::sleep(poll).await;
+        }
+    })
+    .await?;
+
+    let terminated = provider.session_terminate_native(&owner).await.map(|_| ());
+    // The owner consumes its last observations before it replaces the generation.
+    let inbox = registry.observer(owner.clone())?;
+    inbox.close();
+    while !inbox.drain().unwrap_or_default().is_empty() {}
+    let restart_failure = registry
+        .replace(owner.clone())
+        .await
+        .err()
+        .map(|error| error.to_string());
+    let closes = native.retire_calls.load(Ordering::Acquire);
+    let _ = registry.close().await;
+    let _ = provider.shutdown().await;
+    Ok((terminated, restart_failure, closes))
+}
+
+/// A hard stop leaves its owner replaceable when an event streams between the two halves of the
+/// stop.
+///
+/// The relay found its receiver gone and closed the binding itself. That graceful close failed on
+/// the process the stop was killing, the relay kept the failure, and the provider restart after
+/// the stop failed with "provider event delivery closed; cleanup: provider ThreadClose failed",
+/// which left the session unavailable for its lifetime.
+#[tokio::test(start_paused = true)]
+async fn forced_stop_with_a_streamed_event_in_flight_leaves_the_owner_replaceable()
+-> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    // The binding's first close fails, as a graceful close does on a process being killed.
+    let native = BridgeFixtureProvider::new(true);
+    let (terminated, restart_failure, closes) =
+        restart_after_forced_stop_with_a_streamed_event(root.path(), &native).await?;
+    terminated?;
+    assert_eq!(native.terminate_calls.load(Ordering::Acquire), 1);
+    assert_eq!(
+        restart_failure, None,
+        "the restart after a successful forced termination failed"
+    );
+    assert_eq!(
+        closes, 0,
+        "the relay closed a binding that the stop was terminating"
+    );
+    Ok(())
+}
+
+/// A forced termination that fails still fails the restart when the binding cannot be closed.
+///
+/// The announced stop only keeps the relay from closing the binding. The binding stays unretired
+/// after a failed termination, so the restart closes it itself and reports that close's failure.
+#[tokio::test(start_paused = true)]
+async fn failed_forced_termination_still_fails_a_restart_that_cannot_close_the_binding()
+-> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let native = BridgeFixtureProvider::new(true);
+    native.terminate_fails.store(true, Ordering::Release);
+    let (terminated, restart_failure, closes) =
+        restart_after_forced_stop_with_a_streamed_event(root.path(), &native).await?;
+    assert!(terminated.is_err(), "the fixture termination must fail");
+    assert_eq!(
+        restart_failure.as_deref(),
+        Some("provider ThreadClose failed: Runtime"),
+        "the restart must report the close that could not collect the binding"
+    );
+    assert_eq!(closes, 1, "only the restart closes the binding");
     Ok(())
 }

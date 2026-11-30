@@ -816,6 +816,7 @@ pub(super) fn completed_interaction(
         finalization_error: None,
         collection: None,
         cancellation_requested: false,
+        stop_unrecorded_provider_work: false,
         check_owner: None,
         output_store: None,
         archived_output: Default::default(),
@@ -2998,87 +2999,6 @@ async fn session_preview_shows_an_unowned_running_exchange_as_interrupted() {
     assert!(!unowned.contains("Thinking"), "{unowned}");
     // Resuming captures the closing checkpoint, so the preview reports no lost edits.
     assert!(!unowned.contains("Edits unavailable"), "{unowned}");
-}
-
-/// Keep the exchange heading and the session status on one cancellation fact.
-///
-/// The owner commits the cancelled exchange inside a command step and records the operation's
-/// settled phase only when its next step begins. A publication between the two reads a finished
-/// `Cancelled` exchange beside the operation's earlier `Settling` phase, and the transcript showed
-/// `Cancelled` above a status row that still read `Stopping`.
-#[tokio::test]
-async fn cancellation_heading_and_status_agree_within_one_publication() -> Result<()> {
-    let repository = repository();
-    let data = tempfile::tempdir()?;
-    let mut broker = HarnessBroker::initialize(serde_json::from_value(json!({
-        "data_root": data.path(),
-        "workspace": repository.path(),
-        "client_id": "cancellation-heading",
-        "provider": {
-            "kind": forge_providers::registry::nonselectable_id()
-                .expect("registry supplies a nonselectable fixture identity"),
-            "command": ["mock"],
-        },
-        "model": "mock-model",
-        "effort": "low",
-        "goal_max_turns": 20,
-    }))?)?;
-    let session_id = broker.session.id.clone();
-    let mut exchange = completed_interaction("cancelled", &session_id, Vec::new());
-    exchange.phase = crate::exchange::ExchangePhase::Running;
-    exchange.resume(50)?;
-    exchange.begin_finalization(crate::exchange::ExchangeOutcome::Cancelled, 60)?;
-    let mut journal =
-        crate::exchange::journal::CommandJournal::open(&broker.data_root, &session_id)?;
-    let mut progress = |revision, phase| -> Result<()> {
-        journal.append_core(
-            &crate::exchange::core_log::CoreRecord::CancellationProgress {
-                progress: crate::exchange::CancellationProgress {
-                    operation_id: crate::exchange::command::CommandId::new("cancel")?,
-                    exchange_id: Some(exchange.id.as_str().into()),
-                    revision,
-                    phase,
-                    response_timed_out: false,
-                    started_at_ms: 55,
-                    updated_at_ms: 60,
-                    blockers: Default::default(),
-                },
-            },
-        )?;
-        Ok(())
-    };
-    progress(1, crate::exchange::CancellationPhase::Settling)?;
-    let published = |broker: &mut HarnessBroker, exchange: &Exchange| -> Result<(String, bool)> {
-        broker.store.save_exchange(exchange)?;
-        let snapshot = broker.observer().publish(broker)?;
-        let mut rows = Vec::new();
-        for entry in &snapshot.timeline {
-            if matches!(entry, crate::timeline::TimelineEntry::Exchange { .. }) {
-                rows.extend(crate::buffer::projection::tests::project_rows(entry)?);
-            }
-        }
-        let stopping = matches!(
-            snapshot.status,
-            crate::session::state_machine::SessionPhase::Stopping { .. }
-        );
-        Ok((rows.join("\n"), stopping))
-    };
-    // Finalization still settles the exchange, so both read as stopping.
-    let (rows, stopping) = published(&mut broker, &exchange)?;
-    assert!(rows.contains("Stopping"), "{rows}");
-    assert!(
-        stopping,
-        "an unsettled cancellation lost its Stopping status"
-    );
-    // Settlement commits the cancelled exchange before the operation records its settled phase.
-    exchange.finish(crate::exchange::ExchangeOutcome::Cancelled, 70)?;
-    let (rows, stopping) = published(&mut broker, &exchange)?;
-    assert!(rows.contains("Cancelled"), "{rows}");
-    assert!(
-        !stopping,
-        "the transcript reads Cancelled while the status still reads Stopping"
-    );
-    Ok(())
 }
 
 fn preference_provider() -> anyhow::Result<crate::provider::test_support::ProviderTestSession> {

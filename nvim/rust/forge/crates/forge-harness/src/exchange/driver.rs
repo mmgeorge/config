@@ -35,9 +35,7 @@ use super::rollback_run::{RollbackProgress, RollbackRecovery};
 use super::services::OwnerServices;
 use super::task_command::TaskCommandProgress;
 use super::task_input::TaskInputProduction;
-use super::transition::{
-    RetainedTransition, TransitionFailure, TransitionOutcome, TransitionProgress, TurnStatus,
-};
+use super::transition::{RetainedTransition, TransitionFailure, TurnStatus};
 use crate::broker::{
     DispatchResult, ForegroundAction, ForegroundJob, ForegroundSignal, HarnessBroker,
     TurnTransaction,
@@ -45,7 +43,6 @@ use crate::broker::{
 use crate::trace::TraceStore;
 
 mod admission;
-mod cancellation;
 mod check_admission;
 mod execution_state;
 mod handlers;
@@ -87,7 +84,6 @@ pub(crate) struct ExchangeDriver {
     commands: CommandQueue,
     execution_state: ExecutionState,
     failure_reason: Option<String>,
-    cancellation_progress: Option<super::CancellationProgress>,
     configuration_attempt: Option<ConfigurationAttempt>,
     deferred_configuration: Option<DeferredConfiguration>,
     /// A command that may have parked an exchange for its turn to run again failed; the owner
@@ -97,6 +93,13 @@ pub(crate) struct ExchangeDriver {
     acceptance_followers: Vec<(CommandId, super::queue::QueuedCommand)>,
     input_receipts: InputReceipts,
     input_delivery: Option<InputDeliveryRun>,
+    /// A turn ran a shell command on the provider process that is still in use.
+    ///
+    /// A provider can end a command's tool call, and the turn, while the command runs on:
+    /// Antigravity moves a slow command to the background and reports no terminal for it. Only
+    /// a termination sweeps the provider's process tree, so a Stop terminates while this is
+    /// set, including an idle Stop. The provider restart clears it.
+    command_residue: bool,
     question_inputs: super::question_input::QuestionInputs,
     check_results: super::check_result::CheckResults,
     question_waits: super::question_wait::QuestionWaits,
@@ -179,7 +182,6 @@ impl ExchangeDriver {
             commands,
             execution_state: ExecutionState::Ready,
             failure_reason: None,
-            cancellation_progress: None,
             configuration_attempt: None,
             deferred_configuration: None,
             failed_parking_command: None,
@@ -187,6 +189,7 @@ impl ExchangeDriver {
             acceptance_followers: Vec::new(),
             input_receipts: InputReceipts::default(),
             input_delivery: None,
+            command_residue: false,
             question_inputs: super::question_input::QuestionInputs::default(),
             check_results: super::check_result::CheckResults::default(),
             question_waits: super::question_wait::QuestionWaits::default(),
@@ -228,15 +231,6 @@ impl ExchangeDriver {
             || !state.tasks.input_stops.is_empty()
             || checks_active;
         match self.execution_state {
-            ExecutionState::Stopping
-                if matches!(state.command, Some(ActiveCommand::Cancel { .. })) =>
-            {
-                if has_work {
-                    scope.map_or(TurnStatus::Local, TurnStatus::Running)
-                } else {
-                    TurnStatus::Idle
-                }
-            }
             ExecutionState::Ready if has_work => {
                 scope.map_or(TurnStatus::Local, TurnStatus::Running)
             }
@@ -245,6 +239,7 @@ impl ExchangeDriver {
             // wait for the other after the last foreground has already settled.
             ExecutionState::Ready
             | ExecutionState::Stopping
+            | ExecutionState::Retiring
             | ExecutionState::Restarting
             | ExecutionState::Failed
                 if !has_work =>
@@ -253,6 +248,7 @@ impl ExchangeDriver {
             }
             ExecutionState::Ready
             | ExecutionState::Stopping
+            | ExecutionState::Retiring
             | ExecutionState::Restarting
             | ExecutionState::Failed => TurnStatus::Blocked,
         }
@@ -371,6 +367,12 @@ impl ExchangeDriver {
             .bind_publications(services.publications.clone());
         let (check_sender, check_events) = crate::checks::owner::CheckOwnerSender::channel();
         let mut state = DriverState::new(services, check_events);
+        if let Err(error) = state
+            .check_runs
+            .recover_retired_inputs(&services.check_inbox)
+        {
+            self.startup_fail(services, "Recover retired check inputs", &error);
+        }
         let mut closed = false;
         let mut step = 0_u64;
         let mut continuing_event_phase = false;
@@ -378,7 +380,6 @@ impl ExchangeDriver {
         let mut command_at_step_entry = false;
         let recovered = (|| -> Result<()> {
             let mut store = crate::storage::writer::HistoryWriter::lease_for(&services.root)?;
-            self.cancellation_progress = store.cancellation_progress(session_id)?;
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_millis()
@@ -624,6 +625,7 @@ impl ExchangeDriver {
         match update {
             Ok(update) => {
                 if update.error.is_none()
+                    && !update.suspended
                     && update
                         .upsert
                         .iter()
@@ -1308,6 +1310,7 @@ pub(super) fn refresh_idle_status(
 /// Publish owner activity, keeping unavailable status visible even when its journal fails.
 fn publish_activity(
     phase: super::ActivityPhase,
+    foreground_id: Option<uuid::Uuid>,
     reason: Option<String>,
     messages: Option<&MessageSender>,
     services: &OwnerServices,
@@ -1321,7 +1324,7 @@ fn publish_activity(
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let Some(activity) = previous.changed(phase, reason) else {
+    let Some(activity) = previous.changed(phase, foreground_id, reason) else {
         return Ok(());
     };
     let event = forge_protocol::message::SessionEvent {
@@ -1360,9 +1363,9 @@ enum CancellationCleanupPhase {
 }
 
 /// Publish committed control observations without retaining the mutable broker guard.
-fn publish_control(
+fn publish_control<'a>(
     mut events: Vec<forge_protocol::message::SessionEvent>,
-    input: Option<&crate::input::InputUpdate>,
+    input: impl IntoIterator<Item = &'a crate::input::InputUpdate>,
     context: OwnerUpdateContext<'_>,
     command: &CommandId,
 ) {
@@ -1373,7 +1376,7 @@ fn publish_control(
         step,
     } = context;
     let published = (|| -> Result<()> {
-        if let Some(input) = input {
+        for input in input {
             events.push(forge_protocol::message::SessionEvent {
                 session_id: session.into(),
                 event: "input_changed".into(),
@@ -1395,11 +1398,14 @@ fn publish_control(
 }
 
 struct FailedForeground {
-    runtime: ActiveTurn,
+    runtime: Option<ActiveTurn>,
     original: anyhow::Error,
     cleanup: Result<(), crate::provider::ProviderError>,
     catalog: Option<Box<crate::provider::ProviderCatalogRequest>>,
     unpublished: Vec<crate::broker::publication::SessionUpdate>,
+    stop: Option<StopCollection>,
+    stopped_settlement: Option<Arc<crate::provider::session_execution::SettlementCell>>,
+    collected_children: Vec<(crate::provider::ThreadOwner, String)>,
 }
 
 /// Retain committed update payloads until publication storage accepts their ordered prefix.
@@ -1531,26 +1537,75 @@ fn retain_publication(
     Ok(())
 }
 
+/// Bound the native interrupt an explicit Stop sends before it terminates the provider.
+///
+/// The Stop is already committed and visible when the interrupt is sent, so this deadline only
+/// bounds how long the next prompt can wait for a provider that ignores its interrupt.
+const STOP_INTERRUPT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Bound the termination of a stopped provider and its child agents.
+///
+/// Termination ends processes through the operating system and normally finishes in well under
+/// a second. A termination that outlives this deadline is reported as a failed stop cleanup, so
+/// the restart behind it and every prompt behind that restart get an answer.
+const STOP_TERMINATION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Record how an explicit Stop ended the provider work it stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopCollection {
+    /// The provider settled its own interrupt. Its process and conversation stay usable.
+    Interrupted,
+    /// The provider processes were terminated, so the provider restarts before the next turn.
+    Terminated,
+}
+
+/// Select native work to perform while retiring a foreground runtime.
+enum ForegroundRetirement {
+    Interrupt,
+    /// Collect an explicit Stop that the owner already committed.
+    ///
+    /// The root turn is interrupted natively when `interrupt` holds. The provider is terminated
+    /// when the interrupt fails or outlives `STOP_INTERRUPT_DEADLINE`, and whenever the stopped
+    /// work includes anything a root interrupt cannot reach.
+    Stop {
+        interrupt: bool,
+        engine: Option<Arc<crate::provider::session_execution::SessionExecution>>,
+        provider: Arc<crate::provider::Provider>,
+        settlement: Option<Arc<crate::provider::session_execution::SettlementCell>>,
+        children: Vec<crate::broker::ChildStopTarget>,
+        quiescence: crate::agent::AgentQuiescence,
+    },
+}
+
 /// Collect external work without mutating lifecycle state or notifying its waiter.
 async fn collect_failed_foreground(
-    mut runtime: ActiveTurn,
+    mut runtime: Option<ActiveTurn>,
     original: anyhow::Error,
-    _provider: Arc<crate::provider::Provider>,
+    retirement: ForegroundRetirement,
     permissions: Arc<crate::provider::approval::PermissionCoordinator>,
     session: String,
     trace: Arc<TraceStore>,
 ) -> FailedForeground {
-    runtime
-        .transaction
-        .fail_live_host_observer(&trace, &session);
-    runtime.reject_pending_live_effects();
-    runtime
-        .staged_effects
-        .retain(|job| job.disposition() == crate::broker::ForegroundEffectDisposition::Settlement);
-    runtime.run_effects(ForegroundEffectGate::CollectionOnly);
+    if let Some(runtime) = runtime.as_mut() {
+        runtime
+            .transaction
+            .fail_live_host_observer(&trace, &session);
+        runtime.release_steering();
+        runtime.reject_pending_live_effects();
+        runtime.staged_effects.retain(|job| {
+            job.disposition() == crate::broker::ForegroundEffectDisposition::Settlement
+        });
+        runtime.run_effects(ForegroundEffectGate::CollectionOnly);
+    }
+    let owner = crate::provider::ThreadOwner::root(&session);
+    let mut stop = None;
+    let stopped_settlement = match &retirement {
+        ForegroundRetirement::Interrupt => None,
+        ForegroundRetirement::Stop { settlement, .. } => settlement.clone(),
+    };
     let approvals = std::panic::AssertUnwindSafe(async {
         permissions
-            .cancel_owner(&crate::provider::ThreadOwner::root(&session), None)
+            .cancel_owner(&owner, None)
             .await
             .map_err(|error| {
                 crate::provider::lifecycle_error::classify(
@@ -1559,30 +1614,130 @@ async fn collect_failed_foreground(
                 )
             })
     })
-    .catch_unwind()
-    .await
-    .unwrap_or(Err(crate::provider::ProviderError::DeliveryUncertain));
-    let invocation =
-        runtime
-            .transaction
-            .invocation_scope()
-            .map(|scope| match (&runtime.transaction, scope) {
-                (
-                    TurnTransaction::Running { transaction, .. }
-                    | TurnTransaction::Finalizing { transaction, .. },
-                    Some(scope),
-                ) => Some((transaction.engine.clone(), scope)),
-                _ => None,
-            });
+    .catch_unwind();
+    let invocation = runtime
+        .as_ref()
+        .and_then(|runtime| match &runtime.transaction {
+            TurnTransaction::Running { transaction, .. }
+            | TurnTransaction::Finalizing { transaction, .. } => Some((
+                transaction.engine.clone(),
+                runtime.transaction.invocation_scope(),
+            )),
+            _ => None,
+        });
+    let mut collected_children = Vec::new();
     let native = std::panic::AssertUnwindSafe(async {
-        match invocation? {
-            Some((engine, scope)) => engine.cancel_exchange(scope).await,
-            None => Ok(()),
+        match retirement {
+            ForegroundRetirement::Stop {
+                interrupt,
+                engine: root_engine,
+                provider,
+                children,
+                quiescence,
+                ..
+            } => {
+                if interrupt
+                    && let Some((engine, Ok(Some(scope)))) = invocation
+                    && matches!(
+                        tokio::time::timeout(STOP_INTERRUPT_DEADLINE, async {
+                            let release =
+                                engine.abandon_exchange(scope.exchange_id.clone()).await?;
+                            engine.cancel_exchange(scope).await?;
+                            release.released().await
+                        })
+                        .await,
+                        Ok(Ok(()))
+                    )
+                {
+                    stop = Some(StopCollection::Interrupted);
+                    drop(quiescence);
+                    return Ok(());
+                }
+                stop = Some(StopCollection::Terminated);
+                // The stream release is announced before the termination reaches the bridge,
+                // so its relay does not read the release as a lost observer.
+                if let Some(engine) = root_engine {
+                    engine.begin_forced_stop();
+                }
+                let child_cleanup =
+                    futures_util::future::join_all(children.into_iter().map(|child| {
+                        let permissions = permissions.clone();
+                        async move {
+                            let crate::broker::ChildStopTarget {
+                                owner,
+                                provider,
+                                engine,
+                                retry_task,
+                            } = child;
+                            if let Some(engine) = engine {
+                                engine.begin_forced_stop();
+                            }
+                            let (native, approvals) = tokio::join!(
+                                async {
+                                    provider.session_terminate_native(&owner).await?;
+                                    if retry_task.is_some() {
+                                        provider.session_close_owner(&owner).await?;
+                                        provider.shutdown().await?;
+                                    }
+                                    Ok::<_, crate::provider::ProviderError>(())
+                                },
+                                permissions.cancel_owner(&owner, None)
+                            );
+                            let approvals = approvals.map_err(|error| {
+                                crate::provider::lifecycle_error::classify(
+                                    forge_provider_api::ProviderOperation::ThreadClose,
+                                    error,
+                                )
+                            });
+                            (owner, retry_task, native, approvals)
+                        }
+                    }));
+                let terminated = tokio::time::timeout(STOP_TERMINATION_DEADLINE, async {
+                    tokio::join!(provider.session_terminate_native(&owner), child_cleanup)
+                })
+                .await;
+                drop(quiescence);
+                let Ok((root, results)) = terminated else {
+                    return Err(crate::provider::ProviderError::Failure(
+                        forge_provider_api::ProviderFailure::new(
+                            forge_provider_api::ProviderOperation::ThreadClose,
+                            forge_provider_api::ProviderFailureKind::Timeout,
+                        ),
+                    ));
+                };
+                let mut errors: Vec<_> = root.err().into_iter().collect();
+                for (owner, retry_task, native, approvals) in results {
+                    if native.is_ok()
+                        && let Some(task) = retry_task
+                    {
+                        collected_children.push((owner, task));
+                    }
+                    errors.extend(native.err());
+                    errors.extend(approvals.err());
+                }
+                let mut errors = errors.into_iter();
+                if let Some(primary) = errors.next() {
+                    return Err(crate::provider::ProviderError::Combined {
+                        primary: Box::new(primary),
+                        secondary: errors.collect(),
+                    });
+                }
+                Ok(())
+            }
+            ForegroundRetirement::Interrupt => {
+                if let Some((engine, scope)) = invocation
+                    && let Some(scope) = scope?
+                {
+                    engine.cancel_exchange(scope).await?;
+                }
+                Ok(())
+            }
         }
     })
-    .catch_unwind()
-    .await
-    .unwrap_or(Err(crate::provider::ProviderError::DeliveryUncertain));
+    .catch_unwind();
+    let (approvals, native) = tokio::join!(approvals, native);
+    let approvals = approvals.unwrap_or(Err(crate::provider::ProviderError::DeliveryUncertain));
+    let native = native.unwrap_or(Err(crate::provider::ProviderError::DeliveryUncertain));
     let cleanup = match (approvals, native) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
@@ -1593,10 +1748,14 @@ async fn collect_failed_foreground(
     };
     let mut catalog = None;
     let mut unpublished = Vec::new();
-    collect_failed_jobs(&mut runtime, &mut catalog, &mut unpublished).await;
-    while let Some(publication) = runtime.publications.pop_front() {
-        runtime.launch_publication(publication);
-        collect_failed_jobs(&mut runtime, &mut catalog, &mut unpublished).await;
+    if let Some(runtime) = runtime.as_mut() {
+        collect_failed_jobs(runtime, &mut catalog, &mut unpublished).await;
+        while let Some(publication) = runtime.publications.pop_front() {
+            runtime.launch_publication(publication);
+            collect_failed_jobs(runtime, &mut catalog, &mut unpublished).await;
+        }
+        // A steering job that finished during collection can return its input to this turn.
+        runtime.release_steering();
     }
     FailedForeground {
         runtime,
@@ -1604,6 +1763,9 @@ async fn collect_failed_foreground(
         cleanup,
         catalog,
         unpublished,
+        stop,
+        stopped_settlement,
+        collected_children,
     }
 }
 
@@ -2152,6 +2314,28 @@ impl ActiveTurn {
 
     fn reject_pending_live_effects(&mut self) {
         self.pending_live_effects.reject_pending();
+    }
+
+    /// Answer every steering input this turn still holds once it can no longer deliver one.
+    ///
+    /// A collected turn stays owned until its provider restarts, and the restart waits for every
+    /// steering delivery to settle. An input the turn kept would therefore hold the restart that
+    /// alone releases it, so collection releases the lane, each input deferred to a continuation,
+    /// and each input a finished job returned, before the turn is retained.
+    fn release_steering(&mut self) {
+        if let TurnTransaction::Running { transaction, .. }
+        | TurnTransaction::Finalizing { transaction, .. } = &mut self.transaction
+        {
+            transaction.steering.release_undelivered();
+        }
+        self.uncommitted_signals.retain_mut(|signal| match signal {
+            ForegroundSignal::UserInput(_) => false,
+            ForegroundSignal::UserDeliverySettled(input, _) => {
+                input.take();
+                true
+            }
+            _ => true,
+        });
     }
 
     /// Launch jobs already selected by the post-command admission decision.

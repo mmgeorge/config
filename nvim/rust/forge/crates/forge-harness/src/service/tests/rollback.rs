@@ -230,17 +230,31 @@ fn succeeded(response: &Value) {
     );
 }
 
-/// A cancelled interaction keeps the native checkpoint its interrupted turn reported, so rolling
-/// back the interaction after it rewinds the provider to that checkpoint instead of refusing the
-/// rollback for a missing checkpoint.
+/// A hard-stopped interaction may lack a native checkpoint. Rollback can still use an earlier
+/// completed checkpoint and refuses to retain a stopped native send whose checkpoint is unknown.
 #[tokio::test]
-async fn conversation_rollback_rewinds_to_a_cancelled_interaction() -> Result<()> {
+async fn conversation_rollback_can_use_a_checkpoint_before_a_hard_stop() -> Result<()> {
     let scene = RollbackScene::start().await?;
     let scenario = async {
         scene.exchange(10, "Keep the first exchange", 1).await?;
         scene
             .held_exchange(11, "Cancel the second exchange")
             .await?;
+        // Stop a turn the owner knows the provider started. A Stop that lands before the
+        // owner applies the native start queues a resend of the prompt, which would run as
+        // a further exchange here.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while scene
+                .exchanges()?
+                .get(1)
+                .is_none_or(|exchange| exchange.turn.is_empty())
+            {
+                tokio::task::yield_now().await;
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .context("the held turn never reported its native start")??;
         succeeded(
             &scene
                 .request(
@@ -269,13 +283,18 @@ async fn conversation_rollback_rewinds_to_a_cancelled_interaction() -> Result<()
             .clone();
         assert_eq!(checkpoints.len(), 3, "{native}");
 
-        let response = scene.conversation_undo(20, &exchanges[2].id).await?;
+        let refusal = scene.conversation_undo(20, &exchanges[2].id).await?;
+        assert_eq!(
+            refusal["error"]["code"], "rollback_unsupported",
+            "{refusal}"
+        );
+        let response = scene.conversation_undo(21, &exchanges[1].id).await?;
         succeeded(&response);
         let native = scene
             .script
             .dispatch(&scene.session_id, MockResponseCommand::History)
             .await?;
-        assert_eq!(native["checkpoints"], json!(checkpoints[..2]));
+        assert_eq!(native["checkpoints"], json!(checkpoints[..1]));
         Ok(())
     }
     .await;
@@ -755,11 +774,10 @@ async fn the_running_exchange_can_be_rolled_back() -> Result<()> {
     scene.finish(scenario).await
 }
 
-/// Pausing a goal mid-turn parks that turn's exchange: it keeps its output and stays `running` in
-/// history with no execution. The interaction list includes it marked paused, and a conversation
-/// rollback to it closes it, rewinds the provider before it, and keeps the goal paused.
+/// Pausing a goal settles its interaction as cancelled. Rolling it back uses the earlier
+/// checkpoint while the Goal stays paused.
 #[tokio::test]
-async fn a_paused_goal_turn_is_listed_and_rolled_back() -> Result<()> {
+async fn stopping_a_goal_turn_preserves_rollback_and_the_paused_task() -> Result<()> {
     use forge_provider_api::testing::{
         TestHoldId, TestInputAcceptance, TestMessageContent, TestPromptScript, TestPromptStep,
         TestPromptTerminal,
@@ -809,6 +827,20 @@ async fn a_paused_goal_turn_is_listed_and_rolled_back() -> Result<()> {
                 },
             )
             .await?;
+        // The provider barrier can arrive before the owner commits the preceding output.
+        let newest_id = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(exchange) = scene.exchanges()?.pop()
+                    && exchange.state() == crate::exchange::ExchangeState::Running
+                    && !exchange.is_output_free_continuation()
+                {
+                    break Ok::<_, anyhow::Error>(exchange.id);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("the goal's output was never committed")??;
         succeeded(
             &scene
                 .request(
@@ -818,18 +850,12 @@ async fn a_paused_goal_turn_is_listed_and_rolled_back() -> Result<()> {
                 )
                 .await?,
         );
-        let listed = scene
-            .request(22, "session.exchange.list", json!({}))
-            .await?;
-        succeeded(&listed);
-        let newest = listed["result"]
-            .as_array()
-            .and_then(|listed| listed.last())
-            .with_context(|| format!("exchange list missing: {listed}"))?
-            .clone();
-        assert_eq!(newest["state"], "running", "{newest}");
-        assert_eq!(newest["paused"], true, "{newest}");
-        let newest_id = newest["id"].as_str().context("newest id")?.to_owned();
+        let newest = scene
+            .exchanges()?
+            .into_iter()
+            .find(|exchange| exchange.id == newest_id)
+            .context("the paused turn disappeared")?;
+        assert_eq!(newest.state(), crate::exchange::ExchangeState::Cancelled);
         succeeded(&scene.conversation_undo(23, &newest_id).await?);
         let rolled_back = scene
             .exchanges()?

@@ -142,7 +142,10 @@ impl ObservedAgent {
     }
     /// Freeze host display observation without fabricating native terminal evidence or timestamps.
     pub(crate) fn mark_unavailable(&mut self) -> bool {
-        if self.availability == ObservedAgentAvailability::Unavailable {
+        if self.availability == ObservedAgentAvailability::Unavailable
+            || matches!(self.state, ObservedAgentState::Finished(_))
+                && self.exchanges.iter().all(Exchange::is_finished)
+        {
             return false;
         }
         self.availability = ObservedAgentAvailability::Unavailable;

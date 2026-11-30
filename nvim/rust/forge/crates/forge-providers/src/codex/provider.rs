@@ -314,66 +314,81 @@ impl CodexProvider {
             initialize_connection(&rpc, &self.command, ProviderOperation::ThreadOpen).await?;
 
         let resource_config = resources.configure(&rpc, &request.workspace, &[]).await?;
-        let mut parameters = match request.history.resume_id() {
-            Some(thread) => json!({
-                "threadId":thread.as_str(), "cwd":request.workspace,
-                "excludeTurns":true, "developerInstructions":request.system_instructions,
-                "config":{}
-            }),
-            None => json!({
-                "cwd":request.workspace, "ephemeral":isolated, "historyMode":"paginated",
-                "experimentalRawEvents":true, "developerInstructions":request.system_instructions,
-                "dynamicTools":request.tools.iter().map(|tool| json!({
-                    "name":tool.name,"description":tool.description,"inputSchema":tool.input_schema
-                })).collect::<Vec<_>>(),
-                "serviceTier":request.configuration.model.service_tier
-            }),
-        };
-        if !resource_config.is_null() {
-            parameters["config"] = resource_config;
-        }
-        super::tool_policy::apply(&mut parameters);
-        parameters["config"]["thread_unload_delay_secs"] = json!(0);
-        if isolated {
-            let config = parameters["config"]
-                .as_object_mut()
-                .expect("resource configuration is an object");
-            config.extend(
-                isolated_config()
-                    .as_object()
-                    .expect("isolation configuration is an object")
-                    .clone(),
-            );
-            parameters["baseInstructions"] = json!(request.system_instructions);
-            parameters["developerInstructions"] = Value::Null;
-        }
-        let _ = apply_model_selection(
-            &rpc,
-            &mut parameters,
-            &request.configuration.model,
-            ProviderOperation::ThreadOpen,
-        )
-        .await?;
-        security.apply_thread(&mut parameters, &request.workspace);
-        if isolated {
-            parameters["approvalPolicy"] = json!("never");
-            parameters["sandbox"] = json!("read-only");
-        }
-        let method = if request.history.resume_id().is_some() {
-            "thread/resume"
-        } else {
-            "thread/start"
-        };
-        let result = rpc
-            .request(method, parameters, ProviderOperation::ThreadOpen)
+        // Codex writes a thread's rollout with the thread's first turn. A thread whose first
+        // turn a Stop ended before that write has an id and nothing to resume, and every later
+        // open failed with "no rollout found", which left the session refusing each prompt.
+        // Codex holds no conversation for such an id, so the open starts a new thread.
+        let mut resume = request.history.resume_id().cloned();
+        let result = loop {
+            let mut parameters = match resume.as_ref() {
+                Some(thread) => json!({
+                    "threadId":thread.as_str(), "cwd":request.workspace,
+                    "excludeTurns":true, "developerInstructions":request.system_instructions,
+                    "config":{}
+                }),
+                None => json!({
+                    "cwd":request.workspace, "ephemeral":isolated, "historyMode":"paginated",
+                    "experimentalRawEvents":true, "developerInstructions":request.system_instructions,
+                    "dynamicTools":request.tools.iter().map(|tool| json!({
+                        "name":tool.name,"description":tool.description,"inputSchema":tool.input_schema
+                    })).collect::<Vec<_>>(),
+                    "serviceTier":request.configuration.model.service_tier
+                }),
+            };
+            if !resource_config.is_null() {
+                parameters["config"] = resource_config.clone();
+            }
+            super::tool_policy::apply(&mut parameters);
+            parameters["config"]["thread_unload_delay_secs"] = json!(0);
+            if isolated {
+                let config = parameters["config"]
+                    .as_object_mut()
+                    .expect("resource configuration is an object");
+                config.extend(
+                    isolated_config()
+                        .as_object()
+                        .expect("isolation configuration is an object")
+                        .clone(),
+                );
+                parameters["baseInstructions"] = json!(request.system_instructions);
+                parameters["developerInstructions"] = Value::Null;
+            }
+            let _ = apply_model_selection(
+                &rpc,
+                &mut parameters,
+                &request.configuration.model,
+                ProviderOperation::ThreadOpen,
+            )
             .await?;
+            security.apply_thread(&mut parameters, &request.workspace);
+            if isolated {
+                parameters["approvalPolicy"] = json!("never");
+                parameters["sandbox"] = json!("read-only");
+            }
+            let method = if resume.is_some() {
+                "thread/resume"
+            } else {
+                "thread/start"
+            };
+            match rpc
+                .request(method, parameters, ProviderOperation::ThreadOpen)
+                .await
+            {
+                Err(error) if resume.is_some() && lacks_saved_conversation(&error) => {
+                    tracing::warn!(target: "forge::provider", event_name = "provider.thread.restarted_without_history",
+                    provider = "codex", "Codex has no saved conversation for this session; starting a new thread");
+                    resume = None;
+                }
+                result => break result?,
+            }
+        };
         let thread_id = result
             .pointer("/thread/id")
             .or_else(|| result.get("threadId"))
             .or_else(|| result.get("thread_id"))
             .and_then(Value::as_str)
             .map(str::to_owned)
-            .or_else(|| request.history.resume_id().map(|id| id.as_str().to_owned()))
+            .or_else(|| resume.as_ref().map(|id| id.as_str().to_owned()))
             .ok_or_else(|| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol))?;
         let session_id = forge_provider_api::ProviderSessionId::try_from(thread_id)
             .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol))?;
@@ -401,7 +416,7 @@ impl CodexProvider {
         normalization.admit_thread(session_id.as_str(), &request.thread_id)?;
         let retained = Arc::new(CodexBinding {
             binding: binding.clone(),
-            history: std::sync::Mutex::new(if request.history.resume_id().is_none() {
+            history: std::sync::Mutex::new(if resume.is_none() {
                 NativeHistory::Virgin(session_id)
             } else {
                 NativeHistory::Established(session_id)
@@ -442,6 +457,7 @@ impl CodexProvider {
             fenced: AtomicBool::new(false),
             invalidated: AtomicBool::new(false),
             closing: AtomicBool::new(false),
+            forced: AtomicBool::new(false),
             provider_closed: self.closed.clone(),
             isolated,
             background: request.mode == forge_provider_api::session::SessionMode::Background,
@@ -2624,6 +2640,7 @@ impl CodexProvider {
         };
         session.closing.store(true, Ordering::Release);
         session.fenced.store(true, Ordering::Release);
+        session.forced.store(true, Ordering::Release);
         let runtime = session.runtime.lock().await.clone();
         runtime
             .shutdown()
@@ -2936,6 +2953,18 @@ impl Provider for CodexProvider {
     ) -> Result<(), ProviderError> {
         context.check_admission(ProviderOperation::ThreadClose)?;
         self.terminate_binding(binding).await
+    }
+
+    async fn thread_terminate_opening(
+        &self,
+        context: OperationContext,
+        _thread: &forge_provider_api::ThreadId,
+        opening: &forge_provider_api::OperationId,
+    ) -> Result<bool, ProviderError> {
+        context.check_admission(ProviderOperation::ThreadClose)?;
+        self.records.open.join_operation(opening).await?;
+        self.collect_open_operation(opening).await?;
+        Ok(true)
     }
 
     async fn turn_interrupt(
@@ -3536,6 +3565,9 @@ impl crate::turn_runner::NativeTurnDriver for CodexTurnDriver {
     }
     /// Transfer certified background observation after foreground callbacks have joined.
     async fn collect(&self) -> Result<(), ProviderError> {
+        if self.session.forced.load(Ordering::Acquire) {
+            return combine_errors(std::mem::take(&mut *self.cleanup_errors.lock().await));
+        }
         if self
             .session
             .normalization
@@ -3812,6 +3844,7 @@ struct CodexBinding {
     fenced: AtomicBool,
     invalidated: AtomicBool,
     closing: AtomicBool,
+    forced: AtomicBool,
     provider_closed: Arc<AtomicBool>,
     isolated: bool,
     /// Retained Background generation, which must run no native tool that changes anything.
@@ -3867,6 +3900,14 @@ impl CodexBinding {
             || self.invalidated.load(Ordering::Acquire)
             || self.fenced.load(Ordering::Acquire)
     }
+}
+
+/// Tell a resume that failed because Codex holds nothing for the thread from every other failure.
+///
+/// Only this failure is answered by starting a new thread: Codex has no conversation to lose.
+pub(super) fn lacks_saved_conversation(error: &ProviderError) -> bool {
+    matches!(error, ProviderError::Failure(failure)
+        if failure.kind() == ProviderFailureKind::SessionMissing)
 }
 
 /// Only a new thread with no possibly dispatched input may replace its unpersisted native identity.
@@ -4168,7 +4209,10 @@ async fn collect_invocation(
     }
     let _settlement = session.settlement_lock.lock().await;
     if let Some(retained) = session.settlements.lock().await.get(&scope) {
-        return retained.as_ref().map(|_| ()).map_err(Clone::clone);
+        return collection_result(
+            &session,
+            retained.as_ref().map(|_| ()).map_err(Clone::clone),
+        );
     }
     let result = result.map(|completed| CollectedInvocation {
         address: forge_provider_api::TurnAddress {
@@ -4196,7 +4240,21 @@ async fn collect_invocation(
     {
         active.take();
     }
-    result.map(|_| ())
+    collection_result(&session, result.map(|_| ()))
+}
+
+fn collection_result(
+    session: &CodexBinding,
+    result: Result<(), ProviderError>,
+) -> Result<(), ProviderError> {
+    if session.forced.load(Ordering::Acquire)
+        && result
+            .as_ref()
+            .is_err_and(|error| error.is_clean_cancellation())
+    {
+        return Ok(());
+    }
+    result
 }
 
 /// Collect replaced transports and profiles without dropping resources whose cleanup failed.
@@ -5364,6 +5422,15 @@ async fn lose_observation(
     primary: ProviderError,
     failure_kind: forge_provider_api::lifecycle::ObservationFailure,
 ) -> ProviderError {
+    if session.forced.load(Ordering::Acquire)
+        && matches!(
+            &primary,
+            ProviderError::Failure(failure)
+                if matches!(failure.kind(), ProviderFailureKind::Transport | ProviderFailureKind::BindingClosed)
+        )
+    {
+        return ProviderError::Cancelled;
+    }
     let failure_kind = if let ProviderError::Observation(observed) = &primary {
         observed.clone()
     } else {
@@ -6632,6 +6699,7 @@ mod continuation_tests {
             fenced: AtomicBool::new(false),
             invalidated: AtomicBool::new(false),
             closing: AtomicBool::new(false),
+            forced: AtomicBool::new(false),
             provider_closed: provider.closed.clone(),
             isolated: history == forge_provider_api::SessionHistory::Temporary,
             background: false,
@@ -7741,11 +7809,13 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
             compaction_fixture(forge_provider_api::SessionHistory::Durable { resume: None }).await;
         let mut request = request();
         request.permissions = Arc::new(CancelledApproval);
-        request.tools.push(forge_provider_api::control::ControlToolDefinition {
-            name: "agent_spawn",
-            description: "fixture",
-            input_schema: json!({}),
-        });
+        request
+            .tools
+            .push(forge_provider_api::control::ControlToolDefinition {
+                name: "agent_spawn",
+                description: "fixture",
+                input_schema: json!({}),
+            });
         session
             .normalization
             .lock()
@@ -7755,7 +7825,9 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
         let callback = json!({"id":23,"method":"item/tool/call","params":{
             "threadId":"compaction-thread","turnId":"native-turn",
             "callId":"delegate","tool":"agent_spawn","arguments":{}}});
-        handle_native_request(&session, &request, &callback).await.unwrap();
+        handle_native_request(&session, &request, &callback)
+            .await
+            .unwrap();
         let message = socket.next().await.unwrap().unwrap();
         let reply: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
         assert_eq!(reply["id"], 23);

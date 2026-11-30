@@ -73,8 +73,6 @@ function M.receive(state, incoming, epoch)
   if (previous and previous.phase) ~= incoming.phase then
     require("forge.views.harness.input_state").activity_changed(state)
   end
-  local cleanup_progress = require("forge.views.harness.cleanup_progress")
-  if incoming.phase == "idle" and not cleanup_progress.active(state) then cleanup_progress.settled(state) end
   return true
 end
 

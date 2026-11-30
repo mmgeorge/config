@@ -19,6 +19,14 @@ use tokio::{
 
 type Reply = oneshot::Sender<Result<(), ProviderLifecycleFailure>>;
 
+/// Bound a requested restart that waits for the owner to become idle.
+///
+/// The wait ends when the stopped or failed work finishes its collection. A collection that
+/// never finishes once held the restart, and every prompt behind it, forever.
+const REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+/// Bound the restart's own work, from collecting the old provider to initializing the new one.
+const RESTART_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Keep the selected inbox, recovery work, and all observers until committed handoff.
 #[derive(Default)]
 pub(super) struct ObservationRecovery {
@@ -85,7 +93,7 @@ enum RecoveryEvidence {
 
 /// Carry one completed job back to the owner without transferring lifecycle authority.
 pub(super) enum RecoveryEvent {
-    /// A caller observation expired; retain the original work and keep admission blocked.
+    /// The restart outlived its deadline; the owner fails with the stage it stopped in.
     Deadline,
     Collected(Result<Lease, ProviderLifecycleFailure>),
     Replaced(Result<Replacement, ProviderLifecycleFailure>),
@@ -120,6 +128,7 @@ impl ObservationRecovery {
         self.replies.push(reply);
         if matches!(self.stage, Stage::Idle | Stage::Failed) {
             self.stage = Stage::Requested;
+            self.deadline = Some(tokio::time::Instant::now() + REQUEST_DEADLINE);
         }
     }
 
@@ -136,6 +145,7 @@ impl ObservationRecovery {
         self.demand = RestartDemand::Always;
         if matches!(self.stage, Stage::Idle | Stage::Failed) {
             self.stage = Stage::Requested;
+            self.deadline = Some(tokio::time::Instant::now() + REQUEST_DEADLINE);
         }
         true
     }
@@ -184,7 +194,7 @@ impl ObservationRecovery {
             let control = services.control.clone();
             let lane = services.provider_lane.clone();
             let configuration = services.tasks.configuration_lane();
-            self.deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(60));
+            self.deadline = Some(tokio::time::Instant::now() + RESTART_DEADLINE);
             self.stage = Stage::Collecting(tokio::spawn(async move {
                 let control = control
                     .acquire_owned()
@@ -192,6 +202,11 @@ impl ObservationRecovery {
                     .map_err(|_| ProviderLifecycleFailure::ControllerClosed)?;
                 let retirement = lane.write_owned().await;
                 let configuration = configuration.lock_owned().await;
+                // Fencing collects the previous generation gracefully and reports whatever that
+                // generation left behind: its driver's exit value, a cleanup that the stop cut
+                // short, a relay result. None of that says anything about the next generation,
+                // so a failed fence falls back to terminating the owner, which proves the old
+                // processes gone and drops the rest. Only a failed termination fails the restart.
                 registry.fence(&owner).await?;
                 Ok(Lease {
                     provider,
@@ -239,19 +254,35 @@ impl ObservationRecovery {
                     unreachable!()
                 };
                 self.stage = Stage::Replacing(tokio::spawn(async move {
-                    let inbox =
-                        lease
-                            .registry
-                            .replace(lease.owner.clone())
-                            .await
-                            .map_err(|error| {
-                                ProviderLifecycleFailure::Provider(
-                                    crate::provider::lifecycle_error::classify(
-                                        forge_provider_api::ProviderOperation::ThreadOpen,
-                                        error.into(),
-                                    ),
-                                )
-                            })?;
+                    let classify = |error: crate::provider::session_execution::RegistryError| {
+                        ProviderLifecycleFailure::Provider(
+                            crate::provider::lifecycle_error::classify(
+                                forge_provider_api::ProviderOperation::ThreadOpen,
+                                error.into(),
+                            ),
+                        )
+                    };
+                    let inbox = match lease.registry.replace(lease.owner.clone()).await {
+                        Ok(inbox) => inbox,
+                        // The replacement retires the previous owner first, and that
+                        // retirement can fail on the previous generation's leftovers, such as
+                        // an open whose result stays uncertain. Terminating the owner removes
+                        // them with the owner's slot.
+                        Err(error) => {
+                            tracing::warn!(
+                                session_id = lease.owner.session_id().as_str(),
+                                %error,
+                                "previous provider owner did not retire; terminating it"
+                            );
+                            lease.registry.terminate(&lease.owner).await?;
+                            // Termination removed the owner's slot, so this installs a fresh
+                            // observer and leaves the native open to the next prompt.
+                            lease
+                                .registry
+                                .observer(lease.owner.clone())
+                                .map_err(|error| classify(error.into()))?
+                        }
+                    };
                     Ok(Replacement { lease, inbox })
                 }));
             }
@@ -344,11 +375,22 @@ impl ObservationRecovery {
         services: &OwnerServices,
     ) -> Result<bool, ProviderLifecycleFailure> {
         if matches!(event, RecoveryEvent::Deadline) {
+            // Every stage has this timed exit, so a restart that cannot finish ends as an
+            // unavailable session with its cause instead of holding later prompts forever.
             self.deadline = None;
+            let stage = match self.stage {
+                Stage::Requested => "waiting for the stopped work to finish",
+                Stage::Collecting(_) => "collecting the previous provider",
+                Stage::Draining(_) => "draining the previous provider's events",
+                Stage::Replacing(_) => "opening the conversation",
+                Stage::Initializing(_) => "initializing the provider",
+                Stage::Idle | Stage::Failed => return Ok(false),
+            };
+            let failure = ProviderLifecycleFailure::RestartOverdue(stage);
             for reply in self.replies.drain(..) {
-                let _ = reply.send(Err(ProviderLifecycleFailure::ObservationUnavailable));
+                let _ = reply.send(Err(failure.clone()));
             }
-            return Ok(false);
+            return Err(failure);
         }
         if self.storage_failed {
             self.stage = Stage::Failed;
@@ -430,5 +472,24 @@ impl ObservationRecovery {
         } else {
             Stage::Failed
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A restart that waits for stopped work that never finishes reaches its deadline.
+    ///
+    /// The requested stage once had no timed exit, so a collection that never settled held the
+    /// restart and every prompt behind it for the life of the editor.
+    #[tokio::test(start_paused = true)]
+    async fn requested_restart_reaches_its_deadline() {
+        let mut recovery = ObservationRecovery::default();
+        assert!(recovery.request_after_failure(Arc::default()));
+        assert!(recovery.active() && !recovery.started());
+        let requested = tokio::time::Instant::now();
+        assert!(matches!(recovery.next().await, RecoveryEvent::Deadline));
+        assert_eq!(requested.elapsed(), REQUEST_DEADLINE);
     }
 }

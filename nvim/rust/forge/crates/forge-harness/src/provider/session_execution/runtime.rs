@@ -411,6 +411,9 @@ pub(crate) struct SessionExecution {
     commands: mpsc::Sender<Command>,
     healthy: Arc<AtomicBool>,
     orderly_shutdown: Arc<AtomicBool>,
+    forced_stop: tokio_util::sync::CancellationToken,
+    /// Tells the provider bridge that the driver releases its event stream on purpose.
+    stream_stop: crate::provider::bridge::OwnerStop,
     observer: Arc<super::SessionObservationInbox>,
     task: tokio::sync::Mutex<ExecutionTask>,
     activity: Arc<Mutex<Option<InvocationScope>>>,
@@ -1061,6 +1064,18 @@ impl SettlementTicket {
     }
 }
 
+/// Resolve when a stopped exchange owns no invocation, or with why it cannot be released.
+pub(crate) struct ExchangeRelease(oneshot::Receiver<Result<(), ProviderError>>);
+
+impl ExchangeRelease {
+    /// Wait for the release. The caller bounds this wait and terminates the provider instead.
+    pub(crate) async fn released(self) -> Result<(), ProviderError> {
+        self.0
+            .await
+            .map_err(|_| protocol("execution owner lost exchange release result"))?
+    }
+}
+
 enum ExecutionTask {
     Running(JoinHandle<Result<(), ProviderError>>),
     Closed,
@@ -1087,6 +1102,11 @@ enum Command {
         scope: InvocationScope,
         input: forge_provider_api::operations::InterruptInput,
         reply: oneshot::Sender<Result<ExchangeCollection, ProviderError>>,
+    },
+    AbandonExchange {
+        exchange: crate::provider::ExchangeId,
+        admitted: oneshot::Sender<Result<(), ProviderError>>,
+        reply: oneshot::Sender<Result<(), ProviderError>>,
     },
     ReconcileInput {
         submission: Arc<crate::provider::submission::Submission>,
@@ -1369,6 +1389,10 @@ struct Driver {
     attempts: HashMap<InvocationScope, AttemptControl>,
     cancelled_admissions: std::collections::HashSet<InvocationScope>,
     cancelled_exchanges: HashMap<crate::provider::ExchangeId, ExchangeCollection>,
+    /// Exchanges the session owner stopped and will never settle, with the waiter each release
+    /// answers once the exchange owns no invocation.
+    abandoned_exchanges:
+        HashMap<crate::provider::ExchangeId, Option<oneshot::Sender<Result<(), ProviderError>>>>,
     prevented_invocations: HashMap<InvocationScope, PreventedInput>,
     reservations: HashMap<InvocationScope, InputReservation>,
     latest_reservations: HashMap<crate::provider::ExchangeId, InvocationScope>,
@@ -1449,6 +1473,35 @@ impl SessionExecution {
         )
         .await
         .map(drop)
+    }
+
+    /// Release a stopped exchange that the session owner already committed and will never settle.
+    ///
+    /// The exchange's invocations leave the owner once their native work reaches a terminal
+    /// state, without a settlement commit, so the next exchange can start on the same provider
+    /// process. Call this before cancelling the exchange, so a cancellation that cannot prove
+    /// the provider idle answers the returned release instead of failing the observation.
+    /// The release resolves when the exchange owns no invocation.
+    pub(crate) async fn abandon_exchange(
+        &self,
+        exchange: crate::provider::ExchangeId,
+    ) -> Result<ExchangeRelease, ProviderError> {
+        let (reply, response) = oneshot::channel();
+        let (admitted, admission) = oneshot::channel();
+        self.commands
+            .send(Command::AbandonExchange {
+                exchange,
+                admitted,
+                reply,
+            })
+            .await
+            .map_err(|_| protocol("execution owner closed before exchange release"))?;
+        // The caller interrupts only after this answer, so a refused abandonment leaves the
+        // provider untouched for the caller's termination.
+        admission
+            .await
+            .map_err(|_| protocol("execution owner closed before exchange release"))??;
+        Ok(ExchangeRelease(response))
     }
 
     /// Collect the actual latest scheduled attempt and retain its exact cancellation generation proof.
@@ -1564,6 +1617,7 @@ impl SessionExecution {
         trace: Arc<crate::trace::TraceStore>,
     ) -> Result<Self, ProviderError> {
         let mut events = provider.session_events(owner.clone()).await?;
+        let stream_stop = events.owner_stop();
         let (commands, mut receive) = mpsc::channel(forge_protocol::MAX_PENDING_FRAMES);
         let (delivery, output) = mpsc::channel(forge_protocol::MAX_PENDING_FRAMES);
         let mut deliveries = JoinSet::new();
@@ -1573,6 +1627,8 @@ impl SessionExecution {
         let admitted = Arc::new(Mutex::new(Default::default()));
         let orderly_shutdown = Arc::new(AtomicBool::new(false));
         let driver_shutdown = orderly_shutdown.clone();
+        let forced_stop = tokio_util::sync::CancellationToken::new();
+        let driver_stop = forced_stop.clone();
         let mut driver = Driver {
             owner: owner.clone(),
             provider: provider.clone(),
@@ -1602,6 +1658,7 @@ impl SessionExecution {
             attempts: HashMap::new(),
             cancelled_admissions: Default::default(),
             cancelled_exchanges: Default::default(),
+            abandoned_exchanges: Default::default(),
             prevented_invocations: Default::default(),
             reservations: Default::default(),
             latest_reservations: Default::default(),
@@ -1610,12 +1667,16 @@ impl SessionExecution {
         let task = tokio::spawn(async move {
             let mut events_closed = false;
             loop {
+                if driver_stop.is_cancelled() {
+                    break;
+                }
                 // Stop native intake at the first blocked frame, but keep control and collection selectable.
                 let delivery_capacity = driver
                     .delivery
                     .clone()
                     .expect("intake retains its delivery sender");
                 tokio::select! {
+                    _ = driver_stop.cancelled() => break,
                     capacity = delivery_capacity.reserve_owned(), if !driver.pending_delivery.is_empty() => {
                         match capacity {
                             Ok(permit) => {
@@ -1672,6 +1733,7 @@ impl SessionExecution {
                         None => break,
                     },
                     event = events.recv(), if !events_closed && driver.pending_delivery.is_empty() => match event {
+                        _ if driver_stop.is_cancelled() => break,
                         Ok(Some(event)) => driver.native_event(event).await,
                         Ok(None) => {
                             if !driver_shutdown.load(Ordering::Acquire) {
@@ -1789,7 +1851,16 @@ impl SessionExecution {
                     break;
                 }
             }
-            if !driver.failed
+            let forced = driver_stop.is_cancelled();
+            if forced {
+                for invocation in driver.invocations.values_mut() {
+                    if let Some(reply) = invocation.reply.take() {
+                        let _ = reply.send(Err(ProviderError::Cancelled));
+                    }
+                }
+            }
+            if !forced
+                && !driver.failed
                 && driver.retiring.is_none()
                 && (!driver.invocations.is_empty() || driver.state.active_scope().is_some())
             {
@@ -1829,6 +1900,14 @@ impl SessionExecution {
             while let Some(result) = driver.deliveries.join_next().await {
                 match result {
                     Ok(Ok(())) => {}
+                    Ok(Err(
+                        ProviderError::Cancelled
+                        | ProviderError::DeliveryUncertain
+                        | ProviderError::Observation(
+                            ObservationFailure::Disconnected
+                            | ObservationFailure::LifecycleUnavailable,
+                        ),
+                    )) if forced => {}
                     Ok(Err(error)) => driver.retain_collection_failure(
                         forge_provider_api::error::ProviderOperation::TurnStart,
                         Arc::new(error),
@@ -1871,6 +1950,8 @@ impl SessionExecution {
             commands,
             healthy,
             orderly_shutdown,
+            forced_stop,
+            stream_stop,
             observer,
             task: tokio::sync::Mutex::new(ExecutionTask::Running(task)),
             activity,
@@ -1887,6 +1968,17 @@ impl SessionExecution {
     pub(crate) fn begin_orderly_shutdown(&self) {
         self.healthy.store(false, Ordering::Release);
         self.orderly_shutdown.store(true, Ordering::Release);
+    }
+
+    /// Revoke the actor independently of native process termination and its collection proof.
+    ///
+    /// The driver exits and drops its event stream before the caller's termination reaches the
+    /// provider bridge. Announcing the stop first lets the bridge's relay tell that release from
+    /// a lost observer, so it does not close the binding the termination is about to end.
+    pub(crate) fn begin_forced_stop(&self) {
+        self.begin_orderly_shutdown();
+        self.stream_stop.announce();
+        self.forced_stop.cancel();
     }
 
     /// Stop accepting work and join the driver after its bounded cleanup and delivery drain.
@@ -2805,6 +2897,48 @@ impl Driver {
                     reply: CancellationReply::Exchange { collection, reply },
                 });
             }
+            Command::AbandonExchange {
+                exchange,
+                admitted,
+                reply,
+            } => {
+                if self.failed {
+                    let _ = admitted.send(Err(protocol("abandoned exchange has no live owner")));
+                    return;
+                }
+                // A send the provider has not accepted cannot be interrupted: the interrupt
+                // fails or races the send, and the bridge then closes the binding under the
+                // owner's fallback termination. Refuse before any provider call, so the owner
+                // terminates a provider this actor has not touched. A start request that stays
+                // open after its acceptance, as an ACP prompt does for the whole turn, is
+                // interruptible.
+                if self.attempts.iter().any(|(scope, attempt)| {
+                    scope.exchange_id == exchange
+                        && !*attempt.finished.borrow()
+                        && !attempt.submission.record().is_ok_and(|record| {
+                            matches!(
+                                record.delivery,
+                                crate::provider::submission::SubmissionState::Accepted { .. }
+                            )
+                        })
+                }) {
+                    let _ = admitted.send(Err(ProviderError::DeliveryUncertain));
+                    return;
+                }
+                let _ = admitted.send(Ok(()));
+                self.abandoned_exchanges
+                    .insert(exchange.clone(), Some(reply));
+                let invocations: Vec<_> = self
+                    .invocations
+                    .values()
+                    .filter(|invocation| invocation.scope.exchange_id == exchange)
+                    .map(|invocation| invocation.scope.invocation_id.clone())
+                    .collect();
+                for invocation in &invocations {
+                    self.settle(invocation);
+                }
+                self.answer_abandoned(&exchange);
+            }
             Command::HostEffectsCollected {
                 scope,
                 operation_id,
@@ -3090,7 +3224,8 @@ impl Driver {
                             .record()
                             .map_err(crate::provider::submission::journal_failure)?
                             .attempt_id;
-                        self.state.admit(scope.clone(), id.clone(), attempt.clone())?;
+                        self.state
+                            .admit(scope.clone(), id.clone(), attempt.clone())?;
                         Some((receipt.clone(), attempt, scope.clone()))
                     } else {
                         None
@@ -3105,10 +3240,14 @@ impl Driver {
                         let result = async {
                             if let Some((receipt, attempt, scope)) = target {
                                 receipt
-                                    .persist(move |receipt| receipt.bind_steering_scope(attempt, scope))
+                                    .persist(move |receipt| {
+                                        receipt.bind_steering_scope(attempt, scope)
+                                    })
                                     .await
                                     .map_err(crate::provider::submission::journal_failure)
-                                    .map_err(|error| ProviderError::PreparationFailed(Box::new(error)))?;
+                                    .map_err(|error| {
+                                        ProviderError::PreparationFailed(Box::new(error))
+                                    })?;
                             }
                             if let Some(authority) = &dispatch_authority {
                                 authority.validate_scope().map_err(|error| {
@@ -3463,17 +3602,25 @@ impl Driver {
                     let mut result = async {
                         if is_continuation
                             && let Some(receipt) = &receipt
-                            && receipt.record().map_err(crate::provider::submission::journal_failure)?.has_steering_target()
+                            && receipt
+                                .record()
+                                .map_err(crate::provider::submission::journal_failure)?
+                                .has_steering_target()
                         {
                             let fallback_scope = scope.clone();
                             receipt
-                                .persist(move |receipt| receipt.bind_steering_fallback(fallback_attempt, fallback_scope))
+                                .persist(move |receipt| {
+                                    receipt.bind_steering_fallback(fallback_attempt, fallback_scope)
+                                })
                                 .await
                                 .map_err(crate::provider::submission::journal_failure)
-                                .map_err(|error| ProviderError::PreparationFailed(Box::new(error)))?;
+                                .map_err(|error| {
+                                    ProviderError::PreparationFailed(Box::new(error))
+                                })?;
                         }
                         provider.turn_start(request, scope.clone()).await
-                    }.await;
+                    }
+                    .await;
                     let accepted = receipt
                         .as_ref()
                         .map(|receipt| receipt.record())
@@ -4146,6 +4293,24 @@ impl Driver {
         false
     }
 
+    /// Answer the owner once a stopped exchange owns no invocation.
+    fn answer_abandoned(&mut self, exchange: &crate::provider::ExchangeId) {
+        if self
+            .invocations
+            .values()
+            .any(|invocation| &invocation.scope.exchange_id == exchange)
+        {
+            return;
+        }
+        if let Some(reply) = self
+            .abandoned_exchanges
+            .get_mut(exchange)
+            .and_then(Option::take)
+        {
+            let _ = reply.send(Ok(()));
+        }
+    }
+
     fn settle(&mut self, id: &InvocationId) {
         let Some(invocation) = self.invocations.get(id) else {
             return;
@@ -4182,6 +4347,17 @@ impl Driver {
             Err(_) => Some(ObservationFailure::Protocol),
         };
         if let Some(failure) = failure {
+            if let Some(reply) = self
+                .abandoned_exchanges
+                .get_mut(&invocation.scope.exchange_id)
+            {
+                // The owner already stopped this exchange and terminates the provider when the
+                // release fails, so the unproven state is its answer, not a session failure.
+                if let Some(reply) = reply.take() {
+                    let _ = reply.send(Err(ProviderError::Observation(failure)));
+                }
+                return;
+            }
             self.fail_observation_with_origin(failure, origin);
             return;
         }
@@ -4189,6 +4365,18 @@ impl Driver {
         if (matches!(invocation.terminal, Some(Ok(_))) || not_started)
             && !matches!(invocation.host_collection, HostCollection::Settled)
         {
+            return;
+        }
+        let exchange = invocation.scope.exchange_id.clone();
+        if self.abandoned_exchanges.contains_key(&exchange) {
+            // The session owner committed this exchange as stopped before its provider settled,
+            // so no host waiter will read the terminal result or commit its settlement.
+            let invocation = self
+                .invocations
+                .remove(id)
+                .expect("invocation checked above");
+            self.attempts.remove(&invocation.scope);
+            self.answer_abandoned(&exchange);
             return;
         }
         if !not_started
@@ -4894,6 +5082,7 @@ mod tests {
                 attempts: HashMap::new(),
                 cancelled_admissions: Default::default(),
                 cancelled_exchanges: Default::default(),
+                abandoned_exchanges: Default::default(),
                 prevented_invocations: Default::default(),
                 reservations: Default::default(),
                 latest_reservations: Default::default(),

@@ -38,6 +38,11 @@ pub(super) struct NativeCommandRun {
 }
 
 impl NativeCommandRun {
+    /// Allow explicit Stop to supersede a transition before it applies the new setting.
+    pub(super) fn can_stop(&self) -> bool {
+        matches!(self.stage, NativeCommandStage::Collecting)
+    }
+
     /// Authorize only the replacement foreground prepared by this active command's current stage.
     pub(super) fn authorizes_foreground(&self, work: uuid::Uuid) -> bool {
         matches!(self.stage, NativeCommandStage::Scheduled { work: expected } if expected == work)
@@ -337,7 +342,7 @@ impl NativeCommandRun {
                     })
                 }
                 TransitionProgress::Finished {
-                    outcome: TransitionOutcome::Cancelled(_),
+                    outcome: TransitionOutcome::Cancelled,
                     ..
                 } => {
                     unreachable!("permission changes never run explicit cancellation settlement")

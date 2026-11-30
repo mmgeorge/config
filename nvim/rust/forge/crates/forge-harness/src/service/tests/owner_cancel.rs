@@ -370,25 +370,6 @@ async fn slow_collection_fixture(
     let provider = crate::provider::test_support::ProviderTestSession::from_native(native)?;
     let mut broker = HarnessBroker::initialize(initialize(&root, "mock"))?;
     broker.set_provider_for_test(provider.provider_handle());
-    // A reopened session already has progress; the next owner must continue its revision.
-    crate::exchange::journal::CommandJournal::open(
-        &broker.data_root,
-        broker.observer().session_id(),
-    )?
-    .append_core(
-        &crate::exchange::core_log::CoreRecord::CancellationProgress {
-            progress: crate::exchange::CancellationProgress {
-                operation_id: crate::exchange::command::CommandId::new("prior-cancellation")?,
-                exchange_id: None,
-                revision: 40,
-                phase: crate::exchange::CancellationPhase::Settled,
-                response_timed_out: false,
-                started_at_ms: 1,
-                updated_at_ms: 2,
-                blockers: Default::default(),
-            },
-        },
-    )?;
     let controller = SessionController::new(broker).await?;
     controller
         .trace
@@ -459,10 +440,8 @@ fn echoed_turn_usage() -> forge_provider_api::context::ContextUsage {
 }
 
 impl SlowCollectionFixture {
-    /// Cancel the echoed, output-free prompt with restoration and wait for its retraction.
-    ///
-    /// Returns the provisional exchange the echo created.
-    async fn retract_echoed_prompt(&self) -> Result<String> {
+    /// Stop after the provider echoes the prompt and preserve that exact exchange.
+    async fn stop_echoed_prompt(&self) -> Result<String> {
         // The echo precedes the fixture's start signal, so wait until the broker applied it.
         let exchange_id = loop {
             let changed = self.events_changed.notified();
@@ -483,7 +462,24 @@ impl SlowCollectionFixture {
             }
             changed.await;
         };
-        self.cancel_restoring_prompt().await?;
+        use crate::exchange::command::{
+            CancelExchangeRequest, CancellationOutcome, CancelledInputPolicy, Command,
+            CommandOutcome,
+        };
+        let result = self
+            .controller
+            .exchange_owner
+            .execute_command(Command::CancelExchange(CancelExchangeRequest {
+                input: CancelledInputPolicy::RestoreIfUnconsumed,
+                foreground: Default::default(),
+            }))
+            .await?;
+        ensure!(
+            matches!(result.outcome, CommandOutcome::Cancelled(CancellationOutcome::Cancelled { ref exchange })
+                if exchange.as_str() == exchange_id),
+            "Stop lost the accepted exchange: {:?}",
+            result.outcome
+        );
         Ok(exchange_id)
     }
 
@@ -507,6 +503,7 @@ impl SlowCollectionFixture {
             .exchange_owner
             .execute_command(Command::CancelExchange(CancelExchangeRequest {
                 input: CancelledInputPolicy::RestoreIfUnconsumed,
+                foreground: Default::default(),
             }))
             .await
             .context("restoring cancellation failed")?;
@@ -625,82 +622,54 @@ impl SlowCollectionFixture {
     }
 }
 
-/// Restore an output-free prompt when Ctrl-C arrives after the provider echoes it.
-///
-/// Codex reports the submitted prompt as a native user-message item before any assistant
-/// output. That echo is not provider activity, so a restoring cancellation must still retract
-/// the native turn, delete the provisional exchange, and publish `retracted` for the input.
-/// The context usage reported during the retracted turn survives the restoration.
+/// Stop preserves an accepted prompt and its context observation.
 #[tokio::test]
-async fn owner_cancel_after_user_message_echo_retracts_output_free_prompt() -> Result<()> {
+async fn owner_stop_keeps_an_accepted_prompt_in_history() -> Result<()> {
     let mut fixture =
         slow_collection_fixture(Duration::ZERO, CollectionBoundary::ActiveAfterUserEcho).await?;
     let scenario = async {
-        let exchange_id = fixture.retract_echoed_prompt().await?;
-        ensure!(
-            SqliteStore::read_only(&fixture.controller.data_root)?
-                .load_exchange(&exchange_id)?
-                .is_none(),
-            "retracted prompt retained its provisional exchange"
-        );
-        let restored_session = crate::session::SessionStore::load_session(
-            &SqliteStore::read_only(&fixture.controller.data_root)?,
+        loop {
+            let changed = fixture.events_changed.notified();
+            if fixture
+                .controller
+                .observer
+                .snapshot()?
+                .session
+                .context_usage
+                == crate::session::ContextUsage::from_report(&echoed_turn_usage())
+            {
+                break;
+            }
+            changed.await;
+        }
+        let exchange_id = fixture.stop_echoed_prompt().await?;
+        let store = SqliteStore::read_only(&fixture.controller.data_root)?;
+        let exchange = store
+            .load_exchange(&exchange_id)?
+            .context("accepted exchange disappeared")?;
+        ensure!(exchange.state() == crate::exchange::ExchangeState::Cancelled);
+        let saved = crate::session::SessionStore::load_session(
+            &store,
             fixture.controller.observer.session_id(),
         )?
         .context("fixture session is missing")?;
         ensure!(
-            restored_session.name.is_empty(),
-            "retracted first prompt still names the session: {:?}",
-            restored_session.name
+            !saved.name.is_empty(),
+            "Stop dropped the name of the accepted conversation"
         );
-        // The report measures the native context rather than the prompt, so restoring the
-        // session as it stood before the prompt must not bring back a superseded figure.
         ensure!(
-            restored_session.context_usage
-                == crate::session::ContextUsage::from_report(&echoed_turn_usage()),
-            "retraction replaced the reported context usage with {:?}",
-            restored_session.context_usage
+            saved.context_usage == crate::session::ContextUsage::from_report(&echoed_turn_usage()),
+            "Stop did not preserve context usage: {:?}",
+            saved.context_usage,
         );
-        // Retraction commits the collected invocation, so the execution owner admits new work.
-        prompt::apply(
-            &fixture.controller,
-            Request {
-                id: 802,
-                method: "session.prompt.submit".into(),
-                params: json!({"operation_id":"after-retraction","text":"Prompt after retraction"}),
-            },
-            &fixture.sink,
-        )
-        .await?;
-        async {
-            loop {
-                match fixture.dispatches.recv().await {
-                    Some(forge_provider_api::input::PromptInput::Text(text))
-                        if text == "Prompt after retraction" =>
-                    {
-                        break Ok(());
-                    }
-                    Some(_) => {}
-                    None => break Err(anyhow::anyhow!("fixture dispatch channel closed")),
-                }
-            }
-        }
-        .await?;
-        Ok::<(), anyhow::Error>(())
+        fixture.run_prompt(802, "Prompt after Stop").await
     }
     .await;
     fixture.finish(scenario).await
 }
 
-/// A session keeps its provider conversation after its first prompt was stopped while the
-/// provider was still starting.
-///
-/// The first `Ctrl+C` lands while the native open is still running, so that prompt returns to the
-/// composer. The next prompt opens the conversation and is itself stopped and retracted, as a
-/// second early `Ctrl+C` does; the conversation it opened stays live and every later turn runs in
-/// it. Retraction restored the session as it stood before that prompt, which had no conversation
-/// yet, and no later turn reported the identity again: `/compact` was refused for want of a
-/// conversation, and a restart resumed none.
+/// Stopping the first native open still lets the next prompt open a conversation.
+/// A later Stop preserves the identity of that conversation and the accepted prompt.
 #[tokio::test]
 async fn first_prompt_stopped_while_the_provider_starts_keeps_the_later_conversation() -> Result<()>
 {
@@ -720,7 +689,7 @@ async fn first_prompt_stopped_while_the_provider_starts_keeps_the_later_conversa
             &fixture.sink,
         )
         .await?;
-        fixture.retract_echoed_prompt().await?;
+        fixture.stop_echoed_prompt().await?;
         fixture.run_prompt(802, "Answered prompt").await?;
         fixture.ensure_conversation_retained().await
     }
@@ -728,12 +697,9 @@ async fn first_prompt_stopped_while_the_provider_starts_keeps_the_later_conversa
     fixture.finish(scenario).await
 }
 
-/// A session keeps the provider conversation its retracted first prompt opened.
-///
-/// The open succeeds and the stop lands in the turn itself, so no stop during provider startup is
-/// involved: a retraction of whichever prompt opened the conversation used to discard it.
+/// Stopping an accepted prompt preserves its conversation and the latest saved settings.
 #[tokio::test]
-async fn retracted_first_prompt_keeps_the_conversation_it_opened() -> Result<()> {
+async fn stopping_the_first_accepted_prompt_preserves_conversation_and_settings() -> Result<()> {
     let mut fixture =
         slow_collection_fixture(Duration::ZERO, CollectionBoundary::ActiveAfterUserEcho).await?;
     let scenario = async {
@@ -744,26 +710,20 @@ async fn retracted_first_prompt_keeps_the_conversation_it_opened() -> Result<()>
         let command = super::super::native_settings::decode_command(&request)?;
         fixture.controller.exchange_owner.execute_identified(command,fixture.sink.clone()).await?;
         let configured = fixture.controller.broker.lock().await.snapshot()?.session;
-        assert_ne!(before.tool_timeout,configured.tool_timeout, "tool timeout was unchanged before retraction");
-        assert_ne!(before.approval_timeout,configured.approval_timeout, "approval timeout was unchanged before retraction");
-        fixture.retract_echoed_prompt().await?;
+        assert_ne!(before.tool_timeout,configured.tool_timeout, "tool timeout was unchanged before Stop");
+        assert_ne!(before.approval_timeout,configured.approval_timeout, "approval timeout was unchanged before Stop");
+        fixture.stop_echoed_prompt().await?;
         let after = fixture.controller.broker.lock().await.snapshot()?.session;
-        assert_eq!(after.approval_timeout,configured.approval_timeout,"retraction lost approval timeout");
-        assert_eq!(after.tool_timeout,configured.tool_timeout,"retraction lost the configured tool timeout");
+        assert_eq!(after.approval_timeout,configured.approval_timeout,"Stop lost approval timeout");
+        assert_eq!(after.tool_timeout,configured.tool_timeout,"Stop lost the configured tool timeout");
         use crate::session::SessionStore;
         let stored = SqliteStore::read_only(&fixture.controller.data_root)?.load_session(&after.id)?.context("missing session")?;
-        assert_eq!(stored.tool_timeout,configured.tool_timeout,"retraction persisted the old tool timeout");
+        assert_eq!(stored.tool_timeout,configured.tool_timeout,"Stop persisted the old tool timeout");
         fixture.run_prompt(802, "Answered prompt").await?;
         fixture.ensure_conversation_retained().await
     }
     .await;
     fixture.finish(scenario).await
-}
-
-/// Retain actual native execution cleanup after the cancellation response times out.
-#[tokio::test(start_paused = true)]
-async fn owner_active_overdue_cancel_recovers_when_late_collection_completes() -> Result<()> {
-    overdue_cancel_recovers(CollectionBoundary::Active).await
 }
 
 /// Reconfiguration must publish retained cleanup uncertainty without charging it as model work.
@@ -923,108 +883,12 @@ async fn failed_reconfiguration_stop_releases_the_parked_exchange() -> Result<()
     fixture.finish(scenario).await
 }
 
-/// Exercise one response deadline independently of retained preparation or native collection.
-async fn overdue_cancel_recovers(boundary: CollectionBoundary) -> Result<()> {
-    use crate::exchange::command::{
-        CancelExchangeRequest, Command, CommandFailure, CommandId, CommandRequest,
-        ExecuteCommandError, InputControl,
-    };
-    let mut fixture = slow_collection_fixture(Duration::from_secs(40), boundary).await?;
-    let scenario = async {
-        if boundary == CollectionBoundary::Active {
-            async {
-                while fixture.engine.active_invocation_scope()?.is_none() {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-                Ok::<(), anyhow::Error>(())
-            }.await?;
-        }
-        let operation_id = "overdue-owner-cancel";
-        let started = tokio::time::Instant::now();
-        let command_id = CommandId::new(operation_id)?;
-        let controller = Arc::clone(&fixture.controller);
-        let sink = fixture.sink.clone();
-        let cancellation = tokio::spawn(async move {
-            controller.exchange_owner.execute_identified(CommandRequest {
-                id: command_id,
-                command: Command::CancelExchange(CancelExchangeRequest::default()),
-                input_control: InputControl::AtExecution,
-            }, sink).await
-        });
-        let pending = async {
-            loop {
-                let pending = fixture.events.lock().expect("fixture events poisoned")
-                    .iter().find(|(_, event)| event["event"] == "provider_event"
-                        && event["payload"]["kind"] == "cleanup_progress"
-                        && event["payload"]["data"]["operation_id"] == operation_id)
-                    .cloned();
-                if let Some(pending) = pending { break pending; }
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        }.await;
-        ensure!(pending.0.duration_since(started) >= Duration::from_secs(10));
-        ensure!(pending.1["payload"]["data"]["policy"] == "cancellation");
-        ensure!(pending.1["payload"]["data"]["state"] == "pending");
-        ensure!(pending.1["payload"]["text"] == "Cancellation still pending");
-        ensure!(!cancellation.is_finished(), "pending progress completed the command");
-        let overdue = cancellation.await?;
-        ensure!(matches!(overdue,
-            Err(ExecuteCommandError::Failed(CommandFailure::StopTimedOut))
-        ), "overdue cancellation did not preserve its normalized failure");
-        ensure!(started.elapsed() >= Duration::from_secs(30));
-        ensure!(started.elapsed() < Duration::from_secs(31), "cancellation restarted its budget");
-        ensure!(fixture.controller.coordinator.execution.available_permits() == 0,
-            "timeout released execution before native cleanup settled");
-
-        tokio::time::sleep(Duration::from_secs(20)).await;
-        ensure!(started.elapsed() >= Duration::from_secs(50));
-        ensure!(fixture.collection_count.load(Ordering::Acquire) == 1, "late native cleanup did not remain singular");
-        ensure!(fixture.engine.active_invocation_scope()?.is_none(), "native execution remained active after late collection");
-        let exchange = SqliteStore::open(&fixture.controller.data_root)?
-            .list_exchange(fixture.controller.observer.session_id())?
-            .pop().context("late collection lost its exchange")?;
-        ensure!(exchange.state() == crate::exchange::ExchangeState::Cancelled,
-            "late collection required another cancel to settle: {:?}", exchange.state());
-        let progress = fixture.controller.observer.snapshot()?.cancellation
-            .context("late cancellation lost its durable progress")?;
-        ensure!(progress.revision > 40, "new owner reset the saved cancellation revision");
-        ensure!(progress.phase == crate::exchange::CancellationPhase::Settled,
-            "late cancellation did not publish settlement");
-        ensure!(progress.response_timed_out, "settlement lost the response timeout");
-        // Late collection must release child admission without another cancellation command.
-        ensure!(!fixture.controller.agent_coordinator.is_quiescing(),
-            "the overdue stop retained its child quiescence after it settled");
-        let completions = fixture.events.lock().expect("fixture events poisoned")
-            .iter().filter(|(_, event)| event["event"] == "command_completed"
-                && event["payload"]["id"] == operation_id).count();
-        ensure!(completions == 1, "late cleanup emitted another command completion");
-        prompt::apply(&fixture.controller, Request {
-            id: 802,
-            method: "session.prompt.submit".into(),
-            params: json!({"operation_id":"after-overdue-cancel","text":"Prompt after late settlement"}),
-        }, &fixture.sink).await?;
-        let input = fixture.dispatches.recv().await;
-        ensure!(matches!(input, Some(forge_provider_api::input::PromptInput::Text(text))
-            if text == "Prompt after late settlement"));
-        Ok::<(), anyhow::Error>(())
-    }.await;
-    fixture.finish(scenario).await
-}
-
-/// Answer every cancellation queued behind a stop that lost the provider.
-///
-/// A user who sees no response presses cancel again, so several cancellations queue behind the
-/// first. When that first stop cannot prove the provider idle, the owner restarts the provider;
-/// the queued cancellations must still be answered, and the session must run a later prompt.
-///
-/// The cancellations ask to restore an unconsumed prompt, as the editor's cancel key does. That
-/// policy makes the failed turn wait for the owner's collection before it settles, so the turn
-/// must also learn that the collection failed.
+/// A repeat Stop observes that the captured exchange is already retired.
 #[tokio::test(start_paused = true)]
-async fn cancels_queued_behind_a_failed_stop_are_answered() -> Result<()> {
+async fn repeated_stop_keeps_the_committed_exchange_cancelled() -> Result<()> {
     use crate::exchange::command::{
-        CancelExchangeRequest, CancelledInputPolicy, Command, CommandFailure, CommandId,
-        CommandRequest, ExecuteCommandError, InputControl,
+        CancelExchangeRequest, CancellationOutcome, Command, CommandId, CommandOutcome,
+        CommandRequest, InputControl,
     };
     let mut fixture = slow_collection_fixture(
         Duration::from_secs(10),
@@ -1052,9 +916,7 @@ async fn cancels_queued_behind_a_failed_stop_are_answered() -> Result<()> {
                     .execute_identified(
                         CommandRequest {
                             id: command_id,
-                            command: Command::CancelExchange(CancelExchangeRequest {
-                                input: CancelledInputPolicy::RestoreIfUnconsumed,
-                            }),
+                            command: Command::CancelExchange(CancelExchangeRequest::default()),
                             input_control: InputControl::AtExecution,
                         },
                         sink,
@@ -1062,33 +924,21 @@ async fn cancels_queued_behind_a_failed_stop_are_answered() -> Result<()> {
                     .await
             }))
         };
-        let first = cancel("first-cancel")?;
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        let first = cancel("first-cancel")?.await??;
+        ensure!(matches!(
+            first.outcome,
+            CommandOutcome::Cancelled(CancellationOutcome::Cancelled { .. })
+        ));
         let second = cancel("second-cancel")?;
-        tokio::time::sleep(Duration::from_secs(1)).await;
         let third = cancel("third-cancel")?;
-        ensure!(
-            !first.is_finished(),
-            "the first stop finished before the later cancellations queued behind it"
-        );
-        let first = first.await?;
-        ensure!(
-            matches!(
-                first,
-                Err(ExecuteCommandError::Failed(CommandFailure::StopFailed))
-            ),
-            "a stop that lost the provider did not report the failed stop"
-        );
-        // The paused clock runs this bound out at once when nothing answers the queue.
-        let queued = tokio::time::timeout(Duration::from_secs(120), async {
-            Ok::<_, anyhow::Error>((second.await?, third.await?))
-        })
-        .await
-        .context("the cancellations queued behind the failed stop were never answered")??;
-        for response in [queued.0, queued.1] {
-            ensure!(matches!(response,
-                Err(ExecuteCommandError::Failed(CommandFailure::StopFailed))),
-                "a joined cancellation did not receive the original operation failure");
+        for response in [second, third] {
+            let result = tokio::time::timeout(Duration::from_secs(120), response)
+                .await
+                .context("a repeated Stop did not acknowledge")???;
+            ensure!(matches!(
+                result.outcome,
+                CommandOutcome::Cancelled(CancellationOutcome::NoWork)
+            ));
         }
         prompt::apply(
             &fixture.controller,
@@ -1113,106 +963,26 @@ async fn cancels_queued_behind_a_failed_stop_are_answered() -> Result<()> {
 
 /// A stop that fails while the prompt is still held before dispatch leaves the session usable.
 ///
-/// The host holds a prompt before dispatch until its baseline checkpoint is captured. A cancel
-/// in that window retires the journal entry and asks the adapter to collect its preparation. When
-/// that collection fails, the stop fails and the owner must restart the provider, but the turn
-/// has no failure of its own yet: no dispatch was attempted and no terminal event will arrive.
-/// The failed collection must therefore end the turn, or the restart waits for a turn that never
-/// settles and every later prompt and cancel queues behind it.
-///
-/// Nothing proved the provider left the prompt unconsumed, so the prompt returns to the queue as
-/// failed instead of being restored or resent. Retrying it is the user's decision, and the
-/// restarted provider must then run it.
+/// Restoring Stop acknowledges the definitely unsent prompt and replaces its provider binding.
 #[tokio::test(start_paused = true)]
-async fn failed_stop_of_a_prompt_held_before_dispatch_restarts_the_provider() -> Result<()> {
-    use crate::exchange::command::{
-        CancelExchangeRequest, CancelledInputPolicy, Command, CommandFailure, CommandId,
-        CommandRequest, ExecuteCommandError, InputControl,
-    };
-    use crate::input::InputDelivery;
-    use crate::protocol::RuntimeMethod;
+async fn stopping_a_prompt_before_dispatch_restores_it_and_allows_new_input() -> Result<()> {
     let mut fixture =
         slow_collection_fixture(Duration::ZERO, CollectionBoundary::HeldBeforeDispatch).await?;
     let scenario = async {
-        // The paused clock runs each bound below out at once when nothing else can progress.
-        let stopped = tokio::time::timeout(
-            Duration::from_secs(120),
-            fixture.controller.exchange_owner.execute_identified(
-                CommandRequest {
-                    id: CommandId::new("cancel-before-dispatch")?,
-                    command: Command::CancelExchange(CancelExchangeRequest {
-                        input: CancelledInputPolicy::RestoreIfUnconsumed,
-                    }),
-                    input_control: InputControl::AtExecution,
-                },
-                fixture.sink.clone(),
-            ),
-        )
-        .await
-        .context("the stop was never answered")?;
+        fixture.cancel_restoring_prompt().await?;
+        let snapshot = fixture.controller.coordinator.submissions.snapshot()?;
         ensure!(
-            matches!(
-                stopped,
-                Err(ExecuteCommandError::Failed(CommandFailure::StopFailed))
-            ),
-            "a stop whose collection failed did not report the failed stop: {stopped:?}"
+            snapshot.suspended,
+            "Stop acknowledged with the queue still running"
         );
-        let (held_revision, control_revision) =
-            tokio::time::timeout(Duration::from_secs(120), async {
-                loop {
-                    let changed = fixture.events_changed.notified();
-                    let snapshot = fixture.controller.coordinator.submissions.snapshot()?;
-                    let held = snapshot
-                        .messages
-                        .iter()
-                        .find(|message| message.id == "prompt-input:slow-first")
-                        .context("the cancelled prompt left the queue")?;
-                    if held.delivery() == InputDelivery::Failed {
-                        break Ok::<_, anyhow::Error>((held.revision, snapshot.control_revision));
-                    }
-                    changed.await;
-                }
-            })
-            .await
-            .context("the turn held before dispatch never settled after the failed stop")??;
-        // The cancel paused the queue, so the user retries the prompt and resumes delivery. A
-        // session that never leaves the stop holds both requests, so the bound covers them.
-        let input = tokio::time::timeout(Duration::from_secs(120), async {
-            for (request_id, params) in [
-                (
-                    804,
-                    json!({"id":"retry-held-prompt","action":{
-                        "kind":"retry","id":"prompt-input:slow-first","revision":held_revision}}),
-                ),
-                (
-                    805,
-                    json!({"id":"resume-queue","control_revision":control_revision,
-                        "action":{"kind":"resume"}}),
-                ),
-            ] {
-                fixture
-                    .controller
-                    .input_request(
-                        Request {
-                            id: request_id,
-                            method: "session.input.apply".into(),
-                            params,
-                        },
-                        RuntimeMethod::SessionInputApply,
-                        &fixture.sink,
-                    )
-                    .await?;
-            }
-            Ok::<_, anyhow::Error>(fixture.dispatches.recv().await)
-        })
-        .await
-        .context("the restarted provider ran no prompt after the failed stop")??;
         ensure!(
-            matches!(&input, Some(forge_provider_api::input::PromptInput::Text(text))
-                if text == "First prompt"),
-            "the restarted provider ran another prompt: {input:?}"
+            snapshot.messages.iter().any(|message| {
+                message.text == "First prompt"
+                    && message.delivery() == crate::input::InputDelivery::Failed
+            }),
+            "the unsent draft did not survive Stop"
         );
-        Ok::<(), anyhow::Error>(())
+        fixture.run_prompt(804, "New prompt after Stop").await
     }
     .await;
     fixture.finish(scenario).await
@@ -1369,6 +1139,7 @@ impl MockOwnerFixture {
             while output.recv().await?.is_some() {}
             Ok::<_, anyhow::Error>(())
         });
+        controller.attach_agents(&sink).await?;
         controller.attach_input(&sink).await?;
         Ok(Self {
             controller,
@@ -1451,9 +1222,14 @@ impl MockOwnerFixture {
                 && crate::storage::HistoryReader::current(&self.controller.data_root)?
                     .list_exchange(&self.session)?
                     .first()
-                    .and_then(|exchange| exchange.turn.last())
-                    .is_some_and(|turn| {
-                        matches!(turn.state(), crate::turn::TurnState::Finished { .. })
+                    .is_some_and(|exchange| {
+                        // The stored child wait is the parked state. A finished turn alone
+                        // precedes it, and a command admitted in between meets a turn that is
+                        // completing, not one that waits for its children.
+                        exchange.metrics.waiting_for_agent()
+                            && exchange.turn.last().is_some_and(|turn| {
+                                matches!(turn.state(), crate::turn::TurnState::Finished { .. })
+                            })
                     });
             if parked {
                 return Ok(());
@@ -1533,6 +1309,131 @@ fn exchange_summary(exchange: &crate::exchange::Exchange) -> String {
     )
 }
 
+/// Stop can end task creation before it obtains compatibility control.
+#[tokio::test]
+async fn stop_revokes_task_creation_while_control_is_held() -> Result<()> {
+    use crate::exchange::{
+        command::{
+            Command, CommandFailure, CommandId, CommandRequest, InputControl, NewGoal, TaskCommand,
+            TaskCommandFailure,
+        },
+        journal::CommandState,
+    };
+
+    let fixture = MockOwnerFixture::start("stop-task-preparation").await?;
+    let gate = fixture
+        .controller
+        .coordinator
+        .control
+        .clone()
+        .acquire_owned()
+        .await?;
+    let operation = CommandId::new("waiting-goal")?;
+    let request = CommandRequest {
+        id: operation.clone(),
+        command: Command::Task(TaskCommand::StartGoal(NewGoal::new("The new goal".into())?)),
+        input_control: InputControl::AtExecution,
+    };
+    let controller = fixture.controller.clone();
+    let sink = fixture.sink.clone();
+    let creation = tokio::spawn(async move {
+        controller
+            .exchange_owner
+            .execute_identified(request, sink)
+            .await
+    });
+    loop {
+        let record = fixture
+            .controller
+            .exchange_owner
+            .command_status(operation.clone())
+            .await?;
+        if record.is_some_and(|record| matches!(record.state, CommandState::Active { .. })) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    super::super::cancellation::apply(
+        &fixture.controller,
+        &Request {
+            id: 2,
+            method: "session.turn.cancel".into(),
+            params: json!({"operation_id":"stop-waiting-goal","foreground_id":null}),
+        },
+        &fixture.sink,
+    )
+    .await?;
+    assert!(creation.await?.is_err());
+    let receipt = fixture
+        .controller
+        .exchange_owner
+        .command_status(operation)
+        .await?
+        .context("missing goal command receipt")?;
+    assert!(matches!(
+        receipt.completion(),
+        Some(Err(CommandFailure::Task(
+            TaskCommandFailure::PreparationStopped
+        )))
+    ));
+    assert!(fixture.controller.task_controller.current()?.is_none());
+    assert!(fixture.exchanges()?.is_empty());
+    drop(gate);
+    fixture.finish().await
+}
+
+/// A settings change waiting for a native interrupt cannot occupy the lane ahead of Stop.
+#[tokio::test]
+async fn stop_supersedes_a_settings_change_collecting_the_foreground() -> Result<()> {
+    use crate::provider::mock_response::MockResponseCommand;
+
+    let fixture = MockOwnerFixture::start("stop-settings-collection").await?;
+    fixture.hold_running_turn().await?;
+    fixture
+        .control()?
+        .dispatch(&fixture.session, MockResponseCommand::HoldInterrupt)
+        .await?;
+    let settings = super::super::native_settings::decode_command(&Request {
+        id: 1,
+        method: "session.configure".into(),
+        params: json!({"operation_id":"collect-to-configure","effort":"high"}),
+    })?;
+    let controller = fixture.controller.clone();
+    let sink = fixture.sink.clone();
+    let change = tokio::spawn(async move {
+        controller
+            .exchange_owner
+            .execute_identified(settings, sink)
+            .await
+    });
+    loop {
+        if fixture
+            .exchanges()?
+            .last()
+            .is_some_and(|exchange| exchange.collection.is_some())
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    super::super::cancellation::apply(
+        &fixture.controller,
+        &Request {
+            id: 2,
+            method: "session.turn.cancel".into(),
+            params: json!({"operation_id":"stop-held-settings"}),
+        },
+        &fixture.sink,
+    )
+    .await?;
+    assert!(change.await?.is_err());
+    assert_eq!(
+        fixture.exchanges()?[0].state(),
+        crate::exchange::ExchangeState::Cancelled
+    );
+    fixture.finish().await
+}
+
 /// A cancel that arrives while the parent waits for its children settles the exchange cancelled.
 ///
 /// The parent's own turn had already completed, so the cancel woke its parked result while the
@@ -1542,17 +1443,20 @@ fn exchange_summary(exchange: &crate::exchange::Exchange) -> String {
 async fn cancel_while_the_parent_waits_for_children_settles_cancelled() -> Result<()> {
     let mut fixture = MockOwnerFixture::start("wait-cancel").await?;
     fixture.park_parent_for_child().await?;
-    super::super::cancellation::apply(
-        &fixture.controller,
-        &Request {
-            id: 1,
-            method: "session.turn.cancel".into(),
-            params: json!({"operation_id":"wait-cancel"}),
-        },
-        &fixture.sink,
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        super::super::cancellation::apply(
+            &fixture.controller,
+            &Request {
+                id: 1,
+                method: "session.turn.cancel".into(),
+                params: json!({"operation_id":"wait-cancel"}),
+            },
+            &fixture.sink,
+        ),
     )
-    .await?;
-    super::owner_transition::settle_exchanges(&fixture.controller, &fixture.session, 1).await?;
+    .await
+    .context("Stop did not acknowledge while the parent was parked")??;
     let exchanges = fixture.exchanges()?;
     ensure!(
         exchanges[0].state() == crate::exchange::ExchangeState::Cancelled,
@@ -1565,7 +1469,20 @@ async fn cancel_while_the_parent_waits_for_children_settles_cancelled() -> Resul
         "the settled parent kept the stop label {:?}",
         exchanges[0].collection
     );
-    fixture.finish().await
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        super::owner_transition::settle_exchanges(&fixture.controller, &fixture.session, 1),
+    )
+    .await
+    .with_context(|| format!(
+        "Stop committed but did not release the conversation. Children: {}, input: {:?}, execution permits: {}",
+        fixture.controller.agent_coordinator.active_count(),
+        fixture.controller.coordinator.submissions.snapshot(),
+        fixture.controller.coordinator.execution.available_permits()
+    ))??;
+    tokio::time::timeout(Duration::from_secs(3), fixture.finish())
+        .await
+        .context("Host did not close after stopping the parked parent")?
 }
 
 /// Turning the agent tools off while a child runs applies the setting at once and stops nothing.
@@ -1671,21 +1588,36 @@ async fn exit_during_input_preparation_keeps_the_unsent_prompt_queued() -> Resul
     let generation = fixture.controller.provider_lane.write().await;
     fixture.submit("Keep this unsent prompt")?;
     let queue = &fixture.controller.coordinator.submissions;
-    while !queue.snapshot()?.messages.iter().any(|message| {
-        message.delivery() == crate::input::InputDelivery::Delivering
-    }) {
+    while !queue
+        .snapshot()?
+        .messages
+        .iter()
+        .any(|message| message.delivery() == crate::input::InputDelivery::Delivering)
+    {
         tokio::task::yield_now().await;
     }
     fixture.controller.exchange_owner.close().await;
-    while fixture.controller.exchange_owner.input_ready(fixture.sink.clone()).await.is_ok() {}
-    drop(generation);
-    tokio::time::timeout(Duration::from_secs(1), fixture.controller.finish_exchange_owner())
+    while fixture
+        .controller
+        .exchange_owner
+        .input_ready(fixture.sink.clone())
         .await
-        .context("the closed owner waited on a new foreground handoff")??;
+        .is_ok()
+    {}
+    drop(generation);
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        fixture.controller.finish_exchange_owner(),
+    )
+    .await
+    .context("the closed owner waited on a new foreground handoff")??;
 
     let snapshot = queue.snapshot()?;
     assert_eq!(snapshot.messages.len(), 1);
-    assert_eq!(snapshot.messages[0].delivery(), crate::input::InputDelivery::Queued);
+    assert_eq!(
+        snapshot.messages[0].delivery(),
+        crate::input::InputDelivery::Queued
+    );
     assert!(fixture.exchanges()?.is_empty());
     fixture.finish().await
 }
@@ -1837,4 +1769,209 @@ async fn owner_takes_a_request_between_the_events_of_a_burst() -> Result<()> {
          the request arrived, {after} when it was answered"
     );
     fixture.finish().await
+}
+
+/// Stop removes a streamed reply whose adapter had not classified it yet.
+///
+/// Claude Code and ACP learn a message's role late: a tool call marks the prose before it as
+/// commentary, and the end of the turn marks the last pending prose as the response. A stop
+/// commits the exchange as cancelled and kills the provider before the adapter can settle
+/// anything, so the reply stayed in the transcript under `Cancelled`, cut off mid-word, while
+/// the replies of Codex and Copilot, which name the response when it starts, disappeared.
+#[tokio::test]
+async fn stop_removes_an_unclassified_streamed_reply_from_the_transcript() -> Result<()> {
+    use crate::exchange::command::{
+        CancelExchangeRequest, CancellationOutcome, CancelledInputPolicy, Command, CommandOutcome,
+    };
+    use forge_buffer::identity::{DocumentId, ViewId};
+    use forge_provider_api::{
+        AdapterActivity, AgentMessageRole, AgentMessageStart, ItemEvent, ItemId, ItemStart,
+        MessageClassification, MessageItemEvent,
+    };
+
+    let fixture = tempfile::tempdir()?;
+    crate::checks::configure_fixture(fixture.path());
+    let service = super::bootstrap::service();
+    service
+        .open_session(1, initialize(&fixture, "mock"))
+        .await?;
+    let registry = service.registry().await?;
+    let session_id = registry.initial_session_id().to_owned();
+    let controller = registry.resolve(&session_id).await?;
+    let native = crate::provider::test_support::EventFixtureProvider::new(
+        forge_providers::registry::descriptor(
+            &forge_providers::registry::nonselectable_id().unwrap(),
+        )
+        .unwrap(),
+        move |request, sink, start, mut cancelled| async move {
+            start.observed(1).await?;
+            let address = crate::provider::test_support::address(&request.scope);
+            let item = |id: &str, event| AdapterActivity::Item {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+                item_id: ItemId::new(id).expect("fixture item ID is valid"),
+                event,
+            };
+            let prose = |text: &str, classification| {
+                ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
+                    text: text.into(),
+                    classification,
+                }))
+            };
+            for activity in [
+                item(
+                    "streamed-commentary",
+                    prose(
+                        "Commentary before the reply",
+                        MessageClassification::Known(AgentMessageRole::Commentary),
+                    ),
+                ),
+                item(
+                    "streamed-reply",
+                    prose("The reply starts", MessageClassification::Unclassified),
+                ),
+                item(
+                    "streamed-reply",
+                    ItemEvent::Message {
+                        event: MessageItemEvent::Delta(" and stops mid-wo".into()),
+                    },
+                ),
+            ] {
+                sink.send_wait(activity).await?;
+            }
+            // A killed provider reports nothing further: neither a role nor a completion.
+            while !*cancelled.borrow() {
+                cancelled
+                    .changed()
+                    .await
+                    .map_err(|_| crate::provider::ProviderError::Cancelled)?;
+            }
+            Ok(crate::provider::test_support::native_result(
+                &request,
+                forge_provider_api::turn::TurnOutcome::Interrupted,
+            ))
+        },
+    );
+    let provider_fixture = crate::provider::test_support::ProviderTestSession::from_native(native)?;
+    *controller.provider.write().unwrap() = provider_fixture.provider_handle();
+    let presentation = {
+        let mut broker = controller.broker.lock().await;
+        broker.set_provider_for_test(provider_fixture.provider_handle());
+        broker.presentation()
+    };
+    let document = DocumentId("transcript:stopped-reply".into());
+    presentation.lock().unwrap().open(
+        document.clone(),
+        ViewId("view:stopped-reply".into()),
+        Default::default(),
+    )?;
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    let reader = tokio::spawn(async move {
+        while output.recv().await?.is_some() {}
+        Ok::<(), anyhow::Error>(())
+    });
+    controller.attach_input(&sink).await?;
+    let scenario = async {
+        prompt::apply(
+            &controller,
+            Request {
+                id: 2,
+                method: "session.prompt.submit".into(),
+                params: json!({"operation_id":"stopped-reply-input","text":"Answer at length"}),
+            },
+            &sink,
+        )
+        .await?;
+        let text = || -> Result<String> {
+            Ok(presentation
+                .lock()
+                .unwrap()
+                .snapshot(&document)?
+                .block
+                .iter()
+                .flat_map(|block| block.text.rows())
+                .collect::<Vec<_>>()
+                .join("\n"))
+        };
+        while !text()?.contains("The reply starts and stops mid-wo") {
+            tokio::task::yield_now().await;
+        }
+        let result = controller
+            .exchange_owner
+            .execute_command(Command::CancelExchange(CancelExchangeRequest {
+                input: CancelledInputPolicy::RestoreIfUnconsumed,
+                foreground: Default::default(),
+            }))
+            .await?;
+        let CommandOutcome::Cancelled(CancellationOutcome::Cancelled { exchange }) = result.outcome
+        else {
+            anyhow::bail!(
+                "Stop did not keep the answered exchange: {:?}",
+                result.outcome
+            );
+        };
+        let saved = SqliteStore::read_only(&controller.data_root)?
+            .load_exchange(exchange.as_str())?
+            .context("stopped exchange disappeared")?;
+        ensure!(saved.state() == crate::exchange::ExchangeState::Cancelled);
+        let shown = |text: &str| -> Result<bool> {
+            let message = saved
+                .turn
+                .iter()
+                .flat_map(|turn| turn.messages())
+                .find(|message| message.text() == text)
+                .with_context(|| format!("history lost the message {text:?}"))?;
+            ensure!(
+                message.state() == crate::turn::MessageState::Interrupted,
+                "the stop left {text:?} {:?}",
+                message.state()
+            );
+            let node = saved
+                .node_list
+                .iter()
+                .find(|node| {
+                    matches!(
+                        node,
+                        crate::exchange::ExchangeNode::TurnContent {
+                            item: crate::turn::TurnItem::Message { id },
+                            ..
+                        } if id == message.id()
+                    )
+                })
+                .with_context(|| format!("the exchange lost the node of {text:?}"))?;
+            Ok(saved.displays_node(node))
+        };
+        ensure!(
+            !shown("The reply starts and stops mid-wo")?,
+            "the stopped exchange still shows its interrupted reply"
+        );
+        ensure!(
+            shown("Commentary before the reply")?,
+            "the stop hid interrupted commentary"
+        );
+        let live = text()?;
+        ensure!(
+            !live.contains("stops mid-wo"),
+            "the live transcript kept the interrupted reply:\n{live}"
+        );
+        {
+            let mut owner = presentation.lock().unwrap();
+            owner.close(&document)?;
+            owner.open(
+                document.clone(),
+                ViewId("view:reopened-stopped-reply".into()),
+                Default::default(),
+            )?;
+        }
+        let reopened = text()?;
+        ensure!(
+            !reopened.contains("stops mid-wo"),
+            "the reopened transcript kept the interrupted reply:\n{reopened}"
+        );
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    service.shutdown(Duration::from_secs(5)).await?;
+    reader.abort();
+    scenario
 }

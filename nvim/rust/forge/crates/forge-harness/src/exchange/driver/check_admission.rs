@@ -360,16 +360,7 @@ impl ExchangeDriver {
                     .snapshot()
                     .map_err(InputOfferError::Queue)
                     .and_then(|input| {
-                        if input.suspended
-                            || input.messages.iter().any(|message| {
-                                matches!(message.purpose, crate::input::InputPurpose::User)
-                                    && !matches!(
-                                        message.delivery(),
-                                        crate::input::InputDelivery::Accepted
-                                            | crate::input::InputDelivery::Delivering
-                                    )
-                            })
-                        {
+                        if input.user_input_waiting() {
                             return Ok(false);
                         }
                         Ok(

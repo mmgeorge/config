@@ -8,7 +8,7 @@ use super::queue::QueuedCommand;
 use super::rollback_run::{RollbackEvent, RollbackRun};
 use super::services::OwnerServices;
 use super::task_command::{TaskCommandEvent, TaskCommandRun};
-use super::transition::{ExchangeStop, StopIntent, TransitionEvent, TurnStatus};
+use super::transition::TurnStatus;
 
 /// Own exactly one caller command while its asynchronous stages progress.
 pub(super) enum ActiveCommand {
@@ -24,21 +24,24 @@ pub(super) enum ActiveCommand {
     Configuration(QueuedCommand),
     /// Execution permission changes retain collection, commit, and replacement handoff stages.
     NativeCommand(Box<NativeCommandRun>),
-    /// Cancellation retains collection and checkpoint ownership through settlement.
-    Cancel {
-        command: QueuedCommand,
-        transition: Box<ExchangeStop>,
-    },
 }
 
 impl ActiveCommand {
+    /// Identify commands whose pending work can be retired by an explicit Stop.
+    pub(super) fn can_stop(&self) -> bool {
+        match self {
+            Self::Task(run) => run.can_stop(),
+            Self::NativeCommand(run) => run.can_stop(),
+            _ => false,
+        }
+    }
+
     /// Permit a command's exact replacement foreground without reopening its prior invocation's tool gate.
     pub(super) fn authorizes_foreground(&self, work: uuid::Uuid) -> bool {
         match self {
             Self::NativeCommand(run) => run.authorizes_foreground(work),
             Self::Task(_)
             | Self::Rollback(_)
-            | Self::Cancel { .. }
             | Self::Agent(_)
             | Self::Input(_)
             | Self::Configuration(_) => false,
@@ -50,14 +53,12 @@ impl ActiveCommand {
             Self::Task(run) => run.take_collection_signal(),
             Self::NativeCommand(run) => run.take_collection_signal(),
             Self::Rollback(run) => run.take_collection_signal(),
-            Self::Cancel { transition, .. } => transition.take_collection_signal(),
             Self::Agent(_) | Self::Input(_) | Self::Configuration(_) => None,
         }
     }
     /// Close new invocation tools only for stages that require execution quiescence.
     pub(super) fn closes_tool_admission(&self) -> bool {
         match self {
-            Self::Cancel { .. } => true,
             Self::Rollback(run) => run.closes_tool_admission(),
             Self::NativeCommand(run) => run.closes_tool_admission(),
             Self::Task(run) => run.closes_tool_admission(),
@@ -72,8 +73,7 @@ impl ActiveCommand {
             | Self::Rollback(_)
             | Self::Task(_)
             | Self::Input(_)
-            | Self::Configuration(_)
-            | Self::Cancel { .. } => false,
+            | Self::Configuration(_) => false,
         }
     }
 
@@ -96,142 +96,7 @@ impl ActiveCommand {
                 | ConfigurationChange::CheckPreferences(_)
                 | ConfigurationChange::InputTimeouts(_),
             ) => Self::Configuration(command),
-            Command::CancelExchange(request) => {
-                let transition = ExchangeStop::start_at(
-                    command.record.request.id.clone(),
-                    StopIntent::Cancel(request.input),
-                    services,
-                    None,
-                    None,
-                    command.admitted_at,
-                );
-                Self::Cancel {
-                    command,
-                    transition: Box::new(transition),
-                }
-            }
-        }
-    }
-
-    /// Commit cancellation's local intent before any asynchronous acquisition can time out.
-    ///
-    /// Only cancellation locks the broker. Every other command starts without waiting on a
-    /// busy session's broker, so local policy commits while a turn holds it.
-    pub(super) async fn pin_cancellation_target(
-        &mut self,
-        foreground: &TurnStatus,
-        dispatch: Option<&mut crate::broker::TurnTransaction>,
-        broker: &tokio::sync::Mutex<crate::broker::HarnessBroker>,
-        services: &OwnerServices,
-    ) -> Result<
-        (
-            Vec<forge_protocol::message::SessionEvent>,
-            Option<crate::input::InputUpdate>,
-        ),
-        super::transition::TransitionFailure,
-    > {
-        match self {
-            Self::Cancel {
-                command,
-                transition,
-            } => {
-                let mut broker = broker.lock().await;
-                let broker = &mut *broker;
-                let Command::CancelExchange(request) = &command.record.request.command else {
-                    unreachable!("the active cancellation retains its cancellation request")
-                };
-                let input = if request.input
-                    == super::command::CancelledInputPolicy::RestoreIfUnconsumed
-                    && dispatch
-                        .as_deref()
-                        .is_some_and(crate::broker::TurnTransaction::output_free)
-                {
-                    forge_provider_api::operations::InterruptInput::WithdrawUnanswered
-                } else {
-                    forge_provider_api::operations::InterruptInput::Retain
-                };
-                transition.pin_cancellation_target(
-                    foreground,
-                    broker,
-                    services.observer.session_id(),
-                    input,
-                )?;
-                let foreground_absent = matches!(
-                    dispatch.as_deref(),
-                    None | Some(crate::broker::TurnTransaction::Done(_))
-                );
-                // Mark the canonical foreground before pausing its task revokes callback authority.
-                // Otherwise the same update can misclassify that intentional revocation as failure.
-                if let Some(dispatch) = dispatch {
-                    match dispatch {
-                        crate::broker::TurnTransaction::Admitting(_)
-                        | crate::broker::TurnTransaction::Running { .. }
-                        | crate::broker::TurnTransaction::Finalizing { .. } => {
-                            let action = broker
-                                .step_foreground(
-                                    dispatch,
-                                    crate::broker::ForegroundSignal::CollectionStarted(
-                                        crate::broker::ForegroundCollection::Cancel(request.input),
-                                    ),
-                                )
-                                .map_err(super::transition::TransitionFailure::Domain)?;
-                            if !matches!(action, crate::broker::ForegroundAction::Wait) {
-                                return Err(super::transition::TransitionFailure::Uncertain);
-                            }
-                        }
-                        crate::broker::TurnTransaction::Done(_)
-                        | crate::broker::TurnTransaction::Transitioning => {}
-                    }
-                }
-                broker
-                    .cancel_question_delivery()
-                    .map_err(super::transition::TransitionFailure::Domain)?;
-                // A cancel pauses the queue only when it stops something: foreground work or a
-                // task with an attempt to stop, which `owner_cancel_local` pauses below. With neither, the
-                // status row may still have read `Working` after a turn ended, and pausing would
-                // strand every queued message, including one held open for editing, with
-                // nothing left to resume delivery.
-                let task_pauses = services
-                    .tasks
-                    .current()
-                    .map_err(super::transition::TransitionFailure::Domain)?
-                    .is_some_and(|task| crate::broker::interrupt_pauses(task.status()));
-                let mut input = if foreground_absent && !task_pauses {
-                    None
-                } else {
-                    Some(
-                        services
-                            .input
-                            .suspend(true, Some(command.record.request.id.as_str()))
-                            .map_err(super::transition::TransitionFailure::Domain)?,
-                    )
-                };
-                // Without foreground work, a restoring cancel targets the prompt that was
-                // submitted but not yet claimed, and returns it to the composer.
-                if foreground_absent
-                    && request.input == super::command::CancelledInputPolicy::RestoreIfUnconsumed
-                    && let Some(retracted) = services
-                        .input
-                        .retract_unclaimed_submission(command.record.request.id.as_str())
-                        .map_err(super::transition::TransitionFailure::Domain)?
-                {
-                    input = Some(retracted);
-                }
-                let (prior, events) = broker
-                    .owner_cancel_local(None)
-                    .map_err(super::transition::TransitionFailure::Domain)?;
-                debug_assert!(
-                    prior.is_none(),
-                    "task-only cancellation has no exchange finalization"
-                );
-                Ok((events, input))
-            }
-            Self::Agent(_)
-            | Self::Rollback(_)
-            | Self::Task(_)
-            | Self::Input(_)
-            | Self::Configuration(_)
-            | Self::NativeCommand(_) => Ok((Vec::new(), None)),
+            Command::CancelExchange(_) => unreachable!("Stop commits directly in the owner"),
         }
     }
 
@@ -244,7 +109,6 @@ impl ActiveCommand {
             Self::Input(run) => &mut run.command,
             Self::Configuration(command) => command,
             Self::NativeCommand(run) => &mut run.command,
-            Self::Cancel { command, .. } => command,
         }
     }
 
@@ -260,8 +124,7 @@ impl ActiveCommand {
             | Self::Rollback(_)
             | Self::Input(_)
             | Self::Configuration(_)
-            | Self::NativeCommand(_)
-            | Self::Cancel { .. } => {}
+            | Self::NativeCommand(_) => {}
         }
     }
 
@@ -273,8 +136,7 @@ impl ActiveCommand {
             | Self::Rollback(_)
             | Self::Input(_)
             | Self::Configuration(_)
-            | Self::NativeCommand(_)
-            | Self::Cancel { .. } => {}
+            | Self::NativeCommand(_) => {}
         }
     }
 
@@ -292,9 +154,6 @@ impl ActiveCommand {
             Self::Configuration(_) => CommandEvent::Configuration,
             Self::NativeCommand(run) => {
                 CommandEvent::NativeCommand(run.next(foreground.clone()).await)
-            }
-            Self::Cancel { transition, .. } => {
-                CommandEvent::Cancel(transition.next(foreground.clone()).await)
             }
         }
     }
@@ -314,6 +173,4 @@ pub(super) enum CommandEvent {
     NativeCommand(NativeCommandEvent),
     /// Prepared input evidence must be revalidated before committing input state.
     Input(Result<PreparedInput, CommandFailure>),
-    /// Collection/settlement evidence advances only the selected cancellation.
-    Cancel(TransitionEvent),
 }

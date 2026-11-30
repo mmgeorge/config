@@ -376,3 +376,67 @@ fn release_of_one_message_keeps_the_rest_of_its_edit_reserved() -> Result<()> {
     assert_eq!(reservation("later").as_deref(), Some("editor"));
     Ok(())
 }
+
+/// A Stop with nothing running leaves a prompt that the paused queue holds where it is.
+///
+/// A steer that a Stop finds unclaimed stays in the paused queue with its automatic intent. The
+/// next Stop found no work, took that steer for a prompt submitted a moment earlier, and
+/// retracted it, so the editor moved a listed queue entry into the composer. Only a running
+/// queue can start an unclaimed prompt behind the Stop, so only there is it retracted.
+#[test]
+fn idle_stop_leaves_a_prompt_the_paused_queue_holds() -> Result<()> {
+    let input = SessionInputQueue::default();
+    let automatic = |id: &str| {
+        let mut operation = submit(id);
+        if let InputAction::Submit { message } = &mut operation.action {
+            message.intent = InputIntent::Auto;
+        }
+        operation
+    };
+    input.apply(automatic("held-steer"))?;
+    input.suspend_for_stop("stop", None)?;
+    let held = input.snapshot()?;
+
+    assert!(
+        input.retract_unclaimed_submission("idle-stop")?.is_none(),
+        "an idle Stop retracted a prompt the paused queue held"
+    );
+    let after = input.snapshot()?;
+    assert_eq!(after.revision, held.revision);
+    assert_eq!(
+        after
+            .messages
+            .iter()
+            .map(|message| (message.id.as_str(), message.delivery()))
+            .collect::<Vec<_>>(),
+        [("held-steer", InputDelivery::Queued)]
+    );
+
+    // A running queue would start the prompt right behind the Stop, so the Stop retracts it.
+    let running = SessionInputQueue::default();
+    running.apply(automatic("unclaimed"))?;
+    let retracted = running
+        .retract_unclaimed_submission("early-stop")?
+        .context("an early Stop left the unclaimed prompt to start")?;
+    assert_eq!(retracted.retracted.as_deref(), Some("unclaimed"));
+    Ok(())
+}
+
+/// Every delivery state has one Stop disposition, and a message without a receipt is never
+/// queued again: only receipt evidence can show that a claimed message did not reach the provider.
+#[test]
+fn stop_disposition_covers_every_delivery_without_a_receipt() {
+    for (delivery, disposition) in [
+        (InputDelivery::Queued, StopDisposition::Held),
+        (InputDelivery::Delivering, StopDisposition::KeptInExchange),
+        (InputDelivery::Unknown, StopDisposition::KeptInExchange),
+        (InputDelivery::Accepted, StopDisposition::KeptInExchange),
+        (InputDelivery::Failed, StopDisposition::AwaitsRetry),
+    ] {
+        assert_eq!(
+            StopDisposition::of(delivery, None),
+            disposition,
+            "{delivery:?}"
+        );
+    }
+}

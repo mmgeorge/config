@@ -15,6 +15,19 @@ pub trait ProcessOwner: Send + Sync {
         &self,
         command: Command,
     ) -> std::io::Result<Box<dyn process_wrap::tokio::ChildWrapper>>;
+
+    /// Record use of a runtime that manages its own launch and owns the only collection handle.
+    fn register_external(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    /// Name the process of a runtime registered through [`Self::register_external`].
+    ///
+    /// The owner cannot contain a runtime it did not launch, so it finds the runtime's process
+    /// tree through this id when it stops the work or recovers after a host exit.
+    fn adopt_external(&self, _process_id: u32) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Resolve platform launch shims without changing process ownership.
@@ -84,8 +97,8 @@ fn resolve_executable(
     if qualified && !platform_default {
         return None;
     }
-    let launch_directory = (qualified || (cfg!(windows) && platform_default))
-        .then(|| working_directory.to_path_buf());
+    let launch_directory =
+        (qualified || (cfg!(windows) && platform_default)).then(|| working_directory.to_path_buf());
     // Relative PATH entries can resolve inside the checkout that started this process.
     let path_directory = std::env::split_paths(search_path)
         .filter(|directory| !qualified && (platform_default || directory.is_absolute()))
@@ -237,7 +250,8 @@ mod tests {
         std::fs::write(workspace_bin.join("agy.exe"), [])?;
         std::fs::write(&installed_executable, [])?;
         let relative_entries = [Path::new(""), Path::new("."), Path::new("bin")];
-        let checkout_path = std::env::join_paths(relative_entries).map_err(std::io::Error::other)?;
+        let checkout_path =
+            std::env::join_paths(relative_entries).map_err(std::io::Error::other)?;
         let search_path =
             std::env::join_paths(relative_entries.into_iter().chain([installation.as_path()]))
                 .map_err(std::io::Error::other)?;

@@ -1262,7 +1262,11 @@ impl AgentCoordinator {
     /// channel, which also carries every child observation, so the child is signalled here and
     /// the broker still cancels its queued tasks and records the interrupt on arrival. A target
     /// whose child has since started another task signals nothing.
-    pub(crate) fn signal_user_interrupt(&self, target: &AgentTarget) {
+    pub(crate) fn signal_user_interrupt(
+        &self,
+        target: &AgentTarget,
+        observed_task: Option<&str>,
+    ) -> bool {
         let mut state = self.state.lock().expect("agent state poisoned");
         let latest_task_id = state
             .task_by_id
@@ -1270,12 +1274,23 @@ impl AgentCoordinator {
             .filter(|task| task.agent_id == target.agent_id)
             .max_by_key(|task| task.ordinal)
             .map(|task| task.id.clone());
-        if latest_task_id == target.task_id
-            && let Some(execution) = state.execution_by_agent.get_mut(&target.agent_id)
-        {
+        if latest_task_id != target.task_id {
+            return false;
+        }
+        let execution = state.execution_by_agent.get_mut(&target.agent_id);
+        if observed_task.is_some_and(|expected| {
+            latest_task_id.as_deref() != Some(expected)
+                && !execution
+                    .as_ref()
+                    .is_some_and(|execution| execution.active_task_id == expected)
+        }) {
+            return false;
+        }
+        if let Some(execution) = execution {
             execution.interrupted_by.get_or_insert(AgentSource::User);
             execution.cancellation.send_replace(true);
         }
+        true
     }
 
     /// Stop every running child for a user's interrupt of all children before it is queued.
@@ -1324,19 +1339,6 @@ impl AgentCoordinator {
             "the selected child task changed before the command applied"
         );
         Ok(())
-    }
-
-    /// Observe collection without mistaking a replacement task for the selected work.
-    pub(crate) fn target_collected(&self, target: &AgentTarget) -> Result<bool> {
-        self.validate_target(target)?;
-        let state = self.state.lock().expect("agent state poisoned");
-        Ok(!state.execution_by_agent.contains_key(&target.agent_id)
-            && !state.pending_launches.iter().any(|id| {
-                state
-                    .task_by_id
-                    .get(id)
-                    .is_some_and(|task| task.agent_id == target.agent_id)
-            }))
     }
 
     pub fn resolve(&self, target: &str) -> Result<Agent> {
@@ -1698,6 +1700,29 @@ impl AgentCoordinator {
             .expect("agent state poisoned")
             .execution_by_agent
             .len()
+    }
+
+    /// Count child work still visible as running in the conversation.
+    pub(crate) fn visible_active_count(&self) -> usize {
+        self.state
+            .lock()
+            .expect("agent state poisoned")
+            .execution_by_agent
+            .values()
+            .filter(|execution| {
+                !execution.cleanup_failed && execution.interrupted_by != Some(AgentSource::User)
+            })
+            .count()
+    }
+
+    /// Capture the task whose execution slot this exact agent still holds.
+    pub(crate) fn active_task_id(&self, agent_id: &str) -> Option<String> {
+        self.state
+            .lock()
+            .expect("agent state poisoned")
+            .execution_by_agent
+            .get(agent_id)
+            .map(|execution| execution.active_task_id.clone())
     }
 
     /// Count child executions still running, and those whose turn ended with failed cleanup.

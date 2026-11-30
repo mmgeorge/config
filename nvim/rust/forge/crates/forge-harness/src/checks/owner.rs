@@ -248,6 +248,8 @@ struct CheckToolReceipt {
     request: RunRequest,
     run_id: String,
     state: CheckToolReceiptState,
+    #[serde(default)]
+    result_generation: u64,
 }
 
 impl CheckToolReceipt {
@@ -304,25 +306,82 @@ pub(crate) struct CheckOwnerCompletion {
 impl CheckOwnerRuns {
     /// Recover admitted tool runs; automatic and plan checks have no tool receipt.
     pub(crate) fn result_sources(&self) -> anyhow::Result<Vec<(String, String)>> {
+        let generation = self.result_generation()?;
+        Ok(self
+            .receipts()?
+            .into_iter()
+            .filter_map(|receipt| {
+                (matches!(receipt.state, CheckToolReceiptState::Admitted)
+                    && receipt.result_generation == generation)
+                    .then(|| {
+                        (
+                            receipt.run_id,
+                            receipt.scope.exchange_id.as_str().to_owned(),
+                        )
+                    })
+            })
+            .collect())
+    }
+
+    /// Clear an inbox restored after Stop advanced its result generation.
+    pub(crate) fn recover_retired_inputs(
+        &self,
+        inbox: &crate::input::SessionInputQueue,
+    ) -> anyhow::Result<()> {
+        if inbox.snapshot()?.messages.is_empty() {
+            return Ok(());
+        }
+        let generation = self.result_generation()?;
+        if generation == 0 {
+            return Ok(());
+        }
+        let retired = self
+            .receipts()?
+            .into_iter()
+            .filter(|receipt| receipt.result_generation < generation)
+            .map(|receipt| receipt.run_id)
+            .collect();
+        inbox.retire_stopped_check_inputs(Some(&retired))
+    }
+
+    fn receipts(&self) -> anyhow::Result<Vec<CheckToolReceipt>> {
         let directory = self.runner.root.join("owner-receipts");
         if !directory.try_exists()? {
             return Ok(Vec::new());
         }
-        let mut sources = Vec::new();
+        let mut receipts = Vec::new();
         for entry in std::fs::read_dir(directory)? {
             let path = entry?.path();
             if path.extension().is_none_or(|extension| extension != "json") {
                 continue;
             }
-            let receipt: CheckToolReceipt = crate::codec::from_slice(&std::fs::read(path)?)?;
-            if matches!(receipt.state, CheckToolReceiptState::Admitted) {
-                sources.push((
-                    receipt.run_id,
-                    receipt.scope.exchange_id.as_str().to_owned(),
-                ));
-            }
+            receipts.push(crate::codec::from_slice(&std::fs::read(path)?)?);
         }
-        Ok(sources)
+        Ok(receipts)
+    }
+
+    /// Retire the result authority of every tool check admitted before an explicit Stop.
+    pub(crate) fn retire_results(&self) -> anyhow::Result<()> {
+        if !self.runner.root.join("owner-receipts").try_exists()? {
+            return Ok(());
+        }
+        let generation = self
+            .result_generation()?
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("check result generation exhausted"))?;
+        write_receipt(
+            &self.runner.root.join("check-result-generation.json"),
+            &generation,
+        )
+    }
+
+    /// Keep replay of the original run independent of its authority to deliver a result.
+    fn result_generation(&self) -> anyhow::Result<u64> {
+        match std::fs::read(self.runner.root.join("check-result-generation.json")) {
+            Ok(bytes) => Ok(crate::codec::from_slice(&bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Require observed worker collection before publishing terminal run evidence.
@@ -491,6 +550,9 @@ impl CheckOwnerRuns {
             request,
             run_id: run.id.clone(),
             state: CheckToolReceiptState::Reserved,
+            result_generation: self
+                .result_generation()
+                .map_err(CheckOwnerFailure::Worker)?,
         };
         write_receipt(&receipt_path, &receipt).map_err(CheckOwnerFailure::Worker)?;
         let (run_id, receiver) = match self.runner.launch_owned(run, sink, Some(cancelled)) {
@@ -546,16 +608,24 @@ impl CheckOwnerRuns {
             .join(format!("{}.json", crate::plan::digest(&identity))))
     }
 
-    /// Interrupt every retained run during owner shutdown without discarding collection futures.
+    /// Interrupt every retained run and preserve all collection futures.
     pub(crate) fn cancel_all(&self) -> Result<(), CheckOwnerFailure> {
+        let mut failures = Vec::new();
         for run_id in self.scopes.keys() {
             if let Some(stop) = self.discoveries.get(run_id) {
                 let _ = stop.send(true);
                 continue;
             }
-            self.runner
-                .cancel_for_collection(run_id)
-                .map_err(CheckOwnerFailure::Worker)?;
+            if let Err(error) = self.runner.cancel_for_collection(run_id) {
+                failures.push(format!("{run_id}: {error:#}"));
+            }
+        }
+        if !failures.is_empty() {
+            failures.sort_unstable();
+            return Err(CheckOwnerFailure::Worker(anyhow::anyhow!(
+                "could not cancel check runs: {}",
+                failures.join(", ")
+            )));
         }
         Ok(())
     }
@@ -601,7 +671,7 @@ impl CheckOwnerRuns {
 }
 
 /// Commit admission evidence before acknowledging a start or allowing it to be replayed.
-fn write_receipt(path: &std::path::Path, receipt: &CheckToolReceipt) -> anyhow::Result<()> {
+fn write_receipt(path: &std::path::Path, receipt: &impl Serialize) -> anyhow::Result<()> {
     use std::io::Write;
     let directory = path
         .parent()
@@ -649,6 +719,7 @@ mod tests {
                 request: RunRequest::default(),
                 run_id: "run".into(),
                 state: CheckToolReceiptState::Admitted,
+                result_generation: 0,
             },
         )?;
         owner.scopes.insert("run".into(), scope.clone());
@@ -667,6 +738,8 @@ mod tests {
             owner.result_sources()?,
             vec![("run".into(), "exchange".into())]
         );
+        owner.retire_results()?;
+        assert!(owner.result_sources()?.is_empty());
         Ok(())
     }
 
@@ -687,6 +760,7 @@ mod tests {
             request: request.clone(),
             run_id: "original-run".into(),
             state: CheckToolReceiptState::Reserved,
+            result_generation: 0,
         };
         write_receipt(&path, &receipt)?;
         let reopened: CheckToolReceipt = crate::codec::from_slice(&std::fs::read(&path)?)?;

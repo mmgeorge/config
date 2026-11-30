@@ -1050,7 +1050,7 @@ local function start_check()
   return run_id
 end
 local function settled()
-  return not state.checks_running and not state.cleanup_operation_id and not require("forge.views.harness.activity").busy(state)
+  return not state.checks_running and not state.stop_request_id and not require("forge.views.harness.activity").busy(state)
     and #(state.input and state.input.drafts or {}) == 0
     and #state.queue == 0 and #state.pending_steer == 0 and #(state.pending_submit or {}) == 0
 end
@@ -1077,8 +1077,8 @@ wait_until(function() return rows():find("Mock response: Report progress without
 eq(request("session.check.status", { run_id = run_id }).state, "running")
 compose("")
 keymap.invoke("<C-c>", { window = state.composer_win })
--- The interruption owns cleanup_operation_id from Ctrl-C until its host settlement.
-assert(state.cleanup_operation_id, "Ctrl-C did not start a pause")
+-- Track the pending Stop request while the next input is submitted.
+assert(state.stop_request_id, "Ctrl-C did not start a pause")
 local text = "Replacement during pause"
 compose(text)
 keymap.invoke("<C-s>", { window = state.composer_win })
@@ -1087,7 +1087,7 @@ wait_until(function() return buffer.line(state.composer_buf, 1) == "" end,
   "Ctrl-S did not capture the replacement", { timeout_ms = 1000 })
 wait_until(function() return settled() and rows():find(text, 1, true) end,
   "Ctrl-S did not complete its replacement", { timeout_ms = 4000, context = function()
-    return vim.inspect({ operation = state.cleanup_operation_id,
+    return vim.inspect({ operation = state.stop_request_id,
       drafts = state.input.drafts, notice = state.execution_notice, busy = require("forge.views.harness.activity").busy(state),
       input = request("session.input.get"), queue = state.queue,
       steering = state.pending_steer, submitting = state.pending_submit, errors = errors,
@@ -3001,7 +3001,7 @@ do
 end
 end
 -- requires-forge-host
-T["cancellation_restores_prompt_and_clears_status"] = function()
+T["stop_preserves_confirmed_input_and_labels_uncertain_resend"] = function()
   local mock_provider = dofile("nvim/lua/forge/tests/support/mock_provider.lua")
   local workspace = temp.directory("cancellation-workspace")
   vim.fn.writefile({ '{"checks":{}}' }, workspace .. "/.forge.json")
@@ -3018,6 +3018,7 @@ T["cancellation_restores_prompt_and_clears_status"] = function()
     "Harness did not start")
   local client = require("forge.client")
   local controller = require("forge.views.harness.controller")
+  local warnings = notify.capture({ min_level = vim.log.levels.WARN, notifications = true })
   local function request(parameters)
     local completion = {}
     client.request({ session_id = state.session.id, method = "session.provider.mock_response", params = parameters },
@@ -3026,81 +3027,64 @@ T["cancellation_restores_prompt_and_clears_status"] = function()
     eq(completion.failure, nil)
     return completion.result
   end
-  local function pending_status()
-    for _, current_buffer in ipairs(vim.api.nvim_list_bufs()) do
-      if vim.bo[current_buffer].filetype == "ForgeHarnessStatus"
-        and buffer.text(current_buffer):find("Cancellation pending", 1, true) then return true end
-    end
-    return false
-  end
   for scenario_index, scenario in ipairs({
-    { prompt = "Restore the cancelled prompt", acceptance = "before_response" },
-    { prompt = "Restore before acceptance\n日本語", acceptance = "after_response" },
-    { prompt = "Recover the original prompt", acceptance = "before_response", newer = "Keep newer typing" },
+    { prompt = "Keep the accepted prompt in history", acceptance = "before_response" },
+    { prompt = "Uncertain delivery\n日本語", acceptance = "after_response", resend = true },
+    { prompt = "Preserve newer typing", acceptance = "before_response", newer = "Keep newer typing" },
   }) do
     local barrier = "cancel-boundary-" .. scenario_index
+    -- An accepted prompt stays in its exchange only once the provider has shown that it took
+    -- the prompt, so the confirmed scenarios stream output before the Stop.
+    local started = "Started turn " .. scenario_index
+    local steps = { { kind = "barrier", id = barrier } }
+    if not scenario.resend then
+      table.insert(steps, 1, { kind = "message", content = "response", text = started })
+    end
     request({ operation = "script", script = { acceptance = scenario.acceptance,
-      steps = { { kind = "barrier", id = barrier } }, terminal = "completed" } })
+      steps = steps, terminal = "completed" } })
     vim.api.nvim_set_current_win(state.composer_win)
     buffer.set(state.composer_buf, vim.split(scenario.prompt, "\n", { plain = true }))
     keymap.invoke("<C-s>")
     request({ operation = "wait", id = barrier })
+    if not scenario.resend then
+      wait_until(function() return buffer.text(state.transcript_buf):find(started, 1, true) ~= nil end,
+        "The turn's output did not render")
+    end
     if scenario.newer then buffer.set(state.composer_buf, { scenario.newer }) end
-    -- The status row reads `Stopping` for the whole stop, so a stop that settles at once adds
-    -- no notice; one notice per phase replaced the row's text four times within a second.
-    local notices = {}
-    local diagnostic = require("forge.views.harness.diagnostic")
-    local set_diagnostic = diagnostic.set
-    diagnostic.set = function(owner, key, text, ...)
-      if key == "cleanup_notice" and text then notices[#notices + 1] = text end
-      return set_diagnostic(owner, key, text, ...)
-    end
-    controller.cancel_turn()
-    local operation = state.cleanup_request_id
-    controller.cancel_turn()
-    eq(state.cleanup_request_id, operation)
-    -- The host keeps the retracted prompt as an unsent entry. The editor restores the composer
-    -- after the removal receipt and leaves the entry queued when the composer holds newer text.
-    -- The submitted prompt can still be queued in this view when the wait starts, so the newer-text
-    -- scenario waits for the unsent entry itself instead of for a count the prompt also satisfies.
-    wait_until(function()
-      if not (state.cancellation and state.cancellation.phase == "settled") then return false end
-      if not scenario.newer then
-        return #state.input.confirmed == 0 and buffer.text(state.composer_buf) == scenario.prompt
-      end
-      return #state.input.confirmed == 1 and state.input.confirmed[1].delivery == "failed"
-    end, "Cancellation did not settle its input")
-    eq(buffer.text(state.composer_buf), scenario.newer or scenario.prompt)
-    if scenario.newer then
-      local unsent = state.queue[1]
-      eq({ unsent.text, unsent.delivery, unsent.local_only }, { scenario.prompt, "failed" })
-      require("forge.views.harness.input_state").perform(state,
-        { kind = "remove", id = unsent.id, revision = unsent.revision })
-      wait_until(function() return #state.input.confirmed == 0 end, "Removing the unsent prompt did not settle")
-    end
-    eq(#state.queue, 0)
-    wait_until(function() return not pending_status() end, "Settled cancellation retained its pending status")
-    eq(state.status.kind, "idle")
-    eq(notices, {})
-    -- A cancel that finds nothing to stop reports no operation, so no observer shows `Stopping`
-    -- for work that never existed.
-    local settled = vim.deepcopy(state.cancellation)
-    local phases = {}
+    local status_kinds = {}
     local unsubscribe = client.session_events_subscribe(function(event, payload)
       if event == "document_changed" and type(payload.status) == "table" then
-        phases[#phases + 1] = payload.status.kind
+        status_kinds[#status_kinds + 1] = payload.status.kind
       end
     end)
     controller.cancel_turn()
-    wait_until(function() return state.cleanup_request_id == nil and not pending_status() end,
-      "Repeated cancellation did not settle")
+    local operation = state.stop_request_id
+    controller.cancel_turn()
+    eq(state.stop_request_id, operation)
+    wait_until(function()
+      return state.stop_request_id == nil and state.status.kind == "idle"
+        and #state.input.confirmed == (scenario.resend and 1 or 0)
+    end, "Stop did not settle its status and input")
+    eq(vim.tbl_contains(status_kinds, "stopping"), false)
+    eq(buffer.text(state.composer_buf), scenario.newer or "")
+    eq(state.input.suspended, true)
+    if scenario.resend then
+      local unsent = state.queue[1]
+      eq({ unsent.text, unsent.delivery }, { scenario.prompt, "queued" })
+      assert(unsent.resend_of, "resend has no original receipt")
+      local staged = require("forge.views.harness.queue_editor").staging(state)
+      assert(staged[1].text:find("delivery unknown · queued for resend", 1, true), vim.inspect(staged))
+      require("forge.views.harness.input_state").perform(state,
+        { kind = "remove", id = unsent.id, revision = unsent.revision })
+      wait_until(function() return #state.input.confirmed == 0 end, "Removing the resend did not settle")
+    end
+    controller.cancel_turn()
+    wait_until(function() return state.stop_request_id == nil end, "Idle Stop stayed pending")
     unsubscribe()
-    diagnostic.set = set_diagnostic
-    eq(vim.tbl_contains(phases, "stopping"), false)
-    eq(state.cancellation, settled)
-    eq(notices, {})
-    eq(state.status.kind, "idle")
-    eq(buffer.text(state.composer_buf), scenario.newer or scenario.prompt)
+    eq(vim.tbl_contains(status_kinds, "stopping"), false)
+    -- The Stop reply can precede the last status publication of the stopped work.
+    wait_until(function() return state.status.kind == "idle" end, "Idle Stop did not leave the session idle")
+    eq(buffer.text(state.composer_buf), scenario.newer or "")
   end
   local held = mock_provider.hold(state.session.id)
   buffer.set(state.composer_buf, { "Continue after cancellation" })
@@ -3112,6 +3096,7 @@ T["cancellation_restores_prompt_and_clears_status"] = function()
     and #state.input.confirmed == 0 end,
     "Session could not finish another prompt after cancellation")
   eq(#state.queue, 0)
+  warnings:assert_none()
 end
 T["prompt_lifecycle"] = function()
 local state = require("forge.session").harness
@@ -3199,7 +3184,8 @@ assert(composer_text() == "newer draft", "retired capture overwrote the replacem
 assert(#state.queue == 2 and #state.pending_submit == 1 and not state.pending_submit[1].local_only,
   "host queued receipts must replace pending drafts")
 -- This fixture host commits input and never claims it, so the direct prompt surfaces as waiting.
-eq(notice_timers.fire(input.submission_notice_delay_ms), 1)
+-- Each of the three submissions started a notice timer; the follow-ups' only end their label wait.
+eq(notice_timers.fire(input.submission_notice_delay_ms), 3)
 assert(#state.queue == 3 and #state.pending_submit == 0, "an unclaimed prompt stayed hidden past the notice delay")
 host.complete(first)
 assert(#state.queue == 3 and #state.pending_submit == 0 and #host.messages == 3,
@@ -3260,12 +3246,14 @@ compose("retract before output")
 submission.start(state, { text = "retract before output", context = state.presentation.capture_prompt() }, function() end)
 host.flush()
 local retracted = assert(retained_message("retract before output"))
+local retraction_requests = #host.requests
 host.retract(retracted.id)
-eq(composer_text(), "")
-eq(host.requests[#host.requests].parameters.action.kind, "remove")
 host.flush()
-assert(composer_text() == "retract before output", "confirmed retraction did not restore the unchanged composer")
-assert(not retained_message("retract before output"), "the restored prompt also stayed in the queue")
+-- A returned prompt stays in the queue as the host's unsent entry; the composer is not written.
+eq(composer_text(), "")
+eq(#host.requests, retraction_requests)
+local returned = assert(retained_message("retract before output"), "retraction lost the prompt")
+assert(returned.id ~= retracted.id and returned.delivery == "failed")
 compose("retract while typing")
 submission.start(state, { text = "retract while typing", context = state.presentation.capture_prompt() }, function() end)
 host.flush()
@@ -4550,6 +4538,11 @@ local function verify_answered_question_group(batched)
   wait_until(function() return initialized or initialization_error end, "Harness did not initialize")
   eq(initialization_error, nil)
   session_id = initialized.session.id
+  local completed
+  local unsubscribe = client.session_events_subscribe(function(event, payload, event_session_id)
+    if event == "exchange_complete" and event_session_id == session_id then completed = payload end
+  end)
+  MiniTest.finally(function() pcall(unsubscribe) end)
   request("session.provider.mock_response", { operation = "script", script = {
     steps = { { kind = "tool_call", name = "question_ask", arguments = { wait = true, questions = {
       { header = "Layout", question = "Which layout?", options = {} },
@@ -4574,7 +4567,8 @@ local function verify_answered_question_group(batched)
     end
   end
   if batched then request("session.question.answer_batch", { operation_id = "answer-batch", answers = decisions }) end
-  wait_until(function() return request("session.state.get").status.kind == "idle" end, "question tool did not finish")
+  wait_until(function() return completed end, "question exchange did not complete")
+  eq(completed.state, "complete")
   local document = request("session.document", { operation = "open", document = "questions", view = "questions-view",
     width = { columns = 120, tabstop = 4 } }).transcript
   for _, block in ipairs(document.block) do

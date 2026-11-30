@@ -7,6 +7,20 @@ use forge_provider_api::ProviderEvent;
 use forge_provider_api::agent::{AgentEvent, AgentId};
 
 impl HarnessBroker {
+    /// Capture delegating exchanges whose provider-owned children are still live.
+    pub(crate) fn live_native_child_parents(&self) -> Result<std::collections::HashSet<String>> {
+        Ok(self
+            .store
+            .list_observed_agents(&self.session.id)?
+            .into_iter()
+            .filter(|child| {
+                child.availability() == crate::agent::ObservedAgentAvailability::Available
+                    && !matches!(child.state(), crate::agent::ObservedAgentState::Finished(_))
+            })
+            .map(|child| child.parent_scope().exchange_id.as_str().to_owned())
+            .collect())
+    }
+
     /// Stop host display clocks only after the exact native generation was actually fenced or closed.
     pub(crate) fn observed_binding_retired(
         &mut self,

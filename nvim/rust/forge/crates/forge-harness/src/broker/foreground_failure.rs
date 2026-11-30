@@ -1879,7 +1879,7 @@ impl HarnessBroker {
     /// Retaining the fence would only refuse every later prompt with "prior host settlement is
     /// still pending" for the rest of the editor session. An effect left ambiguous or unpublished
     /// is reported as a secondary failure after the fence is released.
-    fn release_failed_host_settlement(
+    pub(crate) fn release_failed_host_settlement(
         &mut self,
         settlement: &Arc<crate::provider::session_execution::SettlementCell>,
     ) -> Result<()> {
@@ -2007,9 +2007,7 @@ impl HarnessBroker {
         if let TurnTransaction::Running { transaction, .. }
         | TurnTransaction::Finalizing { transaction, .. } = &mut *dispatch
         {
-            transaction.steering.active.retire();
-            transaction.steering.deferred.clear();
-            while transaction.steering.active.try_receive().is_some() {}
+            transaction.steering.release_undelivered();
         }
         let admission = match dispatch {
             TurnTransaction::Admitting(admission)

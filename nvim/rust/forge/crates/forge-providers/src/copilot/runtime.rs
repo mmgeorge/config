@@ -1,7 +1,8 @@
 use forge_provider_api::ProviderError;
+use forge_shell::process::ProcessOwner;
 use github_copilot_sdk::{CliProgram, Client, ClientOptions};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::{path::PathBuf, process::Stdio};
 use tokio::sync::Mutex;
 use tracing::{Instrument, instrument::WithSubscriber};
 
@@ -39,7 +40,10 @@ pub struct CopilotRuntime {
     initializing: Mutex<()>,
     starts: AtomicU64,
     closed: AtomicBool,
+    cancelled: tokio_util::sync::CancellationToken,
+    process: Mutex<Option<Box<dyn process_wrap::tokio::ChildWrapper>>>,
     shutdown: Mutex<Shutdown>,
+    pub(super) recovery: Mutex<()>,
 }
 
 impl CopilotRuntime {
@@ -50,12 +54,21 @@ impl CopilotRuntime {
             initializing: Mutex::new(()),
             starts: AtomicU64::new(0),
             closed: AtomicBool::new(false),
+            cancelled: tokio_util::sync::CancellationToken::new(),
+            process: Mutex::new(None),
             shutdown: Mutex::new(Shutdown::Idle),
+            recovery: Mutex::new(()),
         }
     }
 
     pub fn close_admission(&self) {
         self.closed.store(true, Ordering::Release);
+        self.cancelled.cancel();
+    }
+
+    /// Report whether this runtime refuses every later open.
+    pub(super) fn admission_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     /// Bind an externally supplied transport before this runtime starts a client.
@@ -94,6 +107,15 @@ impl CopilotRuntime {
         &self,
         workspace: &str,
     ) -> Result<super::handle::CopilotClient, ProviderError> {
+        self.client_with_process_owner(workspace, None).await
+    }
+
+    /// Start a configured CLI under the binding's process owner when one was supplied.
+    pub(super) async fn client_with_process_owner(
+        &self,
+        workspace: &str,
+        owner: Option<&dyn ProcessOwner>,
+    ) -> Result<CopilotClient, ProviderError> {
         let _initializing = self.initializing.lock().await;
         if self.closed.load(Ordering::Acquire) {
             return Err(provider_failure(
@@ -109,33 +131,22 @@ impl CopilotRuntime {
             }
             Some(RuntimeClient::Unvalidated(client)) => client,
             None => {
-                let mut options = ClientOptions::new().with_cwd(workspace);
-                if let Some(program) = self.command.first() {
-                    options = options.with_program(CliProgram::Path(PathBuf::from(program)));
-                    if self.command.len() > 1 {
-                        options = options.with_prefix_args(self.command.iter().skip(1));
+                let native = tokio::select! {
+                    biased;
+                    () = self.cancelled.cancelled() => Err(ProviderError::Cancelled),
+                    started = self.start(workspace, owner) => started,
+                };
+                let started = match native {
+                    Ok(client) => CopilotClient::new(client),
+                    Err(error) => {
+                        self.stop_process().await?;
+                        return Err(error);
                     }
-                }
-                let started =
-                    CopilotClient::new(Client::start(options).await.map_err(|error| {
-                        tracing::error!(target: "forge::provider", event_name = "provider.startup.failed",
-                            provider = "copilot", error = %super::super::error::Diagnostic(&error));
-                        let kind = if matches!(
-                            error.kind(),
-                            github_copilot_sdk::ErrorKind::BinaryNotFound { .. }
-                        ) {
-                            forge_provider_api::error::ProviderFailureKind::Runtime
-                        } else {
-                            forge_provider_api::error::ProviderFailureKind::Transport
-                        };
-                        provider_failure(
-                            forge_provider_api::error::ProviderOperation::ThreadOpen,
-                            kind,
-                        )
-                    })?);
+                };
                 self.starts.fetch_add(1, Ordering::Relaxed);
                 if self.closed.load(Ordering::Acquire) {
                     started.force_stop();
+                    self.stop_process().await?;
                     return Err(provider_failure(
                         forge_provider_api::error::ProviderOperation::ThreadOpen,
                         forge_provider_api::error::ProviderFailureKind::Rejected,
@@ -145,11 +156,17 @@ impl CopilotRuntime {
                 started
             }
         };
-        let validation = match validate_version(&transport.inner, &self.command).await {
+        let validation = tokio::select! {
+            biased;
+            () = self.cancelled.cancelled() => Err(ProviderError::Cancelled),
+            validation = validate_version(&transport.inner, &self.command) => validation,
+        };
+        let validation = match validation {
             Ok(validation) => validation,
             Err(error) => {
                 transport.force_stop();
                 self.client.lock().await.take();
+                self.stop_process().await?;
                 return Err(error);
             }
         };
@@ -157,6 +174,7 @@ impl CopilotRuntime {
         if self.closed.load(Ordering::Acquire) {
             transport.force_stop();
             state.take();
+            self.stop_process().await?;
             return Err(provider_failure(
                 forge_provider_api::error::ProviderOperation::ThreadOpen,
                 forge_provider_api::error::ProviderFailureKind::Rejected,
@@ -168,6 +186,88 @@ impl CopilotRuntime {
             _validation: validation,
         });
         Ok(client)
+    }
+
+    async fn start(
+        &self,
+        workspace: &str,
+        owner: Option<&dyn ProcessOwner>,
+    ) -> Result<Client, ProviderError> {
+        let explicit = self.command.first().map(PathBuf::from);
+        let configured = explicit.clone().or_else(|| {
+            std::env::var_os("COPILOT_CLI_PATH")
+                .map(PathBuf::from)
+                .filter(|path| path.is_file())
+        });
+        if let (Some(owner), Some(program)) = (owner, configured) {
+            let mut command = tokio::process::Command::new(program);
+            command
+                .args(self.command.iter().skip(1))
+                .args(["--server", "--stdio", "--no-auto-update"])
+                .current_dir(workspace)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let mut process = owner.spawn(command).map_err(process_error)?;
+            let writer = process
+                .stdin()
+                .take()
+                .expect("configured Copilot stdin is piped");
+            let reader = process
+                .stdout()
+                .take()
+                .expect("configured Copilot stdout is piped");
+            let client =
+                Client::from_streams(reader, writer, workspace.into()).map_err(start_error)?;
+            *self.process.lock().await = Some(process);
+            client
+                .verify_protocol_version()
+                .await
+                .map_err(start_error)?;
+            return Ok(client);
+        }
+        if let Some(owner) = owner {
+            owner.register_external().map_err(process_error)?;
+        }
+        let mut options = ClientOptions::new().with_cwd(workspace);
+        if let Some(program) = explicit {
+            options = options.with_program(CliProgram::Path(program));
+            if self.command.len() > 1 {
+                options = options.with_prefix_args(self.command.iter().skip(1));
+            }
+        }
+        let client = Client::start(options).await.map_err(start_error)?;
+        if let (Some(owner), Some(process_id)) = (owner, client.pid()) {
+            owner.adopt_external(process_id).map_err(process_error)?;
+        }
+        Ok(client)
+    }
+
+    async fn stop_process(&self) -> Result<(), ProviderError> {
+        let mut retained = self.process.lock().await;
+        if let Some(process) = retained.as_mut() {
+            Box::into_pin(process.kill()).await.map_err(|error| {
+                process_error(error)
+                    .for_operation(forge_provider_api::error::ProviderOperation::ThreadClose)
+            })?;
+        }
+        retained.take();
+        Ok(())
+    }
+
+    /// Revoke an open still waiting for the SDK, including before it returns a native binding.
+    pub(super) async fn terminate_opening(&self) -> Result<(), ProviderError> {
+        self.close_admission();
+        match self.client.lock().await.as_ref() {
+            Some(RuntimeClient::Ready { client, .. }) => {
+                client
+                    .generation
+                    .fail(forge_provider_api::ObservationFailure::LifecycleUnavailable);
+            }
+            Some(RuntimeClient::Unvalidated(client)) => client.force_stop(),
+            None => {}
+        }
+        self.stop_process().await
     }
 
     /// Identify the failed cached client without starting or replacing any native work.
@@ -192,6 +292,7 @@ impl CopilotRuntime {
         };
         match current {
             Some(RuntimeClient::Ready { client, .. }) if failed.matches(&client.generation) => {
+                self.stop_process().await?;
                 client.generation.collect(failed).await
             }
             Some(RuntimeClient::Ready { .. }) | Some(RuntimeClient::Unvalidated(_)) | None => {
@@ -271,6 +372,7 @@ impl CopilotRuntime {
                 kind,
             ));
         }
+        self.stop_process().await?;
         self.client.lock().await.take();
         Ok(())
     }
@@ -281,6 +383,31 @@ impl CopilotRuntime {
     pub(super) fn cleanup_runtime(&self) -> Self {
         Self::new(self.command.clone())
     }
+}
+
+fn process_error(error: std::io::Error) -> ProviderError {
+    tracing::error!(target: "forge::provider", provider = "copilot", %error, "Copilot process ownership failed");
+    provider_failure(
+        forge_provider_api::error::ProviderOperation::ThreadOpen,
+        forge_provider_api::error::ProviderFailureKind::Runtime,
+    )
+}
+
+fn start_error(error: github_copilot_sdk::Error) -> ProviderError {
+    tracing::error!(target: "forge::provider", event_name = "provider.startup.failed",
+        provider = "copilot", error = %super::super::error::Diagnostic(&error));
+    let kind = if matches!(
+        error.kind(),
+        github_copilot_sdk::ErrorKind::BinaryNotFound { .. }
+    ) {
+        forge_provider_api::error::ProviderFailureKind::Runtime
+    } else {
+        forge_provider_api::error::ProviderFailureKind::Transport
+    };
+    provider_failure(
+        forge_provider_api::error::ProviderOperation::ThreadOpen,
+        kind,
+    )
 }
 
 fn provider_failure(

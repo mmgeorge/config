@@ -538,21 +538,29 @@ impl SteerCommand {
 }
 
 impl Drop for SteerCommand {
+    /// Answer the waiting delivery from the durable record when the owner releases this input.
+    ///
+    /// An owner that can no longer deliver the input drops it, so the reply states only what the
+    /// journal proves: an unsent input was not admitted, an input retired before dispatch was
+    /// cancelled, and every other state leaves delivery unknown.
     fn drop(&mut self) {
+        use super::submission::SubmissionState;
+
         if let Some(completion) = self.completion.take() {
-            let error = if self
+            let delivery = self
                 .submission
                 .as_ref()
                 .and_then(|submission| submission.record().ok())
-                .is_some_and(|record| {
-                    matches!(
-                        record.delivery,
-                        super::submission::SubmissionState::Prepared
-                    )
-                }) {
-                not_admitted()
-            } else {
-                ProviderError::DeliveryUncertain
+                .map(|record| record.delivery);
+            let error = match delivery {
+                Some(SubmissionState::Prepared) => not_admitted(),
+                Some(SubmissionState::Cancelled) => ProviderError::Cancelled,
+                Some(
+                    SubmissionState::Sending { .. }
+                    | SubmissionState::Accepted { .. }
+                    | SubmissionState::Discarded,
+                )
+                | None => ProviderError::DeliveryUncertain,
             };
             let _ = completion.send(Err(error));
         }

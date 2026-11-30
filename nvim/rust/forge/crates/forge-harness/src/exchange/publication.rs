@@ -163,18 +163,43 @@ pub(crate) struct SessionPublications {
 /// Name the notification that only tells the editor a newer document revision exists.
 const DOCUMENT_WAKE: &str = "document_changed";
 
-/// Overlay a newer wake on an older one so status fields from a superseded wake survive.
-fn overlay_wake(mut older: SessionEvent, newer: SessionEvent) -> SessionEvent {
-    let revision = |event: &SessionEvent| event.payload["revision"].as_u64();
-    let newest = revision(&older).max(revision(&newer));
-    match (older.payload.as_object_mut(), newer.payload) {
-        (Some(merged), serde_json::Value::Object(fields)) => merged.extend(fields),
-        (_, payload) => older.payload = payload,
+/// Coalesce document wakes, retaining the source revision of the newest status.
+fn overlay_wake(mut retained: SessionEvent, incoming: SessionEvent) -> SessionEvent {
+    let status_revision = |payload: &serde_json::Value| {
+        payload.get("status").and_then(|_| {
+            payload["status_revision"]
+                .as_u64()
+                .or_else(|| payload["revision"].as_u64())
+        })
+    };
+    let revision = retained.payload["revision"]
+        .as_u64()
+        .max(incoming.payload["revision"].as_u64());
+    let old_status_revision = status_revision(&retained.payload);
+    let incoming_status_revision = status_revision(&incoming.payload);
+    match (retained.payload.as_object_mut(), incoming.payload) {
+        (Some(merged), serde_json::Value::Object(mut fields)) => {
+            if old_status_revision > incoming_status_revision {
+                for field in [
+                    "status",
+                    "checks_running",
+                    "active_check_run",
+                    "status_revision",
+                ] {
+                    fields.remove(field);
+                }
+            }
+            merged.extend(fields);
+            if let Some(revision) = revision {
+                merged.insert("revision".into(), revision.into());
+            }
+            if let Some(status) = old_status_revision.max(incoming_status_revision) {
+                merged.insert("status_revision".into(), status.into());
+            }
+        }
+        (_, payload) => retained.payload = payload,
     }
-    if let (Some(newest), Some(merged)) = (newest, older.payload.as_object_mut()) {
-        merged.insert("revision".into(), newest.into());
-    }
-    older
+    retained
 }
 
 /// Retain the exact identities and bytes whose commit or delivery evidence was not observed.
@@ -1447,6 +1472,9 @@ mod tests {
                 .is_none()
         );
         publications.publish_batch(vec![wake(serde_json::json!({"revision":9}))])?;
+        publications.publish_batch(vec![wake(serde_json::json!({
+            "revision":6,"status":{"kind":"awaiting_input"}
+        }))])?;
         assert_eq!(records(&publications).len(), 1, "a wake reached the outbox");
         assert!(received().is_none());
 
@@ -1458,6 +1486,7 @@ mod tests {
         let merged = received().unwrap();
         assert_eq!(merged.event, "document_changed");
         assert_eq!(merged.payload["revision"], 9);
+        assert_eq!(merged.payload["status_revision"], 7);
         assert_eq!(merged.payload["status"], status);
         assert!(merged.payload.get("_publication").is_none());
 

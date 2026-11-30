@@ -26,7 +26,6 @@ local prompt_submission = require("forge.views.harness.prompt_submission")
 local tabline = require("forge.views.harness.tabline")
 local input_state = require("forge.views.harness.input_state")
 local activity = require("forge.views.harness.activity")
-local cleanup_progress = require("forge.views.harness.cleanup_progress")
 
 local queue_namespace = vim.api.nvim_create_namespace("ForgeHarnessQueue")
 local render_observer_for_test = nil
@@ -147,19 +146,50 @@ end
 ---@param state table
 local function cancel_exchange(state)
   local session_id = state.session and state.session.id
-  if not session_id or cleanup_progress.pending(state) then return end
+  if not session_id or state.stop_request_id then return end
   local epoch = state.runtime_epoch
   local operation_id = require("forge.command").identity()
+  local previous_control = state.input and state.input.pause_operation_id
+  local foreground_id = state.activity and state.activity.foreground_id
+  local check_run_id
+  local terminals_visible
+  if #(state.pending_submit or {}) == 0 and #(state.pending_handoff or {}) == 0 then
+    if state.checks_running and (not foreground_id or not activity.turn_running(state)) then
+      check_run_id = state.active_check_run
+    elseif state.activity then
+      local view = state.presentation and state.presentation.status_view
+      local inventory = view and view.context and view.context.background_terminals
+      terminals_visible = inventory and inventory.supported and #(inventory.terminal or {}) > 0 or nil
+      if not foreground_id and (terminals_visible or not activity.busy(state)) then foreground_id = vim.NIL end
+    end
+  end
   if state.input then state.input.pause_operation_id = operation_id end
-  cleanup_progress.begin(state, operation_id)
+  state.stop_request_id = operation_id
   client.request({ session_id = session_id, method = "session.turn.cancel",
-    params = { operation_id = operation_id, restore_prompt_if_no_output = true } }, function(_, failure, detail)
-    if not state.session or state.session.id ~= session_id then return end
-    if not cleanup_progress.respond(state, operation_id, epoch) then return end
-    if failure then
-      if detail and detail.code == "execution_collection_timeout" then cleanup_progress.timeout(state, operation_id) end
-      notifications.error(failure, "Harness cancellation")
-    else cleanup_progress.settled(state, operation_id) end
+    params = { operation_id = operation_id, restore_prompt_if_no_output = true,
+      foreground_id = foreground_id, check_run_id = check_run_id, runtime_epoch = epoch,
+      terminals_visible = terminals_visible,
+      last_foreground_id = state.activity and state.activity.last_foreground_id } }, function(result, failure)
+    if not state.session or state.session.id ~= session_id or state.runtime_epoch ~= epoch
+      or state.stop_request_id ~= operation_id then return end
+    state.stop_request_id = nil
+    -- The reply holds the queue as the Stop committed it. Apply it before the Stop reads as
+    -- settled, because the matching `input_changed` event can arrive after this reply.
+    if state.input and result and type(result.input) == "table" and type(result.input.revision) == "number" then
+      input_state.receive(state, { revision = result.input.revision, snapshot = result.input })
+    end
+    if state.input and state.input.pause_operation_id == operation_id then
+      if result and type(result.input_control_revision) == "number"
+        and result.input_control_revision >= state.input.control_revision then
+        state.input.control_revision = result.input_control_revision
+        if type(result.input_suspended) == "boolean" then state.input.suspended = result.input_suspended end
+        state.input.pause_operation_id = type(result.input_control_operation_id) == "string"
+          and result.input_control_operation_id or nil
+      elseif failure then
+        state.input.pause_operation_id = previous_control
+      end
+    end
+    if failure then notifications.error(failure, "Harness cancellation") end
     if harness_state() == state then M.render() end
   end)
 end
@@ -521,7 +551,11 @@ local function render()
   end
   ---@type HarnessPresentation?
   local owner = state.presentation
-  if owner and (owner.session_id ~= state.session.id or owner.host_generation ~= client.host_get_generation()) then
+  -- A presentation belongs to the host session owner that opened its documents. Another session,
+  -- a new host generation, or the owner that replaced a failed one in the same host, which the
+  -- snapshot reports as a new runtime epoch, holds none of them and gets a new presentation.
+  if owner and (owner.session_id ~= state.session.id or owner.host_generation ~= client.host_get_generation()
+      or (owner.runtime_epoch ~= nil and owner.runtime_epoch ~= state.runtime_epoch)) then
     if not owner.close({ preserve_buffer = true }) then return end
     state.presentation = nil
     owner = nil
@@ -533,13 +567,16 @@ local function render()
     if not state.transcript_win then return end
   end
   local opening_session_id, opening_generation = state.session.id, client.host_get_generation()
+  local opening_epoch = state.runtime_epoch
   local function owns_presentation()
     return not state.switching_provider and state.session and state.session.id == opening_session_id
       and client.host_get_generation() == opening_generation
+      and (opening_epoch == nil or state.runtime_epoch == opening_epoch)
   end
   state.presentation = require("forge.views.harness.presentation").open({
     startup_trace = state.startup_trace,
     capability = function() return state.capability end,
+    runtime_epoch = function() return state.runtime_epoch end,
     session_id = state.session.id, transcript_buffer = state.transcript_buf, composer_buffer = state.composer_buf,
     -- A presentation rebuilt behind the view binds the composer once the retired one releases it.
     transcript_window = state.transcript_win, composer_window = not state.pending_rebuild and state.composer_win or nil,
@@ -836,16 +873,18 @@ local function on_event(event, payload)
     if payload.runtime_epoch ~= nil and payload.runtime_epoch ~= state.runtime_epoch then return end
     if payload.host_generation ~= nil and payload.host_generation ~= client.host_get_generation() then return end
     if payload.revision < (state.timeline_revision or 0) then return end
+    local status_revision = payload.status_revision or payload.revision
+    local adopt_status = state.status_revision == nil or status_revision > state.status_revision
     state.timeline_revision = payload.revision
-    if payload.status then
+    if adopt_status and payload.status then
+      state.status_revision = status_revision
       state.status = payload.status
       require("forge.views.harness.input_state").status_changed(state)
     end
-    if type(payload.checks_running) == "boolean" then
-      local checks_finished = state.checks_running and not payload.checks_running
+    if adopt_status and type(payload.checks_running) == "boolean" then
       state.checks_running = payload.checks_running
     end
-    if payload.active_check_run ~= nil then
+    if adopt_status and payload.active_check_run ~= nil then
       if payload.active_check_run == vim.NIL then state.active_check_run = nil
       else state.active_check_run = payload.active_check_run end
     end
@@ -867,8 +906,14 @@ local function on_event(event, payload)
   elseif event == "provider_event" then
     if require("forge.event_contract").route("provider", payload.kind) == "ignore" then return end
     if payload.kind == "cleanup_progress" then
-      cleanup_progress.receive(state, payload.data)
-      schedule_render()
+      local progress = payload.data or {}
+      if progress.policy == "close" then
+        diagnostic.set(state, "cleanup_notice", progress.message, {
+          owner = progress.operation_id, category = "cleanup",
+          severity = progress.state == "timed_out" and "warning" or "info",
+        })
+        schedule_render()
+      end
     elseif payload.kind == "checks_configuration_error" then
       notifications.error((payload.data or {}).error or "Fix the project check configuration", "Harness checks")
     elseif payload.kind == "turn_started" then
@@ -2054,6 +2099,10 @@ end
 function M.agent_action(action, run_id, message, on_result)
   local state = harness_state()
   local params = { target = run_id, message = message }
+  if action == "interrupt" and run_id and state.agent then
+    local summary = (state.agent.summary or {})[run_id]
+    params.task_id = summary and summary.latest_exchange_id
+  end
   if action == "tools" then M.configure({ subagent_tools = state.subagent_tools ~= true }) return end
   if action == "message" or action == "followup" then
     if not message or message:match("^%s*$") then return end
@@ -2408,21 +2457,6 @@ function M.submit()
   if model_failure then report_configuration_error(model_failure) return end
   if model_prompt and model_prompt ~= "" then M.queue_submit() return end
   prompt_history.record(text)
-  local goal_control = ({ ["/goal pause"] = "session.goal.pause", ["/goal clear"] = "session.goal.clear" })[text]
-  if goal_control then
-    local session_id = state.session.id
-    set_composer_text(state.composer_buf, "")
-    client.request({ session_id = session_id, method = goal_control, params = {} }, function(result, request_error)
-      if request_error then
-        notifications.error(request_error, "Harness goal")
-        return
-      end
-      if state.session and state.session.id == session_id then
-        synchronize_state()
-      end
-    end)
-    return
-  end
   local permission_change = {
     ["/read full"] = { kind = "toggle_read_scope" },
     ["/write"] = { kind = "toggle_write_enabled" },
@@ -3084,7 +3118,7 @@ configure_now = function(next_config, completed)
   state.configuration_requests = state.configuration_requests or {}
   table.insert(state.configuration_requests, request)
   M.refresh_winbar()
-  client.request({ session_id = session_id, method = "session.configure", params = vim.deepcopy(next_config) }, function(_, failure)
+  client.request({ session_id = session_id, method = "session.configure", params = vim.deepcopy(next_config) }, function(_, failure, detail)
     for index, candidate in ipairs(state.configuration_requests or {}) do
       if candidate == request then table.remove(state.configuration_requests, index) break end
     end
@@ -3094,7 +3128,8 @@ configure_now = function(next_config, completed)
       return
     end
     -- The winbar rejection describes the latest settings attempt, so an accepted change retires it.
-    if failure then report_configuration_error(failure) else state.configuration_error = nil end
+    if not failure then state.configuration_error = nil
+    elseif not detail or detail.code ~= "command_interrupted" then report_configuration_error(failure) end
     if completed then completed(not failure) end
     if harness_state() == state then M.render() end
   end)

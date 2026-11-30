@@ -13,6 +13,11 @@ local T = MiniTest.new_set({ hooks = isolation.hooks() })
 ---@field queue_by_session table<string, table[]> Queued input `session.input.get` reports per session.
 ---@field revision_by_session table<string, integer> Snapshot revision the host reports per session.
 ---@field runtime_epoch string
+---@field epoch_by_session table<string, string> Runtime epoch of a session whose owner the host replaced.
+---@field open_document_by_session table<string, string> Transcript document each session's owner holds.
+---@field refused_document_request table[] Document requests refused because their document is not open.
+---@field replace_owner fun(session_id: string, runtime_epoch: string) Replace a session's owner as the
+---  host does when it reopens a failed session: the document of the old owner closes with it.
 ---@field failures NotificationCapture
 ---@field generation fun(next?: integer): integer Read or replace the host generation.
 ---@field before_reply? fun() Runs before each host reply, at the points where the editor can redraw.
@@ -36,8 +41,15 @@ local function native_host_fixture()
     -- The host owns snapshot revisions within one runtime epoch, so state reads report its current revision.
     revision_by_session = {},
     runtime_epoch = "geometry-runtime",
+    epoch_by_session = {},
+    open_document_by_session = {},
+    refused_document_request = {},
     failures = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true }),
   }
+  function fixture.replace_owner(session_id, runtime_epoch)
+    fixture.epoch_by_session[session_id] = runtime_epoch
+    fixture.open_document_by_session[session_id] = nil
+  end
   function fixture.generation(next)
     if next then host_generation = next end
     return host_generation
@@ -55,18 +67,26 @@ local function native_host_fixture()
   client.request = function(request, callback)
     local params = request.params or {}
     local method = request.method
-    local result
+    local result, failure
     if method == "session.input.get" then
       result = { revision = 0, messages = fixture.queue_by_session[request.session_id] or {}, suspended = true,
         execution_busy = false }
     elseif method == "session.state.get" or method == "session.resume" then
       local session_id = params.session_id or request.session_id
       result = { session = { id = session_id, provider = "mock", model = "mock", approval_mode = "ask" },
-        runtime_epoch = fixture.runtime_epoch, snapshot_revision = fixture.revision_by_session[session_id] or 0 }
+        runtime_epoch = fixture.epoch_by_session[session_id] or fixture.runtime_epoch,
+        snapshot_revision = fixture.revision_by_session[session_id] or 0 }
     elseif method == "session.health.get" then result = { responsive = true }
     elseif method == "session.provider.model.list" then result = {}
     elseif method == "session.document" then
-      if params.operation == "open" then
+      -- An owner that replaced a failed one holds no document until the editor opens one, and it
+      -- refuses every request for the document its predecessor held.
+      if fixture.epoch_by_session[request.session_id] and params.operation ~= "open" and params.document
+        and params.document ~= fixture.open_document_by_session[request.session_id] then
+        fixture.refused_document_request[#fixture.refused_document_request + 1] = params
+        failure = "session presentation is not open"
+      elseif params.operation == "open" then
+        fixture.open_document_by_session[request.session_id] = params.document
         result = { transcript = document_snapshot(params.document, request.session_id .. " transcript"),
           status = document_snapshot(params.document .. ":status", "Waiting") }
       elseif params.operation == "background_terminals" then result = { supported = false }
@@ -80,10 +100,10 @@ local function native_host_fixture()
       if fixture.before_reply then fixture.before_reply() end
       local session = require("forge.session")
       local owner = fixture.scope_replies and request.session_id and session.harness_by_id[request.session_id]
-      if not owner then callback(result) return end
+      if not owner then callback(result, failure) return end
       local active_state, selection = session.harness, session.harness_selection()
       session.activate_harness(owner)
-      callback(result)
+      callback(result, failure)
       if active_state ~= owner and session.harness_selection() == selection then session.activate_harness(active_state) end
     end)
   end
@@ -101,7 +121,8 @@ local function native_host_fixture()
     state.ready = true
     fixture.queue_by_session[id] = { { id = id .. "-queued", revision = 1, text = id .. " queued input", attachments = {},
       purpose = { kind = "user" }, intent = "queue", delivery = "queued" } }
-    navigation.complete_pending(pending, { session = { id = id, provider = "mock", model = "mock", approval_mode = "ask" } })
+    navigation.complete_pending(pending, { session = { id = id, provider = "mock", model = "mock", approval_mode = "ask" },
+      runtime_epoch = fixture.runtime_epoch })
     fixture.settled(state)
     buffer.set(state.composer_buf, { id .. " draft", "λ" })
     return state
@@ -438,6 +459,54 @@ T["resume_reopens_only_an_unavailable_current_session"] = function()
   eq(requests[1].spec.params, { session_id = "current" })
   requests[1].callback({ session = { id = "current" } })
   assert(activations[1].options.state == current, "the reopened session left its own view")
+end
+
+-- `session.resume` of a session whose owner failed replaces that owner inside the same host, and
+-- the failed owner's transcript document closes with it. The view kept the presentation it had
+-- opened under the failed owner, because neither the session nor the host generation had changed:
+-- every transcript read then failed with "session presentation is not open" and was retried once a
+-- second, and the composer accepted prompts whose exchanges ran without ever being drawn.
+T["reopened_session_opens_its_transcript_under_the_replacement_owner"] = function()
+  local activity = require("forge.views.harness.activity")
+  local session = require("forge.session")
+  local navigation = require("forge.views.harness.session_navigation")
+  local fixture = native_host_fixture()
+  local state = fixture.create_session("failed-owner")
+  local failed = state.presentation
+  local tab, composer_window = state.timeline_tab, state.composer_win
+  local transcript_name = vim.api.nvim_buf_get_name(state.transcript_buf)
+  assert(activity.receive(state, { revision = 1, phase = "unavailable",
+    unavailable_reason = "The provider stopped and could not be restarted (fixture)." }, state.runtime_epoch))
+
+  fixture.replace_owner("failed-owner", "replacement-owner")
+  session.select_harness(state)
+  vim.api.nvim_set_current_win(composer_window)
+  navigation.resume("failed-owner", { open_mode = "current" })
+  wait_until(function()
+    return state.presentation ~= failed and state.presentation and state.presentation.ready
+      and state.transcript_win and vim.api.nvim_win_is_valid(state.transcript_win)
+      and not vim.api.nvim_win_get_config(state.transcript_win).hide
+  end, "the reopened session kept the presentation of its failed owner")
+  assert(failed.closed, "the failed owner's presentation stayed open")
+  eq(state.presentation.runtime_epoch, "replacement-owner")
+  eq(fixture.open_document_by_session["failed-owner"], state.presentation.document)
+  -- A read sent before the reply arrived is refused once. The failed owner's presentation sends
+  -- nothing afterwards, and the replacement owner accepts every request of the new one.
+  local refused = #fixture.refused_document_request
+  failed.sync()
+  state.presentation.sync()
+  eq(#fixture.refused_document_request, refused)
+  for _, params in ipairs(fixture.refused_document_request) do eq(params.document, failed.document) end
+  eq(activity.unavailable_reason(state), nil)
+  assert(state.presentation.capture_prompt(), "the reopened session refused the composer's prompt")
+  assert(vim.tbl_contains(buffer.lines(state.transcript_buf), "failed-owner transcript"),
+    "the reopened session did not draw its transcript")
+  eq(vim.api.nvim_buf_get_name(state.transcript_buf), transcript_name)
+  eq(vim.api.nvim_win_get_buf(state.transcript_win), state.transcript_buf)
+  eq({ state.timeline_tab, state.composer_win, vim.api.nvim_get_current_win() }, { tab, composer_window, composer_window })
+  eq(buffer.lines(state.composer_buf), { "failed-owner draft", "λ" })
+  eq(session.harness, state)
+  fixture.failures:assert_none()
 end
 
 
