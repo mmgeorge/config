@@ -514,6 +514,7 @@ mod test {
             id: "file".into(),
             provider: forge_provider_api::ProviderId::new("test")
                 .expect("static provider identity is valid"),
+            subject: forge_provider_api::permissions::PermissionSubject::Unattached,
             reason: None,
             target_list: vec![PermissionTarget::Read {
                 path: "alias/../file".into(),

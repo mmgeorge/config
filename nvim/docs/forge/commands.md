@@ -414,6 +414,10 @@ Antigravity retains its native task, question, messaging, and subagent tools. It
 Forge profile excludes the CLI scheduler. Codex's separate `send_message_to_user_async`
 tool may still appear when its model catalog enables it.
 
+For a command such as `git merge-tree main feature`, the approval picker offers
+`git merge-tree *` as a persistent allow or deny rule alongside `git *`. Choose
+the subcommand rule to cover other revisions without granting every Git command.
+
 File-write permission popups offer **Always allow writes in this workspace** for
 paths inside the current workspace. The choice persists a workspace-specific rule,
 not filesystem-wide access. Explicit denials and protected files remain restricted.

@@ -861,7 +861,7 @@ impl Denial {
         match self.next {
             DenialNext::DoNotRetry => {
                 parts.push(
-                    "Do not retry or bypass this denial, including through another tool. Continue with permitted actions, or explain the blocker to the user."
+                    "Do not retry or bypass the restriction. If it denies a shell command, do not run it indirectly. You may request a native tool for the same task under its own permissions. If the restriction covers the target or action itself, it applies across tools."
                         .into(),
                 );
                 if approval_mode == Some(ApprovalMode::Deny) {
@@ -899,6 +899,60 @@ impl Denial {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keep a shell deny rule from being reported as a ban on a native tool for the same task.
+    #[tokio::test]
+    async fn saved_shell_denial_distinguishes_native_tools() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let coordinator =
+            PermissionCoordinator::load(root.path().join("permissions.json"), root.path())?;
+        let mut document = crate::permissions::document::default_permission_document();
+        crate::permissions::document::set_permission_rule(
+            &mut document,
+            "bash",
+            "gh *",
+            crate::permissions::document::PermissionDecision::Deny,
+        )?;
+        coordinator
+            .store()
+            .write()
+            .unwrap()
+            .save(&crate::permissions::document::serialize_permission_document(&document)?)?;
+        let owner = crate::provider::ThreadOwner::root("session");
+        let scope = forge_provider_api::InvocationScope::new(owner.clone(), "pr-lookup");
+        let context = ProviderPermissionContext::new(coordinator);
+        let (events, _receiver) = crate::provider::events::channel(scope.clone());
+        context.configure(
+            owner,
+            ApprovalMode::Allow,
+            root.path().display().to_string(),
+            Some(events),
+        )?;
+        let response = context
+            .authorize(
+                &scope,
+                PermissionRequest {
+                    id: "pr-lookup".into(),
+                    provider: forge_providers::registry::nonselectable_id().unwrap(),
+                    subject: forge_provider_api::permissions::PermissionSubject::Unattached,
+                    reason: None,
+                    target_list: vec![crate::permissions::matcher::PermissionTarget::Command {
+                        command: "gh pr view".into(),
+                        shell: None,
+                    }],
+                },
+            )
+            .await;
+        let PermissionResponse::Deny {
+            reason: Some(reason),
+        } = response
+        else {
+            panic!("expected a saved shell denial, got {response:?}");
+        };
+        assert!(reason.contains("native tool"), "{reason}");
+        assert!(reason.contains("do not run it indirectly"), "{reason}");
+        Ok(())
+    }
 
     /// A shell write is refused by Harness policy, and the model is sent to its file-editing tool.
     ///
@@ -970,7 +1024,7 @@ mod tests {
             "{rule}"
         );
         assert!(
-            rule.contains("Do not retry or bypass this denial"),
+            rule.contains("Do not retry or bypass the restriction"),
             "{rule}"
         );
     }

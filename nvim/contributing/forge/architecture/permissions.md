@@ -4,6 +4,8 @@ A model that can write outside its workspace, or bypass a saved denial by rephra
 
 ## Limits of these controls
 
+A shell deny rule forbids running the matching command, including through another launcher. It does not decide a native tool request for the same task. Harness evaluates that request separately; a restriction on the target or action still applies across tools.
+
 These scopes authorize the operations a provider reports. They do not sandbox everything a provider, shell, or MCP server does, and only Codex adds operating-system isolation, through `CodexSecurity`. Provider-local hooks and command policies can also reject a tool that Harness allowed.
 
 ## Access and approval

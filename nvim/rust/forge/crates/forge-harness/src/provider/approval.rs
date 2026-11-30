@@ -1804,6 +1804,30 @@ fn display_rule_list(rule_list: &[(String, String)]) -> String {
         .join(", ")
 }
 
+/// Offer a two-word prefix only for a single invocation with a literal subcommand name.
+fn subcommand_rule(target: &PermissionTarget) -> Option<(String, String)> {
+    let PermissionTarget::Command { command, shell } = target else {
+        return None;
+    };
+    let normalization = normalize_command_in(command, shell.unwrap_or_default());
+    let [invocation] = normalization.invocation_list.as_slice() else {
+        return None;
+    };
+    let [program, subcommand, ..] = invocation.token_list.as_slice() else {
+        return None;
+    };
+    if normalization.failure.is_some()
+        || !subcommand.starts_with(|first: char| first.is_ascii_alphanumeric())
+        || ![program, subcommand].iter().all(|word| {
+            word.chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+        })
+    {
+        return None;
+    }
+    Some((CATEGORY_BASH.into(), format!("{program} {subcommand} *")))
+}
+
 fn approval_view(
     request: &PermissionRequest,
     evaluation: &PermissionEvaluation,
@@ -1936,6 +1960,28 @@ fn approval_item(target: &PermissionTarget, index: usize) -> ApprovalItem {
             },
         ],
     };
+    if let Some(rule) = subcommand_rule(target) {
+        for (action, resolution) in [
+            ("allow", ApprovalResolution::AllowBroad),
+            ("deny", ApprovalResolution::DenyBroad),
+        ] {
+            let broad = item
+                .choice_list
+                .iter()
+                .position(|choice| choice.resolution == resolution)
+                .expect("each persistent action has a broad choice");
+            item.choice_list.insert(
+                broad,
+                ApprovalChoice {
+                    id: format!("{action}_subcommand"),
+                    label: format!("Always {action} subcommand: {}", rule.1),
+                    resolution,
+                    rule_list: vec![rule.clone()],
+                    directory: None,
+                },
+            );
+        }
+    }
     if !persistent {
         item.choice_list.retain(|choice| {
             matches!(
@@ -2788,6 +2834,29 @@ mod test {
 
     use super::*;
     use crate::permissions::store::PermissionStore;
+
+    /// Offer a persistent merge-tree rule without granting every Git subcommand.
+    #[test]
+    fn command_approval_offers_subcommand_scope() {
+        let item = approval_item(
+            &PermissionTarget::Command {
+                command: "git merge-tree main feature".into(),
+                shell: None,
+            },
+            0,
+        );
+        for id in ["allow_subcommand", "deny_subcommand"] {
+            let choice = item
+                .choice_list
+                .iter()
+                .find(|choice| choice.id == id)
+                .unwrap();
+            assert_eq!(
+                choice.rule_list,
+                [(CATEGORY_BASH.into(), "git merge-tree *".into())]
+            );
+        }
+    }
 
     #[test]
     fn ambiguous_commands_never_offer_partial_persistent_rules() {
