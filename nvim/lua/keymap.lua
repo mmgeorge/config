@@ -220,6 +220,23 @@ end, { expr = true })
 -- keymap('n', '<C-j>', "<cmd>cprev<CR>zz") -- Paste over (don't add to clipboard)
 
 -- Window
+vim.keymap.set('n', '<Left>', '<Cmd>tabprevious<CR>', { desc = 'Previous tab' })
+vim.keymap.set('n', '<Right>', '<Cmd>tabnext<CR>', { desc = 'Next tab' })
+vim.keymap.set('n', '<Up>', '<Cmd>wincmd k<CR>', { desc = 'Focus window above' })
+vim.keymap.set('n', '<Down>', '<Cmd>wincmd j<CR>', { desc = 'Focus window below' })
+
+vim.api.nvim_create_autocmd('CmdlineLeave', {
+  group = vim.api.nvim_create_augroup('TabCloseAlias', { clear = true }),
+  pattern = ':',
+  desc = 'Close the current tab with :tc',
+  callback = function()
+    -- Blink's Enter mapping bypasses command-line abbreviations.
+    if not vim.v.event.abort and vim.fn.getcmdline() == 'tc' then
+      vim.fn.setcmdline('tabclose')
+    end
+  end,
+})
+
 k.keymap('n', 'wsl', '<CMD>split<CR>')
 k.keymap('n', 'wo', '<C-w>W')
 -- k.keymap('n', 'wko', '<CMD>only<CR>')
