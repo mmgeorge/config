@@ -1,7 +1,7 @@
 use super::{
     normalization::CodexNormalization,
     resources::CodexResources,
-    rpc::{NativeRpc, RpcHandle},
+    rpc::{NativeRpc, PendingRequest, RpcHandle},
     runtime::CodexRuntime,
     security::CodexSecurity,
 };
@@ -710,14 +710,14 @@ impl CodexProvider {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .establish();
         admitting.native_may_exist.store(true, Ordering::Release);
-        let id = match session
+        let pending_request = match session
             .rpc
             .lock()
             .await
             .send_request("turn/start", params)
             .await
         {
-            Ok(id) => id,
+            Ok(pending_request) => pending_request,
             Err(error) => {
                 if matches!(&error, ProviderError::Failure(failure) if failure.phase() == forge_provider_api::ProviderPhase::Admission && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
                 {
@@ -739,7 +739,7 @@ impl CodexProvider {
             initial_messages,
             model: admission_model,
             started_at_ms: native_started_at_ms,
-        } = match await_admission(&session, &request, id).await {
+        } = match await_admission(&session, &request, pending_request).await {
             Ok(admitted) => admitted,
             Err(error) => {
                 if matches!(&error, ProviderError::Failure(failure) if failure.kind() == ProviderFailureKind::Rejected && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
@@ -6241,10 +6241,11 @@ struct NativeAdmission {
 async fn await_admission(
     session: &CodexBinding,
     request: &PromptRequest,
-    request_id: u64,
+    pending: PendingRequest,
 ) -> Result<NativeAdmission, ProviderError> {
     let rpc = session.rpc.lock().await.shared();
-    let response = rpc.wait_response(request_id, ProviderOperation::TurnStart);
+    let request_id = pending.id;
+    let response = rpc.wait_response(pending, ProviderOperation::TurnStart);
     tokio::pin!(response);
     let thread_id = session.history_id();
     let mut initial_messages = Vec::new();

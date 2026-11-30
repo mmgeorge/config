@@ -830,7 +830,7 @@ impl SubmissionStore {
             &record.request.harness_session_id,
             "provider.submission",
             json!({
-                "submission_id": record.id, "owner": record.request.execution_owner,
+                "submission_id": record.id, "attempt_id": record.attempt_id, "owner": record.request.execution_owner,
                 "delivery": SubmissionPhase::from(&record.delivery), "included": record.included, "error": record.error,
             }),
         );
@@ -1156,15 +1156,33 @@ impl Submission {
         let evidence = if matches!(record.delivery, SubmissionState::Sending { .. }) {
             let request = record.request.clone();
             let provider_kind = provider.descriptor().kind;
+            let started = std::time::Instant::now();
+            let report =
+                |stage: &str,
+                 outcome: &str,
+                 kind: Option<forge_provider_api::ProviderFailureKind>| {
+                    self.store.trace.record(&record.request.harness_session_id, "provider.input_reconciliation", json!({
+                    "provider": provider.descriptor().kind, "submission_id": record.id, "attempt_id": record.attempt_id,
+                    "stage": stage, "outcome": outcome, "kind": kind, "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+                }));
+                };
             let known = self
                 .store
                 .persist(move |store| store.receipts(&request, provider_kind))
-                .await?;
+                .await
+                .inspect_err(|_| {
+                    report(
+                        "load_receipts",
+                        "failed",
+                        Some(forge_provider_api::ProviderFailureKind::Persistence),
+                    )
+                })?;
             let target = match &record.delivery {
                 SubmissionState::Sending { target } => target.as_ref(),
                 _ => None,
             };
-            provider
+            report("lookup", "started", None);
+            let result = provider
                 .input_reconcile(forge_provider_api::InputReconcileRequest {
                     submission_id: self.receipt_id.clone(),
                     attempt_id: record.attempt_id.clone(),
@@ -1172,7 +1190,25 @@ impl Submission {
                     token: target.cloned(),
                     accepted_receipts: known,
                 })
-                .await?
+                .await;
+            use forge_provider_api::SubmissionEvidence;
+            match &result {
+                Ok(SubmissionEvidence::Accepted { .. }) => report("lookup", "accepted", None),
+                Ok(SubmissionEvidence::NotAccepted) => report("lookup", "not_accepted", None),
+                Ok(SubmissionEvidence::Unknown) => report("lookup", "inconclusive", None),
+                Err(error) => report(
+                    "lookup",
+                    "failed",
+                    Some(
+                        super::lifecycle_error::diagnostic(
+                            forge_provider_api::ProviderOperation::InputReconcile,
+                            error,
+                        )
+                        .kind(),
+                    ),
+                ),
+            }
+            result?
         } else {
             forge_provider_api::SubmissionEvidence::Unknown
         };

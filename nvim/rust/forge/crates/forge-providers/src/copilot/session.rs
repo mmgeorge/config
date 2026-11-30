@@ -1,3 +1,4 @@
+use super::request::SdkRequest;
 use anyhow::{Context, Result};
 use forge_provider_api::control::{ControlToolDefinition, ProviderTools};
 use forge_provider_api::permissions::ProviderPermissions;
@@ -109,7 +110,7 @@ pub async fn open(
             };
         let checkpoint_hooks = super::permission::checkpoint_hooks(callbacks);
         super::operation::check()?;
-        let prepared = if let Some(session_id) = options.session_id.as_deref() {
+        let (method, prepared) = if let Some(session_id) = options.session_id.as_deref() {
             let mut config = ResumeSessionConfig::new(SessionId::new(session_id));
             config.event_buffer_capacity = Some(forge_protocol::MAX_PENDING_FRAMES);
             config.suppress_resume_event = Some(true);
@@ -159,18 +160,21 @@ pub async fn open(
             } else {
                 config.with_hooks(checkpoint_hooks)
             };
-            client
-                .prepare_resume_session(config)
-                .map_err(|error| match error.kind() {
-                    github_copilot_sdk::ErrorKind::Session(
-                        github_copilot_sdk::SessionErrorKind::NotFound(_),
-                    ) => anyhow::Error::new(native_failure(
-                        ProviderOperation::ThreadOpen,
-                        ProviderFailureKind::SessionMissing,
-                    )),
-                    _ => error.into(),
-                })
-                .context("resume Copilot session")?
+            (
+                "session.resume",
+                client
+                    .prepare_resume_session(config)
+                    .map_err(|error| match error.kind() {
+                        github_copilot_sdk::ErrorKind::Session(
+                            github_copilot_sdk::SessionErrorKind::NotFound(_),
+                        ) => anyhow::Error::new(native_failure(
+                            ProviderOperation::ThreadOpen,
+                            ProviderFailureKind::SessionMissing,
+                        )),
+                        _ => error.into(),
+                    })
+                    .context("resume Copilot session")?,
+            )
         } else {
             let mut config = SessionConfig::default();
             config.event_buffer_capacity = Some(forge_protocol::MAX_PENDING_FRAMES);
@@ -220,9 +224,12 @@ pub async fn open(
             } else {
                 config.with_hooks(checkpoint_hooks)
             };
-            client
-                .prepare_session(config)
-                .context("prepare Copilot session")?
+            (
+                "session.create",
+                client
+                    .prepare_session(config)
+                    .context("prepare Copilot session")?,
+            )
         };
         let mut events = super::event_stream::SessionEventStream::from_subscription(
             prepared.subscribe(),
@@ -233,7 +240,7 @@ pub async fn open(
             super::event_stream::StartupState::Pending,
             generation.clone(),
         );
-        let start = || prepared.start();
+        let start = || prepared.start().trace_request(method);
         let started = async {
             super::operation::dispatch()?;
             start()
@@ -319,6 +326,7 @@ pub(super) async fn confirm_isolated_instructions(
         .rpc()
         .options()
         .update(patch)
+        .trace_request("session.options.update")
         .await
         .map_err(|_| {
             ProviderError::Failure(

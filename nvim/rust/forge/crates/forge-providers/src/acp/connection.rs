@@ -1,3 +1,4 @@
+use crate::request_trace::RequestTrace;
 use agent_client_protocol::{ByteStreams, ConnectionTo, UntypedMessage, UntypedRole};
 use async_trait::async_trait;
 use serde_json::Value;
@@ -80,22 +81,22 @@ impl PromptCancellation {
     }
 
     /// Publish while the invocation still owns native work, or when publishing its first prompt.
-    fn publish(
+    fn publish<Sent>(
         &self,
-        send: impl FnOnce() -> Result<(), agent_client_protocol::Error>,
-    ) -> Result<bool, agent_client_protocol::Error> {
+        send: impl FnOnce() -> Result<Sent, agent_client_protocol::Error>,
+    ) -> Result<Option<Sent>, agent_client_protocol::Error> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.sealed {
-            return Ok(false);
+            return Ok(None);
         }
         // Hold the gate through SDK publication so the ordered callback and cancel
         // cannot observe a request that was enqueued but has yet to be counted.
-        send()?;
+        let sent = send()?;
         state.pending_count += 1;
-        Ok(true)
+        Ok(Some(sent))
     }
 
     /// Enqueue a native setter only while the invocation remains open to publication.
@@ -649,10 +650,7 @@ impl AcpConnection {
         parameter: Value,
     ) -> Result<Value, AcpConnectionError> {
         let message = request_message(method, parameter)?;
-        response_value(
-            method,
-            self.connection.send_request(message).block_task().await,
-        )
+        self.send_request(method, message).await
     }
 
     /// Preserve the safe launch diagnosis when the native process closes the protocol at startup.
@@ -691,7 +689,7 @@ impl AcpConnection {
         cancellation: Option<&PromptCancellation>,
     ) -> Result<Option<Value>, AcpConnectionError> {
         let message = request_message(method, parameter)?;
-        let send = || self.connection.send_request(message);
+        let send = || self.send_request(method, message);
         let request = match cancellation {
             Some(cancellation) => match cancellation.publish_configuration(send) {
                 Some(request) => request,
@@ -699,7 +697,7 @@ impl AcpConnection {
             },
             None => send(),
         };
-        response_value(method, request.block_task().await).map(Some)
+        request.await.map(Some)
     }
 
     /// Hand a prompt to the native driver and stamp its reply before later replies can pass it.
@@ -723,7 +721,8 @@ impl AcpConnection {
         // The SDK acknowledges an ordered callback before dispatching the next message.
         // Keep journal work outside the callback so it cannot delay other inbound traffic.
         let send = || {
-            prepared.on_receiving_result(move |response| async move {
+            let trace = RequestTrace::start("acp", method);
+            let sent = prepared.on_receiving_result(move |response| async move {
                 let result = response_value(&response_method, response).and_then(|response| {
                     super::response::NativePromptEnd::parse(
                         &response,
@@ -740,21 +739,28 @@ impl AcpConnection {
                 }
                 let _ = sender.send(result);
                 Ok(())
-            })
+            });
+            match sent {
+                Ok(()) => Ok(trace),
+                Err(error) => {
+                    trace.finish(false);
+                    Err(error)
+                }
+            }
         };
-        let published = if let Some(cancellation) = cancellation {
+        let trace = if let Some(cancellation) = cancellation {
             cancellation.publish(send)
         } else {
-            send().map(|()| true)
+            send().map(Some)
         }
         .map_err(|source| AcpConnectionError::Remote {
             method: method.into(),
             failure: remote_failure(&source),
             source: Box::new(source),
         })?;
-        if !published {
+        let Some(trace) = trace else {
             return Ok(None);
-        }
+        };
         if let Some(observation) = observation {
             observation.published();
         }
@@ -774,7 +780,7 @@ impl AcpConnection {
         } else {
             receiver.await
         };
-        match result {
+        let result = match result {
             Ok(result) => result.map(Some),
             Err(source) => {
                 if let Some(cancellation) = cancellation {
@@ -786,6 +792,23 @@ impl AcpConnection {
                     source: Box::new(source),
                 }))
             }
+        };
+        trace.finish(result.is_ok());
+        result
+    }
+
+    /// Enqueue before releasing the publication gate; await the reply outside it.
+    fn send_request<'a>(
+        &'a self,
+        method: &'a str,
+        message: UntypedMessage,
+    ) -> impl Future<Output = Result<Value, AcpConnectionError>> + 'a {
+        let trace = RequestTrace::start("acp", method);
+        let request = self.connection.send_request(message);
+        async move {
+            let result = response_value(method, request.block_task().await);
+            trace.finish(result.is_ok());
+            result
         }
     }
 

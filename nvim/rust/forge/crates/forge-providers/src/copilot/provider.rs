@@ -1,4 +1,5 @@
 use super::handle::CopilotSession;
+use super::request::SdkRequest;
 use super::runtime::CopilotRuntime;
 use super::sessions::{CopilotSessions, PreparedSession, SessionReuse, SessionSelection};
 use super::turn::CopilotTurnEvent;
@@ -564,11 +565,15 @@ impl CallbackRouter {
         let Some(native) = self.mcp_session.read().await.clone() else {
             return;
         };
-        let Ok(Ok(tools)) = super::operation::wait(native.rpc().mcp().list_tools(
-            github_copilot_sdk::rpc::McpListToolsRequest {
-                server_name: server.to_owned(),
-            },
-        ))
+        let Ok(Ok(tools)) = super::operation::wait(
+            native
+                .rpc()
+                .mcp()
+                .list_tools(github_copilot_sdk::rpc::McpListToolsRequest {
+                    server_name: server.to_owned(),
+                })
+                .trace_request("session.mcp.listTools"),
+        )
         .await
         else {
             return;
@@ -3828,6 +3833,11 @@ impl CopilotProvider {
         if !state.turn.is_active() || active_scope.is_none() {
             return Err(ProviderError::NotConsumed);
         }
+        let delivery_trace = super::input::DeliveryTrace::new(
+            &request.scope,
+            covered_input.clone(),
+            ProviderOperation::TurnSteer,
+        );
         if let Some(input) = covered_input {
             state
                 .turn
@@ -3876,7 +3886,14 @@ impl CopilotProvider {
                 submission_id.clone(),
                 |authority| async {
                     session
-                        .steer(input, receipt, &request.scope, &workspace, authority)
+                        .steer(
+                            input,
+                            receipt,
+                            &request.scope,
+                            &workspace,
+                            authority,
+                            &delivery_trace,
+                        )
                         .await
                         .map_err(anyhow::Error::new)
                 },
@@ -4006,7 +4023,11 @@ impl CopilotProvider {
             );
             if temporary && !state.history_deleted.load(Ordering::Acquire) {
                 match super::operation::wait(
-                    session.inner.client().delete_session(session.inner.id()),
+                    session
+                        .inner
+                        .client()
+                        .delete_session(session.inner.id())
+                        .trace_request("session.delete"),
                 )
                 .await
                 {
@@ -4863,7 +4884,16 @@ impl CopilotProvider {
                 .push_notice(forge_provider_api::forge::Notice::HistoryRepaired);
         }
         let instructions = request.user_message_block();
+        let delivery_trace = Arc::new(super::input::DeliveryTrace::new(
+            &request.scope,
+            Some(forge_provider_api::CoveredInput::new(
+                submission_id.clone(),
+                request.attempt_id.clone(),
+            )),
+            ProviderOperation::TurnStart,
+        ));
         let options = super::prompt::TurnOptions {
+            delivery_trace: delivery_trace.clone(),
             workspace,
             reported_event_types: state.reported_event_types.clone(),
             model: selected_model,
@@ -5015,6 +5045,11 @@ impl CopilotProvider {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return Err(error),
             Err(_) => {
+                delivery_trace.failure(
+                    super::input::DeliveryStage::AcceptanceChannel,
+                    ProviderFailureKind::Runtime,
+                    None,
+                );
                 return Err(retained
                     .join()
                     .await

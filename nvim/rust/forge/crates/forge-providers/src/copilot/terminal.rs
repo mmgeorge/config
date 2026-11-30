@@ -1,4 +1,5 @@
 use super::event_stream;
+use super::request::SdkRequest;
 use anyhow::Context;
 use forge_provider_api::ProviderError;
 use std::sync::Arc;
@@ -291,6 +292,7 @@ impl CopilotTerminalMonitor {
                                 .rpc()
                                 .tasks()
                                 .refresh()
+                                .trace_request("session.tasks.refresh")
                                 .await
                                 .context("refresh Copilot background terminals")?;
                         }
@@ -298,6 +300,7 @@ impl CopilotTerminalMonitor {
                             .rpc()
                             .tasks()
                             .list()
+                            .trace_request("session.tasks.list")
                             .await
                             .context("list Copilot background terminals")?;
                         Ok(

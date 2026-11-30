@@ -1,4 +1,5 @@
 use super::{CodexConnection, ReceivedMessage};
+use crate::request_trace::RequestTrace;
 use forge_provider_api::{
     ProviderError, ProviderFailure,
     error::{ProviderFailureKind, ProviderOperation},
@@ -72,6 +73,13 @@ impl std::ops::Deref for RpcGuard {
 }
 
 type RpcWaiters = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, ProviderError>>>>>;
+
+/// Carry the write's trace until the caller observes or abandons its reply.
+pub(super) struct PendingRequest {
+    /// Native correlation ID used to retire an unobserved reply.
+    pub(super) id: u64,
+    trace: RequestTrace,
+}
 
 /// Own request correlation and continuously dispatch replies away from session notifications.
 pub(super) struct NativeRpc {
@@ -218,8 +226,9 @@ impl NativeRpc {
         params: Value,
         operation: ProviderOperation,
     ) -> Result<MethodReply, ProviderError> {
-        let id = self.send_request(method, params).await?;
-        let response = self.wait_reply(id, operation);
+        let request = self.send_request(method, params).await?;
+        let id = request.id;
+        let response = self.wait_reply(request, operation);
         let context = super::operations::current();
         if let Some(context) = context {
             // These identity-addressed mutations retain late acknowledgement so an expired
@@ -245,10 +254,10 @@ impl NativeRpc {
     /// Await one request response without owning the native session reader lock.
     pub(super) async fn wait_response(
         &self,
-        id: u64,
+        request: PendingRequest,
         operation: ProviderOperation,
     ) -> Result<Value, ProviderError> {
-        match self.wait_reply(id, operation).await? {
+        match self.wait_reply(request, operation).await? {
             MethodReply::Answered(result) => Ok(result),
             MethodReply::UnknownMethod => Err(failure(operation, ProviderFailureKind::Rejected)),
         }
@@ -256,6 +265,19 @@ impl NativeRpc {
 
     /// Await one request response, separating an unknown-method rejection from decoded results.
     async fn wait_reply(
+        &self,
+        request: PendingRequest,
+        operation: ProviderOperation,
+    ) -> Result<MethodReply, ProviderError> {
+        let result = self.receive_reply(request.id, operation).await;
+        request
+            .trace
+            .finish(matches!(result, Ok(MethodReply::Answered(_))));
+        result
+    }
+
+    /// Collect the correlated response and decode the native method result.
+    async fn receive_reply(
         &self,
         id: u64,
         operation: ProviderOperation,
@@ -301,7 +323,7 @@ impl NativeRpc {
         &self,
         method: &str,
         params: Value,
-    ) -> Result<u64, ProviderError> {
+    ) -> Result<PendingRequest, ProviderError> {
         super::operations::check()?;
         let mutates = !matches!(
             method,
@@ -335,7 +357,9 @@ impl NativeRpc {
         if mutates {
             super::operations::mark_changed();
         }
+        let trace = RequestTrace::start("codex", method);
         if self.connection.send(encoded).await.is_err() {
+            trace.finish(false);
             self.waiters.lock().await.remove(&id);
             self.responses.lock().await.remove(&id);
             self.methods.lock().await.remove(&id);
@@ -344,7 +368,7 @@ impl NativeRpc {
                 ProviderFailureKind::Transport,
             ));
         }
-        Ok(id)
+        Ok(PendingRequest { id, trace })
     }
 
     /// Receive the next unsolicited notification or server request in wire order.

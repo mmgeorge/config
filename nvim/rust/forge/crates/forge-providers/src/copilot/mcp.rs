@@ -1,3 +1,4 @@
+use super::request::SdkRequest;
 use anyhow::{Context, Result};
 use futures_util::{FutureExt, StreamExt, stream};
 use github_copilot_sdk::rpc::{McpDisableRequest, McpStartServerRequest};
@@ -20,6 +21,7 @@ pub async fn exclude_unselected(
             .rpc()
             .mcp()
             .list_configured()
+            .trace_request("session.mcp.listConfigured")
             .await
             .context("inspect Copilot MCP selection")?;
         for server in loaded
@@ -33,6 +35,7 @@ pub async fn exclude_unselected(
                 .disable(McpDisableRequest {
                     server_name: server.name.clone(),
                 })
+                .trace_request("session.mcp.disable")
                 .await
                 .with_context(|| {
                     format!("exclude unselected Copilot MCP server {}", server.name)
@@ -42,6 +45,7 @@ pub async fn exclude_unselected(
             .rpc()
             .mcp()
             .list_configured()
+            .trace_request("session.mcp.listConfigured")
             .await
             .context("verify excluded Copilot MCP servers")?;
         anyhow::ensure!(
@@ -85,6 +89,7 @@ pub fn start_selected(
                     .rpc()
                     .mcp()
                     .start_server(request)
+                    .trace_request("session.mcp.startServer")
                     .await
                     .context("Copilot MCP startup failed");
                 (name, result)
@@ -116,10 +121,16 @@ async fn settle_selected(
     }
     // Startup can re-enable servers natively; enforce the selected set again before reading status.
     exclude_unselected(binding, launch).await?;
-    let verified = super::operation::wait(session.rpc().mcp().list_configured())
-        .await
-        .context("Copilot MCP status inspection timed out")?
-        .context("inspect Copilot MCP status")?;
+    let verified = super::operation::wait(
+        session
+            .rpc()
+            .mcp()
+            .list_configured()
+            .trace_request("session.mcp.listConfigured"),
+    )
+    .await
+    .context("Copilot MCP status inspection timed out")?
+    .context("inspect Copilot MCP status")?;
     for (name, _) in launch {
         match verified.servers.iter().find(|server| &server.name == name) {
             Some(server) if server.enabled && server.live.status == McpServerStatus::Connected => {

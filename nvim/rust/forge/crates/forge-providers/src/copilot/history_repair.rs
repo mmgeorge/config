@@ -1,5 +1,6 @@
 //! Validates resumed native history before admitting another model request.
 
+use super::request::SdkRequest;
 use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
 use github_copilot_sdk::SessionEvent;
 use github_copilot_sdk::rpc::{
@@ -34,6 +35,7 @@ pub async fn repair(session: &super::handle::CopilotSession) -> Result<Option<Hi
         .rpc()
         .history()
         .truncate(HistoryTruncateRequest { event_id })
+        .trace_request("session.history.truncate")
         .await
         .map_err(|_| failure(ProviderFailureKind::Transport))?;
     if result.events_removed == 0 {
@@ -92,6 +94,7 @@ async fn read_history(session: &github_copilot_sdk::session::Session) -> Result<
                 types: Some(serde_json::json!("*")),
                 wait_ms: Some(0),
             })
+            .trace_request("session.eventLog.read")
             .await
             .map_err(|_| failure(ProviderFailureKind::Transport))?;
         if page.cursor_status != EventsCursorStatus::Ok {

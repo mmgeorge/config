@@ -1,5 +1,58 @@
 use forge_provider_api::input::{FileAttachment, MessageInput};
+use forge_provider_api::{
+    CoveredInput, InvocationScope, ProviderError, ProviderFailureKind, ProviderOperation,
+};
 use github_copilot_sdk::types::{Attachment, MessageOptions};
+
+/// Identify the delivery boundary that still has the original failure evidence.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum DeliveryStage {
+    Send,
+    Acknowledgement,
+    SendingReceipt,
+    AcceptanceReceipt,
+    AcceptanceChannel,
+}
+
+/// Correlate failure-only diagnostics without retaining the request or the native reply.
+pub(super) struct DeliveryTrace {
+    scope: InvocationScope,
+    input: Option<CoveredInput>,
+    operation: ProviderOperation,
+    started: std::time::Instant,
+}
+
+impl DeliveryTrace {
+    /// Create the diagnostic identity before either foreground or steering delivery.
+    pub(super) fn new(
+        scope: &InvocationScope,
+        input: Option<CoveredInput>,
+        operation: ProviderOperation,
+    ) -> Self {
+        Self {
+            scope: scope.clone(),
+            input,
+            operation,
+            started: std::time::Instant::now(),
+        }
+    }
+
+    /// Record only controlled categories and numeric RPC codes, never SDK error text.
+    pub(super) fn failure(
+        &self,
+        stage: DeliveryStage,
+        kind: ProviderFailureKind,
+        code: Option<i64>,
+    ) {
+        tracing::warn!(target: "forge::provider", event_name = "provider.input_delivery_failed",
+            provider = "copilot", operation = ?self.operation, stage = ?stage, kind = ?kind, code,
+            session_id = self.scope.thread_id.host_parts().ok().map(|(session, _)| session),
+            exchange_id = self.scope.exchange_id.as_str(), invocation_id = self.scope.invocation_id.as_str(),
+            submission_id = self.input.as_ref().map(|input| input.submission_id().as_str()),
+            attempt_id = self.input.as_ref().map(|input| input.attempt_id().as_str()),
+            elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX));
+    }
+}
 
 /// Encode explicitly admitted files without discovering attachments in prompt text.
 pub fn message(input: MessageInput) -> MessageOptions {
@@ -33,6 +86,7 @@ pub async fn send(
     message: MessageOptions,
     dispatch: Option<&forge_provider_api::submission::DispatchReporter>,
     authority: super::turn::NativeSendAuthority<'_>,
+    trace: &DeliveryTrace,
 ) -> Result<String, forge_provider_api::ProviderError> {
     use std::future::Future;
     use std::task::Poll;
@@ -45,7 +99,7 @@ pub async fn send(
         params["mode"] = serde_json::to_value(mode)
             .map_err(|_| forge_provider_api::ProviderError::NotConsumed)?;
     }
-    let sending = session.client().call("session.send", Some(params));
+    let sending = super::request::call(session.client(), "session.send", Some(params));
     tokio::pin!(sending);
     // Client::call commits its writer-actor frame before its first yield. Poll it
     // once before confirming dispatch; response latency cannot block cancellation.
@@ -71,12 +125,166 @@ pub async fn send(
     let reply = match immediate {
         Some(result) => result,
         None => sending.await,
-    }
-    .map_err(|_| forge_provider_api::ProviderError::DeliveryUncertain)?;
+    };
+    acknowledgement(trace, reply)
+}
+
+/// Preserve the failing SDK boundary while keeping replay forbidden after an uncertain send.
+fn acknowledgement(
+    trace: &DeliveryTrace,
+    reply: github_copilot_sdk::Result<serde_json::Value>,
+) -> Result<String, ProviderError> {
+    use github_copilot_sdk::{ErrorKind, ProtocolErrorKind, SessionErrorKind};
+    let reply = reply.map_err(|error| {
+        let (kind, code) = match error.kind() {
+            ErrorKind::Rpc { code } => (ProviderFailureKind::Rejected, Some(i64::from(*code))),
+            ErrorKind::Protocol(ProtocolErrorKind::UncorrelatedRejection { code, .. }) => {
+                (ProviderFailureKind::Protocol, Some(*code))
+            }
+            ErrorKind::Protocol(ProtocolErrorKind::RequestCancelled) => {
+                (ProviderFailureKind::Cancelled, None)
+            }
+            ErrorKind::Session(SessionErrorKind::Timeout(_)) => {
+                (ProviderFailureKind::Timeout, None)
+            }
+            ErrorKind::Session(SessionErrorKind::NotFound(_)) => {
+                (ProviderFailureKind::SessionMissing, None)
+            }
+            ErrorKind::Session(SessionErrorKind::EventLoopClosed) => {
+                (ProviderFailureKind::Transport, None)
+            }
+            ErrorKind::Protocol(_) | ErrorKind::Json => (ProviderFailureKind::Protocol, None),
+            ErrorKind::Io => (ProviderFailureKind::Transport, None),
+            ErrorKind::GitHubTokenProvider => (ProviderFailureKind::Authentication, None),
+            _ => (ProviderFailureKind::Unknown, None),
+        };
+        trace.failure(DeliveryStage::Send, kind, code);
+        ProviderError::DeliveryUncertain
+    })?;
     reply
         .get("messageId")
         .and_then(serde_json::Value::as_str)
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
-        .ok_or(forge_provider_api::ProviderError::DeliveryUncertain)
+        .ok_or_else(|| {
+            trace.failure(
+                DeliveryStage::Acknowledgement,
+                ProviderFailureKind::Protocol,
+                None,
+            );
+            ProviderError::DeliveryUncertain
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::{Layer, layer::SubscriberExt};
+
+    #[derive(Clone, Default)]
+    struct Records(Arc<Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> Layer<S> for Records {
+        /// Capture the structured fields emitted at the SDK boundary, not the SDK's own events.
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target() == "forge::provider" {
+                let mut fields = String::new();
+                event.record(
+                    &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                        use std::fmt::Write;
+                        write!(fields, "{}={value:?};", field.name()).unwrap();
+                    },
+                );
+                self.0.lock().unwrap().push(fields);
+            }
+        }
+    }
+
+    /// Distinguish RPC rejection from malformed success without disclosing either payload.
+    #[tokio::test]
+    async fn delivery_failure_records_only_correlated_metadata() {
+        let records = Records::default();
+        let subscriber =
+            tracing::Dispatch::new(tracing_subscriber::registry().with(records.clone()));
+        let trace = DeliveryTrace::new(
+            &InvocationScope::new(
+                forge_provider_api::ThreadId::host("session", "root").unwrap(),
+                "exchange",
+            ),
+            Some(CoveredInput::new(
+                forge_provider_api::SubmissionId::try_from("input".to_owned()).unwrap(),
+                forge_provider_api::DeliveryAttemptId::new("attempt").unwrap(),
+            )),
+            ProviderOperation::TurnStart,
+        );
+        let (client, peer) = super::super::test_peer::client(|request| {
+            let mut response = serde_json::json!({"jsonrpc":"2.0","id":request["id"]});
+            match request["params"]["fixture"].as_str().unwrap() {
+                "rpc" => {
+                    response["error"] =
+                        serde_json::json!({"code":-32001,"message":"private-native-detail"})
+                }
+                "malformed" => {
+                    response["result"] =
+                        serde_json::json!({"messageId":null,"body":"private-reply"})
+                }
+                _ => response["result"] = serde_json::json!({"messageId":"private-native-id"}),
+            }
+            vec![response]
+        });
+        for case in ["rpc", "malformed", "success"] {
+            let reply = super::super::request::call(
+                &client,
+                "session.send",
+                Some(serde_json::json!({"fixture":case,"prompt":"private-prompt"})),
+            )
+            .with_subscriber(subscriber.clone())
+            .await;
+            let result =
+                tracing::dispatcher::with_default(&subscriber, || acknowledgement(&trace, reply));
+            if case == "success" {
+                assert_eq!(result.unwrap(), "private-native-id");
+            } else {
+                assert!(matches!(result, Err(ProviderError::DeliveryUncertain)));
+            }
+        }
+        drop(client);
+        peer.collected().await;
+        let rows = records.0.lock().unwrap();
+        let requests: Vec<_> = rows
+            .iter()
+            .filter(|row| row.contains("method=\"session.send\""))
+            .collect();
+        assert_eq!(requests.len(), 6);
+        for (pair, outcome) in requests.chunks_exact(2).zip(["error", "ok", "ok"]) {
+            assert!(pair[0].contains("provider.request.started"), "{pair:?}");
+            assert!(pair[1].contains("provider.request.finished"), "{pair:?}");
+            assert!(
+                pair[1].contains(&format!("outcome=\"{outcome}\"")),
+                "{pair:?}"
+            );
+        }
+        assert!(rows.iter().all(|row| !row.contains("private-")), "{rows:?}");
+        let rows: Vec<_> = rows.iter().filter(|row| row.contains("stage=")).collect();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows[0].contains("stage=Send") && rows[0].contains("code=-32001"),
+            "{rows:?}"
+        );
+        assert!(rows[1].contains("stage=Acknowledgement"), "{rows:?}");
+        for row in rows.iter() {
+            assert!(
+                row.contains("attempt_id=\"attempt\"")
+                    && row.contains("session_id=\"session\"")
+                    && row.contains("elapsed_ms="),
+                "{row}"
+            );
+        }
+    }
 }

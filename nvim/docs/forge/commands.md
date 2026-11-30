@@ -1184,7 +1184,11 @@ Logging opens the same picker as `/log`: None, Error, Warn, Info, and Trace.
 Info is the default and records major IPC and provider lifecycle operations plus
 warnings and errors. It also records rate-limited slow UI and queue-edit diagnostics
 locally in `stdpath("cache")/forge/harness-perf.log`. Trace adds verbose diagnostics
-and detailed Harness performance logging. `/log none|error|warn|info|trace` sets a level directly; `/log open` opens
+and detailed Harness performance logging. Use `/log trace` to diagnose an adapter call:
+match `provider.request.started` to `provider.request.finished` by `request_id`.
+The pair records the provider, method, outcome, and elapsed time, not the request
+or reply body. `/log info` disables these pairs, including for polling and discovery.
+`/log none|error|warn|info|trace` sets a level directly; `/log open` opens
 the current session's JSONL log in Normal mode, with `N records lost` in its header when the host
 failed to write records, and `/log clear` clears it. Saved choices persist
 across restarts and override the Lua `log_level` default.

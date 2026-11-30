@@ -3829,7 +3829,29 @@ impl Driver {
             {
                 DeliveryState::NotConsumed
             }
-            Err(_) => DeliveryState::Uncertain,
+            Err(error) => {
+                use crate::provider::submission::SubmissionState;
+                let operation = if control_reply.is_some() {
+                    forge_provider_api::ProviderOperation::TurnSteer
+                } else {
+                    forge_provider_api::ProviderOperation::TurnStart
+                };
+                let state = receipt_state.as_ref().map(|state| match state {
+                    SubmissionState::Prepared => "prepared",
+                    SubmissionState::Sending { .. } => "sending",
+                    SubmissionState::Accepted { .. } => "accepted",
+                    SubmissionState::Cancelled => "cancelled",
+                    SubmissionState::Discarded => "discarded",
+                });
+                tracing::dispatcher::with_default(&self.trace.dispatch(), || {
+                    tracing::warn!(target: "forge::provider", event_name = "provider.acceptance_uncertain",
+                        session_id = self.owner.session_id().as_str(), exchange_id = scope.exchange_id.as_str(),
+                        invocation_id = scope.invocation_id.as_str(), submission_id = submission.as_ref().map(|id| id.as_str()),
+                        provider = %self.provider.descriptor().kind, ?operation, state,
+                        kind = ?crate::provider::lifecycle_error::diagnostic(operation, error).kind());
+                });
+                DeliveryState::Uncertain
+            }
         };
         let collected_without_start = not_started.is_some();
         if let Some(error) = not_started {

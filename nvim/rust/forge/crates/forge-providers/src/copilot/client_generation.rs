@@ -1,5 +1,6 @@
 //! Scope native health and recovery proofs to one shared SDK client.
 
+use super::request::SdkRequest;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -188,16 +189,20 @@ impl ClientGeneration {
             let client = self.0.client.clone();
             *collection = Collection::Running(tokio::spawn(
                 async move {
-                    client.stop().await.map_err(|error| {
-                        super::handle::log_native_failure(
-                            forge_provider_api::ProviderOperation::Shutdown,
-                            &error,
-                        );
-                        Arc::new(native_failure(
-                            forge_provider_api::error::ProviderOperation::Shutdown,
-                            forge_provider_api::error::ProviderFailureKind::Transport,
-                        ))
-                    })
+                    client
+                        .stop()
+                        .trace_request("sdk.stop")
+                        .await
+                        .map_err(|error| {
+                            super::handle::log_native_failure(
+                                forge_provider_api::ProviderOperation::Shutdown,
+                                &error,
+                            );
+                            Arc::new(native_failure(
+                                forge_provider_api::error::ProviderOperation::Shutdown,
+                                forge_provider_api::error::ProviderFailureKind::Transport,
+                            ))
+                        })
                 }
                 .in_current_span()
                 .with_current_subscriber(),

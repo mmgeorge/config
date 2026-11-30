@@ -18,6 +18,7 @@ description: >-
 - **Protect mutable state:** Keep mutable fields and interior mutability (`RefMut`, lock guards) private, expose `&[T]`, `&str`, or iterators for reads, combine check-then-act, and finish every fallible step before mutating `self`. Never add `Deref<Target = str>`, `PartialEq<&str>`, or `AsRef<str>` escape hatches on typed values.
 - **Match the existing stack:** Use Serde if any serialized type uses it and `thiserror` if any error type uses it, otherwise default to Facet. Ask the user before adding a parallel stack. Serialize only durable domain facts or explicit transport values (never locks, handles, caches, or callbacks), keep wire and persisted shapes stable across refactors, and validate complete replacements before publishing.
 - **Flat flow and single-owner async:** Return early, drop `else` after a return, and skip single-line forwarding or error-wrapping helpers. Centralize async mutations behind one owner (see [synchronization.md](references/synchronization.md) before adding locks, atomics, or channels).
+- **Async coordination:** Prefer primitives from the standard library or existing dependencies over custom wrappers.
 
 ## Naming
 

@@ -1,3 +1,4 @@
+use super::request::SdkRequest;
 use forge_provider_api::ProviderError;
 use forge_shell::process::ProcessOwner;
 use github_copilot_sdk::{CliProgram, Client, ClientOptions};
@@ -222,6 +223,7 @@ impl CopilotRuntime {
             *self.process.lock().await = Some(process);
             client
                 .verify_protocol_version()
+                .trace_request("sdk.verifyProtocolVersion")
                 .await
                 .map_err(start_error)?;
             return Ok(client);
@@ -236,7 +238,10 @@ impl CopilotRuntime {
                 options = options.with_prefix_args(self.command.iter().skip(1));
             }
         }
-        let client = Client::start(options).await.map_err(start_error)?;
+        let client = Client::start(options)
+            .trace_request("sdk.start")
+            .await
+            .map_err(start_error)?;
         if let (Some(owner), Some(process_id)) = (owner, client.pid()) {
             owner.adopt_external(process_id).map_err(process_error)?;
         }
@@ -437,7 +442,7 @@ pub(crate) async fn validate_version(
             .unwrap_or_else(|| "SDK-managed Copilot".into()),
         semver::Version::new(1, 0, 103),
     );
-    let status = super::operation::wait(client.call("status.get", None))
+    let status = super::operation::wait(super::request::call(client, "status.get", None))
         .await?
         .map_err(|error| {
             tracing::error!(target: "forge::provider", event_name = "provider.version.failed",

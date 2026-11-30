@@ -134,7 +134,7 @@ impl ClaudeTransport {
 
     /// Write one user or control frame.
     pub(crate) async fn send(&self, frame: &Value) -> Result<(), TransportFailure> {
-        self.shared.write(frame).await
+        crate::request_trace::observe("claude", "stream.write", self.shared.write(frame)).await
     }
 
     /// Send one control request and wait for its response.
@@ -142,6 +142,12 @@ impl ClaudeTransport {
         &self,
         request: OutboundControl,
     ) -> Result<Value, TransportFailure> {
+        let subtype = request.subtype();
+        crate::request_trace::observe("claude", subtype, self.control_request(request)).await
+    }
+
+    /// Resolve a control request only from its matched response or a transport failure.
+    async fn control_request(&self, request: OutboundControl) -> Result<Value, TransportFailure> {
         let subtype = request.subtype();
         let request_id = format!(
             "forge-{}",

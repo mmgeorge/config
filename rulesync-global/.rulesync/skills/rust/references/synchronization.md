@@ -34,6 +34,8 @@ let outcome = self.loader.load(&request.path).await;
 self.state.lock().complete(request.id, outcome);
 ```
 
+Use a synchronous helper to return an owned value when a borrow or lock guard must end before `.await`.
+
 ## Publish only current, complete outcomes
 
 Workers send completed results to the state owner instead of mutating shared storage mid-flight. The owner discards stale request IDs and preserves the previous accepted value when a replacement fails:

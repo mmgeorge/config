@@ -222,8 +222,6 @@ end, { expr = true })
 -- Window
 vim.keymap.set('n', '<Left>', '<Cmd>tabprevious<CR>', { desc = 'Previous tab' })
 vim.keymap.set('n', '<Right>', '<Cmd>tabnext<CR>', { desc = 'Next tab' })
-vim.keymap.set('n', '<Up>', '<Cmd>wincmd k<CR>', { desc = 'Focus window above' })
-vim.keymap.set('n', '<Down>', '<Cmd>wincmd j<CR>', { desc = 'Focus window below' })
 
 vim.api.nvim_create_autocmd('CmdlineLeave', {
   group = vim.api.nvim_create_augroup('TabCloseAlias', { clear = true }),

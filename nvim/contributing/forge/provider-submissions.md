@@ -6,6 +6,8 @@ This reference explains what counts as acceptance for each provider, and how to 
 
 ## Journal states
 
+For an uncertain delivery, correlate `provider.acceptance_uncertain` with the exchange, invocation, and submission IDs. It records the journal state at the host's decision without logging recovery tokens. `provider.checkpoint_wait_failed` identifies a baseline that did not release before dispatch. Copilot's `provider.input_delivery_failed` distinguishes an SDK send failure, a reply without a usable message ID, a receipt write failure, and a closed acceptance channel. It records the attempt ID for journaled input, elapsed time, and a failure category rather than the prompt, reply, or SDK error message. These diagnostic events do not authorize replay.
+
 `provider/submission.rs` owns `provider-submissions.sqlite3` under the current Harness `state/vN/` directory, using WAL and FULL synchronous commits and retaining that version's lifetime lease. It keeps its own connection and commit path, separate from the history writer that serves `harness.sqlite3`. It stays enabled when tracing is disabled. Root admission saves the complete typed input before acknowledging the composer, and live steering saves its input before entering the active-turn queue. Child and Background requests use the same journal with their own owner identity.
 
 Owner-targeted steering is registered with the shared session execution engine before dispatch. The adapter returns direct `InputAcceptance` from `turn_start` or typed steering acceptance from `turn_steer`, independently of the later canonical `Turn.Completed` event. Its 30-second acknowledgment deadline produces an uncertain-delivery error; it never silently queues another copy. Cancelling the owning turn still interrupts delivery.
@@ -23,6 +25,8 @@ An explicit `NotConsumed` result proves that the addressed delivery did not cons
 | `Discarded` | The user removed input whose delivery stayed uncertain. The provider may hold it, so the state is terminal: it never returns to `Prepared`, accepts no later evidence, and no longer blocks other dispatch. |
 
 ## Recovery checkpoints
+
+Across adapters, `provider.submission` and `provider.input_reconciliation` share the submission and attempt IDs. The latter records when a history lookup starts and whether the adapter reports acceptance, positive non-acceptance, inconclusive evidence, or an error. A receipt-read failure before the lookup has its own stage. An inconclusive result does not mean the provider rejected the input.
 
 Each logical `SubmissionId` retains a separate `DeliveryAttemptId`, rotated only after positive rejection proves another attempt is eligible. A `Sending` record retains that exact attempt, an opaque conversation identity, and a versioned adapter checkpoint. The journal does not decode native thread, cursor, or prompt fields. Only the owning adapter recognizes the checkpoint format and exact version, then checks native history for positive acceptance evidence. Unknown versions remain uncertain and cannot authorize replay. `input_reconcile` observes the original submission and attempt without sending input or opening a writable recovery binding. Lookup failures retain typed causes; inconclusive evidence remains unknown. Once reconciliation succeeds, the journal can restore the normalized conversation identity without matching a provider-specific variant.
 

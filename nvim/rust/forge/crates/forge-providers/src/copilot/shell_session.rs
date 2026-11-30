@@ -1,5 +1,6 @@
 //! Keep native shell tasks outside the model session's autonomous notification queue.
 
+use super::request::SdkRequest;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
@@ -456,6 +457,7 @@ impl ShellSession {
             .cancel(github_copilot_sdk::rpc::TasksCancelRequest {
                 id: native_id.to_owned(),
             })
+            .trace_request("session.tasks.cancel")
             .await
             .map(|_| ())
             .map_err(|_| failure(operation, ProviderFailureKind::Runtime));
@@ -549,6 +551,7 @@ impl ShellSession {
                                 .cancel(github_copilot_sdk::rpc::TasksCancelRequest {
                                     id: id.as_str().to_owned(),
                                 })
+                                .trace_request("session.tasks.cancel")
                                 .await
                                 .is_err()
                             {
@@ -641,7 +644,12 @@ impl ShellSession {
                 shell.session.stop_event_loop().await;
                 cleanup.disconnect = CollectionPhase::Complete;
             } else {
-                match shell.session.disconnect().await {
+                match shell
+                    .session
+                    .disconnect()
+                    .trace_request("session.detach")
+                    .await
+                {
                     Ok(()) => cleanup.disconnect = CollectionPhase::Complete,
                     Err(_) => failures.push(failure(
                         ProviderOperation::ThreadClose,
@@ -1095,7 +1103,7 @@ impl ShellSession {
                 launch.send_replace(LaunchDisposition::InFlight);
             }
         }
-        let reply = shell.client.inner.call("session.tools.execute", Some(json!({"sessionId":shell.session.id(),"name":name,"arguments":arguments,"toolCallId":call_id}))).await;
+        let reply = super::request::call(&shell.client.inner, "session.tools.execute", Some(json!({"sessionId":shell.session.id(),"name":name,"arguments":arguments,"toolCallId":call_id}))).await;
         // Any reply settles the launch, even one this adapter cannot decode; only a lost reply
         // leaves unknown whether the runtime started the command.
         if let Some(launch) = launch {
@@ -1121,7 +1129,7 @@ impl ShellSession {
         let tasks_api = shell.session.rpc().tasks();
         let tasks = tokio::select! {
             _ = shutdown.changed() => return Ok(()),
-            result = tasks_api.list() => result.map_err(|_| failure(ProviderOperation::TerminalList, ProviderFailureKind::Transport))?,
+            result = tasks_api.list().trace_request("session.tasks.list") => result.map_err(|_| failure(ProviderOperation::TerminalList, ProviderFailureKind::Transport))?,
         };
         let native = crate::terminal::parse_snapshot(
             &serde_json::to_value(tasks).map_err(|_| {
@@ -1185,7 +1193,12 @@ async fn open(
     let callbacks: Arc<dyn NativeCallbackRouter> = Arc::new(HelperCallbacks { target: callbacks });
     // Main-history exclusivity is established before a tool can reach this lazy allocation.
     // A fresh runtime may collect only this deterministic, adapter-owned stale helper history.
-    if let Err(error) = preparation.client.inner.delete_session(&id).await
+    if let Err(error) = preparation
+        .client
+        .inner
+        .delete_session(&id)
+        .trace_request("session.delete")
+        .await
         && !matches!(
             error.kind(),
             github_copilot_sdk::ErrorKind::Session(github_copilot_sdk::SessionErrorKind::NotFound(
@@ -1246,6 +1259,7 @@ async fn open(
             .client
             .inner
             .create_session(config)
+            .trace_request("session.create")
             .await
             .map_err(|_| {
                 failure(
@@ -1254,16 +1268,14 @@ async fn open(
                 )
             })?,
     );
-    let admitted = preparation
-        .client
-        .inner
-        .call(
-            "session.queue.setDrainPaused",
-            Some(json!({"sessionId":id,"paused":true})),
-        )
-        .await
-        .map(|_| ())
-        .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol));
+    let admitted = super::request::call(
+        &preparation.client.inner,
+        "session.queue.setDrainPaused",
+        Some(json!({"sessionId":id,"paused":true})),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol));
     let mut subscription = session.subscribe();
     let (shutdown, mut stopped) = watch::channel(false);
     let (inventory, _) = watch::channel(TerminalInventory::observed(Vec::new()));
@@ -1339,12 +1351,19 @@ async fn open(
 
 /// Read authoritative live native tasks for collection without relying on a presentation cache.
 async fn native_tasks(shell: &PausedShell) -> Result<Vec<TerminalId>, ProviderError> {
-    let tasks = shell.session.rpc().tasks().list().await.map_err(|_| {
-        failure(
-            ProviderOperation::ThreadClose,
-            ProviderFailureKind::Transport,
-        )
-    })?;
+    let tasks = shell
+        .session
+        .rpc()
+        .tasks()
+        .list()
+        .trace_request("session.tasks.list")
+        .await
+        .map_err(|_| {
+            failure(
+                ProviderOperation::ThreadClose,
+                ProviderFailureKind::Transport,
+            )
+        })?;
     crate::terminal::copilot_task_identities(&tasks.tasks).map_err(|error| {
         forge_provider_api::ProviderFailure::terminal_inventory(
             ProviderOperation::ThreadClose,
@@ -1376,6 +1395,7 @@ async fn command_processes(
         .get_progress(github_copilot_sdk::rpc::TasksGetProgressRequest {
             id: native_id.to_owned(),
         })
+        .trace_request("session.tasks.getProgress")
         .await;
     let Some(wrapper) = progress
         .ok()
@@ -1430,6 +1450,7 @@ async fn collect_native_tasks(shell: &PausedShell) -> Result<(), ProviderError> 
             .cancel(github_copilot_sdk::rpc::TasksCancelRequest {
                 id: id.as_str().to_owned(),
             })
+            .trace_request("session.tasks.cancel")
             .await
             .is_err()
         {
@@ -1473,7 +1494,11 @@ async fn delete_native_history(
     client: &github_copilot_sdk::Client,
     id: &SessionId,
 ) -> Result<(), ProviderError> {
-    match client.delete_session(id).await {
+    match client
+        .delete_session(id)
+        .trace_request("session.delete")
+        .await
+    {
         Ok(()) => Ok(()),
         Err(error)
             if matches!(

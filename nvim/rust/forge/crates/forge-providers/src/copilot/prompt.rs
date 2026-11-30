@@ -1,4 +1,5 @@
 use super::event_decoder::CopilotEventDecoder;
+use super::request::SdkRequest;
 use super::turn::{CopilotTurnEvent, CopilotTurnEventGuard};
 use forge_provider_api::completion::ProviderCompletion;
 use forge_provider_api::input::{MessageInput, PromptInput};
@@ -16,6 +17,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub struct TurnOptions {
+    pub(super) delivery_trace: Arc<super::input::DeliveryTrace>,
     pub scope: forge_provider_api::InvocationScope,
     /// Project directory of the binding, against which reported paths become relative.
     pub workspace: String,
@@ -81,7 +83,12 @@ pub async fn run(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .initialized()
     {
-        let sources = session.rpc().instructions().get_sources().await;
+        let sources = session
+            .rpc()
+            .instructions()
+            .get_sources()
+            .trace_request("session.instructions.getSources")
+            .await;
         let mut included = Vec::new();
         let mut available = Vec::new();
         match sources {
@@ -138,6 +145,7 @@ pub async fn run(
         .rpc()
         .plan()
         .read_sql_todos_with_dependencies()
+        .trace_request("session.plan.readSqlTodosWithDependencies")
         .await
         .map_err(|_| {
             native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport)
@@ -204,12 +212,24 @@ pub async fn run(
                             options.workspace.clone(),
                             hex::encode(Sha256::digest(message.prompt.as_bytes())),
                         )?))
-                        .await?;
+                        .await
+                        .inspect_err(|error| {
+                            options.delivery_trace.failure(
+                                super::input::DeliveryStage::SendingReceipt,
+                                super::error::trace_failure_kind(error),
+                                None,
+                            )
+                        })?;
                 }
                 owned_session.ensure_healthy()?;
-                let receipt =
-                    super::input::send(session, message, options.dispatch.as_ref(), authority)
-                        .await?;
+                let receipt = super::input::send(
+                    session,
+                    message,
+                    options.dispatch.as_ref(),
+                    authority,
+                    &options.delivery_trace,
+                )
+                .await?;
                 if let Some(submission) = &options.receipt {
                     submission
                         .clone()
@@ -226,7 +246,14 @@ pub async fn run(
                             receipt.clone(),
                         )?))
                         .await
-                        .map_err(|_| ProviderError::DeliveryUncertain)?;
+                        .map_err(|error| {
+                            options.delivery_trace.failure(
+                                super::input::DeliveryStage::AcceptanceReceipt,
+                                super::error::trace_failure_kind(&error),
+                                None,
+                            );
+                            ProviderError::DeliveryUncertain
+                        })?;
                 }
                 Ok(receipt)
             },
@@ -349,6 +376,7 @@ pub async fn run(
                             .rpc()
                             .plan()
                             .read_sql_todos_with_dependencies()
+                            .trace_request("session.plan.readSqlTodosWithDependencies")
                             .await
                             .map_err(|_| native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport))?;
                         decoder.publish_task_snapshot(
@@ -581,6 +609,7 @@ async fn input_text(session: &Arc<Session>, input: &PromptInput) -> Result<Strin
                 .rpc()
                 .skills()
                 .list()
+                .trace_request("session.skills.list")
                 .await
                 .map_err(|_| {
                     native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
@@ -602,6 +631,7 @@ async fn input_text(session: &Arc<Session>, input: &PromptInput) -> Result<Strin
                     name: name.clone(),
                     input: (!arguments.is_empty()).then(|| arguments.clone()),
                 })
+                .trace_request("session.commands.invoke")
                 .await
                 .map_err(|_| {
                     native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected)

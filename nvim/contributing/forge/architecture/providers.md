@@ -1,5 +1,7 @@
 # Providers
 
+At Trace level, adapter requests emit `provider.request.started` and `provider.request.finished`. Match the two records by `request_id`; the finish record gives elapsed milliseconds and distinguishes success, error, and an abandoned wait. The records contain method names, not parameters or response bodies. A completed stream write means that the writer finished, not that the provider accepted the prompt. Routine request pairs are disabled at Info.
+
 Each provider reports identities, phases, tools, and failures differently, and a consumer that decoded those differences itself would show one provider's quirks as another's behavior. Provider adapters therefore normalize every transport into one typed Harness contract, and shared settings record real capability differences instead of simulating unsupported operations.
 
 [Harness](harness.md) covers the session lifecycle, [Permissions](permissions.md) covers approvals, and [Provider configuration](provider-configuration.md) covers settings, resources, and models. Input delivery is in [Provider submissions](../provider-submissions.md).

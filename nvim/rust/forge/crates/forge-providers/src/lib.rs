@@ -10,6 +10,7 @@ mod copilot;
 mod instructions;
 mod mock;
 mod pending_input;
+mod request_trace;
 mod retained_task;
 mod terminal;
 pub mod testing;

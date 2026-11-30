@@ -18,6 +18,7 @@ mod operation;
 mod permission;
 mod prompt;
 pub(crate) mod provider;
+mod request;
 mod runtime;
 mod session;
 mod session_directory;
