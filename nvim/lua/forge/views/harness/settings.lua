@@ -371,7 +371,7 @@ local function select_log_level(session_id, status, host, on_close)
   picker.open({
     owner = "harness-log-level", host = host,
     page_list = { { id = "logging", title = "Logging level", option_list = vim.deepcopy(log_level_list),
-      selected_index = selected, footer = "Enter select  q close" } },
+      selected_index = selected } },
     on_close = on_close,
     on_confirm = function(context)
       if saving then return false end
@@ -809,7 +809,7 @@ function M.open(state, host, resume_state, defaults)
       end
       return {
         owner = "harness-config", title = defaults and "Global defaults" or "Session configuration", host = host, size_ratio = 0.8, width_ratio = 1, placement = "bottom",
-        page_navigation = "tabs", wrap_pages = true, hint_mode = "help", resume_state = resume_state,
+        page_navigation = "tabs", wrap_pages = true, resume_state = resume_state,
         keymaps = {
           page_previous = { "<S-Tab>", "[" }, page_next = { "<Tab>", "]" },
           previous_field = "<C-Left>", next_field = "<C-Right>",

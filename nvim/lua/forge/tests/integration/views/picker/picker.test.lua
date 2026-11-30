@@ -471,7 +471,7 @@ T["picker"] = function()
     buffer.set(active.search_buf, { "gma" })
     vim.api.nvim_exec_autocmds("TextChangedI", { buffer = active.search_buf })
     eq(#picker_state.page(active.state, active.spec).option_list, 1, { fail_reason = "fuzzy search should filter by session name" })
-    assert(active.frame.lines[active.frame.footer_line]:match("1 of 1$"),
+    assert(vim.inspect(vim.api.nvim_win_get_config(active.win).title):find("1 of 1", 1, true),
       "counter must use the filtered result count")
     eq(picker_state.selected_option(active.state, active.spec).label, "Gamma migration",
       { fail_reason = "fuzzy search should retain the matching session" })
@@ -501,42 +501,36 @@ T["picker"] = function()
     local overflow_spec = {
       owner = "overflow",
       host = { window_list = { origin_win, composer_win }, control_win = composer_win },
-      page_list = { { id = "overflow", option_list = long_options, footer = "Enter insert  q close", show_item_counter = true } },
+      page_list = { { id = "overflow", option_list = long_options, show_item_counter = true } },
     }
     picker.open(overflow_spec)
     active = picker._state_for_test()
-    assert(vim.api.nvim_win_get_config(active.win).footer[1][1]:find("Enter insert", 1, true),
-      "overflowing picker lost its visible controls")
+    local function title() return vim.inspect(vim.api.nvim_win_get_config(active.win).title) end
+    local function border_footer() return vim.trim(vim.api.nvim_win_get_config(active.win).footer[1][1]) end
+    eq(border_footer(), "? help")
     eq(active.frame.footer_line, nil, { fail_reason = "overflowing picker duplicated its footer in scrollable content" })
     eq(buffer.line(active.buf, vim.api.nvim_win_get_height(active.win)), "",
       { fail_reason = "A blank row should separate the options from the border footer" })
-    assert(vim.api.nvim_win_get_config(active.win).footer[1][1]:match("1 of 50%s*$"),
-      "overflowing picker did not show its first selected item")
-    eq(vim.fn.strdisplaywidth(vim.api.nvim_win_get_config(active.win).footer[1][1]),
-      vim.api.nvim_win_get_width(active.win) - 2, { fail_reason = "border counter must align at the right inset" })
+    assert(title():find("1 of 50", 1, true), "overflowing picker did not show its first selected item")
     keymap.invoke("<Up>")
     eq(picker_state.selected_index(active.state, active.spec), 50)
-    assert(vim.api.nvim_win_get_config(active.win).footer[1][1]:match("50 of 50%s*$"),
+    assert(title():find("50 of 50", 1, true),
       "counter did not follow selection outside the initial viewport")
-    assert(vim.api.nvim_win_get_config(active.win).footer[1][1]:find("q close", 1, true))
+    eq(border_footer(), "? help")
     overflow_spec.page_list[1].option_list = { { label = "Only option" } }
     picker.update(overflow_spec)
     active = picker._state_for_test()
     assert(active.frame.footer_line ~= nil, "short picker did not restore its inline footer")
     eq(buffer.line(active.buf, active.frame.footer_line - 1), "",
       { fail_reason = "A blank row should separate the options from the inline footer" })
-    assert(active.frame.lines[active.frame.footer_line]:match("1 of 1$"), "inline counter retained the old total")
-    eq(vim.fn.strdisplaywidth(active.frame.lines[active.frame.footer_line]),
-      vim.api.nvim_win_get_width(active.win) - 2, { fail_reason = "inline counter must align at the right inset" })
-    assert(not vim.inspect(vim.api.nvim_win_get_config(active.win).footer):find("Enter insert", 1, true),
-      "short picker retained a stale border footer")
+    eq(vim.trim(active.frame.lines[active.frame.footer_line]), "? help")
+    assert(title():find("1 of 1", 1, true), "counter retained the old total")
     overflow_spec.page_list[1].option_list = {}
     picker.update(overflow_spec)
-    assert(active.frame.lines[active.frame.footer_line]:match("0 of 0$"), "empty counter must not invent a selection")
+    assert(title():find("0 of 0", 1, true), "empty counter must not invent a selection")
     overflow_spec.page_list[1].show_item_counter = nil
     picker.update(overflow_spec)
-    assert(not active.frame.lines[active.frame.footer_line]:find("of 0", 1, true),
-      "item counter must remain opt-in")
+    assert(not title():find("of 0", 1, true), "item counter must remain opt-in")
     picker.close(false)
 
     local page_spec = {
@@ -624,7 +618,7 @@ T["field_input"] = function()
   local requests = {}
   local value_field = { id = "amount", kind = "input", value = "10", description = "Timeout amount.",
     input = { kind = "integer", minimum = 0, maximum = 4294967295 } }
-  local spec = { owner = "field-input-test", title = "Settings", hint_mode = "help", page_navigation = "tabs",
+  local spec = { owner = "field-input-test", title = "Settings", page_navigation = "tabs",
     keymaps = { page_next = "<Tab>", page_previous = "<S-Tab>", next_field = "<C-Right>", previous_field = "<C-Left>" },
     page_list = {
       { id = "first", title = "First", field_navigation = true, field_description_height = 2, option_list = {
@@ -885,7 +879,7 @@ T["navigation"] = function()
 
   --- Keep two help rows pinned below the list for short, long, absent, and disabled help.
   local function fixed_help_does_not_resize_the_list()
-    local page = { field_navigation = true, field_description_height = 2, footer = "q close", option_list = {
+    local page = { field_navigation = true, field_description_height = 2, option_list = {
       { id = "short", label = "Short", fields = {
         { id = "short", kind = "choice", value = "One", description = "Short help." },
       } },
@@ -944,9 +938,8 @@ T["navigation"] = function()
     local instance = picker._state_for_test()
     eq(instance.frame.content_column, 0)
     assert(instance.frame.lines[1]:find("[模型]", 1, true), "active category tab is missing")
-    local footer = table.concat(vim.list_slice(instance.frame.lines, assert(instance.frame.footer_line)), " ")
-    eq(footer:gsub("%s+", " "):gsub("^ ", ""),
-      picker._navigation_footer(instance):gsub("%s+", " "), { fail_reason = "narrow layout clipped its navigation hints" })
+    local footer = vim.api.nvim_win_get_config(instance.win).footer
+    eq(vim.trim(footer[1][1]), "? help", { fail_reason = "narrow layout clipped its help shortcut" })
     assert(#instance.frame.lines <= vim.api.nvim_win_get_height(instance.win), "footer displaced visible content outside the popup")
     assert(instance.frame.option_scroll_max > 0, "long field became unreachable")
     keymap.invoke("<PageDown>", { buffer = picker._state_for_test().buf })
@@ -1034,8 +1027,8 @@ T["navigation"] = function()
     picker.update(spec)
     keymap.invoke("{", { buffer = picker._state_for_test().buf })
     eq(picker._state_for_test().state.page_index, 1)
-    local footer = vim.inspect(vim.api.nvim_win_get_config(picker._state_for_test().win).footer)
-    assert(footer:find("{/} category", 1, true), "category hint ignored remapped commands")
+    local footer = vim.api.nvim_win_get_config(picker._state_for_test().win).footer
+    eq(vim.trim(footer[1][1]), "? help")
     config.options.keymaps.picker = vim.deepcopy(original_keymaps)
     picker.close(false)
   end
@@ -1189,7 +1182,6 @@ T["navigation"] = function()
   --- Keep help above the picker without changing navigation or ignoring local bindings.
   local function help_preserves_navigation_and_uses_overrides()
     local spec = field_spec(function() end)
-    spec.hint_mode = "help"
     spec.keymaps = { help = "g?", page_previous = "{", page_next = "}" }
     spec.page_list[1].option_list[1].fields[1].value = string.rep("value ", 100)
     picker.open(spec)

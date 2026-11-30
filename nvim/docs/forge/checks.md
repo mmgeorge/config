@@ -116,8 +116,11 @@ in the value column. Long values wrap without truncation. Empty lists and the
 default nextest profile and disabled `all_features` option are omitted. Directory
 and automatic selection remain in the main row. The expansion contains no run
 history, selection reasons, coverage, or output paths.
-The History page retains previous runs. Enable check editing and request
-changes in chat to edit project defaults. Plan review shows the requested checks and their declared prerequisites.
+Press `J` on a check and confirm with `y` to remove it from `.forge.json`, or
+press `n` to cancel. A check that is still a prerequisite of another check
+cannot be deleted. The History page retains previous runs. Enable check editing
+and request changes in chat to make other edits to project defaults. Plan review
+shows the requested checks and their declared prerequisites.
 
 If the host returns an incompatible or malformed checks configuration, the picker
 shows the error and retains its last valid rows with editing disabled. A schema

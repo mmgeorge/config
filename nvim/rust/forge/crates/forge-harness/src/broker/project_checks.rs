@@ -185,4 +185,20 @@ impl HarnessBroker {
         };
         Ok((result, Vec::new()))
     }
+
+    /// Publish the editor-confirmed deletion through the shared check configuration writer.
+    pub(super) async fn delete_check(
+        &mut self,
+        params: Value,
+    ) -> Result<(Value, Vec<SessionEvent>)> {
+        let result = self
+            .check_runner
+            .delete_definition(
+                required_text(&params, "check_id")?,
+                required_text(&params, "expected_revision")?,
+                self.event_sink.as_ref(),
+            )
+            .await?;
+        Ok((result, Vec::new()))
+    }
 }

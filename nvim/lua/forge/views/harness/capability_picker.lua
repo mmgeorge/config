@@ -73,7 +73,6 @@ function M.open(host, session_id)
         column_headers = { "Capability", "Contract", "Support and outcome" },
         wrap_column = 3,
         option_list = option_list,
-        footer = "↑↓ select  / search  q close",
       } },
       on_confirm = function() return false end,
     })

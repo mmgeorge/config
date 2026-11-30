@@ -483,16 +483,17 @@ T["footer_and_help_describe_session_commands"] = function()
   require("forge.views.harness.session_picker").open({ transcript_win = vim.api.nvim_get_current_win() })
   wait_until(function() return picker.is_open("sessions") end, "session picker did not open")
   local instance = picker._state_for_test()
-  local footer = picker._navigation_footer(instance)
-  -- The footer names session commands only, never configuration-form commands it does not map.
-  for _, form_hint in ipairs({ " value", " toggle", " category", "edit/open" }) do
-    eq(footer:find(form_hint, 1, true), nil, { fail_reason = "footer advertised `" .. form_hint .. "`: " .. footer })
-  end
-  for _, session_hint in ipairs({ " scope", " open", " delete", " search" }) do
-    assert(footer:find(session_hint, 1, true), "footer omitted `" .. session_hint .. "`: " .. footer)
-  end
+  local footer = instance.frame.footer_line and instance.frame.lines[instance.frame.footer_line]
+    or vim.api.nvim_win_get_config(instance.win).footer[1][1]
+  eq(vim.trim(footer), "? help")
   for _, mapping in ipairs(vim.api.nvim_buf_get_keymap(instance.buf, "n")) do
     eq((mapping.desc or ""):find("planning", 1, true), nil, { fail_reason = mapping.lhs .. " says " .. tostring(mapping.desc) })
+  end
+  keymap.invoke("?", { buffer = instance.buf })
+  local help = buffer.text(0)
+  for _, description in ipairs({ "Switch Workspace and All sessions", "Open selected session", "Delete selected Harness session",
+    "Search picker options" }) do
+    assert(help:find(description, 1, true), "help omitted " .. description)
   end
 end
 

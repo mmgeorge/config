@@ -25,7 +25,7 @@ local resize_group = vim.api.nvim_create_augroup("ForgePickerLayout", { clear = 
 -- `input_settle_ms`, and every open of it settles: it discards every typed key except its close and
 -- interrupt keys until the keyboard has been quiet for the interval, each discarded key restarting
 -- it. The keyboard observer discards keys after mappings resolve, so neither a picker mapping nor a
--- global one runs. Only the release timer ends the settling, and it redraws the footer in the same
+-- global one runs. Only the release timer ends the settling, and it redraws the title in the same
 -- step, so the "waiting" notice is shown exactly while keys are discarded. A guarded picker that
 -- closes for any reason but the user's own decision or close, as on expiry or a host resolution,
 -- discards keys for the same interval, so keys aimed at it do not land in the window beneath.
@@ -186,6 +186,19 @@ local function title_chunks(instance, width)
     else
       right = ("%02d:%02d"):format(math.floor(seconds / 60), seconds % 60)
     end
+  end
+  local item
+  if page.show_item_counter then
+    local count = #page.option_list
+    local index = count > 0 and picker_state.selected_index(instance.state, instance.spec) or 0
+    item = ("%d of %d"):format(index, count)
+  elseif instance.frame and instance.frame.option_overflow then
+    local overflow = instance.frame.option_overflow
+    item = ("Rows %d–%d of %d"):format(overflow.first, overflow.last, overflow.count)
+  end
+  if item then right = right and right ~= "" and right .. " · " .. item or item end
+  if instance.settling then
+    right = "Waiting for typing to stop" .. (right and right ~= "" and " · " .. right or "")
   end
   if right and right ~= "" then
     local left_width = vim.fn.strdisplaywidth("  " .. title .. " " .. counter)
@@ -357,42 +370,6 @@ function Picker._navigation_keys(instance)
   return result
 end
 
---- Build command hints from the same effective bindings used by the commands.
----
---- Field commands appear only on pages that map them. `spec.page_hint` names what the page keys
---- switch between, `page.confirm_label` names what confirming does, and labelled caller actions
---- follow the built-in commands.
-function Picker._navigation_footer(instance)
-  local category = Picker._navigation_keys(instance)
-  local parts = {}
-  local page = picker_state.page(instance.state, instance.spec)
-  local category_keys = vim.list_extend(vim.deepcopy(category.page_previous), category.page_next)
-  if #category_keys > 0 and #instance.spec.page_list > 1 then
-    parts[#parts + 1] = table.concat(category_keys, "/") .. " " .. (instance.spec.page_hint or "category")
-  end
-  local multiple_fields = false
-  for _, option in ipairs(page.option_list) do
-    if #(option.fields or {}) > 1 then multiple_fields = true break end
-  end
-  local fields = page.field_navigation == true
-  for _, entry in ipairs({
-    { "previous", "row", true }, { "next_field", "field", fields and multiple_fields },
-    { "next_value", "value", fields }, { "toggle_field", "toggle", fields and not page.toggle_on_confirm },
-    { "select", page.confirm_label or (page.toggle_on_confirm and "toggle/edit" or "edit/open"), true },
-  }) do
-    local key = picker_keys(instance, entry[1])[1]
-    if key and entry[3] then parts[#parts + 1] = key .. " " .. entry[2] end
-  end
-  if page.search and not fields then parts[#parts + 1] = "/ search" end
-  for _, action in ipairs(instance.spec.action_list or {}) do
-    local key = action.command and picker_keys(instance, action.command)[1] or action.key
-    if key and action.label then parts[#parts + 1] = key .. " " .. action.label end
-  end
-  local close_key = picker_keys(instance, "close")[1]
-  if close_key then parts[#parts + 1] = close_key .. " close" end
-  return table.concat(parts, "  ")
-end
-
 --- Show the effective Normal-mode bindings, including aliases and caller actions.
 local function show_help(instance)
   if valid_window(instance.help_win) then
@@ -439,20 +416,8 @@ render_view = function(instance)
     end
   end
   local input_visible = instance.input_visible == true
-  local help_only = instance.spec.hint_mode == "help"
-  local footer = help_only and (table.concat(picker_keys(instance, "help"), "/") .. " help")
-    or (instance.spec.page_navigation or instance.spec.command_footer) and Picker._navigation_footer(instance)
-    or page.footer
-  if instance.settling then footer = "Waiting for typing to stop" .. (footer and ("  " .. footer) or "") end
-  if not input_visible then
-    local footer_actions = help_only and action_list(instance) or (instance.spec.host.action_list or {})
-    for _, action in ipairs(footer_actions) do
-      local key = action.command and picker_keys(instance, action.command)[1] or action.key
-      if key and action.label and (not help_only or action.show_in_help_footer) then
-        footer = (footer or "") .. "  " .. key .. " " .. action.label
-      end
-    end
-  end
+  local help_keys = picker_keys(instance, "help")
+  local footer = #help_keys > 0 and (table.concat(help_keys, "/") .. " help") or ""
   local available_height = window_height(instance.spec, math.huge, bounds.height)
   local geometry = page_navigation.measure(instance.spec.page_list, instance.spec.page_navigation, width, available_height)
   local wrap_footer = instance.spec.page_navigation
@@ -498,17 +463,6 @@ render_view = function(instance)
   instance.content_offset = nil
   instance.option_offset = nil
   instance.frame = frame
-  if frame.option_scroll_max > 0 and not help_only then
-    local scroll_keys = vim.list_extend(picker_keys(instance, "scroll_previous"),
-      picker_keys(instance, "scroll_next"))
-    border_footer = table.concat(scroll_keys, "/") .. " scroll  " .. (border_footer or footer or "")
-  end
-  -- A page with its own item counter already says where the selection sits in the list.
-  local overflow = frame.option_overflow
-  if overflow and not help_only and not page.show_item_counter then
-    border_footer = ("Rows %d–%d of %d  "):format(overflow.first, overflow.last, overflow.count)
-      .. (border_footer or footer or "")
-  end
   picker_window.resize(instance.win, instance.spec.host, width, height, title_chunks(instance, width), border_footer,
     instance.spec.placement or (instance.spec.size_ratio and "center" or nil))
   render.apply(instance.buf, frame)
@@ -851,7 +805,6 @@ end
 ---@field desc? string
 ---@field input? boolean Apply this action inside the freeform editor, overriding matching input bindings.
 ---@field label? string Short label used in picker footers.
----@field show_in_help_footer? boolean Show this action beside help in the compact Normal-mode footer.
 ---@field interrupt? boolean Interrupts the work that opened the picker; its key passes the input-settle guard.
 ---@field callback? fun(context: ForgePickerSelectionContext, picker: table)
 

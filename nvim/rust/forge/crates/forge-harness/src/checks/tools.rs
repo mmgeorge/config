@@ -48,6 +48,14 @@ pub(crate) struct ConfigureChecks {
     pub helpers: Vec<CheckHelper>,
 }
 
+enum DefinitionEdit {
+    Replace(ConfigureChecks),
+    Delete {
+        check_id: String,
+        expected_revision: String,
+    },
+}
+
 /// Restricts provider check tools to one authenticated root interaction and captured task.
 #[derive(Clone)]
 pub(crate) struct CheckToolScope {
@@ -987,6 +995,52 @@ impl CheckSupervisor {
         editing: Option<&AtomicBool>,
         authority: Option<&crate::tools::TaskAuthority>,
     ) -> Result<Value> {
+        self.publish_definitions(
+            owner,
+            DefinitionEdit::Replace(request),
+            sink,
+            editing,
+            authority,
+        )
+        .await
+    }
+
+    /// Delete one saved check from the configuration revision confirmed by the editor.
+    pub(crate) async fn delete_definition(
+        &self,
+        check_id: String,
+        expected_revision: String,
+        sink: Option<&crate::broker::publication::SessionUpdateSink>,
+    ) -> Result<Value> {
+        let reservation = super::CheckReservation::acquire(
+            &self.data_root,
+            &self.workspace,
+            super::CheckPurpose::Prepare,
+        )?;
+        let result = self
+            .publish_definitions(
+                self.session_owner(),
+                DefinitionEdit::Delete {
+                    check_id,
+                    expected_revision,
+                },
+                sink,
+                None,
+                None,
+            )
+            .await?;
+        reservation.published()?;
+        Ok(result)
+    }
+
+    async fn publish_definitions(
+        &self,
+        owner: crate::timeline::TimelineOwner,
+        edit: DefinitionEdit,
+        sink: Option<&crate::broker::publication::SessionUpdateSink>,
+        editing: Option<&AtomicBool>,
+        authority: Option<&crate::tools::TaskAuthority>,
+    ) -> Result<Value> {
         if let Some(authority) = authority {
             authority.validate_scope()?;
             authority.admit_mutation()?;
@@ -1001,15 +1055,46 @@ impl CheckSupervisor {
             self.active()?.is_none(),
             "check setup cannot change an active run"
         );
-        request.config.validate()?;
         let original = super::config::read_document(&self.workspace)?;
+        let expected_revision = match &edit {
+            DefinitionEdit::Replace(request) => &request.expected_revision,
+            DefinitionEdit::Delete {
+                expected_revision, ..
+            } => expected_revision,
+        };
         ensure!(
-            crate::plan::digest(&serde_json::to_vec(&original)?) == request.expected_revision,
-            ".forge.json changed since setup began"
+            crate::plan::digest(&serde_json::to_vec(&original)?) == *expected_revision,
+            ".forge.json changed since the check configuration was loaded"
         );
+        let mut document = original.clone();
+        let (definition_count, captured_helpers) = match edit {
+            DefinitionEdit::Replace(request) => {
+                request.config.validate()?;
+                document["checks"] = serde_json::to_value(&request.config)?;
+                (request.config.definitions.len(), request.helpers)
+            }
+            DefinitionEdit::Delete { check_id, .. } => {
+                let checks = document
+                    .get_mut("checks")
+                    .context("checks are not configured")?;
+                let config: CheckConfig = serde_json::from_value(checks.clone())?;
+                if let Some(dependent) = config
+                    .definitions
+                    .iter()
+                    .find(|definition| definition.depends_on.contains(&check_id))
+                {
+                    anyhow::bail!("cannot delete {check_id}: {} depends on it", dependent.id);
+                }
+                let checks = checks.as_object_mut().context("checks must be an object")?;
+                checks
+                    .remove(&check_id)
+                    .with_context(|| format!("unknown check: {check_id}"))?;
+                (checks.len(), Vec::new())
+            }
+        };
         let mut helpers = Vec::new();
         let mut helper_path = std::collections::BTreeSet::new();
-        for helper in &request.helpers {
+        for helper in &captured_helpers {
             let relative = super::config::relative_path(&helper.path)?;
             ensure!(
                 helper.path.starts_with(".forge/checks/")
@@ -1048,8 +1133,6 @@ impl CheckSupervisor {
             );
             helpers.push((destination, previous, helper.source.as_bytes().to_vec()));
         }
-        let mut document = original.clone();
-        document["checks"] = serde_json::to_value(&request.config)?;
         let replacement = serde_json::to_vec_pretty(&document)?;
         ensure!(
             super::config::read_document(&self.workspace)? == original,
@@ -1148,10 +1231,7 @@ impl CheckSupervisor {
         run.record(
             super::CheckEventKind::ConfigurationSaved,
             None,
-            format!(
-                "Check configuration saved · {} definitions",
-                request.config.definitions.len()
-            ),
+            format!("Check configuration saved · {definition_count} definitions"),
         );
         let run = run.into_record();
         if let Some(authority) = authority {

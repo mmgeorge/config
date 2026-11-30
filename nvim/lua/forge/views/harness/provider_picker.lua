@@ -119,7 +119,7 @@ function M.open_skills(options)
   skills_generation = skills_generation + 1
   local owner = owner .. "-skills-" .. skills_generation
   picker.open({ owner = owner, host = options.host, page_list = { {
-    id = "provider-skills", title = "Manage Skills", option_list = {}, empty_text = "Loading skills...", footer = "q close",
+    id = "provider-skills", title = "Manage Skills", option_list = {}, empty_text = "Loading skills...",
   } }, on_confirm = function() return false end })
   provider_catalog.skills(true, function(skill_list, request_error)
     if not picker.is_open(owner) or (options.is_current and not options.is_current()) then return end
@@ -157,8 +157,6 @@ function M.open_skills(options)
             column_headers = { "Skill", "Source", "Description" },
             option_list = option_list,
             empty_text = "The provider advertised no user-invocable skills.",
-            footer = options.future_defaults and "Enter insert  e/d enable/disable for future sessions  Tab source  q close"
-              or "↑↓ select  Enter insert  Space enable/disable  Tab source  q close",
           },
         },
         action_list = resource_actions(options, "skill", {
@@ -239,7 +237,6 @@ function M.open_mcp(options)
       column_headers = { "Server", "Source", "Transport", "Tokens", "Status" },
       option_list = {},
       empty_text = "Loading MCP servers...",
-      footer = "q close",
     } },
     on_confirm = function() return false end,
   }
@@ -352,8 +349,6 @@ function M.open_mcp(options)
             column_headers = { "Server", "Source", "Transport", "Tokens", "Status" },
             option_list = option_list,
             empty_text = "The provider advertised no MCP servers.",
-            footer = options.future_defaults and "e/d enable/disable for future sessions  Tab details  q close"
-              or "↑↓ select  Space enable/disable  Tab details  q close",
           },
         },
         action_list = resource_actions(options, "mcp", {

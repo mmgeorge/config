@@ -74,7 +74,6 @@ local function finish_start(state, result, start_error, error_detail, callback)
           subtitle = "Another Neovim instance controls this Harness session.",
           column_headers = { "Action" },
           option_list = option_list,
-          footer = "↑↓ select  Enter confirm  q close",
         },
       },
       on_confirm = function(result)

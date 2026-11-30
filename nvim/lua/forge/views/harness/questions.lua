@@ -212,7 +212,7 @@ local function page(state, question)
     flexible_column = 2, wrap_column = 2, allow_input = true,
     input_height = config.options.picker.input_height,
     action_list = pending and not required and {
-      { id = "dismiss", key = "d", label = "ignore", desc = "Ignore optional question", show_in_help_footer = true,
+      { id = "dismiss", key = "d", label = "ignore", desc = "Ignore optional question",
         callback = function() stage_answer(state, question, { kind = "dismiss" }) end },
     } or {},
   }
@@ -228,7 +228,7 @@ build_spec = function(state, host)
   end
   if #pages == 0 then pages = { { id = "empty", title = "Questions", content_list = { { text = "No questions need answers.", group = "ForgePickerHint" } }, option_list = {} } } end
   return { owner = "questions", title = "Questions", host = host, page_list = pages,
-    page_navigation = "tabs", wrap_pages = true, hint_mode = "help", preserve_input = true,
+    page_navigation = "tabs", wrap_pages = true, preserve_input = true,
     input_settle_ms = picker.focus_taking_settle_ms,
     keymaps = { page_next = { "<Tab>", "<Right>", "]" }, page_previous = { "<S-Tab>", "<Left>", "[" }, feedback = "<C-f>" },
     resume_state = state.question_picker_resume,

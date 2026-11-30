@@ -20,6 +20,11 @@ A check result that no longer matches the code, or a gate that passes because no
 
 Checks live in the `checks` section of `.forge.json` and are edited through `check_definition_edit` with the `forge-checks` skill. Each definition has an identity, an automatic `trigger`, a required category (`typecheck`, `test`, `format`, `lint`, `build`, or `custom`), a directory, a runner, and prerequisites. A runner is either a command with typed named inputs or a structured adapter. The former `check` category is rejected with an error naming its replacement; configuration is never rewritten on load. An absent section blocks plan submission, and an explicitly empty one is valid.
 
+The editor's confirmed `session.check.delete` request names one check and the
+configuration revision presented to the user. It takes repository write access
+and uses the same validation and publication path as configuration authoring.
+Deletion preserves the other definition values and rejects dangling prerequisites.
+
 Test adapters discover item IDs and report planned cases, progress, output, and terminal results through the common test contract. The compiled-in adapter catalog states which adapters and categories this build supports. Typecheck, test, format, lint, and build checks require an adapter; only `custom` permits a plain command. Invalid combinations name the check and direct callers to `check_definition_list`. Both saved configuration and internally assembled configuration pass this validation.
 
 The Lua adapter injects a five-second deadline through its shared runner. An outer watchdog observes bootstrap case-start records independently of Neovim's event loop and terminates an expired process tree. Crashed processes receive terminal case failures from the adapter. Completed worker jobs retire themselves: synchronous `job kill` holds Nushell's global jobs mutex while invoking process termination, so using it for routine cleanup can block every worker's watchdog. Windows timeout cleanup uses a narrow native process-termination adapter instead of `taskkill`.

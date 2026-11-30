@@ -8,10 +8,7 @@ local picker_filter = require("forge.views.picker.filter")
 ---@field owner? string Identity used to isolate resumed state.
 ---@field page_list ForgePickerPage[] Pages in display order.
 ---@field page_navigation? "tabs" Optional horizontal category navigation.
----@field page_hint? string Footer name for what the page keys switch between; defaults to `category`.
----@field command_footer? boolean Derive the footer from the effective bindings without page navigation.
 ---@field wrap_pages? boolean Wrap category navigation at the first and last pages.
----@field hint_mode? "help" Show only the help shortcut instead of inline command hints.
 ---@field size_ratio? number Fixed fraction of host width and height, including borders; centers the popup.
 ---@field width_ratio? number Override the fraction of host width, including borders.
 ---@field placement? "center"|"bottom" Override popup placement within its host.
@@ -31,7 +28,7 @@ local picker_filter = require("forge.views.picker.filter")
 ---@field field_description_height? integer Reserve this many rows for focused-field help, clipping overflow with an ellipsis.
 ---@field toggle_on_confirm? boolean Also toggle boolean fields with the confirm command.
 ---@field confirm_description? string Explain the page's confirmation behavior in shared key help.
----@field confirm_label? string Footer name for what confirming a row does.
+---@field show_item_counter? boolean Show the current item and total in the picker title.
 ---@field [string] any Existing field, search, and input options.
 
 --- Detached view state for re-entry into the same logical picker.

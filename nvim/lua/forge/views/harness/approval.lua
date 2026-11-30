@@ -187,8 +187,6 @@ local function build_spec(instance)
         content_list = content_list,
         scroll_content = review == nil,
         column_headers = { "Decision" }, option_list = option_list, selected_index = selected_index,
-        footer = "←→ page  ↑↓ select  Enter confirm  PgUp/PgDn details  q close"
-          .. (interrupt_keys[1] and ("  " .. interrupt_keys[1] .. (request.execution_kind == "native_observed" and " cancel request" or " interrupt")) or ""),
       }
     end
   return {

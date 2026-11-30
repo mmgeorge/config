@@ -243,6 +243,20 @@ function Checks.open(state, host)
     request("session.check.override", overrides, function() refresh() end)
   end
 
+  local delete_action = { id = "delete", key = "J", desc = "Delete selected check", callback = function(context)
+    local check = context.option and context.option.value
+    if busy or load_error or not check or not check.category then return end
+    local params = { check_id = check.id, expected_revision = catalog.revision }
+    require("forge.infra.confirm").open({ ("Delete %s from .forge.json?"):format(check.name) }, function()
+      if closed or not state.session or state.session.id ~= session_id then return end
+      if busy then
+        notifications.warn("Checks are refreshing. Try deleting again.", "Harness checks")
+        return
+      end
+      request("session.check.delete", params, refresh, refresh)
+    end, nil, { title = "Delete project check" })
+  end }
+
   build_spec = function()
     local rows = {}
     if type(catalog.active_run) == "string" then rows[#rows + 1] = { id = "cancel", label = "Cancel current work (including checks)", wrap_label = true } end
@@ -273,14 +287,14 @@ function Checks.open(state, host)
         { id = "checks", title = "Project checks · " .. (load_error and "Unavailable" or catalog.configured and (present(catalog.snapshot) and "Configured" or "Configuration error") or "Unconfigured"),
           column_headers = { "Check", "Category", "Auto", "Directory" }, option_list = rows,
           empty_text = "No checks configured. Enable /checks edit on, then request configuration in chat.",
-          footer = "↑↓ select  Space enable/disable  Tab field  ←→ value  [] pages  i details  q close",
           action_list = {
-            { id = "toggle", key = "<Space>", callback = function() change("enabled", 1) end },
-            { id = "field", key = "<Tab>", callback = function() active_field = "auto" picker.update(build_spec()) end },
-            { id = "previous", command = "previous_value", callback = function() change(active_field, -1) end },
-            { id = "next", command = "next_value", callback = function() change(active_field, 1) end },
+            { id = "toggle", key = "<Space>", desc = "Enable or disable selected check", callback = function() change("enabled", 1) end },
+            { id = "field", key = "<Tab>", desc = "Focus automatic selection", callback = function() active_field = "auto" picker.update(build_spec()) end },
+            { id = "previous", command = "previous_value", desc = "Toggle automatic selection", callback = function() change(active_field, -1) end },
+            { id = "next", command = "next_value", desc = "Toggle automatic selection", callback = function() change(active_field, 1) end },
+            delete_action,
           } },
-        { id = "history", title = "Check history", option_list = history, empty_text = "No check runs yet.", footer = "[ ] pages  ↑↓ select  i details  q close" },
+        { id = "history", title = "Check history", option_list = history, empty_text = "No check runs yet." },
       },
       on_change = function(context)
         local next_id = context.option and context.option.value and context.option.value.category and context.option.id or nil
@@ -296,8 +310,9 @@ function Checks.open(state, host)
         return false
       end,
       action_list = {
-        { id = "details", key = "i", callback = function(context) if context.option then expanded[context.option.id] = not expanded[context.option.id] picker.update(build_spec()) end end },
-        { id = "refresh", key = "R", callback = function() refresh() end },
+        { id = "details", key = "i", desc = "Expand or collapse selected details",
+          callback = function(context) if context.option then expanded[context.option.id] = not expanded[context.option.id] picker.update(build_spec()) end end },
+        { id = "refresh", key = "R", desc = "Refresh project checks", callback = function() refresh() end },
       },
     }
   end

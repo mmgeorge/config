@@ -205,7 +205,7 @@ local function detail_field_lines(fields, width)
   return result
 end
 
----@param page { option_list: table[], wrap_column?: integer, show_item_counter?: boolean, highlight_selected_line?: boolean, highlight_selected_text?: boolean, [string]: any }
+---@param page { option_list: table[], wrap_column?: integer, highlight_selected_line?: boolean, highlight_selected_text?: boolean, [string]: any }
 ---@param selected_index integer
 ---@param width integer
 ---@param options? { input_visible?: boolean, search_visible?: boolean, footer?: string, wrap_footer?: boolean, field_by_option?: table<string, string>, field_message?: string }
@@ -461,18 +461,7 @@ function PickerLayout.build(page, selected_index, width, options)
   -- Keep the gap in the fixed suffix when the footer moves to the window border.
   lines[#lines + 1] = ""
   local footer_line = #lines + 1
-  local footer = "  " .. (options.footer or page.footer or "↑↓ select  Enter confirm  q close")
-  if page.show_item_counter then
-    local count = #page.option_list
-    local counter = ("%d of %d"):format(count == 0 and 0 or selected_index, count)
-    local footer_width = math.max(0, width - vim.fn.strdisplaywidth(counter) - 4)
-    local character_count = vim.fn.strchars(footer)
-    while vim.fn.strdisplaywidth(footer) > footer_width do
-      character_count = character_count - 1
-      footer = vim.fn.strcharpart(footer, 0, character_count)
-    end
-    footer = footer .. string.rep(" ", width - 2 - vim.fn.strdisplaywidth(footer) - vim.fn.strdisplaywidth(counter)) .. counter
-  end
+  local footer = "  " .. (options.footer or "? help")
   if options.wrap_footer then
     append(lines, wrap(footer, usable_width, "  "))
     content_range[#content_range + 1] = { first = footer_line, last = #lines, group = "ForgePickerHint" }
@@ -525,7 +514,7 @@ function PickerLayout.viewport(frame, height, previous_top, content_offset, opti
       content_first = scroll.first + math.max(0, math.min(content_offset or initial_offset, content_height - content_capacity))
       content_last = content_first + content_capacity - 1
       visible_header_height = fixed_height + content_capacity + 1
-      content_hint = ("  Lines %d–%d of %d · PgUp/PgDn scroll"):format(
+      content_hint = ("  Lines %d–%d of %d"):format(
         content_first - scroll.first + 1, content_last - scroll.first + 1, content_height)
     end
   end

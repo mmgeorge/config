@@ -190,7 +190,6 @@ T["settings"] = function()
   assert(instance.spec.page_navigation == "tabs" and #instance.spec.page_list == 5)
   local space_mapping = keymap.get("<Space>", { buffer = instance.buf })
   assert(space_mapping.buffer == 1 and space_mapping.callback, "configuration lost the generic Space toggle binding")
-  eq(instance.spec.hint_mode, "help")
   local footer = vim.api.nvim_win_get_config(instance.win).footer
   assert(type(footer) == "table" and vim.trim(footer[1][1]) == "? help",
     "configuration must show only the help shortcut")

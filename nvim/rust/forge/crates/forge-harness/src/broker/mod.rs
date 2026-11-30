@@ -3638,6 +3638,7 @@ impl HarnessBroker {
             RuntimeMethod::SessionCheckList | RuntimeMethod::SessionCheckStatus => {
                 Box::pin(self.project_checks(method, params))
             }
+            RuntimeMethod::SessionCheckDelete => Box::pin(self.delete_check(params)),
             RuntimeMethod::SessionCommandApply => self.transition_task(params),
             RuntimeMethod::SessionProviderModelList => Box::pin(self.list_provider_model()),
             RuntimeMethod::SessionAgentStart => Box::pin(self.start_agent(params)),

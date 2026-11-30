@@ -218,7 +218,6 @@ function ModelPicker.open(options)
           option_list = option_list,
           empty_text = "The provider advertised no models.",
           selected_index = selected_index,
-          footer = #option_list == 0 and "q close" or "↑↓ model  ←→ value  Tab field  p pin/unpin  Enter confirm  q close",
         },
       },
       on_change = function(context)
@@ -243,6 +242,7 @@ function ModelPicker.open(options)
       {
         key = "p",
         id = "toggle-pin",
+        desc = "Pin or unpin selected model",
         callback = function()
           if not is_current() then return end
           local model = find_model(model_list, selected_model_id)

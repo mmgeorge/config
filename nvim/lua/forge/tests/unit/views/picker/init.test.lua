@@ -68,11 +68,12 @@ local function settle_fixture()
 end
 
 ---@param picker table
----@return string text and border footer of the open picker
+---@return string text and border of the open picker
 local function shown(picker)
   local instance = picker._state_for_test()
+  local border = vim.api.nvim_win_get_config(instance.win)
   return table.concat(vim.api.nvim_buf_get_lines(instance.buf, 0, -1, false), "\n")
-    .. vim.inspect(vim.api.nvim_win_get_config(instance.win).footer)
+    .. vim.inspect(border.title) .. vim.inspect(border.footer)
 end
 
 T["a picker opened while typing discards keys until typing stops"] = function()
@@ -98,7 +99,7 @@ T["a picker opened while typing discards keys until typing stops"] = function()
   eq(decision_list, { "no" })
 end
 
--- The notice and the discard are one state: a key the guard lets through is one the footer no
+-- The notice and the discard are one state: a key the guard lets through is one the title no
 -- longer warns about. A key that arrives after the interval but before the release has run, as
 -- when the main loop is busy, is discarded like the keys before it, and so are multi-key
 -- mappings, global ones included.
@@ -263,14 +264,14 @@ T["a list taller than its window says which rows it shows"] = function()
   local option_list = {}
   for index = 1, 20 do option_list[index] = { id = "row-" .. index, label = "Row " .. index, value = index } end
   picker.open({ host = { control_win = origin_win, window_list = { origin_win } }, size_ratio = 0.35,
-    placement = "bottom", command_footer = true,
+    placement = "bottom",
     page_list = { { id = "rows", title = "Rows", option_list = option_list } } })
-  local function footer() return shown(picker):match("Rows %d+–%d+ of %d+") end
-  local first_footer = assert(footer(), "the border did not count the hidden rows: " .. shown(picker))
-  local first, last = first_footer:match("Rows (%d+)–(%d+) of 20")
+  local function visible_rows() return shown(picker):match("Rows %d+–%d+ of %d+") end
+  local initial_rows = assert(visible_rows(), "the border did not count the hidden rows: " .. shown(picker))
+  local first, last = initial_rows:match("Rows (%d+)–(%d+) of 20")
   eq(first, "1")
   type_keys(string.rep("<Down>", 19))
-  eq(footer(), ("Rows %d–20 of 20"):format(20 - tonumber(last) + 1))
+  eq(visible_rows(), ("Rows %d–20 of 20"):format(20 - tonumber(last) + 1))
 end
 
 return T

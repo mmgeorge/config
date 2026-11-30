@@ -36,7 +36,6 @@ function SpawnPicker.open(options)
         column_headers = { "Task", "Details" }, allow_input = true, input_height = 5,
         option_list = { { id = "task", label = "Task message", input_kind = "other",
           detail = "Fresh conversation using this profile's configured provider and model." } },
-        footer = "C-s spawn  q close",
       } },
       on_confirm = function(result)
         if not result.text or result.text:match("^%s*$") then return false end
@@ -54,7 +53,6 @@ function SpawnPicker.open(options)
           { id = "read", label = "Read", detail = "Run this subagent with write access off.", value = "read" },
           { id = "write", label = "Write", detail = "Require write access from the session and profile.", value = "write" },
         },
-        footer = "Enter compose task  q close",
       } },
       on_confirm = function(result) task(result.option.value) return false end,
     })
@@ -79,7 +77,7 @@ function SpawnPicker.open(options)
   end
   show({
     page_list = { { id = "spawn-profile", title = "Spawn Agent", column_headers = { "Profile", "Purpose" },
-      option_list = entries, selected_index = selected_index, footer = "Enter select access  q close" } },
+      option_list = entries, selected_index = selected_index } },
     on_confirm = function(result)
       profile = result.option.value
       select_access()

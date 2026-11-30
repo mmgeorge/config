@@ -104,8 +104,9 @@ so different tabs can use the same subsection label without misrouting fields. O
 retain automatically sized focused-field help beneath the list.
 Configuration pages also set `toggle_on_confirm = true`: Enter toggles boolean
 fields and activates other fields. Space retains its generic toggle binding.
-With `hint_mode = "help"`, configuration shows only `? help`. The shared picker
-opens Forge's help popup above the picker and lists its effective buffer bindings,
+The shared picker shows only the help shortcut in its normal-selection footer.
+Item counts and keyboard-settling notices appear in the title. The help popup
+opens above the picker and lists its effective buffer bindings,
 including caller overrides and aliases. Closing help preserves selection; closing
 the picker also closes its help window.
 Picker-local `keymaps` overrides keep configuration navigation independent of

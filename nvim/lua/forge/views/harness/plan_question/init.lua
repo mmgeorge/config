@@ -80,8 +80,7 @@ local function question_page_list(elicitation, host)
         or selected_entry and model.input_text(selected_entry, answer) or "",
       allow_input = true,
       input_height = config.options.picker.input_height,
-      footer = failure and ("Answer not saved: " .. failure .. " · Enter retry")
-        or "←→ page  ↑↓ select  Enter confirm  Tab feedback",
+      content_list = failure and { { text = "Answer not saved: " .. failure, group = "DiagnosticError" } } or nil,
     }
   end
   return page_list
@@ -108,7 +107,6 @@ local function review_page(elicitation)
       { key = "n", label = "Revise answers", value = "revise", confirm_on_key = true },
     },
     column_headers = { "Action" },
-    footer = "y submit  n revise  q close",
   }
 end
 

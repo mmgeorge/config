@@ -1,5 +1,5 @@
 {
-  "version": 44,
+  "version": 45,
   "node": {
     "kind": [
       "exchange",
@@ -851,6 +851,12 @@
       "recovery": "none"
     },
     "session.check.list": {
+      "session_context": "required",
+      "readiness": "runtime",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
+    "session.check.delete": {
       "session_context": "required",
       "readiness": "runtime",
       "admission": "ordinary",

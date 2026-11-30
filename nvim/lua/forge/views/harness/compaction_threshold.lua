@@ -47,8 +47,7 @@ function Threshold.open(options)
   end
   picker.close(false)
   picker.open({ owner = "compaction-threshold", host = options.host,
-    page_list = { { id = "threshold", title = "Compaction threshold", option_list = rows, selected_index = selected,
-      footer = "Enter select  q back" } },
+    page_list = { { id = "threshold", title = "Compaction threshold", option_list = rows, selected_index = selected } },
     on_close = options.on_close,
     on_confirm = function(context)
       picker.close(false)

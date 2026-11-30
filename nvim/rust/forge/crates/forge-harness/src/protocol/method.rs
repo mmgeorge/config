@@ -21,6 +21,8 @@ pub enum RuntimeMethod {
     SessionLspAnalyze,
     #[serde(rename = "session.check.list")]
     SessionCheckList,
+    #[serde(rename = "session.check.delete")]
+    SessionCheckDelete,
     #[serde(rename = "session.check.editing.set")]
     SessionCheckEditingSet,
     #[serde(rename = "session.check.override")]

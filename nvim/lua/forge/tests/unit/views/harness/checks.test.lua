@@ -6,20 +6,56 @@ local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
 local eq = MiniTest.expect.equality
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
-local function open(config, extra)
+local function open(config, extra, responses, live_picker)
   local captured
-  package.loaded["forge.views.picker"] = {
-    is_open = function() return captured ~= nil end,
-    open = function(spec) captured = spec end,
-    update = function(spec) captured = spec end,
-  }
+  if not live_picker then
+    package.loaded["forge.views.picker"] = {
+      is_open = function() return captured ~= nil end,
+      open = function(spec) captured = spec end,
+      update = function(spec) captured = spec end,
+    }
+  end
   stub(require("forge.client"), "session_events_subscribe", function() return function() end end)
-  mock_client.respond({ ["session.check.list"] = vim.tbl_extend("force", {
+  local catalog = vim.tbl_extend("force", {
     configured = true, revision = "fixture", snapshot = { config = config },
     overrides = { enabled = {}, auto = {}, scopes = {} }, history = {},
-  }, extra or {}) })
-  require("forge.views.harness.checks").open({ session = { id = "checks" } }, {})
-  return function() return captured end
+  }, extra or {})
+  local requests = mock_client.respond(vim.tbl_extend("force", { ["session.check.list"] = catalog }, responses or {}))
+  local window = vim.api.nvim_get_current_win()
+  require("forge.views.harness.checks").open({ session = { id = "checks" } }, { control_win = window, window_list = { window } })
+  return function() return live_picker and live_picker._state_for_test().spec or captured end, requests
+end
+
+T["J confirms deletion of the check under the cursor"] = function()
+  require("forge.infra.config").setup({})
+  local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
+  local picker = require("forge.views.picker")
+  MiniTest.finally(function() pcall(picker.close, false) end)
+  local config = {
+    keep = { action = { category = "custom", command = "keep" } },
+    remove = { action = { category = "custom", command = "remove", label = "Remove me" } },
+  }
+  local current, requests = open(config, nil, {
+    ["session.check.delete"] = function(_, callback)
+      config.remove = nil
+      callback({})
+    end,
+  }, picker)
+  local instance = picker._state_for_test()
+  keymap.invoke("<Down>", { buffer = instance.buf })
+  keymap.invoke("J", { buffer = instance.buf })
+  local window, buffer = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
+  eq(vim.bo[buffer].filetype, "ForgeConfirm")
+  eq(vim.api.nvim_win_get_config(window).zindex > vim.api.nvim_win_get_config(instance.win).zindex, true)
+  eq(vim.api.nvim_buf_get_lines(buffer, 0, 1, false), { "Delete Remove me from .forge.json?" })
+  keymap.invoke("n", { buffer = buffer })
+  eq(#requests, 1)
+  keymap.invoke("J", { buffer = instance.buf })
+  keymap.invoke("y", { buffer = vim.api.nvim_get_current_buf() })
+  eq(requests[2].spec, { session_id = "checks", method = "session.check.delete",
+    params = { check_id = "remove", expected_revision = "fixture" } })
+  eq(requests[3].spec.method, "session.check.list")
+  eq(vim.tbl_map(function(row) return row.id end, current().page_list[1].option_list), { "keep" })
 end
 
 T["adapter and custom categories retain their details and execution order"] = function()

@@ -224,7 +224,6 @@ local function open_choice_picker(state, title, subtitle, option_list, callback,
         empty_text = options.empty_text,
         selected_index = options.selected_index,
         wrap_selection = options.wrap_selection,
-        footer = "↑↓ select  Enter confirm  q close",
       },
     },
     on_change = preview and function(context)
@@ -2807,7 +2806,7 @@ function M.select_effort()
   local loading = state.model_provider ~= (state.session and state.session.provider) or type(state.model_list) ~= "table"
   if loading then
     picker.open({ owner = loading_owner, host = picker_host(state), page_list = { {
-      id = "effort-loading", title = "Select Reasoning Effort", option_list = {}, empty_text = "Loading reasoning options...", footer = "q close",
+      id = "effort-loading", title = "Select Reasoning Effort", option_list = {}, empty_text = "Loading reasoning options...",
     } }, on_confirm = function() return false end })
   end
   require("forge.views.harness.provider_catalog").models(false, function(model_list, failure)
@@ -2895,7 +2894,7 @@ function M.select_model(on_confirm)
   end
   if loading then
     picker.open({ owner = loading_owner, host = picker_host(state), page_list = { {
-      id = "model-loading", title = "Select Model", option_list = {}, empty_text = "Loading models...", footer = "q close",
+      id = "model-loading", title = "Select Model", option_list = {}, empty_text = "Loading models...",
     } }, on_confirm = function() return false end })
   end
   local function open_model_picker(model_list)

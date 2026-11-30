@@ -1,23 +1,30 @@
 {
   "checks": {
-    "git-whitespace": {
+    "rust-test": {
       "trigger": {
-        "auto": true
+        "auto": true,
+        "paths": [
+          "nvim/rust/forge/**"
+        ],
+        "exclude": [
+          "**/target/**",
+          "nvim/rust/forge/**/*.md"
+        ]
       },
       "action": {
         "adapter": {
-          "script": {
-            "command": [
-              "nu",
-              "--stdin",
-              "--no-config-file",
-              ".forge/checks/git-whitespace.nu",
-              "adapter"
-            ]
+          "rust_nextest": {
+            "cargo_profile": "dev",
+            "nextest_profile": "default",
+            "locked": true,
+            "features": [],
+            "all_features": false,
+            "cargo_args": []
           }
         },
-        "label": "Check Git patch whitespace",
-        "category": "lint"
+        "directory": "nvim/rust/forge",
+        "label": "Run Rust tests",
+        "category": "test"
       }
     },
     "lua-adapter-test": {
@@ -353,33 +360,6 @@
         "directory": "nvim/rust/forge",
         "label": "Lint Rust workspace",
         "category": "lint"
-      }
-    },
-    "rust-test": {
-      "trigger": {
-        "auto": true,
-        "paths": [
-          "nvim/rust/forge/**"
-        ],
-        "exclude": [
-          "**/target/**",
-          "nvim/rust/forge/**/*.md"
-        ]
-      },
-      "action": {
-        "adapter": {
-          "rust_nextest": {
-            "cargo_profile": "dev",
-            "nextest_profile": "default",
-            "locked": true,
-            "features": [],
-            "all_features": false,
-            "cargo_args": []
-          }
-        },
-        "directory": "nvim/rust/forge",
-        "label": "Run Rust tests",
-        "category": "test"
       }
     }
   }

@@ -51,8 +51,7 @@ function M.open(review, update)
       owner = owner, host = { window_list = { review.win }, control_win = review.win },
       page_list = {{ id = "checks", title = "Plan checks", column_headers = { "Check", "Stage", "State", "Tests" },
         option_list = options, empty_text = "This plan has no configured checks.",
-        subtitle = busy and "Saving plan checks…" or "Changes apply to this plan only.",
-        footer = editable and "↑↓ select  Space enable/disable  ←→ tests  ? help  q close" or "Read-only plan  ? help  q close" }},
+        subtitle = busy and "Saving plan checks…" or (editable and "Changes apply to this plan only." or "Read-only plan") } },
       action_list = {
         { id = "toggle", key = "<Space>", desc = actions.toggle, callback = function(context) change(context, false) end },
         { id = "previous_scope", command = "previous_value", desc = actions.previous_scope, callback = function(context) change(context, true) end },

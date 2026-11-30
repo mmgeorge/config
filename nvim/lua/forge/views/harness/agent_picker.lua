@@ -25,7 +25,6 @@ local function edit_message(instance, action, context)
       option_list = { { id = action, label = action == "message" and "Informational message" or "Follow-up task",
         input_kind = "other", detail = action == "message" and "Waits in the inbox until the child's next task. An idle child remains idle."
           or "Queued for this child's next turn. Retains only its own conversation history." } },
-      footer = "C-s send  q close",
     } },
     on_confirm = function(result)
       if not result.text or result.text:match("^%s*$") then return false end
@@ -184,7 +183,6 @@ build_spec = function(instance)
         column_headers = { "Timeline", "Profile", "Status" },
         option_list = entries,
         selected_index = initial,
-        footer = "Enter inspect  C-g message  C-f follow up  C-x interrupt  C-a interrupt all  C-t tools  q close",
       },
     },
     action_list = instance.on_action and {

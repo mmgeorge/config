@@ -44,8 +44,7 @@ T["questions"] = function()
     "required question showed an ignore shortcut")
   keymap.invoke("<Tab>", { buffer = picker._state_for_test().buf })
   assert(picker._state_for_test().state.page_index == 2, "Tab did not select the next question")
-  assert(vim.inspect(vim.api.nvim_win_get_config(instance.win).footer):find("d ignore", 1, true),
-    "optional question omitted its ignore shortcut")
+  eq(vim.trim(vim.api.nvim_win_get_config(instance.win).footer[1][1]), "? help")
   local help_key = require("forge.shared.keymaps").view_keys_for("picker", "help", instance.spec.keymaps)[1]
   keymap.invoke(help_key, { buffer = picker._state_for_test().buf })
   assert(buffer.text(0):find("Ignore optional question", 1, true),

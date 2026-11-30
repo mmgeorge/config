@@ -47,8 +47,7 @@ function M.open(options)
       page_list = { { id = "replan", title = "Select Plan",
         column_headers = { "Created", "Plan", "Revision", "Status", "Session" },
         option_list = rows, selected_index = selected_index,
-        empty_text = "This workspace has no submitted plans.",
-        footer = "↑↓ plan  ←→ revision  Enter start planning  q close" } },
+        empty_text = "This workspace has no submitted plans." } },
       on_change = function(context)
         local plan = context.option and context.option.value
         if plan and plan.id ~= selected then

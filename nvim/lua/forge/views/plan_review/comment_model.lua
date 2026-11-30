@@ -170,7 +170,7 @@ function M.attach(options)
     local host = { window_list = { options.parent }, control_win = window }
     local loading = "plan-comment-model-" .. buffer
     picker.open({ owner = loading, host = host, page_list = { {
-      id = "model-loading", title = "Select Model", option_list = {}, empty_text = "Loading models...", footer = "q close",
+      id = "model-loading", title = "Select Model", option_list = {}, empty_text = "Loading models...",
     } }, on_confirm = function() return false end })
     local function failed(failure)
       if not picker.is_open(loading) then return end

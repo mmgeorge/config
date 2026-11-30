@@ -185,7 +185,7 @@ build_spec = function(instance)
       wrap_selection = false,
       empty_text = instance.entry_list_by_scope[scope] and "No matching Harness sessions." or "Loading sessions...",
       search = { start_in_normal = true, preserve_sections = true },
-      confirm_label = instance.provider and "resume" or "open",
+      confirm_description = instance.provider and "Resume selected session" or "Open selected session",
     }
   end
   local function switch_scope()
@@ -201,9 +201,6 @@ build_spec = function(instance)
     width_ratio = 1,
     placement = "bottom",
     page_navigation = not instance.provider and "tabs" or nil,
-    -- The footer derives its hints from the effective bindings, which tabs switch between scopes.
-    command_footer = true,
-    page_hint = "scope",
     wrap_pages = true,
     page_list = page_list,
     action_list = instance.provider and {} or {

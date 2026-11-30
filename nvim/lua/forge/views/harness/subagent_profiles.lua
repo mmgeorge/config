@@ -154,8 +154,7 @@ function Profiles.open(state, host, selected_name)
     for column = 2, 6 do headers[column] = picker_field.render(headers[column], false, column_layout) end
     local spec = { owner = "subagent-profiles", host = host,
       page_list = { { id = "subagent-profiles", title = "Subagent profiles", subtitle = snapshot.error or snapshot.path,
-        column_headers = headers, flexible_column = 7, option_list = entries,
-        footer = "←→ change value  Tab field  Enter edit  oc config  C-a add  C-x delete  C-r reload  q close" } },
+        column_headers = headers, flexible_column = 7, option_list = entries } },
       on_confirm = function(result)
         if saving then return false end
         show_profile(result.option.value)

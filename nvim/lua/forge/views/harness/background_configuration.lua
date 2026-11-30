@@ -348,7 +348,7 @@ function BackgroundConfiguration:open(id)
   for index, option in ipairs(options) do if selected and option.id == tostring(selected.thinking) then selected_index = index end end
   picker.close(false)
   picker.open({ owner = "harness-" .. id, host = self.options.host,
-    page_list = { { id = id, title = self.label .. " thinking", option_list = options, selected_index = selected_index, footer = "Enter select  q back" } },
+    page_list = { { id = id, title = self.label .. " thinking", option_list = options, selected_index = selected_index } },
     on_close = self.options.reopen, on_confirm = function(result)
       picker.close(false)
       self:select_model(model.id, result.option.id, true)
