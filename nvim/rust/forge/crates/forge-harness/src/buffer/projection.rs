@@ -124,6 +124,7 @@ struct TimelineRenderer<'profile> {
     tool: HashMap<super::identity::DisplayId, ToolOutputView>,
     syntax: HashMap<TargetId, super::syntax::MarkdownSyntax>,
     leading_separator: bool,
+    show_token_usage: bool,
     expansion: &'profile HashMap<String, bool>,
     tool_limit: &'profile HashMap<String, usize>,
 }
@@ -245,11 +246,14 @@ pub fn project<'source>(
     tool_limit: &HashMap<String, usize>,
     display: &mut crate::buffer::identity::DisplayRegistry,
 ) -> Result<ProjectedEntry> {
-    project_at_with_separator(
+    project_with_options(
         entry.into(),
         width,
         now_ms,
-        leading_separator,
+        ProjectionOptions {
+            leading_separator,
+            show_token_usage: true,
+        },
         expansion,
         tool_limit,
         display,
@@ -260,7 +264,6 @@ pub fn project<'source>(
 /// an interruption (for example by a mid-turn access or thinking change) can be
 /// separated from the partial output it replaces.
 fn part_turn_id<'source>(
-    interaction: &'source Exchange,
     content: &crate::exchange::ExchangeContentView<'source>,
     part: &crate::exchange::EntryPart<'source>,
 ) -> Option<&'source str> {
@@ -271,24 +274,7 @@ fn part_turn_id<'source>(
         }),
         crate::exchange::EntryPart::Commentary(index) => {
             let commentary = content.commentary.get(*index)?;
-            commentary
-                .message
-                .and_then(|message| {
-                    interaction
-                        .turn
-                        .iter()
-                        .find(|turn| turn.messages().iter().any(|item| item.id() == message.id()))
-                        .map(|turn| turn.id())
-                })
-                .or_else(|| {
-                    commentary
-                        .tools
-                        .call
-                        .iter()
-                        .chain(&commentary.writes.call)
-                        .map(|call| call.turn.id())
-                        .next()
-                })
+            commentary.turn.map(crate::turn::Turn::id)
         }
     }
 }
@@ -397,6 +383,7 @@ pub(super) fn timing_blocks(
     entry: &TimelineEntry,
     width: &WidthProfile,
     now_ms: i64,
+    show_token_usage: bool,
     document: &forge_buffer::document::BufferDocument,
     expanded: &HashMap<String, bool>,
     tools: &HashMap<super::identity::DisplayId, ToolOutputView>,
@@ -429,17 +416,11 @@ pub(super) fn timing_blocks(
                         .map_or(0, |layout| layout.indent.saturating_sub(2)),
                 )
                 .max(1);
-            let mut block = TranscriptRenderer::new(&profile)?.literal(
-                previous.id.clone(),
-                &exchange_activity_summary(exchange, now_ms),
-                2,
-            )?;
+            let mut block =
+                exchange_activity_heading(exchange, now_ms, &profile, show_token_usage)?;
+            let decoration = std::mem::take(&mut block.metadata.decoration);
             block.metadata = previous.metadata.clone();
-            for span in &mut block.metadata.decoration {
-                if span.range.end.row == previous.text.row_count() {
-                    span.range.end.row = block.text.row_count();
-                }
-            }
+            block.metadata.decoration = decoration;
             TranscriptRenderer::resolve_marker(&mut block)?;
             blocks.push(block);
         }
@@ -675,6 +656,7 @@ pub(super) fn message_block(
         tool: HashMap::new(),
         syntax: HashMap::new(),
         leading_separator: false,
+        show_token_usage: true,
         expansion: &HashMap::new(),
         tool_limit: &HashMap::new(),
     };
@@ -746,8 +728,8 @@ pub(super) fn message_block(
 
 #[cfg(test)]
 fn project_at(entry: &TimelineEntry, width: &WidthProfile, now_ms: i64) -> Result<ProjectedEntry> {
-    project_at_with_separator(
-        ProjectionSource::Entry(entry),
+    project(
+        entry,
         width,
         now_ms,
         false,
@@ -757,11 +739,16 @@ fn project_at(entry: &TimelineEntry, width: &WidthProfile, now_ms: i64) -> Resul
     )
 }
 
-fn project_at_with_separator(
+pub(super) struct ProjectionOptions {
+    pub leading_separator: bool,
+    pub show_token_usage: bool,
+}
+
+pub(super) fn project_with_options(
     entry: ProjectionSource<'_>,
     width: &WidthProfile,
     now_ms: i64,
-    leading_separator: bool,
+    options: ProjectionOptions,
     expansion: &HashMap<String, bool>,
     tool_limit: &HashMap<String, usize>,
     display: &mut crate::buffer::identity::DisplayRegistry,
@@ -777,7 +764,8 @@ fn project_at_with_separator(
         action: HashMap::new(),
         tool: HashMap::new(),
         syntax: HashMap::new(),
-        leading_separator,
+        leading_separator: options.leading_separator,
+        show_token_usage: options.show_token_usage,
         expansion,
         tool_limit,
     };
@@ -1415,7 +1403,7 @@ impl TimelineRenderer<'_> {
             let leaf = format!("{identity}:{}", delegated.delegation.id);
             self.literal(
                 &leaf,
-                &exchange_metrics_summary(exchange, self.now_ms, heading),
+                &agent_metrics_summary(exchange, self.now_ms, heading),
                 Some(TranscriptAction::Agent {
                     run_id: delegated.run.id.clone(),
                 }),
@@ -1619,29 +1607,12 @@ impl TimelineRenderer<'_> {
         // A task notice whose exchange settled with nothing beneath it stands alone: a heading
         // there would summarize no work, as a goal paused before its first answer shows.
         if !(agents.is_empty() && interaction.is_settled_output_free_task_notice()) {
-            let summary = exchange_activity_summary(interaction, self.now_ms);
-            let mut heading = TranscriptRenderer::new(&self.content_width())?.literal(
-                BlockId(format!("{}:summary", interaction.id)),
-                &summary,
-                2,
+            let heading = exchange_activity_heading(
+                interaction,
+                self.now_ms,
+                &self.content_width(),
+                self.show_token_usage,
             )?;
-            heading.metadata.decoration.push(Decoration {
-                range: TextRange {
-                    start: TextPosition { row: 0, column: 0 },
-                    end: TextPosition {
-                        row: heading.text.row_count(),
-                        column: 0,
-                    },
-                },
-                capture: if interaction.is_finished() {
-                    "ForgeHarnessThought".into()
-                } else {
-                    "ForgeHarnessThinking".into()
-                },
-                priority: 100,
-            });
-            let capture = heading.metadata.decoration[0].capture.clone();
-            TranscriptRenderer::heading_marker(&mut heading, &capture);
             self.push(heading)?;
             let section = self.begin_section(2);
             self.content(
@@ -2088,7 +2059,7 @@ impl TimelineRenderer<'_> {
     ) -> Result<()> {
         let mut previous_turn: Option<&str> = None;
         for part in &content.part {
-            if let Some(turn_id) = part_turn_id(interaction, &content, part) {
+            if let Some(turn_id) = part_turn_id(&content, part) {
                 if let Some(previous) = previous_turn
                     && previous != turn_id
                     && interaction.turn.iter().any(|turn| {
@@ -2132,10 +2103,7 @@ impl TimelineRenderer<'_> {
                                 if message.role().is_none() {
                                     MarkdownRole::Message
                                 } else if message.delivery() == crate::turn::MessageDelivery::Final
-                                    && super::layout::response_continues_with_checks(
-                                        interaction,
-                                        nodes[0],
-                                    )
+                                    && interaction.response_continues_with_checks(nodes[0])
                                 {
                                     MarkdownRole::Commentary
                                 } else {
@@ -2170,13 +2138,15 @@ impl TimelineRenderer<'_> {
                 self.markdown(&thought.id, message.text(), MarkdownRole::Commentary)?;
                 thought.has_activity().then(|| self.begin_section(2))
             }
-        } else {
+        } else if thought.initial_heading {
             self.markdown(
                 &thought.id,
                 "Considering initial steps",
                 MarkdownRole::Commentary,
             )?;
             Some(self.begin_section(2))
+        } else {
+            None
         };
         self.tool_group(&thought.tools, interaction)?;
         self.approval_timeouts(&thought.tools, interaction)?;
@@ -2184,7 +2154,10 @@ impl TimelineRenderer<'_> {
             let calls = thought.writes.call.iter().collect::<Vec<_>>();
             self.file_change_group(first.id, &calls, interaction)?;
         }
-        self.check_group(&format!("{}:results", thought.id), thought.checks.iter())?;
+        self.check_group(
+            &format!("{}:results", thought.id),
+            thought.checks.iter().copied(),
+        )?;
         if let Some(section) = section {
             let live = thought.tools.live || thought.writes.live;
             let node = self.finish_section(section, &thought.id, !live);
@@ -3762,7 +3735,7 @@ fn agent_summary(run: &crate::agent::Agent, exchange: Option<&Exchange>, now_ms:
             exchange.elapsed(now_ms) / 1000,
             run.label()
         );
-        return exchange_metrics_summary(exchange, now_ms, heading);
+        return agent_metrics_summary(exchange, now_ms, heading);
     }
 
     use crate::agent::AgentState;
@@ -3889,7 +3862,7 @@ fn finalization_label(outcome: Option<crate::exchange::ExchangeOutcome>) -> &'st
     }
 }
 
-fn exchange_activity_summary(interaction: &Exchange, now_ms: i64) -> String {
+fn exchange_activity_label(interaction: &Exchange, now_ms: i64) -> String {
     let complete = interaction.is_finished();
     let status = interaction.activity();
     let paused = status == ExchangeActivity::Paused;
@@ -3931,12 +3904,90 @@ fn exchange_activity_summary(interaction: &Exchange, now_ms: i64) -> String {
             "Thinking"
         }
     };
-    let summary = format!(
+    format!(
         "● {}{activity} {}",
         history_prefix(interaction.disposition()),
         super::duration::elapsed_label(duration)
-    );
-    exchange_metrics_summary(interaction, now_ms, summary)
+    )
+}
+
+fn exchange_activity_heading(
+    interaction: &Exchange,
+    now_ms: i64,
+    width: &WidthProfile,
+    show_token_usage: bool,
+) -> Result<BufferBlock> {
+    let mut summary = exchange_activity_label(interaction, now_ms);
+    let changes = crate::exchange::ProviderChangeIndex::workspace_stats(interaction);
+    let mut count_spans = Vec::new();
+    if changes.file_count > 0 {
+        let noun = if changes.file_count == 1 {
+            "file"
+        } else {
+            "files"
+        };
+        summary.push_str(&format!(" │ {} {noun} ·", changes.file_count));
+        for (count, capture) in [
+            (format!("+{}", changes.additions), "ForgeAddRange"),
+            (format!("-{}", changes.deletions), "ForgeDeleteRange"),
+        ] {
+            summary.push(' ');
+            let start = summary.len();
+            summary.push_str(&count);
+            count_spans.push((start..summary.len(), capture));
+        }
+    }
+    let summary = exchange_metrics_summary(interaction, now_ms, summary, None, show_token_usage);
+    let id = BlockId(format!("{}:summary", interaction.id));
+    let mut block = TranscriptRenderer::new(width)?.literal(id, &summary, 2)?;
+    let capture = if interaction.is_finished() {
+        "ForgeHarnessThought"
+    } else {
+        "ForgeHarnessThinking"
+    };
+    block.metadata.decoration.push(Decoration {
+        range: TextRange {
+            start: TextPosition { row: 0, column: 0 },
+            end: TextPosition {
+                row: block.text.row_count(),
+                column: 0,
+            },
+        },
+        capture: capture.into(),
+        priority: 100,
+    });
+    if !count_spans.is_empty() {
+        // Plain wrapping retains source bytes and inserts only the continuation indentation.
+        let continuation_indent = 2.min(width.columns - 1);
+        let mut offset = 0;
+        for (row, text) in block.text.wire_rows().iter().enumerate() {
+            let indent = if row == 0 { 0 } else { continuation_indent };
+            let end = offset + text.len() - indent;
+            for (range, capture) in &count_spans {
+                let start = offset.max(range.start);
+                let finish = end.min(range.end);
+                if start < finish {
+                    block.metadata.decoration.push(Decoration {
+                        range: TextRange {
+                            start: TextPosition {
+                                row,
+                                column: indent + start - offset,
+                            },
+                            end: TextPosition {
+                                row,
+                                column: indent + finish - offset,
+                            },
+                        },
+                        capture: (*capture).into(),
+                        priority: 110,
+                    });
+                }
+            }
+            offset = end;
+        }
+    }
+    TranscriptRenderer::heading_marker(&mut block, capture);
+    Ok(block)
 }
 
 /// Find the compaction that holds the exchange heading, as its start and, once it has ended,
@@ -3973,11 +4024,44 @@ fn heading_compaction(
     })
 }
 
-fn exchange_metrics_summary(interaction: &Exchange, now_ms: i64, summary: String) -> String {
+fn agent_metrics_summary(interaction: &Exchange, now_ms: i64, summary: String) -> String {
+    let mut changes = crate::exchange::ProviderChangeIndex::default();
+    changes.record(interaction);
+    let files = changes
+        .paths()
+        .iter()
+        .filter(|path| !crate::plan::is_authoring_path(path))
+        .count();
+    let file_label = (files > 0).then(|| {
+        let noun = if files == 1 { "file" } else { "files" };
+        format!("{files} {noun} changed")
+    });
+    exchange_metrics_summary(interaction, now_ms, summary, file_label, true)
+}
+
+fn exchange_metrics_summary(
+    interaction: &Exchange,
+    now_ms: i64,
+    summary: String,
+    trailing_files: Option<String>,
+    show_token_usage: bool,
+) -> String {
     let mut sections = vec![summary];
     if let Some(tools) = exchange_tool_label(interaction, now_ms) {
         sections.push(tools);
     }
+    if show_token_usage && let Some(tokens) = exchange_token_label(interaction) {
+        sections.push(tokens);
+    }
+    sections.extend(trailing_files);
+    let mut summary = sections.join(" │ ");
+    if let Some(error) = &interaction.finalization_error {
+        summary.push_str(&format!(" — {}", error.replace(['\n', '\r'], " ")));
+    }
+    summary
+}
+
+fn exchange_token_label(interaction: &Exchange) -> Option<String> {
     let mut tokens = Vec::new();
     // The input sums every turn, and the output is that of the turns that produced the answer,
     // the same turns the speed divides by their time.
@@ -3999,28 +4083,7 @@ fn exchange_metrics_summary(interaction: &Exchange, now_ms: i64, summary: String
             output as f64 * 1000.0 / duration as f64
         ));
     }
-    if !tokens.is_empty() {
-        sections.push(tokens.join(" · "));
-    }
-    let mut changes = crate::exchange::ProviderChangeIndex::default();
-    changes.record(interaction);
-    // A planner's design and proposed files live in its authoring tree, not the workspace.
-    let files = changes
-        .paths()
-        .iter()
-        .filter(|path| !crate::plan::is_authoring_path(path))
-        .count();
-    if files > 0 {
-        sections.push(format!(
-            "{files} file{} changed",
-            if files == 1 { "" } else { "s" }
-        ));
-    }
-    let mut summary = sections.join(" │ ");
-    if let Some(error) = &interaction.finalization_error {
-        summary.push_str(&format!(" — {}", error.replace(['\n', '\r'], " ")));
-    }
-    summary
+    (!tokens.is_empty()).then(|| tokens.join(" · "))
 }
 
 /// Format an exchange's successful and total tool calls with their union execution time.
@@ -4237,7 +4300,7 @@ pub(crate) mod tests {
                                 path: path.display().to_string(),
                                 move_path: None,
                                 kind: crate::provider::ProviderChangeKind::Update,
-                                diff: "+changed".into(),
+                                diff: "@@ -1 +1,2 @@\n-old\n+new\n+extra\n".into(),
                             }],
                         }),
                     },
@@ -4251,8 +4314,36 @@ pub(crate) mod tests {
                 1,
             )?;
         }
-        let heading = super::exchange_metrics_summary(&exchange, 2, "● Thought 0s".into());
-        assert!(heading.contains("│ 1 file changed"), "{heading}");
+        let width = WidthProfile::default();
+        let heading = super::exchange_activity_heading(&exchange, 2, &width, true)?;
+        assert!(
+            heading
+                .text
+                .row(0)
+                .unwrap()
+                .contains("│ 1 file · +2 -1 │ 3/3 tools")
+        );
+        for columns in [80, 20, 3] {
+            let width = WidthProfile {
+                columns,
+                ..WidthProfile::default()
+            };
+            let heading = super::exchange_activity_heading(&exchange, 10_000, &width, true)?;
+            for (capture, text) in [("ForgeAddRange", "+2"), ("ForgeDeleteRange", "-1")] {
+                let count: String = heading
+                    .metadata
+                    .decoration
+                    .iter()
+                    .filter(|span| span.capture == capture)
+                    .map(|span| {
+                        let range = &span.range;
+                        let row = heading.text.row(range.start.row).unwrap();
+                        &row[range.start.column..range.end.column]
+                    })
+                    .collect();
+                assert_eq!(count, text, "width {columns}");
+            }
+        }
         Ok(())
     }
 
@@ -4367,6 +4458,18 @@ pub(crate) mod tests {
                     &HashMap::new(),
                     &mut display,
                 )?;
+                if columns == 80 {
+                    assert_eq!(
+                        collapsed
+                            .entry
+                            .block
+                            .iter()
+                            .flat_map(|block| block.text.wire_rows())
+                            .filter(|row| row.contains("Considering initial steps"))
+                            .count(),
+                        1
+                    );
+                }
                 let tools = collapsed
                     .entry
                     .block
@@ -5239,6 +5342,7 @@ pub(crate) mod tests {
                             observed_at_ms,
                             Some(forge_provider_api::usage::TokenUsage {
                                 input: Some(150),
+                                cached_input: Some(120),
                                 output,
                                 ..Default::default()
                             }),
@@ -5256,14 +5360,45 @@ pub(crate) mod tests {
             }
         }
 
-        let heading = project_rows(&TimelineEntry::Exchange {
+        let entry = TimelineEntry::Exchange {
             id: exchange.id.clone(),
             created_at_ms: 0,
             exchange: exchange.clone().into(),
             agent_by_id: HashMap::new(),
-        })?
-        .join("\n");
-        assert!(heading.contains("300 -> 40 · 20 tps"), "{heading}");
+        };
+        let heading = project_rows(&entry)?.join("\n");
+        let usage = "300 (80% cached) -> 40 · 20 tps";
+        assert!(heading.contains(usage), "{heading}");
+        let mut presentation =
+            crate::buffer::session::SessionPresentation::new(exchange.session_id.clone());
+        presentation.initialize(vec![entry])?;
+        let document = forge_buffer::identity::DocumentId("token-usage".into());
+        let mut replica = presentation
+            .open(
+                document.clone(),
+                forge_buffer::identity::ViewId("token-usage-view".into()),
+                WidthProfile::default(),
+            )?
+            .transcript;
+        for enabled in [false, true] {
+            presentation.set_show_token_usage(enabled)?;
+            let synced = presentation.sync(&document, replica.revision)?;
+            if let Some(snapshot) = synced.snapshot {
+                replica = snapshot;
+            }
+            for patch in &synced.patch {
+                replica = forge_buffer::patch::apply_snapshot_reference(&replica, patch)?;
+            }
+            let heading_id = format!("{}:summary", exchange.id);
+            let heading = replica
+                .block
+                .iter()
+                .find(|block| block.id.0 == heading_id)
+                .unwrap();
+            let heading = heading.text.wire_rows().join("\n");
+            assert_eq!(heading.contains(usage), enabled, "{heading}");
+            assert_eq!(heading.contains(" │ "), enabled, "{heading}");
+        }
         Ok(())
     }
 
@@ -5532,8 +5667,8 @@ pub(crate) mod tests {
     pub(crate) fn project_rows_expanded(entry: &TimelineEntry) -> anyhow::Result<Vec<String>> {
         let mut expansion = HashMap::new();
         loop {
-            let projected = super::project_at_with_separator(
-                super::ProjectionSource::Entry(entry),
+            let projected = super::project(
+                entry,
                 &WidthProfile::default(),
                 6_000,
                 false,

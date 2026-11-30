@@ -38,7 +38,8 @@ function M.open(host)
       local selected = vim.tbl_deep_extend("force", {
         provider = provider, workspace = workspace, model = config.options.harness.model or "default",
         effort = config.options.harness.effort or "default", service_tier = "default", approval_mode = "ask",
-        status_thoughts = true, session_tools = true, subagent_tools = false, lsp_tools = false,
+        status_thoughts = true, show_token_usage = true, session_tools = true,
+        subagent_tools = false, lsp_tools = false,
         check_editing = false, automatic_checks = false, check_timing = "after_queue", shell = "system",
         approval_timeout = { amount = 10, unit = "m" }, tool_timeout = { amount = 10, unit = "m" },
       }, global, snapshot.provider or {})
@@ -47,8 +48,8 @@ function M.open(host)
       local catalog = snapshot.model_catalog
       local state = { session = selected, capability = catalog and catalog.capability or descriptor.capability or {} }
       local function sync()
-        for _, key in ipairs({ "status_thoughts", "session_tools", "subagent_tools", "lsp_tools", "check_editing",
-          "automatic_checks", "check_timing" }) do state[key] = selected[key] end
+        for _, key in ipairs({ "status_thoughts", "show_token_usage", "session_tools", "subagent_tools", "lsp_tools",
+          "check_editing", "automatic_checks", "check_timing" }) do state[key] = selected[key] end
         state.ask_model = selected.ask_model or {}
       end
       sync()

@@ -11,32 +11,34 @@ pub struct ProviderChangeIndex {
 impl ProviderChangeIndex {
     /// Merge successful provider file changes from one interaction timeline.
     pub fn record(&mut self, interaction: &Exchange) {
-        for effect in &interaction.host_file_changes {
-            for change in &effect.changes.file {
-                self.path_set.insert(normalize_path(&change.path));
-                if let Some(path) = &change.move_path {
-                    self.path_set.insert(normalize_path(path));
-                }
-            }
-        }
-        for turn in &interaction.turn {
-            for tool in interaction.tools_for_turn(turn.id()) {
-                self.record_tool_list(std::slice::from_ref(tool));
-            }
-        }
+        self.path_set
+            .extend(reported_changes(interaction).flat_map(change_paths));
     }
 
-    fn record_tool_list(&mut self, tool_list: &[ToolCall]) {
-        for tool in tool_list {
-            if !successful_file_change(tool) {
+    /// Count reported workspace paths and the textual rows of their successful edits.
+    pub(crate) fn workspace_stats(interaction: &Exchange) -> forge_diff::patch::PatchStats {
+        let mut paths = BTreeSet::new();
+        let mut additions = 0;
+        let mut deletions = 0;
+        for change in reported_changes(interaction) {
+            let mut workspace_paths = change_paths(change)
+                .filter(|path| !crate::plan::is_authoring_path(path))
+                .peekable();
+            if workspace_paths.peek().is_none() {
                 continue;
             }
-            for change in &tool.change.file {
-                self.path_set.insert(normalize_path(&change.path));
-                if let Some(move_path) = change.move_path.as_deref() {
-                    self.path_set.insert(normalize_path(move_path));
+            paths.extend(workspace_paths);
+            for hunk in operation_hunk_list(change.kind, &change.diff) {
+                for line in hunk.lines().skip(1) {
+                    additions += usize::from(line.starts_with('+'));
+                    deletions += usize::from(line.starts_with('-'));
                 }
             }
+        }
+        forge_diff::patch::PatchStats {
+            file_count: paths.len(),
+            additions,
+            deletions,
         }
     }
 
@@ -49,6 +51,25 @@ impl ProviderChangeIndex {
     pub fn is_empty(&self) -> bool {
         self.path_set.is_empty()
     }
+}
+
+fn reported_changes(interaction: &Exchange) -> impl Iterator<Item = &ProviderFileChange> {
+    interaction
+        .tools()
+        .filter(|(_, tool)| successful_file_change(tool))
+        .flat_map(|(_, tool)| &tool.change.file)
+        .chain(
+            interaction
+                .host_file_changes
+                .iter()
+                .flat_map(|effect| &effect.changes.file),
+        )
+}
+
+fn change_paths(change: &ProviderFileChange) -> impl Iterator<Item = String> + '_ {
+    std::iter::once(change.path.as_str())
+        .chain(change.move_path.as_deref())
+        .map(normalize_path)
 }
 
 #[derive(Default)]
@@ -83,11 +104,8 @@ impl ProviderDiffBuilder {
 
     /// Include successful edits from each provider turn in an exchange.
     pub fn record(&mut self, exchange: &Exchange) {
-        self.record_tools(exchange.tools().map(|(_, tool)| tool));
-        for effect in &exchange.host_file_changes {
-            for change in &effect.changes.file {
-                merge_change(&mut self.projection, change);
-            }
+        for change in reported_changes(exchange) {
+            merge_change(&mut self.projection, change);
         }
     }
 

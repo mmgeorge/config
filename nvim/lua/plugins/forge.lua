@@ -12,6 +12,7 @@ return {
     cmd = {
       "ForgeBranchDiff", "ForgeBranchDiffFile", "ForgeFileRevision", "ForgeDiffCompactPreview",
       "ForgeHarness", "ForgeHarnessNew", "ForgeHarnessLog", "ForgeConfig", "ForgeHistoryClear", "ForgePermissions", "ForgeStartupLog",
+      "ForgeInline", "ForgeAsk",
       "ForgeGitConfigCacheReset",
       "ForgeDebugCommitPromptPreview",
       "ForgeDebugBackgroundTimeline",
@@ -82,6 +83,12 @@ return {
       vim.api.nvim_create_user_command("ForgeHarnessNew", function()
         forge.new_harness_session()
       end, { desc = "Create a fresh Harness session" })
+      vim.api.nvim_create_user_command("ForgeInline", function(command)
+        require("forge.views.harness.editor_prompt").open("edit", command)
+      end, { nargs = "?", range = true, desc = "Send a code edit request to Harness" })
+      vim.api.nvim_create_user_command("ForgeAsk", function(command)
+        require("forge.views.harness.editor_prompt").open("ask", command)
+      end, { nargs = "?", range = true, desc = "Ask Harness about the current code" })
       vim.api.nvim_create_user_command("ForgeConfig", function()
         require("forge.views.harness.controller").open_config()
       end, { desc = "Open the Harness configuration picker" })

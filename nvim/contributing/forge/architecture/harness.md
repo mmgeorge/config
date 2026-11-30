@@ -308,6 +308,14 @@ Sessions and preferences decode at the current format, defined by `SESSION_FORMA
 
 ## Input delivery
 
+Editor prompts capture an absolute source path and the selected text or cursor
+line before collecting the request. They pin an existing active session at
+invocation. If a submission needs a session, commands confirmed while creation
+is pending share its reply. The host creates the session in its workspace and
+Lua binds that session to retained buffers without opening a tab. Both commands
+enter the same automatic user input path as the composer, so the owner controls
+steering, queuing, and transcript publication.
+
 Harness file completion leaves candidate filtering and insertion with Blink.
 `completion/file_rank.lua` creates a query-scoped comparator for `@` searches in
 the composer, ranking full workspace-relative paths before Blink's generic score.

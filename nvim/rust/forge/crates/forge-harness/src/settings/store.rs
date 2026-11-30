@@ -103,6 +103,9 @@ pub struct PortableSettings {
     pub session_tools: Option<bool>,
     /// Shows the latest thought beside live status, enabled by default.
     pub status_thoughts: Option<bool>,
+    /// Shows token counts and throughput in Thinking and Thought headings, enabled by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_token_usage: Option<bool>,
     #[serde(default)]
     /// Records selection by source identity, independent of provider display names.
     pub skill: BTreeMap<String, bool>,
@@ -156,6 +159,9 @@ impl PortableSettings {
         }
         if overriding.status_thoughts.is_some() {
             self.status_thoughts = overriding.status_thoughts;
+        }
+        if overriding.show_token_usage.is_some() {
+            self.show_token_usage = overriding.show_token_usage;
         }
         if overriding.approval_timeout.is_some() {
             self.approval_timeout = overriding.approval_timeout;

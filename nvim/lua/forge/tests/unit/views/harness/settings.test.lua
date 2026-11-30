@@ -120,6 +120,7 @@ T["settings"] = function()
     client.request({ session_id = "settings-session", method = "session.configure", params = params }, function(result)
       state.session = result
       if params.status_thoughts ~= nil then state.status_thoughts = params.status_thoughts end
+      if params.show_token_usage ~= nil then state.show_token_usage = params.show_token_usage end
       if params.check_timing then state.check_timing = params.check_timing end
       if params.automatic_checks ~= nil then state.automatic_checks = params.automatic_checks end
       completed(true)
@@ -311,6 +312,12 @@ T["settings"] = function()
   assert(state.status_thoughts ~= true, "arrows must not toggle booleans")
   key("status-thoughts", "<CR>")
   eq(state.status_thoughts, true)
+  eq(find("token-usage").fields[1].value, true)
+  key("token-usage", "<CR>")
+  eq(state.show_token_usage, false)
+  eq(find("token-usage").fields[1].value, false)
+  key("token-usage", "<CR>")
+  eq(state.show_token_usage, true)
   key("status-thoughts", "<Tab>")
   assert(picker._state_for_test().spec.page_list[picker._state_for_test().state.page_index].id == "models",
     "Tab did not wrap from the last category to the first")
@@ -474,7 +481,7 @@ T["settings"] = function()
   eq(find("main-provider").section, "Main model")
   assert(not pcall(find, "provider") and not pcall(find, "provider-setup"), "System kept provider rows")
   local system_rows = vim.tbl_map(function(row) return row.id end, picker._state_for_test().spec.page_list[5].option_list)
-  eq(system_rows, { "status-thoughts", "logging" })
+  eq(system_rows, { "status-thoughts", "token-usage", "logging" })
   -- The Background provider is a saved preference of its own; changing it leaves the chat alone.
   eq(find("commit-provider").section, "Commit model")
   commit_preferences.models.fixture_alpha.thinking = "high"

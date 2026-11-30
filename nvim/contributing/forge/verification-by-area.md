@@ -11,7 +11,7 @@ Run Rust filters as `cargo nextest run --cargo-profile dev --locked -p <package>
 | Project checks | `checks::` | None |
 | Plan review | `plan::` | `document::document`, `checks::plan_check_selection`, `workspace_definition::plan_workspace_definition` |
 | Provider lifecycle | Exact selectors and package ownership below | `harness::prompt_lifecycle` |
-| Input and queues | `broker::test::input::` | None |
+| Input and queues | `broker::test::input::` | `harness::editor_prompt_captures_visual_text_and_active_session_before_input`, `harness::editor_prompts_create_an_active_timeline_and_show_its_live_status` |
 | Transcript folds | None | `harness::message_folds` |
 | Agent LSP tools | `tools::lsp::request::tests::every_semantic_tool_accepts_lua_selection`, `tools::lsp::rename::tests::rename_tools_accept_lua_project_selection`, `tools::lsp::render::tests::workspace_listing_uses_paths_and_language_keys` | `workspace::lua_workspace_uses_configured_root_without_starting_server`, `root::marker_priority_matches_editor_configuration`, `semantic::mismatched_language_fails_before_document_requests`, `lsp::lua_project_selection_reaches_only_the_configured_server` |
 | Background generation | `compaction` and `commit_message::` in `forge` | `harness::background`, `commit_settings` |

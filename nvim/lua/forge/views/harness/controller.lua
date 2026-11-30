@@ -321,6 +321,12 @@ local function active_session_status(state)
   return table.concat(vim.tbl_map(function(segment) return segment.text end, segments))
 end
 
+---Set the destination for editor prompts from a bound Harness session.
+---@param state ForgeHarnessPresentationState
+function M.activate_for_editor(state)
+  session.activate_session(assert(state.session).id, active_session_status(state))
+end
+
 ---@return { text: string, group: string }[]
 local function status_text()
   local state = harness_state()
@@ -420,7 +426,7 @@ function M.refresh_winbar()
   local state = harness_state()
   local active_id = session.active_session_id()
   if active_id and state.session and state.session.id == active_id and not state.initial_snapshot_pending then
-    session.activate_session(active_id, active_session_status(state))
+    M.activate_for_editor(state)
   end
   if not state.command_set then return end
   write_winbar(state)
@@ -2297,7 +2303,7 @@ local function handle_activation_command(state, text)
       M.report_uninitialized(state, "ForgeHarness")
       return true
     end
-    session.activate_session(session_id, active_session_status(state))
+    M.activate_for_editor(state)
   else
     session.deactivate_session()
   end
@@ -3365,7 +3371,9 @@ function M.attach()
   require("forge.views.harness.composer_interrupt").attach(composer_buffer,
     function() return harness_state() == state and state.composer_buf == composer_buffer end,
     function() M.cancel_turn() end)
-  require("forge.views.harness.workspace").attach(state)
+  if state.transcript_win and vim.api.nvim_win_is_valid(state.transcript_win) then
+    require("forge.views.harness.workspace").attach(state)
+  end
   prompt_history.attach(state.composer_buf)
   if state.unsubscribe then state.unsubscribe() end
   state.unsubscribe = client.session_events_subscribe(function(event, payload, event_session_id)

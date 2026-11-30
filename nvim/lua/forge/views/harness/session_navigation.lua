@@ -568,6 +568,18 @@ function M.activate(result, options)
   end
 end
 
+---Bind a newly created session for editor input before the user opens its timeline.
+---@param result table
+---@return ForgeHarnessPresentationState
+function M.retain(result)
+  local id = result.session.id
+  local state = session.new_harness_state()
+  state.transcript_buf = layout.create_transcript_buffer(id)
+  state.composer_buf = layout.create_composer_buffer(id)
+  M.activate(result, { state = state, focus = false })
+  return state
+end
+
 ---A view opened before the host answers a new-session request, so the tab appears at once. A
 ---refusal removes it again (`fail_pending`); success binds it to the created session. A fork opens
 ---no such view: its tab opens only once the host accepts the fork (`open_fork`), because the host

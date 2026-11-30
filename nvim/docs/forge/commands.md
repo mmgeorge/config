@@ -17,8 +17,10 @@ Claude, Copilot, and Codex conversations show `Instruction · <path>` rows besid
 
 Run `/activate` in a Harness composer to select that session across the current
 Neovim instance. The bottom bar shows the speed icon for fast and ultrafast tiers,
-then the model and thinking level. Navigating to another session or project, or
-closing the session's tab, keeps the selection.
+then the model and thinking level. While that session works, its current thinking
+summary and running tool appear to the left of the model. The Harness **Status
+thoughts** setting controls the thinking summary. Navigating to another session
+or project, or closing the session's tab, keeps the selection.
 Press `oa` to focus or reopen the active session. With no active session, `oa`
 opens Harness from the editor and toggles activity from a Harness pane.
 
@@ -78,6 +80,22 @@ failures when available. Terminal protocol errors identify missing or invalid
 inventory fields without exposing command text. A failed cleanup still blocks
 provider restart until collection succeeds; these diagnostics do not authorize
 replaying an uncertain prompt.
+
+## Editor prompts
+
+Run `:ForgeInline [request]` to ask the agent to edit the file, or
+`:ForgeAsk [question]` to ask about the code. Omit the argument to type it into
+an input prompt. With a cursor, Forge sends the file path, line, byte column,
+and the current line's text. Use a Visual selection with `:` to send the
+selected lines, or map `<Cmd>ForgeInline<CR>` and `<Cmd>ForgeAsk<CR>` in
+Visual mode to send the exact selected text.
+
+Both commands send ordinary user prompts to the active session's timeline and
+keep focus in the editor. If no session is active, Forge starts and activates
+one in the Harness workspace when you submit. Press `oa` to open the
+timeline and read the answer or review the changes. The excerpt includes
+unsaved editor text. ForgeInline asks the agent to check that the relevant code
+matches on disk before editing an unsaved buffer.
 
 ## Git review
 
@@ -689,10 +707,21 @@ Delivered messages remain in conversation history.
 Each entry previews only its first line on one display row, with an ellipsis when
 that line exceeds the available width. Editing opens the complete message in the
 prompt while live status remains above the composer.
+
+When an exchange reports workspace edits, its Thinking or Thought heading shows
+`N files · +N -N` after the elapsed time, with additions in green and removals
+in red. The tool and token counts follow it.
+Turn **Token usage** off under **System** → **Display** in `/config` to hide
+input, cached share, output, and throughput from those headings. The setting
+defaults to on. Changes from the timeline apply there immediately, and Forge
+uses the saved choice when opening a session.
+
 Live tool groups show a folded count heading until you expand them. Individual
 tool output stays behind each tool's own expansion control.
-The latest active commentary stays unfolded to expose that count, including
-the initial "Considering initial steps" group. Earlier commentary folds when its
+The latest active commentary stays unfolded to expose that count. The
+"Considering initial steps" group can appear once before the first commentary.
+Tool activity after check-result deliveries joins the preceding commentary.
+Earlier commentary folds when its
 activity settles, and exchange completion collapses the activity. You can reopen
 completed commentary explicitly.
 Shell-backed tool headings show the underlying command rather than the shell tool

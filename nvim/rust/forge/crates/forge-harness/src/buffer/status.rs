@@ -952,6 +952,7 @@ mod tests {
             started_at_ms: Some(0),
             activity: WorkflowActivity::Working,
             reasoning_summary: None,
+            running_tool: None,
             execution: None,
         };
         for command_list in &stages {
@@ -1220,6 +1221,7 @@ mod tests {
                 "Reviewing the remaining diagnostics and checking 界界界 for a complete result"
                     .into(),
             ),
+            running_tool: None,
             execution: None,
         };
         let block = StatusView {
@@ -1359,6 +1361,7 @@ mod tests {
             started_at_ms: Some(0),
             activity: WorkflowActivity::Working,
             reasoning_summary: Some("Waiting on the explorers".into()),
+            running_tool: None,
             execution: None,
         };
         let block = StatusView {
@@ -1441,6 +1444,7 @@ mod tests {
             started_at_ms: Some(0),
             activity: WorkflowActivity::Working,
             reasoning_summary: None,
+            running_tool: None,
             execution: None,
         };
         let block = StatusView {
@@ -1636,6 +1640,7 @@ mod tests {
                 started_at_ms: None,
                 activity,
                 reasoning_summary: None,
+                running_tool: None,
                 execution: None,
             };
             Ok(StatusView {

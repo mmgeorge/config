@@ -1395,6 +1395,10 @@ impl HarnessBroker {
                 portable.status_thoughts = Some(enabled);
                 changed = true;
             }
+            if let Some(enabled) = candidate.params["show_token_usage"].as_bool() {
+                portable.show_token_usage = Some(enabled);
+                changed = true;
+            }
         }
         // A session's model, thinking, context, speed, or executor choice is the default of its
         // workspace and provider, recorded in the workspace preference below. The global provider

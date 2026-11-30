@@ -104,6 +104,7 @@ M.empty_diff_rows = {}
 ---@field input? ForgeInputViewState
 ---@field activity? {revision: integer, phase: 'idle'|'working'|'unavailable', unavailable_reason?: string}
 ---@field status_thoughts? boolean
+---@field show_token_usage? boolean
 ---@field ask_model? ForgeAskModel
 ---@field subagent_tools? boolean
 ---@field subagent_limit? integer

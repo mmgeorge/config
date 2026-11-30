@@ -1,5 +1,5 @@
 use super::{CommentarySource, Exchange, ExchangeEntry, ExchangeNode};
-use crate::turn::{Message, ToolCall, ToolState, Turn, TurnItem};
+use crate::turn::{Message, ToolCall, ToolState, Turn, TurnItem, TurnOutcome, TurnState};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 
@@ -9,6 +9,7 @@ pub(crate) struct ThoughtCall<'source> {
     pub tool: &'source ToolCall,
 }
 
+#[derive(Default)]
 pub(crate) struct ThoughtGroup<'source> {
     pub call: Vec<ThoughtCall<'source>>,
     pub live: bool,
@@ -16,15 +17,33 @@ pub(crate) struct ThoughtGroup<'source> {
 
 pub(crate) struct CommentaryView<'source> {
     pub id: String,
+    /// Provider turn that starts this section, when it contains provider activity.
+    pub turn: Option<&'source Turn>,
     pub message: Option<&'source Message>,
+    /// Whether this section can display the exchange's pre-commentary heading.
+    pub initial_heading: bool,
     pub tools: ThoughtGroup<'source>,
     pub writes: ThoughtGroup<'source>,
-    pub checks: &'source [crate::checks::CheckRun],
+    pub checks: Vec<&'source crate::checks::CheckRun>,
 }
 
 impl CommentaryView<'_> {
     pub fn has_activity(&self) -> bool {
         !self.tools.call.is_empty() || !self.writes.call.is_empty() || !self.checks.is_empty()
+    }
+
+    fn continues_into(&self, activity: &Self) -> bool {
+        !self.turn.zip(activity.turn).is_some_and(|(before, after)| {
+            before.id() != after.id()
+                && [before, after].iter().any(|turn| {
+                    matches!(
+                        turn.state(),
+                        TurnState::Finished {
+                            outcome: TurnOutcome::Interrupted
+                        }
+                    )
+                })
+        })
     }
 }
 
@@ -58,9 +77,40 @@ impl<'source> ExchangeContentView<'source> {
         });
         checks
     }
+
+    fn merge_activity(&mut self, owner: usize, source: usize) {
+        let source = &mut self.commentary[source];
+        let tools = std::mem::take(&mut source.tools);
+        let writes = std::mem::take(&mut source.writes);
+        let checks = std::mem::take(&mut source.checks);
+        let owner = &mut self.commentary[owner];
+        owner.tools.live |= tools.live;
+        owner.tools.call.extend(tools.call);
+        owner.writes.live |= writes.live;
+        owner.writes.call.extend(writes.call);
+        owner.checks.extend(checks);
+    }
 }
 
 impl Exchange {
+    /// Identify a provider response that stays in the activity when checks continue the exchange.
+    pub(crate) fn response_continues_with_checks(&self, node: &ExchangeNode) -> bool {
+        self.node_list
+            .iter()
+            .skip_while(|candidate| candidate.id() != node.id())
+            .skip(1)
+            .find_map(|candidate| match candidate {
+                ExchangeNode::ExchangeInput { prompt } => Some(matches!(
+                    &prompt.intent,
+                    super::InputIntent::User {
+                        content: crate::input::UserInputContent::CheckResult { .. }
+                    }
+                )),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
     /// Resolves visible references from persisted commentary ownership.
     /// Missing message, turn, or activity references fail instead of dropping content.
     pub(crate) fn content<'source>(
@@ -125,26 +175,27 @@ impl Exchange {
             } else {
                 continue;
             };
-            let message = match &commentary.source {
-                CommentarySource::Initial { .. } => None,
+            let (turn, message) = match &commentary.source {
+                CommentarySource::Initial { .. } => (None, None),
                 CommentarySource::Provider {
                     turn_id,
                     message_id,
-                } => Some(
-                    self.turn
+                } => {
+                    let turn = self
+                        .turn
                         .iter()
                         .find(|turn| turn.id() == turn_id)
-                        .and_then(|turn| {
-                            turn.messages()
-                                .iter()
-                                .find(|message| message.id() == message_id)
-                        })
-                        .context("commentary references a missing provider message")?,
-                )
-                .filter(|message| {
-                    message.role() == Some(forge_provider_api::AgentMessageRole::Commentary)
-                        && !message.text().trim().is_empty()
-                }),
+                        .context("commentary references a missing turn")?;
+                    let message = turn
+                        .messages()
+                        .iter()
+                        .find(|message| message.id() == message_id)
+                        .context("commentary references a missing provider message")?;
+                    let visible = message.role()
+                        == Some(forge_provider_api::AgentMessageRole::Commentary)
+                        && !message.text().trim().is_empty();
+                    (Some(turn), visible.then_some(message))
+                }
             };
             if message.is_none() && commentary.tool.is_empty() && commentary.check.is_empty() {
                 continue;
@@ -158,8 +209,10 @@ impl Exchange {
                 } else {
                     commentary.id.clone()
                 },
+                turn,
                 message,
-                checks: &commentary.check,
+                initial_heading: false,
+                checks: commentary.check.iter().collect(),
                 tools: ThoughtGroup {
                     call: Vec::new(),
                     live,
@@ -218,7 +271,11 @@ impl Exchange {
                         turn,
                         tool,
                     });
+                    view.turn.get_or_insert(turn);
                 }
+            }
+            if view.message.is_none() && !view.has_activity() {
+                continue;
             }
             let index = content.commentary.len();
             content.commentary.push(view);
@@ -253,7 +310,50 @@ impl Exchange {
             ordered.push((position, EntryPart::Event(vec![*node])));
         }
         ordered.sort_by_key(|(position, _)| *position);
-        content.part = ordered.into_iter().map(|(_, part)| part).collect();
+        // Group visible activity after filtering. Persisted ownership can end at a check input
+        // whose row the reader never sees, including in exchanges saved before this projection.
+        let mut owner: Option<usize> = None;
+        let mut initial_heading_available = include_initial;
+        for (_, part) in ordered {
+            match &part {
+                EntryPart::Commentary(index) => {
+                    let view = &content.commentary[*index];
+                    if view.message.is_some() {
+                        initial_heading_available = false;
+                    } else if let Some(previous) = owner
+                        && content.commentary[previous].continues_into(view)
+                    {
+                        content.merge_activity(previous, *index);
+                        continue;
+                    } else {
+                        content.commentary[*index].initial_heading =
+                            std::mem::take(&mut initial_heading_available);
+                    }
+                    owner = Some(*index);
+                }
+                EntryPart::Event(nodes) => {
+                    for node in nodes {
+                        match node {
+                            ExchangeNode::QuestionPresented { .. }
+                            | ExchangeNode::ExchangeInput { .. } => {
+                                owner = None;
+                            }
+                            ExchangeNode::TurnContent {
+                                item: TurnItem::Message { .. },
+                                ..
+                            } => {
+                                initial_heading_available = false;
+                                if !self.response_continues_with_checks(node) {
+                                    owner = None;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            content.part.push(part);
+        }
         Ok(content)
     }
 }

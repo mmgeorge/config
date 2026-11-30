@@ -1,6 +1,36 @@
 local last_message = nil
 local last_message_start = nil
 
+local function forge_status()
+  local session = require("forge.session")
+  local active = session.active_session_status()
+  if not active then return "" end
+  local state = session.harness_by_id[active.id]
+  local status = state and not state.host_error and not state.switching_provider and state.status
+  local parts = {}
+  local function append(value)
+    if type(value) ~= "string" then return end
+    local line = vim.trim(value:gsub("[%s%c]+", " "))
+    if line ~= "" then parts[#parts + 1] = line end
+  end
+  local separator = " · "
+  if status and status.kind == "working" then
+    if state.status_thoughts then append(status.reasoning_summary) end
+    append(status.running_tool)
+    if #parts > 0 then
+      -- Reserve most of the statusline for the editor and model indicators.
+      local width = math.floor(vim.o.columns / 3 / #parts)
+      for index, text in ipairs(parts) do
+        if vim.fn.strdisplaywidth(text) > width then
+          parts[index] = require("forge.render.display_text").take_prefix(text, width - 1).prefix .. "…"
+        end
+      end
+    end
+  end
+  parts[#parts + 1] = active.model_status
+  return (table.concat(parts, separator):gsub("%%", "%%%%"))
+end
+
 return {
   {
     'nvim-lualine/lualine.nvim',
@@ -235,11 +265,7 @@ return {
             }
           },
           lualine_x = {
-            function()
-              local active = require("forge.session").active_session_status()
-              if not active then return "" end
-              return (active.model_status:gsub("%%", "%%%%"))
-            end,
+            forge_status,
             {
               "overseer",
               label = "",         -- Prefix for task counts

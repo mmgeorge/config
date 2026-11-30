@@ -55,6 +55,7 @@ local configuration_field_description = {
   ["lsp-tools"] = "Allow the assistant to use language-server tools.",
   ["session-tools"] = "Allow the assistant to search and read session history.",
   ["status-thoughts"] = "Show model thoughts in the status display.",
+  ["token-usage"] = "Show input, cached input, output, and speed in Thinking and Thought headings.",
   ["logging"] = "Select None, Error, Warn, Info, or Trace. Info records major operations without verbose instrumentation.",
 }
 
@@ -424,6 +425,7 @@ function M.open(state, host, resume_state, defaults)
     local active = vim.deepcopy(assert(state.session))
     active.access = state.access_preference or active.access
     active.status_thoughts = state.status_thoughts == true
+    active.show_token_usage = state.show_token_usage ~= false
     active.check_timing = state.check_timing or "after_queue"
     active.automatic_checks = state.automatic_checks == true
     local configuration_revision = 0
@@ -472,6 +474,7 @@ function M.open(state, host, resume_state, defaults)
         if applied and params.access then state.access_preference = vim.deepcopy(params.access) end
         active.access = state.access_preference or active.access
         active.status_thoughts = state.status_thoughts == true
+        active.show_token_usage = state.show_token_usage ~= false
         active.check_timing = state.check_timing or "after_queue"
         active.automatic_checks = state.automatic_checks == true
         -- The response can precede the session publication, so state.session may still hold an
@@ -635,6 +638,8 @@ function M.open(state, host, resume_state, defaults)
         configure({ session_tools = not (active.session_tools ~= false and (active.session_tools ~= nil or state.session_tools ~= false)) })
       elseif id == "status-thoughts" then
         configure({ status_thoughts = active.status_thoughts ~= true })
+      elseif id == "token-usage" then
+        configure({ show_token_usage = not active.show_token_usage })
       elseif id == "check-timing" then
         configure({ check_timing = active.check_timing == "between_work" and "after_queue" or "between_work" })
       elseif id == "automatic-checks" then
@@ -870,6 +875,9 @@ function M.open(state, host, resume_state, defaults)
             }),
             row("system", "status-thoughts", "Display", "Thoughts", {
               field("status-thoughts", "toggle", active.status_thoughts == true, "Enabled"),
+            }),
+            row("system", "token-usage", "Display", "Token usage", {
+              field("token-usage", "toggle", active.show_token_usage ~= false, "Enabled"),
             }),
             row("system", "logging", "Debug", "Logging", {
               field("logging", "action", status.level, "Level"),

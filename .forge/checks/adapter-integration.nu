@@ -38,7 +38,8 @@ export def --env host_request [method: string, params: record = {}] {
 }
 
 export def --env host_initialize [] {
-  host_request 'host.initialize' {protocol_version: 43} | ignore
+  let version = open ($repository | path join 'nvim/lua/forge/protocol_contract.json') | get version
+  host_request 'host.initialize' {protocol_version: $version} | ignore
 }
 
 def --env host_tool_start [name: string, arguments: record] {

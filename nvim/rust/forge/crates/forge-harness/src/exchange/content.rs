@@ -385,6 +385,28 @@ impl Exchange {
             })
     }
 
+    /// Describe the newest running tool and the number of other calls still running.
+    pub(crate) fn running_tool_label(&self) -> Option<String> {
+        let running = self.tool_counter.running;
+        if running == 0 {
+            return None;
+        }
+        let (_, tool) = self
+            .tools()
+            .filter(|(_, tool)| tool.state() == crate::turn::ToolState::Running)
+            .max_by_key(|(_, tool)| tool.started_at_ms)?;
+        let title = if tool.title.trim().is_empty() {
+            &tool.kind
+        } else {
+            &tool.title
+        };
+        Some(if running == 1 {
+            title.clone()
+        } else {
+            format!("{title} (+{})", running - 1)
+        })
+    }
+
     pub(crate) fn omit_tool_output(&mut self) {
         for entry in &mut self.entry {
             if let ExchangeEntry::Commentary { commentary } = entry {

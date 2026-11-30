@@ -58,6 +58,13 @@ local function owns_input(state, input)
     and client.host_get_generation() == input.host_generation
 end
 
+---Check whether the session's input projection still belongs to the current host.
+---@param state ForgeHarnessPresentationState
+---@return boolean
+function M.is_current(state)
+  return state.input ~= nil and owns_input(state, state.input) == true
+end
+
 -- Preserve display identity for editor-owned drafts without mutating the host projection.
 local function display_entry(input, entry)
   local target = input.entry_by_id[entry.id] or {}

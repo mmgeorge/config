@@ -102,6 +102,7 @@ function HarnessSnapshot.apply(state, result)
   state.lsp_tools = result.lsp_tools == true
   state.session_tools = result.session_tools ~= false
   state.status_thoughts = result.status_thoughts == true
+  state.show_token_usage = result.show_token_usage ~= false
   state.ask_model = result.ask_model or {}
   state.check_editing = result.check_editing == true
   state.checks_running = result.checks_running == true

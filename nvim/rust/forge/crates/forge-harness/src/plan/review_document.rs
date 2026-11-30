@@ -3051,7 +3051,7 @@ mod tests {
             .map(|step| step.block.clone())
             .collect();
         let worker_id = review.walkthrough[0].file.clone();
-        let entry_id = review.walkthrough[1].file.clone();
+        let file_block = BlockId(review.walkthrough[1].file.clone());
         let overview = review.snapshot().block[0].id.clone();
         assert!(review.document.block(&steps[0]).is_none());
         assert!(review.document.block(&BlockId(worker_id.clone())).is_some());
@@ -3158,7 +3158,7 @@ mod tests {
         let index = |id: &BlockId| blocks.iter().position(|block| &block.id == id).unwrap();
         let heading = index(&BlockId(worker_id.clone()));
         assert!(heading < index(&steps[0]));
-        assert!(index(&BlockId(entry_id)) < index(&steps[1]));
+        assert!(index(&file_block) < index(&steps[1]));
         assert!(
             blocks[index(&steps[1]) - 1]
                 .text
@@ -3169,7 +3169,7 @@ mod tests {
         assert!(blocks[heading].metadata.fold.iter().any(|fold| {
             fold.id.0 == worker_id && fold.closed && index(&fold.end.block) >= index(&steps[5])
         }));
-        assert!(index(&steps[2]) < index(&BlockId(entry_id)));
+        assert!(index(&steps[2]) < index(&file_block));
         assert!(
             blocks
                 .iter()

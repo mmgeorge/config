@@ -110,21 +110,25 @@ impl HarnessBroker {
             )),
             Some(_) | None => None,
         };
-        let thought_patch = self
-            .presentation
-            .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
-            .set_status_thoughts(
+        let snapshot = self.snapshot()?;
+        let thought_patch = {
+            let mut presentation = self
+                .presentation
+                .lock()
+                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+            presentation.set_show_token_usage(snapshot.show_token_usage.unwrap_or(true))?;
+            presentation.set_status_thoughts(
                 self.observer
                     .status_thoughts
                     .load(std::sync::atomic::Ordering::Relaxed),
-            )?;
+            )?
+        };
         let delivery =
             self.prepare_provider_delivery(super::AppliedProviderEvent::Effects(vec![
                 super::AppliedProviderEvent::Timeline(thought_patch),
                 super::AppliedProviderEvent::Update(
                     super::publication::SessionUpdate::Configuration {
-                        snapshot: Box::new(self.snapshot()?),
+                        snapshot: Box::new(snapshot),
                         operation_id: command.map(|command| command.as_str().to_owned()),
                         catalog: Box::new(self.provider_catalog_request()?),
                     },

@@ -12,7 +12,12 @@ Transcript and tool-output requests share `forge.infra.request_completion`, whic
 
 ## Exchange content
 
-An exchange owns an ordered `ExchangeEntry` list of commentary, steering, responses, and typed event references. Commentary owns its tool records, reported file changes, and completed check runs. Steering and events stay siblings of commentary, so collapsing commentary never hides steering. A settled exchange also folds its activity under its heading, and a steer that preceded the response sits in that activity; when a stop or an abandoned draft leaves no visible response, nothing follows the fold at all. `ExchangeLayout::new` (`buffer/layout.rs`) therefore moves the user's steering out of the activity once the exchange settles, and `TimelineRenderer::interaction` draws it directly below the heading, consumed or `Steering (not confirmed read)`, so the fold never hides the user's own message. A tool keeps its original commentary owner after later commentary arrives, and a tool with no active commentary creates a synthetic "Considering initial steps" commentary. Consumed steering ends the commentary before it: `Exchange::tool_store_mut` gives a tool that starts after the steering message a synthetic commentary below that message, so the work that followed the new instruction is drawn after it.
+The Thinking and Thought headings place the workspace file tally after elapsed
+time, then show tool and token usage. The edit tally counts distinct workspace
+paths and the added and removed lines in successful reported edits. Both the
+initial projection and live clock refresh wrap and decorate those counts.
+
+An exchange owns an ordered `ExchangeEntry` list of commentary, steering, responses, and typed event references. Commentary owns its tool records, reported file changes, and completed check runs. Steering and events stay siblings of commentary, so collapsing commentary never hides steering. A settled exchange also folds its activity under its heading, and a steer that preceded the response sits in that activity; when a stop or an abandoned draft leaves no visible response, nothing follows the fold at all. `ExchangeLayout::new` (`buffer/layout.rs`) therefore moves the user's steering out of the activity once the exchange settles, and `TimelineRenderer::interaction` draws it directly below the heading, consumed or `Steering (not confirmed read)`, so the fold never hides the user's own message. The exchange retains each tool's recorded owner. After filtering hidden inputs and tools, `Exchange::content` groups activity with the preceding visible commentary. Internal check results and the intermediate responses they continue keep that group open. A visible steering message, question, or response ends the group, and an interrupted provider turn keeps its activity separate from its restart. The projection emits one "Considering initial steps" heading for activity before the first commentary and omits groups whose visible activity is empty.
 
 The transcript omits assistant responses whose message state is `Interrupted`, while durable history retains their text and outcome. `Exchange::displays_node` applies this rule to live rendering and reopened documents. Completed responses remain visible even when later steering produces another response in the same exchange. Codex abandons a draft it was streaming when a steer arrives and never records it in the conversation, so that draft ends `Interrupted` and leaves the transcript when the steer is delivered, not when the turn settles: Codex reports the steer as a new `userMessage` item and stops streaming the draft without completing it, so `CodexNormalization::abandon_streaming_drafts` finishes every open agent message of that turn as `Interrupted` on the steer's `item/started` and ignores late deltas for those items; Claude Code finishes the draft before it reads the steer, so the draft stays as commentary. The rule reads the role the adapter assigned, so every adapter must have settled it when the turn ends: Codex and Copilot carry the phase from the item's start, and Claude Code and ACP, which classify late, mark the last pending prose as the response at every turn end, interrupted or not ([Messages](providers.md#messages)). Interrupted commentary and reasoning stay in the transcript.
 
@@ -100,6 +105,12 @@ Tool-group headings also show the union of their calls' execution intervals, exc
 
 The exchange metrics header shows input summed across every request in the exchange, followed by the cached share of that input as `(N% cached)`. The input total is token expenditure, not context occupancy, and the winbar reports occupancy.
 
+The saved `show_token_usage` preference controls the token section of Thinking
+and Thought headings, including throughput. Session presentation resolves it
+when the session opens and reprojects open history when its configuration changes.
+Live clock refreshes use the same preference. Usage collection continues with
+the section hidden.
+
 ## Transcript window and pickers
 
 `ExchangeOpening::User` and `InputIntent::User` carry `UserInputContent`.
@@ -179,6 +190,12 @@ Transcript windows soft-wrap raw Markdown rather than hard-wrapping it in Rust. 
 A tab label stores no session name. `views/harness/tabline.lua` resolves each tab at render time to the Harness view whose transcript window lies in that tab and shows that view's transcript buffer, then prints that view's session name, truncated to 30 characters. `/sessions` can move a view's windows to another tab, a background view can receive a rename, and a session can be deleted. A copied label went stale after each of these events, so the derived label changes at the next redraw instead. `controller.refresh_winbar`, session deletion, and history clearing call `tabline.refresh`. A tab without a Harness transcript falls back to its buffer name. The user's tabline returns once no tab displays a Harness view.
 
 Only the transcript window owns the winbar. A trailing `*` marks a model, thinking, or speed change waiting for current work to stop. Configured defaults and requested overrides remain separate from a turn's confirmed model. The turn starts with no confirmed identity and updates it only on `Turn.ModelResolved`; absent native confirmation stays unavailable. The host translates that original turn's metadata into editor notifications without exposing native provider events to Lua.
+
+The global statusline follows the explicitly active session, including while
+its timeline is closed. It uses the root session's working phase for the latest
+provider thinking summary and the most recently started tool that is still
+running. The latter includes a count of overlapping calls. The editor fits
+both previews beside the model and drops them when the working phase ends.
 
 `views/picker/` owns every compact Harness decision surface: one state and layout model, a renderer, and a float anchored to the bottom of the transcript and composer. Structured rows use stable field IDs. The picker hides the terminal cursor through a paired global `guicursor` transition and restores it afterward. Window-local highlighting cannot hide a focused terminal cursor, so keep this transition. Because `guicursor` and Insert mode are both global, the picker shows the cursor again when the user leaves its tab, and when its tab is entered with the picker focused it leaves Insert mode and hides the cursor: otherwise returning from a composer that was typing put the picker into Insert mode, and its hotkeys edited the unmodifiable list and raised E21.
 

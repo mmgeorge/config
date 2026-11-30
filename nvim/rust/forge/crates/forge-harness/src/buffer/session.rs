@@ -17,7 +17,9 @@ use crate::timeline::{
 
 use super::document::{TranscriptChange, TranscriptDocument};
 use super::output::OutputDocument;
-use super::projection::{ProjectedEntry, ProjectionSource, TranscriptAction, project};
+use super::projection::{
+    ProjectedEntry, ProjectionOptions, ProjectionSource, TranscriptAction, project_with_options,
+};
 
 const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
 /// Elapsed labels show whole seconds, so a faster refresh would publish identical text.
@@ -30,6 +32,7 @@ pub struct SessionPresentation {
     session_id: String,
     timeline: TimelineStream,
     open: Option<OpenPresentation>,
+    show_token_usage: bool,
     /// Supplies one presentation time to elapsed labels and the activity refresh cadence.
     clock: Arc<dyn crate::broker::Clock>,
     /// The instant at which a running elapsed label next shows a new value, measured at each
@@ -499,6 +502,7 @@ impl SessionPresentation {
                         self.timeline.entry_list(),
                         self.timeline.revision(),
                         now_ms,
+                        self.show_token_usage,
                     )?;
                 }
                 open.sections.register(view.clone());
@@ -534,6 +538,7 @@ impl SessionPresentation {
                     self.timeline.entry_list(),
                     self.timeline.revision(),
                     now_ms,
+                    self.show_token_usage,
                 ) {
                     open.agent_scope = previous;
                     return Err(failure);
@@ -645,6 +650,7 @@ impl SessionPresentation {
                         self.timeline.entry_list(),
                         self.timeline.revision(),
                         now_ms,
+                        self.show_token_usage,
                     )?;
                 }
                 Ok(json!({"updated":true}))
@@ -660,6 +666,7 @@ impl SessionPresentation {
                         self.timeline.entry_list(),
                         self.timeline.revision(),
                         now_ms,
+                        self.show_token_usage,
                     )?;
                 }
                 Ok(json!({"closed":true}))
@@ -676,6 +683,7 @@ impl SessionPresentation {
             timeline: TimelineStream::new(session_id.clone()),
             session_id,
             open: None,
+            show_token_usage: true,
             clock,
             activity_due_ms: None,
         }
@@ -722,6 +730,23 @@ impl SessionPresentation {
         let patch = self.timeline.set_status_thoughts(enabled)?;
         self.project_patch(&patch);
         Ok(patch)
+    }
+
+    /// Reproject open history with the selected token-usage visibility.
+    pub(crate) fn set_show_token_usage(&mut self, enabled: bool) -> Result<()> {
+        if self.show_token_usage != enabled {
+            if let Some(open) = self.open.as_mut() {
+                reflow(
+                    open,
+                    self.timeline.entry_list(),
+                    self.timeline.revision(),
+                    self.clock.now_ms(),
+                    enabled,
+                )?;
+            }
+            self.show_token_usage = enabled;
+        }
+        Ok(())
     }
 
     /// Replace one settled exchange inside the entry that owns it, keeping the session status.
@@ -786,6 +811,7 @@ impl SessionPresentation {
                     self.timeline.entry_list(),
                     self.timeline.revision(),
                     now_ms,
+                    self.show_token_usage,
                 )?;
             }
             open.sections.register(view.clone());
@@ -815,11 +841,14 @@ impl SessionPresentation {
         );
         let mut visible_entry = false;
         for entry in self.timeline.entry_list() {
-            let mut entry = project(
+            let mut entry = project_with_options(
                 ProjectionSource::Entry(entry),
                 &width,
                 now_ms,
-                visible_entry,
+                ProjectionOptions {
+                    leading_separator: visible_entry,
+                    show_token_usage: self.show_token_usage,
+                },
                 &HashMap::new(),
                 &HashMap::new(),
                 &mut display,
@@ -944,7 +973,12 @@ impl SessionPresentation {
         if self.activity_due_ms.is_some_and(|due_ms| {
             now_ms >= due_ms || due_ms.saturating_sub(now_ms) > ACTIVITY_LABEL_INTERVAL_MS
         }) {
-            refresh_activity(open, self.timeline.ticking_entries(), now_ms)?;
+            refresh_activity(
+                open,
+                self.timeline.ticking_entries(),
+                now_ms,
+                self.show_token_usage,
+            )?;
         }
         self.activity_due_ms = activity_label_due(open, self.timeline.ticking_entries(), now_ms);
         let activity_due_in_ms = self
@@ -1481,13 +1515,21 @@ impl SessionPresentation {
                         _ => false,
                     })
                     .collect();
-                apply_projection(open, patch, filtered.iter().copied(), &unsettled, now_ms)
+                apply_projection(
+                    open,
+                    patch,
+                    filtered.iter().copied(),
+                    &unsettled,
+                    now_ms,
+                    self.show_token_usage,
+                )
             } else {
                 reflow(
                     open,
                     self.timeline.entry_list(),
                     self.timeline.revision(),
                     now_ms,
+                    self.show_token_usage,
                 )
             }
         } else if patch.operation.iter().any(|operation| match operation {
@@ -1519,9 +1561,17 @@ impl SessionPresentation {
                 self.timeline.entry_list(),
                 self.timeline.revision(),
                 now_ms,
+                self.show_token_usage,
             )
         } else {
-            apply_projection(open, patch, patch.operation.iter(), &unsettled, now_ms)
+            apply_projection(
+                open,
+                patch,
+                patch.operation.iter(),
+                &unsettled,
+                now_ms,
+                self.show_token_usage,
+            )
         };
         if let Err(error) = applied {
             open.failure = Some(format!("{error:#}"));
@@ -1669,6 +1719,7 @@ fn refresh_activity<'source>(
     open: &mut OpenPresentation,
     source: impl IntoIterator<Item = &'source TimelineEntry>,
     now_ms: i64,
+    show_token_usage: bool,
 ) -> Result<()> {
     let width = open
         .transcript
@@ -1688,6 +1739,7 @@ fn refresh_activity<'source>(
             entry,
             &width,
             now_ms,
+            show_token_usage,
             &open.transcript.document,
             &open.sections.nodes.choice,
             &open.sections.nodes.tool,
@@ -1919,6 +1971,7 @@ fn reflow(
     source: &[TimelineEntry],
     timeline_revision: u64,
     now_ms: i64,
+    show_token_usage: bool,
 ) -> Result<()> {
     let source = match open.agent_scope.as_deref() {
         None => source
@@ -1942,11 +1995,14 @@ fn reflow(
     let unsettled = unsettled_exchanges(source.iter().copied());
     let mut visible_entry = false;
     for entry in source {
-        let mut entry = project(
+        let mut entry = project_with_options(
             entry,
             &width,
             now_ms,
-            visible_entry,
+            ProjectionOptions {
+                leading_separator: visible_entry,
+                show_token_usage,
+            },
             &open.sections.nodes.choice,
             &open.sections.nodes.tool_limit,
             &mut open.display,
@@ -2017,6 +2073,7 @@ fn apply_projection<'operation>(
     operations: impl Iterator<Item = &'operation TimelineOperation> + Clone,
     unsettled: &[String],
     now_ms: i64,
+    show_token_usage: bool,
 ) -> Result<()> {
     let width = open.transcript.views.profile().unwrap_or(&open.last_width);
     let mut projected = Vec::new();
@@ -2269,11 +2326,14 @@ fn apply_projection<'operation>(
             }
             TimelineOperation::Insert { index, entry }
             | TimelineOperation::Replace { index, entry } => {
-                let mut entry = project(
+                let mut entry = project_with_options(
                     ProjectionSource::Entry(entry),
                     width,
                     now_ms,
-                    *index > 0,
+                    ProjectionOptions {
+                        leading_separator: *index > 0,
+                        show_token_usage,
+                    },
                     &open.sections.nodes.choice,
                     &open.sections.nodes.tool_limit,
                     &mut open.display,
@@ -3308,6 +3368,7 @@ mod tests {
                 started_at_ms: Some(0),
                 activity: crate::session::state_machine::WorkflowActivity::Working,
                 reasoning_summary: None,
+                running_tool: None,
                 execution: None,
             },
             status_thoughts: false,
@@ -3457,6 +3518,7 @@ mod tests {
                 started_at_ms: None,
                 activity: WorkflowActivity::Checking,
                 reasoning_summary: None,
+                running_tool: None,
                 execution: None,
             },
             status_thoughts: false,
@@ -3521,6 +3583,7 @@ mod tests {
                 started_at_ms: None,
                 activity: WorkflowActivity::ChecksStarting,
                 reasoning_summary: None,
+                running_tool: None,
                 execution: None,
             },
             status_thoughts: false,

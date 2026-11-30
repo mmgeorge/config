@@ -217,6 +217,9 @@ pub enum SessionPhase {
         started_at_ms: Option<i64>,
         activity: WorkflowActivity,
         reasoning_summary: Option<String>,
+        /// The newest running root tool, with a count when other calls overlap it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        running_tool: Option<String>,
         execution: Option<ExecutionStatus>,
     },
     AwaitingInput {
@@ -348,6 +351,7 @@ impl ExecutionStatusSnapshot {
                 started_at_ms: activity.started_at_ms,
                 activity: WorkflowActivity::Checking,
                 reasoning_summary: None,
+                running_tool: None,
                 execution: None,
             };
         }
@@ -505,6 +509,7 @@ impl SessionPhase {
                     exchange.duration_ms(),
                     activity,
                     exchange.latest_reasoning_summary().map(str::to_owned),
+                    exchange.running_tool_label(),
                 )
             });
         if let Some(wait) = active_wait {
@@ -518,6 +523,7 @@ impl SessionPhase {
                 started_at_ms,
                 duration_ms,
                 activity @ (WorkflowActivity::Planning | WorkflowActivity::Revising),
+                _,
                 _,
             )),
         ) = (
@@ -536,12 +542,13 @@ impl SessionPhase {
                 activity: *activity,
             };
         }
-        if let Some((started_at_ms, duration_ms, activity, reasoning_summary)) = working {
+        if let Some((started_at_ms, duration_ms, activity, reasoning, running_tool)) = working {
             return Self::Working {
                 started_at_ms,
                 duration_ms,
                 activity,
-                reasoning_summary,
+                reasoning_summary: reasoning,
+                running_tool,
                 execution: None,
             };
         }
@@ -651,6 +658,7 @@ mod paused_tests {
             started_at_ms: Some(1),
             activity: super::WorkflowActivity::Working,
             reasoning_summary: None,
+            running_tool: None,
             execution: None,
         };
         let answering = SessionPhase::AwaitingInput {

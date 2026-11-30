@@ -37,8 +37,16 @@ async fn global_defaults_do_not_create_or_modify_sessions() -> Result<()> {
             Request {
                 id: 3,
                 method: "settings.update".into(),
-                params: json!({"scope":"global", "expected_revision":revision,
-            "desired":{"approval_mode":"deny", "status_thoughts":false, "subagent_limit":12}}),
+                params: json!({
+                    "scope": "global",
+                    "expected_revision": revision,
+                    "desired": {
+                        "approval_mode": "deny",
+                        "status_thoughts": false,
+                        "subagent_limit": 12,
+                        "show_token_usage": false
+                    }
+                }),
             },
             &sink,
         )
@@ -73,6 +81,7 @@ async fn global_defaults_do_not_create_or_modify_sessions() -> Result<()> {
         .await?;
     let opened = opened.result().context("session result missing")?;
     assert_eq!(opened["subagent_limit"], 12);
+    assert_eq!(opened["show_token_usage"], false);
     let session_id = opened["session"]["id"]
         .as_str()
         .context("session id missing")?

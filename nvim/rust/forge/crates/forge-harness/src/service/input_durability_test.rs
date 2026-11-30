@@ -231,6 +231,7 @@ async fn check_result_replay_preserves_receipts_and_delivers_later_runs() -> Res
 #[tokio::test]
 async fn check_result_reaches_mock_provider_while_user_queue_is_paused() -> Result<()> {
     use crate::provider::mock_response::MockResponseCommand;
+    use forge_buffer::node::NodeKind;
     use forge_provider_api::testing::{
         TestInputAcceptance, TestMessageContent, TestPromptScript, TestPromptStep,
         TestPromptTerminal,
@@ -318,6 +319,9 @@ async fn check_result_reaches_mock_provider_while_user_queue_is_paused() -> Resu
                 script: TestPromptScript {
                     acceptance: TestInputAcceptance::BeforeResponse,
                     steps: vec![
+                        TestPromptStep::FileRead {
+                            path: "check-output.txt".into(),
+                        },
                         TestPromptStep::Message {
                             content: TestMessageContent::Commentary,
                             text: "Reviewing the check result.".into(),
@@ -378,6 +382,7 @@ async fn check_result_reaches_mock_provider_while_user_queue_is_paused() -> Resu
         &mut crate::buffer::identity::DisplayRegistry::default(),
     )?;
     let blocks = &projected.entry.block;
+    let block_text = |block: &forge_buffer::block::BufferBlock| block.text.wire_rows().join("\n");
     let summary = blocks
         .iter()
         .find(|block| block.id.0 == "check-owner:summary")
@@ -386,6 +391,35 @@ async fn check_result_reaches_mock_provider_while_user_queue_is_paused() -> Resu
         .iter()
         .position(|block| block.id == summary.metadata.fold[0].end.block)
         .context("activity fold end")?;
+    let has_initial_heading = blocks
+        .iter()
+        .any(|block| block_text(block).contains("Considering initial steps"));
+    assert!(
+        !has_initial_heading,
+        "a delivered check result restarted the commentary grouping"
+    );
+    let commentary = blocks
+        .iter()
+        .position(|block| block_text(block).contains("Starting checks."))
+        .context("initial commentary")?;
+    let tools = blocks
+        .iter()
+        .map(|block| block.metadata.node.as_ref())
+        .position(|node| node.is_some_and(|node| node.kind == NodeKind::ToolGroup))
+        .context("tool group from the check continuation")?;
+    let fold = blocks[commentary]
+        .metadata
+        .fold
+        .first()
+        .context("commentary fold")?;
+    let commentary_end = blocks
+        .iter()
+        .position(|block| block.id == fold.end.block)
+        .context("commentary fold end")?;
+    assert!(
+        (commentary + 1..=commentary_end).contains(&tools),
+        "the tool should be grouped under the commentary preceding the check result"
+    );
     for text in [
         "Checks are pending.",
         "Reviewing the check result.",
@@ -393,7 +427,7 @@ async fn check_result_reaches_mock_provider_while_user_queue_is_paused() -> Resu
     ] {
         let position = blocks
             .iter()
-            .position(|block| block.text.wire_rows().join("\n").contains(text))
+            .position(|block| block_text(block).contains(text))
             .with_context(|| format!("missing rendered message: {text}"))?;
         if text == "Checks passed." {
             assert!(

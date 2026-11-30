@@ -14,6 +14,140 @@ local check_tool_path = vim.fs.normalize(vim.fn.fnamemodify("nvim/lua/forge/test
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["editor_prompt_captures_visual_text_and_active_session_before_input"] = function()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local session = require("forge.session")
+  local requests = mock_client.respond({
+    ["session.input.get"] = { revision = 0, messages = {}, suspended = false },
+    ["session.input.apply"] = { revision = 1, suspended = false },
+  })
+  require("plugins.forge")[1].config(nil, {})
+  local source = temp.file(".lua", { "local naïve = true", "return naïve" })
+  vim.cmd.edit(vim.fn.fnameescape(source))
+  local source_buffer = vim.api.nvim_get_current_buf()
+  local function bound_state(id)
+    local state = session.new_harness_state()
+    state.session = { id = id }
+    state.composer_buf = buffer.scratch({ "Unsent composer draft" })
+    session.register_harness(id, state)
+    require("forge.views.harness.input_state").attach(state, function() end)
+    return state
+  end
+  local active = bound_state("active")
+  local other = bound_state("other")
+  session.select_harness(other)
+  session.activate_session("active", "mock")
+  local answer
+  stub(vim.ui, "input", function(_, callback) answer = callback end)
+  vim.keymap.set("x", "<F6>", "<Cmd>ForgeAsk<CR>")
+  vim.api.nvim_win_set_cursor(0, { 1, 6 })
+  keymap.feed("v4l<F6><Esc>")
+  eq(type(answer), "function")
+  buffer.set(source_buffer, { "Edited while the input was open" })
+  session.activate_session("other", "mock")
+  answer("What does this name represent?")
+  local submitted = requests[3].spec
+  eq(submitted.session_id, "active")
+  eq(submitted.method, "session.input.apply")
+  local message = submitted.params.action.message
+  eq(message.intent, "auto")
+  eq(message.purpose, { kind = "user" })
+  eq(message.text, ("Answer the question about the code below without changing files.\n\n"
+    .. "What does this name represent?\n\nFile: %s\nLocation: line 1\n\n    naïve")
+    :format(vim.api.nvim_buf_get_name(source_buffer)))
+  eq(buffer.text(active.composer_buf), "Unsent composer draft")
+  eq(buffer.text(other.composer_buf), "Unsent composer draft")
+  eq(vim.api.nvim_get_current_buf(), source_buffer)
+end
+
+-- requires-forge-host
+T["editor_prompts_create_an_active_timeline_and_show_its_live_status"] = function()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local original_directory = vim.fn.getcwd()
+  MiniTest.finally(function() pcall(vim.fn.chdir, original_directory) end)
+  local workspace = temp.directory("editor-prompt-workspace")
+  local source = workspace .. "/source.lua"
+  vim.fn.writefile({ "local value = 42", "return value" }, source)
+  local client = host.start({ config = true }).client
+  local diagnostics = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+  require("plugins.forge")[1].config(nil, { harness = { provider = "mock" } })
+  local session = require("forge.session")
+  local harness = require("forge.views.harness")
+  local statusline
+  stub(package.loaded, "lualine", { setup = function(options) statusline = options.sections.lualine_x[1] end })
+  stub(package.loaded, "noice", { api = { status = { message = { has = function() return false end } } } })
+  require("plugins.lualine")[1].config()
+  vim.fn.chdir(workspace)
+  vim.cmd.edit(vim.fn.fnameescape(source))
+  local source_window = vim.api.nvim_get_current_win()
+  local tab_count = #vim.api.nvim_list_tabpages()
+  vim.api.nvim_win_set_cursor(source_window, { 2, 7 })
+  vim.cmd("ForgeAsk What does it return?")
+  wait_until(session.active_session_id, "ForgeAsk did not activate the new session", { errors = diagnostics })
+  local id = session.active_session_id()
+  local state = session.harness_by_id[id]
+  eq(vim.fs.normalize(vim.uv.fs_realpath(state.session.workspace)), workspace)
+  eq(vim.api.nvim_get_current_win(), source_window)
+  eq(#vim.api.nvim_list_tabpages(), tab_count)
+
+  harness.open_active()
+  wait_until(function()
+    return state.presentation and state.presentation.ready and state.status.kind == "idle"
+      and buffer.find_row(state.transcript_buf, "Answer the question about the code below")
+  end, "ForgeAsk did not appear as a prompt in the new timeline", { errors = diagnostics })
+  local function request(method, params)
+    local done, result, failure
+    client.request({ session_id = id, method = method, params = params }, function(value, error)
+      done, result, failure = true, value, error
+    end)
+    wait_until(function() return done end, method .. " did not finish", { errors = diagnostics })
+    eq(failure, nil)
+    return result
+  end
+  local exchanges = request("session.exchange.list")
+  eq(#exchanges, 1)
+  eq(exchanges[1].prompt:find("Location: line 2, byte column 8\n\n    return value", 1, true) ~= nil, true)
+
+  local function tool_event(id, event)
+    return { kind = "tool_event", id = id, event = event }
+  end
+  local function announce(id, title)
+    return tool_event(id, { kind = "announced", descriptor = {
+      name = "read_file", title = title, semantics = { kind = "other" }, arguments = vim.empty_dict(),
+    } })
+  end
+  local function mock(params) return request("session.provider.mock_response", params) end
+  mock({ operation = "script", script = { steps = {
+    { kind = "message", content = { reasoning = "summary" }, text = "Reading scope" },
+    announce("first", "Read options"),
+    tool_event("first", { kind = "execution_started" }),
+    announce("second", "Read"),
+    tool_event("second", { kind = "execution_started" }),
+    { kind = "barrier", id = "tools-running" },
+    tool_event("second", { kind = "completed", outcome = { kind = "succeeded" } }),
+    tool_event("first", { kind = "completed", outcome = { kind = "succeeded" } }),
+    { kind = "message", content = "response", text = "Edit request received." },
+  }, terminal = "completed" } })
+  buffer.set(state.composer_buf, "Keep this unsent")
+  vim.api.nvim_set_current_win(source_window)
+  vim.cmd("1,2ForgeInline Add a comment")
+  mock({ operation = "wait", id = "tools-running" })
+  wait_until(function()
+    return statusline():find("Reading scope · Read (+1) · ", 1, true) ~= nil
+  end, "the bottom bar did not show the active session's thinking and tools", { errors = diagnostics })
+  eq(vim.api.nvim_get_current_win(), source_window)
+  eq(buffer.text(state.composer_buf), "Keep this unsent")
+  mock({ operation = "release", id = "tools-running" })
+  wait_until(function()
+    return statusline() == session.active_session_status().model_status
+      and buffer.find_row(state.transcript_buf, "Edit request received.")
+  end, "the completed prompt did not clear live status and publish its answer", { errors = diagnostics })
+  exchanges = request("session.exchange.list")
+  eq(#exchanges, 2)
+  eq(exchanges[2].prompt:find("Location: lines 1–2\n\n    local value = 42\n    return value", 1, true) ~= nil, true)
+  eq(host.stop(), true)
+end
+
 -- requires-forge-host
 T["composer_arrows_prioritize_completion"] = function()
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")

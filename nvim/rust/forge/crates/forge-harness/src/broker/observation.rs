@@ -163,6 +163,7 @@ impl BrokerObserver {
                 started_at_ms: None,
                 activity: WorkflowActivity::HandingOff,
                 reasoning_summary: None,
+                running_tool: None,
                 execution: None,
             });
         }
@@ -183,6 +184,7 @@ impl BrokerObserver {
             started_at_ms: None,
             activity,
             reasoning_summary: None,
+            running_tool: None,
             execution: None,
         };
         if self.compaction_waiting.load(Ordering::Acquire) {
@@ -685,6 +687,7 @@ impl BrokerObserver {
             lsp_tools: self.lsp.enabled(&source_session.id),
             session_tools: settings.session_tools.unwrap_or(true),
             status_thoughts,
+            show_token_usage: settings.show_token_usage,
             check_editing: self.check_editing.load(Ordering::Acquire),
             runtime_epoch: self.runtime_epoch.clone(),
             snapshot_revision: revision,

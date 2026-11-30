@@ -281,6 +281,9 @@ pub struct BrokerSnapshot {
     pub lsp_tools: bool,
     pub session_tools: bool,
     pub status_thoughts: bool,
+    /// Explicit visibility of the exchange token-usage section, enabled when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_token_usage: Option<bool>,
     pub check_editing: bool,
     pub runtime_epoch: String,
     pub snapshot_revision: u64,
@@ -2910,10 +2913,10 @@ impl HarnessBroker {
         );
         agent_provider_factory.profiles = runtime.profiles.clone();
         agent_coordinator.set_profiles(agent_provider_factory.profiles.clone());
-        let presentation = Arc::new(std::sync::Mutex::new(SessionPresentation::with_clock(
-            session.id.clone(),
-            Arc::clone(&clock),
-        )));
+        let mut presentation =
+            SessionPresentation::with_clock(session.id.clone(), Arc::clone(&clock));
+        presentation.set_show_token_usage(shared.desired.show_token_usage.unwrap_or(true))?;
+        let presentation = Arc::new(std::sync::Mutex::new(presentation));
         let check_runner = crate::checks::CheckSupervisor::open(
             crate::checks::CheckSupervisorContext {
                 session_id: session.id.clone(),
