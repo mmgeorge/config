@@ -17,6 +17,7 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field focused boolean?
 ---@field new boolean?
 ---@field readonly boolean?
+---@field transient boolean? Card the view supplies and replaces itself. Captures and the modified state leave it out.
 ---@field kind string? Opaque workflow tag retained in explicit captures.
 ---@field heading string? Per-comment heading overrides the view default.
 ---@field replies ForgeCommentBoxReply[]?
@@ -179,6 +180,17 @@ end
 local function capture_annotation(annotation)
   return { id = tostring(annotation.id), kind = annotation.kind, parent_id = annotation.parent_id, source = {
     start_line = annotation.source_line, end_line = annotation.end_source_line, body = annotation.body } }
+end
+
+--- Capture every comment the user can save, which leaves out the view's transient cards.
+---@param state ForgeDraftCommentState
+---@return ForgeDraftCommentCapture[]
+local function capture_list(state)
+  local captured = {}
+  for _, annotation in ipairs(state.annotation_list) do
+    if not annotation.transient then captured[#captured + 1] = capture_annotation(annotation) end
+  end
+  return captured
 end
 
 ---@param state ForgeDraftCommentState
@@ -703,11 +715,7 @@ local function apply_projection(state, projection, mark_phase)
       end
     end
   end
-  local captured = {}
-  for _, annotation in ipairs(state.annotation_list) do
-    captured[#captured + 1] = capture_annotation(annotation)
-  end
-  vim.bo[state.buf].modified = not vim.deep_equal(captured, state.baseline)
+  vim.bo[state.buf].modified = not vim.deep_equal(capture_list(state), state.baseline)
   state.generation = (state.generation or 0) + 1
 end
 
@@ -987,9 +995,7 @@ function M.attach(buf, win, source_lines, annotation_list, opts, mark_phase)
   for _, message in pairs(state.source_message) do
     if state.folded_thread[message.id] == nil then state.folded_thread[message.id] = true end
   end
-  for _, annotation in ipairs(opts.baseline and {} or annotation_list) do
-    state.baseline[#state.baseline + 1] = capture_annotation(annotation)
-  end
+  if not opts.baseline then state.baseline = capture_list(state) end
   install_autocmd(state)
   render(state, nil, mark_phase)
   return state
@@ -1000,11 +1006,7 @@ end
 function M.capture(buf)
   local state = assert(state_by_buf[buf], "comment view is not attached")
   sync_focused_body(state)
-  local captured = {}
-  for _, annotation in ipairs(state.annotation_list) do
-    captured[#captured + 1] = capture_annotation(annotation)
-  end
-  return captured
+  return capture_list(state)
 end
 
 --- Remove every comment that holds no text, so a save stores nothing for it and deletes a saved

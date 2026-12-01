@@ -16,6 +16,8 @@ local load_actor
 ---@type table<string, table>
 local retained = {}
 local CACHE_LIMIT = 8
+-- Times a session is asked to correct a walkthrough the host rejected before the failure is reported.
+local WALKTHROUGH_REPAIR_LIMIT = 2
 
 ---@param state table
 ---@param capture table[]
@@ -123,6 +125,49 @@ local function defer_projection(state)
   state.refresh_pending = true
 end
 
+--- Apply a host delivery's patches through the renderer that owns the visible buffer.
+---@param state table
+---@param patch table[]
+---@param inline_anchor? table<string, ForgeReviewCommentAnchor>
+---@return boolean applied False after reporting a patch the buffer rejected.
+local function apply_patches(state, patch, inline_anchor)
+  for _, entry in ipairs(patch) do
+    local applied
+    if state.local_comment_view then
+      applied = require("forge.review_comments").apply_patch(state, entry, inline_anchor)
+    else
+      applied = buffer.apply_patch(state.replica, entry)
+    end
+    if applied.kind ~= "Applied" and applied.kind ~= "Deferred" then
+      failed(state, applied.reason or applied.kind)
+      return false
+    end
+    if applied.kind == "Deferred" then defer_projection(state) end
+  end
+  return true
+end
+
+--- Take the host's walkthrough for this pull request.
+---@param state table
+---@param presentation ForgeReviewWalkthrough? Absent when the pull request has none.
+---@return boolean changed The cards and title bar need drawing again.
+local function adopt_walkthrough(state, presentation)
+  if presentation == vim.NIL then presentation = nil end
+  if vim.deep_equal(state.walkthrough, presentation) then return false end
+  state.walkthrough = presentation
+  if state.walkthrough_step and state.walkthrough_step > (presentation and #presentation.step or 0) then
+    state.walkthrough_step = nil
+  end
+  return true
+end
+
+--- Draw the walkthrough's cards and title bar status after either changed.
+---@param state table
+local function draw_walkthrough(state)
+  if state.local_comment_view then state.replica.project_source() end
+  if state.commands then state.commands.refresh() end
+end
+
 local function finish_refresh(state, ok)
   local waiter = state.refresh_waiter or {}
   state.refresh_waiter = {}
@@ -163,6 +208,10 @@ finish_close = function(state, dispose)
   end
   if state.cache_key and retained[state.cache_key] == state then retained[state.cache_key] = nil end
   state.active = false
+  if state.walkthrough_run then
+    if state.walkthrough_run.stop then state.walkthrough_run.stop() end
+    state.walkthrough_run = nil
+  end
   if state.commands then state.commands.close() state.commands = nil end
   if state.view then input.close(state.view) end
   for _, view in pairs(state.window_view or {}) do input.close(view) end
@@ -368,6 +417,7 @@ function M.refresh(state, callback)
       return
     end
     if delivery.field and save_generation == state.save_generation then state.fields = delivery.field end
+    local walkthrough_changed = adopt_walkthrough(state, delivery.walkthrough)
     local attached = state.local_comment_view ~= nil
     state.replica.source_projected = delivery.comment ~= nil or attached
     local applied
@@ -380,6 +430,7 @@ function M.refresh(state, callback)
     elseif delivery.patch and delivery.patch ~= vim.NIL then applied = buffer.apply_patch(state.replica, delivery.patch)
     elseif delivery.snapshot and delivery.snapshot.revision == state.replica.revision then
       if delivery.diff_view then state.diff_view = delivery.diff_view if state.commands then state.commands.refresh() end end
+      if walkthrough_changed then draw_walkthrough(state) end
       M.sync_editing(state)
       M.sync_dirty(state)
       watch_diff_redraw(state)
@@ -420,6 +471,9 @@ function M.refresh(state, callback)
       if state.on_open then state.on_open(state) end
     end
     if applied.kind == "Applied" and delivery.comment and not attached then require("forge.review_comments").attach(state, delivery) end
+    -- A snapshot the buffer already holds applies without a render, so a walkthrough that
+    -- arrived with it would otherwise stay undrawn.
+    if walkthrough_changed then draw_walkthrough(state) end
 
     M.sync_editing(state)
     M.sync_dirty(state)
@@ -503,16 +557,7 @@ function M.activate(state, action)
       if action_failure == "review input revision is stale" then defer_projection(state) end
       failed(state, action_failure or "Missing native review action delivery") settled(state) return
     end
-    for _, patch in ipairs(delivery.patch) do
-      local applied
-      if state.local_comment_view then
-        applied = require("forge.review_comments").apply_patch(state, patch, delivery.inline_anchor)
-      else
-        applied = buffer.apply_patch(state.replica, patch)
-      end
-      if applied.kind ~= "Applied" and applied.kind ~= "Deferred" then failed(state, applied.reason or applied.kind) return end
-      if applied.kind == "Deferred" then defer_projection(state) end
-    end
+    if not apply_patches(state, delivery.patch, delivery.inline_anchor) then return end
     if #delivery.patch > 0 and type(delivery.timing) == "table" then
       state.diff_redraw = { started = action_started, revision = delivery.patch[#delivery.patch].next,
         path = delivery.timing.path, commit = delivery.timing.commit }
@@ -537,6 +582,178 @@ function M.activate(state, action)
         end,
       })
     end
+  end)
+  return true
+end
+
+--- Ask the active Harness session to write this pull request's walkthrough, then store it.
+---
+--- The host supplies the prompt and validates the session's answer. A rejected answer goes back
+--- to the same session with the host's diagnostics, at most `WALKTHROUGH_REPAIR_LIMIT` times.
+---@param state table
+---@return boolean started
+function M.generate_walkthrough(state)
+  if not state.active or not state.document or not state.shown then return false end
+  local notifications = require("forge.infra.notifications")
+  if state.walkthrough_run then
+    notifications.warn("A session is already writing this walkthrough.", "Forge walkthrough")
+    return false
+  end
+  local session = require("forge.session")
+  local prompt_answer = require("forge.views.harness.prompt_answer")
+  local active = session.active_session_id()
+  local harness = active and session.harness_by_id[active]
+  local unavailable = not harness and "Activate a Harness session before generating a walkthrough."
+    or prompt_answer.unavailable(harness)
+  if unavailable then
+    notifications.warn(unavailable, "Forge walkthrough")
+    return false
+  end
+  local run = { repair = 0 }
+  state.walkthrough_run = run
+  local function progress(label)
+    state.walkthrough_progress = label
+    if state.commands then state.commands.refresh() end
+  end
+  local function finish(failure)
+    if run.stop then run.stop() end
+    state.walkthrough_run = nil
+    progress(nil)
+    if failure then failed(state, failure) end
+  end
+  local ask
+  local function store(head, text)
+    progress("Checking")
+    request(state, "github.review.document.walkthrough.set",
+      { document = state.document, directory = state.directory, head = head, text = text }, function(delivery, failure)
+      if state.walkthrough_run ~= run then return end
+      if failure or type(delivery) ~= "table" then
+        finish(failure or "Missing native walkthrough delivery")
+        return
+      end
+      -- The host read every file the answer names, and those rows stay loaded either way.
+      local applied = apply_patches(state, delivery.patch or {}, delivery.inline_anchor)
+      local diagnostic = delivery.diagnostic or {}
+      local rejection = #diagnostic > 0 and "- " .. table.concat(diagnostic, "\n- ") or nil
+      if not applied then
+        finish()
+      elseif not rejection then
+        state.walkthrough_step = nil
+        adopt_walkthrough(state, delivery.walkthrough)
+        finish()
+        draw_walkthrough(state)
+      elseif run.repair == WALKTHROUGH_REPAIR_LIMIT then
+        finish("The session's walkthrough was rejected:\n" .. rejection)
+      else
+        run.repair = run.repair + 1
+        ask(head, "The walkthrough was rejected:\n" .. rejection
+          .. "\n\nReply with the complete corrected JSON array and nothing else.")
+      end
+      M.sync_editing(state)
+      M.sync_dirty(state)
+      settled(state)
+    end)
+  end
+  ask = function(head, text)
+    local failure = prompt_answer.unavailable(harness)
+    if failure then finish(failure) return end
+    run.stop = prompt_answer.submit(harness, text, function(update)
+      if state.walkthrough_run ~= run then return end
+      if update.failure then finish(update.failure)
+      elseif update.text then store(head, update.text)
+      else progress(update.label or (run.repair > 0 and "Correcting" or "Writing")) end
+    end)
+  end
+  progress("Preparing")
+  request(state, "github.review.document.walkthrough.prompt",
+    { document = state.document, directory = state.directory }, function(prompt, failure)
+    if state.walkthrough_run ~= run then return end
+    if failure or type(prompt) ~= "table" or type(prompt.prompt) ~= "string" or type(prompt.head) ~= "string" then
+      finish(failure or "Missing native walkthrough prompt")
+      return
+    end
+    ask(prompt.head, prompt.prompt)
+  end)
+  return true
+end
+
+--- Move the cursor to a walkthrough step's card, opening the folds that hide it.
+---@param state table
+---@param index integer One-based step.
+---@return boolean focused False when the displayed diff has no row for the step.
+local function focus_walkthrough(state, index)
+  local view = state.local_comment_view
+  if not view or not vim.api.nvim_win_is_valid(state.window) then return false end
+  local source_line
+  for _, annotation in ipairs(view.annotation_list) do
+    if annotation.walkthrough_step == index then source_line = annotation.source_line break end
+  end
+  if not source_line then return false end
+  for _, row in ipairs(view.source_provider(vim.api.nvim_win_get_width(state.window))) do
+    if row.source_line == source_line then
+      if require("forge.node_projection").reveal(state.replica.projection, row.block, row.position.row) then
+        state.replica.project_source()
+      end
+      break
+    end
+  end
+  local card = require("forge.review_walkthrough").card(state, index)
+  local header = card and vim.api.nvim_buf_get_extmark_by_id(state.replica.buffer, view.namespace, card.header_mark, {})
+  if not header or #header == 0 then return false end
+  vim.api.nvim_win_call(state.window, function()
+    vim.api.nvim_win_set_cursor(state.window, { header[1] + 1, 0 })
+    vim.cmd("normal! zz")
+  end)
+  return true
+end
+
+--- Jump to the next or previous walkthrough step, loading its file's diff when needed.
+---@param state table
+---@param forward boolean
+---@return boolean requested
+function M.step_walkthrough(state, forward)
+  if not state.active or not state.view_ready or not state.local_comment_view or state.action_running
+    or state.rendering or state.resizing or state.refresh_pending then return false end
+  local notifications = require("forge.infra.notifications")
+  local index = require("forge.review_walkthrough").target(state, forward)
+  if not index then
+    local key = require("forge.shared.keymaps").view_keys_for("review", "walkthrough_generate")[1]
+    local message = state.walkthrough and state.walkthrough.stale
+      and "The walkthrough describes an earlier commit of this pull request."
+      or "This pull request has no walkthrough."
+    notifications.warn(message .. (key and (" Press %s to have the active session write one."):format(key) or ""),
+      "Forge walkthrough")
+    return false
+  end
+  state.action_running = true
+  request(state, "github.review.document.walkthrough.reveal",
+    { document = state.document, directory = state.directory, step = index - 1 }, function(delivery, failure)
+    state.action_running = false
+    if failure or type(delivery) ~= "table" then
+      failed(state, failure or "Missing native walkthrough delivery")
+      settled(state)
+      return
+    end
+    if not apply_patches(state, delivery.patch or {}, delivery.inline_anchor) then settled(state) return end
+    local changed = adopt_walkthrough(state, delivery.walkthrough)
+    local step = state.walkthrough and state.walkthrough.step[index]
+    if step then state.walkthrough_step = index end
+    if changed then draw_walkthrough(state) elseif state.commands then state.commands.refresh() end
+    local function focus()
+      if step and not focus_walkthrough(state, index) then
+        notifications.warn(("Walkthrough step %d (%s) has no row in the displayed diff."):format(index,
+          step.symbol ~= "" and step.symbol or step.path), "Forge walkthrough")
+      end
+    end
+    -- A patch the buffer deferred arrives with the next snapshot, which holds the step's rows.
+    if state.refresh_pending then
+      M.refresh(state, function(rendered) if rendered then focus() end end)
+    else
+      focus()
+    end
+    M.sync_editing(state)
+    M.sync_dirty(state)
+    settled(state)
   end)
   return true
 end
@@ -1434,10 +1651,15 @@ function M.open(options)
     state.bind_commands = function()
     if state.commands then state.commands.close() end
     local batched = state.mode == "batched"
+    local function titled(title)
+      local status = require("forge.review_walkthrough").status(state)
+      return status and title .. " • " .. status or title
+    end
     state.commands = require("forge.document_commands").attach(state.replica, {
       editable = function() return M.editable_region(state) ~= nil end,
-      view = batched and "review" or "pr", title = (batched and "Review #" or "PR #") .. tostring(state.number or ""),
-      narrow_title = "< #" .. tostring(state.number or ""),
+      view = batched and "review" or "pr",
+      title = function() return titled((batched and "Review #" or "PR #") .. tostring(state.number or "")) end,
+      narrow_title = function() return titled("< #" .. tostring(state.number or "")) end,
       diff_view = function() return state.diff_view end,
       changed = function(identity, closed)
         local cursor = vim.api.nvim_win_get_cursor(state.window)
@@ -1472,6 +1694,9 @@ function M.open(options)
         viewed = function() M.set_viewed_active(state, true) end,
         unviewed = function() M.set_viewed_active(state, false) end,
         submit = function() M.submit_batched(state) end,
+        walkthrough_generate = function() M.generate_walkthrough(state) end,
+        walkthrough_next = function() M.step_walkthrough(state, true) end,
+        walkthrough_previous = function() M.step_walkthrough(state, false) end,
       },
     })
     end

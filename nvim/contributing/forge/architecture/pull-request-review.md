@@ -48,6 +48,20 @@ Batched review uses the same whole-file grouping and counted headings as PlanRev
 
 A submission captures the summary and every inline draft and sends them in one review request. The operation ID and complete capture reach durable storage before dispatch. An unknown outcome survives reopen, blocks another submission, and requires explicit recovery through `gB`. A missing recovery journal cannot establish confirmation.
 
+## Walkthrough
+
+A walkthrough is an ordered list of review comments that a Harness session writes for one pull request. It reuses the entry shape of a plan's `docs/walkthrough.json`, which is `path`, `symbol`, `title`, and `comment`, and nothing from the larger `.walkthrough.json` artifact that the Status view opens. The cards are local reading aids and never reach GitHub.
+
+Lua runs generation because only Lua knows the active Harness session. `review_document.lua` requests the prompt from `github.review.document.walkthrough.prompt`, queues it in the active session through `prompt_answer.submit`, and sends the answer to `github.review.document.walkthrough.set`. Rust owns the prompt text and all validation, so the authoring rules and the checks that enforce them stay in `forge-review/src/service/walkthrough.rs`. A rejected answer returns its diagnostics, and Lua sends them back to the same session at most twice before reporting the rejection.
+
+`walkthrough_set` resolves each entry once, against the source of the published comparison. `SyntaxHandle::symbols` lists the declarations of the head source, or of the base source for a removed file, and the walkthrough keeps only those a diff hunk touches. `forge_diff::syntax::resolve_symbol` matches an authored name against them with the rule PlanReview uses: an exact qualified name, otherwise a final segment that names one declaration. An empty symbol comments on the whole file. Resolution needs source, so the host reads every referenced file that is not loaded and returns those rows with the result.
+
+A resolved step stores zero-based source rows: the last row of the signature and the declaration's extent. The stored walkthrough therefore describes exactly one head commit and needs no source to show again. The host writes it under the `walkthrough` key of the pull request's review draft, through the same `review_draft_write` merge the batched review uses, and restores it when the pull request opens. A stored value that this build cannot read is dropped, because a session can write it again. When the comparison's head differs from the stored head, the presentation reports `stale` with no steps.
+
+`ReviewMaterialization.walkthrough` carries the presentation to Lua on every render. Each step adds `scope`, the block identity prefix of its file's diff rows. `review_walkthrough.lua` matches a step's rows against the `source_anchor` metadata of the scoped blocks the buffer holds, and prefers the row that ends the signature, then the innermost declaration heading, then the first hunk that touches the declaration. A step whose file is not loaded has no card. The cards are transient `draft_comments` annotations, which captures and the buffer's modified state leave out, and `review_comments.lua` places them again on every render because loading, presentation, and visibility all change which rows exist.
+
+Navigation selects the step in Lua and asks `github.review.document.walkthrough.reveal` for its rows. The host loads the file and continues its diff until a row or heading inside the declaration is published. Lua then opens the enclosing folds, which are a local projection, and moves the cursor to the card.
+
 ## Commit details
 
 Commit detail reads resolve a full SHA to its first parent, and expansion compares those two commits. A root commit shows an explicit unavailable state. `CommitDiffStore` keeps at most 64 records and 16 MiB for reuse, and a larger diff still renders completely from its response.

@@ -46,6 +46,9 @@ M.specs = {
   { id = "delete", label = "delete", desc = "Delete inline comment", modes = "n", keymap = "review", pinned = true, views = { pr = true, review = true } },
   { id = "next_comment", label = "next", desc = "Jump to next draft comment", modes = "n", keymap = "review", pinned = true, views = { review = true } },
   { id = "prev_comment", label = "prev", desc = "Jump to previous draft comment", modes = "n", keymap = "review", pinned = true, views = { review = true } },
+  { id = "walkthrough_generate", label = "walkthrough", desc = "Ask the active session to write a review walkthrough", modes = "n", keymap = "review", pinned = false, views = { pr = true, review = true } },
+  { id = "walkthrough_next", label = "next walkthrough", desc = "Jump to the next walkthrough comment", modes = "n", keymap = "review", pinned = false, views = { pr = true, review = true } },
+  { id = "walkthrough_previous", label = "previous walkthrough", desc = "Jump to the previous walkthrough comment", modes = "n", keymap = "review", pinned = false, views = { pr = true, review = true } },
   { id = "sync", label = "sync", desc = "Sync inline comments to GitHub", modes = { "n", "i" }, keymap = "review", pinned = true, views = { pr = true, review = true } },
   { id = "submit", label = "submit", desc = "Submit review to GitHub", modes = "n", keymap = "review", pinned = true, views = { review = true } },
 }

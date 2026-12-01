@@ -83,6 +83,106 @@ impl DeclarationOverview {
     }
 }
 
+/// Names a declaration in a complete source snapshot by the zero-based rows a review anchors to.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceSymbol {
+    /// Name qualified by its enclosing declarations, with a `#N` ordinal when an earlier
+    /// declaration already has that name.
+    pub name: String,
+    /// First row, including attached documentation and attributes.
+    pub first: usize,
+    /// Last row of the signature, before any body or initializer.
+    pub signature_last: usize,
+    /// Last row of the declaration.
+    pub last: usize,
+}
+
+impl SyntaxHandle {
+    /// Get the named declarations of this snapshot in source order, except implementation
+    /// blocks and modules.
+    ///
+    /// Unlike [`DeclarationOverview::review_symbols`], this reads real source with bodies, so a
+    /// declaration's rows cover its whole extent.
+    pub fn symbols(&self) -> Vec<SourceSymbol> {
+        let declarations = self.declarations();
+        let separator = if self.language() == SyntaxLanguage::Rust {
+            "::"
+        } else {
+            "."
+        };
+        let line = &self.0.line;
+        let source = self.source().text();
+        let mut repeats = std::collections::HashMap::<String, usize>::new();
+        declarations
+            .iter()
+            // An implementation block or module only qualifies its members. Several blocks
+            // share one name, so none of them is an anchor an author could name.
+            .filter(|declaration| {
+                !matches!(
+                    declaration.kind.as_str(),
+                    "impl_item" | "mod_item" | "internal_module"
+                )
+            })
+            .map(|declaration| {
+                let mut names = vec![declaration.name.as_str()];
+                let mut parent = declaration.parent;
+                while let Some(index) = parent {
+                    names.push(declarations[index].name.as_str());
+                    parent = declarations[index].parent;
+                }
+                names.reverse();
+                let mut name = names.join(separator);
+                let repeat = repeats.entry(name.clone()).or_default();
+                *repeat += 1;
+                if *repeat > 1 {
+                    name = format!("{name}#{repeat}");
+                }
+                let signature_end = source[..declaration.signature_bytes.end].trim_end().len();
+                let first = declaration.start_line - 1;
+                SourceSymbol {
+                    name,
+                    first,
+                    signature_last: line
+                        .partition_point(|start| *start < signature_end)
+                        .saturating_sub(1)
+                        .max(first),
+                    last: declaration.end_line.max(declaration.start_line) - 1,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Find the declaration an authored name refers to.
+///
+/// An exact qualified name wins when one declaration has it. Otherwise the name must equal the
+/// final segment of exactly one declaration, ignoring a `#N` repeat ordinal.
+pub fn resolve_symbol<'symbol, Symbol>(
+    symbols: &'symbol [Symbol],
+    name: &str,
+    qualified: impl Fn(&Symbol) -> &str,
+) -> Option<&'symbol Symbol> {
+    let mut exact = symbols.iter().filter(|symbol| qualified(symbol) == name);
+    if let Some(symbol) = exact.next() {
+        return exact.next().is_none().then_some(symbol);
+    }
+    let mut matches = symbols.iter().filter(|symbol| {
+        let short = qualified(symbol)
+            .rsplit([':', '.'])
+            .next()
+            .unwrap_or_default();
+        let short = short
+            .rsplit_once('#')
+            .filter(|(_, ordinal)| {
+                !ordinal.is_empty() && ordinal.bytes().all(|byte| byte.is_ascii_digit())
+            })
+            .map_or(short, |(name, _)| name);
+        short == name
+    });
+    let symbol = matches.next()?;
+    matches.next().is_none().then_some(symbol)
+}
+
 fn is_review_type(kind: &str) -> bool {
     matches!(
         kind,

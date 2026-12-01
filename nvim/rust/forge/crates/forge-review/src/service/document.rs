@@ -45,6 +45,9 @@ pub struct ReviewMaterialization {
     pub timing: std::collections::BTreeMap<&'static str, u64>,
     pub snapshot: BufferSnapshot,
     pub patch: Option<BufferPatch>,
+    /// Authored review steps for the published comparison. Absent when there are none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub walkthrough: Option<super::WalkthroughPresentation>,
 }
 
 struct RegionPresentation {
@@ -765,6 +768,7 @@ impl ReviewService {
                 .expect("published projection")
                 .snapshot(),
             patch,
+            walkthrough: document.walkthrough_presentation(),
         })
     }
 }

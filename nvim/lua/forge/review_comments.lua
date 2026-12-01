@@ -2,6 +2,7 @@ local M = {}
 local comments = require("forge.draft_comments")
 local editable = require("forge.editable")
 local source_mapping = require("forge.draft_source")
+local walkthrough = require("forge.review_walkthrough")
 local namespace = vim.api.nvim_create_namespace("ForgeReviewDraftField")
 
 local function anchor_key(anchor)
@@ -34,6 +35,7 @@ end
 ---@field local_comment_view? ForgeDraftCommentState
 ---@field local_comment_sequence? integer
 ---@field comment_focus? ForgeReviewLocalComment
+---@field walkthrough? ForgeReviewWalkthrough Authored steps whose cards follow their diff rows.
 
 ---@class ForgeReviewCommentPresentation
 ---@field snapshot table
@@ -249,6 +251,9 @@ function M.attach(state, delivery, recovery)
       for index = #source, 1, -1 do source[index] = nil end
       vim.list_extend(source, retained)
       if replacing then update_visibility() end
+      -- A walkthrough card follows whichever diff row now shows its declaration, so every
+      -- render places the cards again on the rows it is about to draw.
+      walkthrough.sync(local_state.annotation_list, state.walkthrough, source, retained_source)
     end
   end
   local function after_render(_, _, projection)
@@ -322,12 +327,14 @@ function M.attach(state, delivery, recovery)
     editable.applying(replica.editable, false)
     if replica.editable.suspended then vim.bo[replica.buffer].modified = true end
   end
+  vim.list_extend(annotation, walkthrough.annotations(state.walkthrough, source, retained_source))
   local lines = {}
   for _, row in ipairs(source) do lines[#lines + 1] = row.text end
   local_state = comments.attach(replica.buffer, state.window, lines, annotation, {
     baseline = baseline,
     heading = "Comment", source_provider = function() return source end,
     source_label = function(annotation)
+      if annotation.walkthrough_label then return annotation.walkthrough_label end
       local anchor = state.comment_by_region[annotation.id].anchor
       if not anchor or anchor == vim.NIL then return "Conversation" end
       if anchor.first_line == anchor.last_line then return "line " .. anchor.last_line end

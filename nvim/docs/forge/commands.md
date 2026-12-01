@@ -146,6 +146,44 @@ a new tab. The default is `status_open_target = "buffer"`.
 In **Ignored changes**, ForgeStatus labels untracked files `New` and tracked files
 deleted from the worktree `Deleted`.
 
+## Pull request walkthrough
+
+A walkthrough is an ordered set of review comments that a Harness session writes for a
+pull request. Each comment appears as a read-only card beneath the declaration it
+describes in the pull request view, in both the overview and a started review. The
+cards are local reading aids. Forge never posts them to GitHub.
+
+| Key | Action |
+| --- | --- |
+| `ow` | Ask the active Harness session to write the walkthrough |
+| `z` or `]w` | Jump to the next walkthrough comment |
+| `y` or `[w` | Jump to the previous walkthrough comment |
+
+`ow` requires an activated Harness session. The request queues as an ordinary prompt
+in that session, so it appears in the session timeline and waits its turn when the
+session is busy. The title bar shows progress such as `Walkthrough: Writing`. Forge
+checks the answer against the pull request. A comment that names an unknown file or a
+declaration the diff does not change goes back to the session for correction, twice at
+most, before Forge reports the rejection. Generating again replaces the walkthrough.
+
+Starting forward goes to the first comment, and starting backward goes to the last.
+Comments follow the order the session wrote them in, so a jump can return to an earlier
+file. A jump loads the file's diff when needed, opens the folds that hide the card, and
+places the cursor on it. With the cursor inside a card, navigation starts from that
+card. The title bar shows the position as `Walkthrough 2/7`.
+
+Forge stores the walkthrough with the pull request's local review draft, so it returns
+when the pull request is reopened. It describes one head commit. After the pull request
+receives new commits, the title bar shows `Walkthrough outdated` and the cards stay
+hidden until you generate it again.
+
+A card follows the row that ends its declaration's signature. When the diff does not
+show that row, the card follows the declaration's heading in **Semantic** presentation
+or the first hunk that touches the declaration in **Full** presentation. A comment on a
+whole file follows the file's first diff row. **Public** visibility can hide a private
+declaration's rows, and a jump to such a comment reports that it has no row in the
+displayed diff.
+
 ## Diff controls
 
 Status, branch comparisons, PR and commit reviews, walkthrough review excerpts,

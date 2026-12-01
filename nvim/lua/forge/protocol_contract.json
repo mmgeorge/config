@@ -658,6 +658,24 @@
       "admission": "ordinary",
       "recovery": "service"
     },
+    "github.review.document.walkthrough.prompt": {
+      "session_context": "none",
+      "readiness": "host",
+      "admission": "ordinary",
+      "recovery": "service"
+    },
+    "github.review.document.walkthrough.reveal": {
+      "session_context": "none",
+      "readiness": "host",
+      "admission": "ordinary",
+      "recovery": "service"
+    },
+    "github.review.document.walkthrough.set": {
+      "session_context": "none",
+      "readiness": "host",
+      "admission": "ordinary",
+      "recovery": "service"
+    },
     "github.review.draft.get": {
       "session_context": "none",
       "readiness": "host",

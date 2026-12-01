@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use anyhow::{Context, Result, bail};
-use forge_diff::syntax::{DeclarationOverview, ReviewSymbol};
+use forge_diff::syntax::DeclarationOverview;
 use pulldown_cmark::{Event, HeadingLevel, Parser, Tag};
 use serde_json::value::RawValue;
 
@@ -542,7 +542,9 @@ fn validate_walkthrough(
                 .and_then(|source| DeclarationOverview::review_symbols(&entry.path, source))
                 .unwrap_or_default()
         });
-        let Some(symbol) = resolve_walkthrough_symbol(symbols, &entry.symbol) else {
+        let Some(symbol) =
+            forge_diff::syntax::resolve_symbol(symbols, &entry.symbol, |symbol| &symbol.name)
+        else {
             let candidates = symbols
                 .iter()
                 .map(|symbol| symbol.name.as_str())
@@ -572,29 +574,6 @@ fn validate_walkthrough(
         comments.push(entry);
     }
     Ok(comments)
-}
-
-/// Resolve exact qualified names before trying an unambiguous short name.
-pub(super) fn resolve_walkthrough_symbol<'a>(
-    symbols: &'a [ReviewSymbol],
-    name: &str,
-) -> Option<&'a ReviewSymbol> {
-    let mut exact = symbols.iter().filter(|symbol| symbol.name == name);
-    if let Some(symbol) = exact.next() {
-        return exact.next().is_none().then_some(symbol);
-    }
-    let mut matches = symbols.iter().filter(|symbol| {
-        let short = symbol.name.rsplit([':', '.']).next().unwrap_or_default();
-        let short = short
-            .rsplit_once('#')
-            .filter(|(_, ordinal)| {
-                !ordinal.is_empty() && ordinal.bytes().all(|byte| byte.is_ascii_digit())
-            })
-            .map_or(short, |(name, _)| name);
-        short == name
-    });
-    let symbol = matches.next()?;
-    matches.next().is_none().then_some(symbol)
 }
 
 /// Present the authored artifacts to a provider prompt as the text the agent edits.

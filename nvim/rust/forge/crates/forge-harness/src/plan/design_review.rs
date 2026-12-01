@@ -622,7 +622,7 @@ fn walkthrough_rows(
     let mut visible = HashSet::new();
     for &(index, step) in steps {
         let name = &step.symbol;
-        let symbol = super::design_artifact::resolve_walkthrough_symbol(&inventory, name)
+        let symbol = forge_diff::syntax::resolve_symbol(&inventory, name, |symbol| &symbol.name)
             .with_context(|| {
                 format!("walkthrough declaration `{name}` is unavailable in {path}")
             })?;

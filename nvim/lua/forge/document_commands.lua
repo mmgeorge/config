@@ -264,8 +264,11 @@ function M.attach(session, options)
         owner.window[window], window_owner[window] = previous, owner
       end
       if vim.wo[window].winbar == previous.value then
+        local title, narrow_title = options.title, options.narrow_title
+        if type(title) == "function" then title = title() end
+        if type(narrow_title) == "function" then narrow_title = narrow_title() end
         previous.value = keymaps.render_hintbar(hint, vim.api.nvim_win_get_width(window),
-          { title = options.title or "Forge", narrow_title = options.narrow_title })
+          { title = title or "Forge", narrow_title = narrow_title })
         vim.wo[window].winbar = previous.value
       end
     end

@@ -42,6 +42,7 @@ pub use commit::CommitDiffDelivery;
 pub use file::{ReviewDiffTiming, ReviewFileAnalysis, ReviewFileDelivery};
 mod section;
 mod thread;
+pub(crate) mod walkthrough;
 pub use comment::ReviewCommentResult;
 pub use document::{ReviewEditResult, ReviewMaterialization};
 use forge_github::service::{GithubService, MutationNotStarted};
@@ -54,6 +55,10 @@ use serde::Serialize;
 pub use thread::{ReviewThread, ReviewThreadComment, ReviewThreadDelivery};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinSet;
+pub use walkthrough::{
+    ReviewWalkthroughDelivery, WalkthroughPresentation, WalkthroughPrompt, WalkthroughSide,
+    WalkthroughStep, WalkthroughStepPresentation,
+};
 
 use crate::edit::{EditBudget, RegionEdit};
 use crate::review::{ReviewDocument, ReviewMode, ReviewSnapshot, ReviewVerdict};
@@ -716,6 +721,7 @@ impl ReviewService {
                     document.restore_pr_fields(&draft)?;
                     document.restore_comments(&draft)?;
                     document.restore_batched(&draft)?;
+                    document.restore_walkthrough(&draft);
                 }
                 let snapshot = document.snapshot()?;
                 let owner = Arc::new(DocumentOwner {

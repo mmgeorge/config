@@ -46,6 +46,33 @@ T["a deferred file keeps its comment at its canonical line"] = function()
   MiniTest.expect.equality(buffer_support.find_row(buffer, "Check both lines") ~= nil, true)
 end
 
+T["a transient card renders without becoming a saved comment"] = function()
+  local comments = require("forge.draft_comments")
+  -- A scratch buffer never reports itself modified, so this case needs an ordinary one.
+  local buffer = vim.api.nvim_create_buf(false, false)
+  MiniTest.finally(function() pcall(vim.api.nvim_buf_delete, buffer, { force = true }) end)
+  local window = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(window, buffer)
+  local annotation = {
+    { id = "draft", source_line = 1, end_source_line = 1, body = "Mine" },
+    { id = "card", source_line = 2, end_source_line = 2, body = "Authored note", readonly = true, transient = true },
+  }
+  local state = comments.attach(buffer, window, { "first", "second" }, annotation)
+  MiniTest.expect.equality(buffer_support.find_row(buffer, "Authored note") ~= nil, true)
+  MiniTest.expect.equality(comments.capture(buffer),
+    { { id = "draft", source = { start_line = 1, end_line = 1, body = "Mine" } } })
+  MiniTest.expect.equality(vim.bo[buffer].modified, false)
+
+  -- The view replaces its transient cards between renders, which leaves the buffer unmodified.
+  table.remove(state.annotation_list, 2)
+  comments.update(buffer, {})
+  MiniTest.expect.equality(buffer_support.find_row(buffer, "Authored note"), nil)
+  MiniTest.expect.equality(vim.bo[buffer].modified, false)
+  table.remove(state.annotation_list, 1)
+  comments.update(buffer, {})
+  MiniTest.expect.equality(vim.bo[buffer].modified, true)
+end
+
 T["draft_comment_threads"] = function()
   local comments = require("forge.draft_comments")
   local buffer = buffer_support.scratch()

@@ -352,6 +352,48 @@ struct ReviewSetViewedParams {
 }
 ```
 
+## ReviewWalkthroughPromptParams
+
+Decoder source: [nvim/rust/forge/src/router.rs](../../../rust/forge/src/router.rs).
+
+```rust
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewWalkthroughPromptParams {
+    document: DocumentId,
+    directory: PathBuf,
+}
+```
+
+## ReviewWalkthroughSetParams
+
+Decoder source: [nvim/rust/forge/src/router.rs](../../../rust/forge/src/router.rs).
+
+```rust
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewWalkthroughSetParams {
+    document: DocumentId,
+    directory: PathBuf,
+    head: String,
+    text: String,
+}
+```
+
+## ReviewWalkthroughRevealParams
+
+Decoder source: [nvim/rust/forge/src/router.rs](../../../rust/forge/src/router.rs).
+
+```rust
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewWalkthroughRevealParams {
+    document: DocumentId,
+    directory: PathBuf,
+    step: usize,
+}
+```
+
 ## ReviewBatchSubmitParams
 
 Decoder source: [nvim/rust/forge/src/router.rs](../../../rust/forge/src/router.rs).

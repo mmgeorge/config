@@ -378,6 +378,69 @@ async fn source_visibility_keeps_public_bodies_imports_and_both_sides_of_visibil
     );
 }
 
+#[tokio::test]
+async fn source_symbols_qualify_names_and_resolve_authored_anchors() {
+    use forge_diff::syntax::{SourceSymbol, resolve_symbol};
+    let source = "\
+/// Starts work.
+#[inline]
+pub fn start(
+    worker: &Worker,
+) -> bool
+where
+    Worker: Sized,
+{
+    worker.run()
+}
+struct Worker;
+impl Worker {
+    fn run(&self) -> bool {
+        true
+    }
+}
+impl std::fmt::Debug for Worker {
+    fn fmt(&self) {}
+}
+impl std::fmt::Display for Worker {
+    fn fmt(&self) {}
+}
+";
+    let (_, _, syntax) = analysis(SyntaxLanguage::Rust, "", source).await;
+    let symbols = syntax.symbols();
+    let rows = |name: &str| {
+        let symbol = symbols.iter().find(|symbol| symbol.name == name).unwrap();
+        (symbol.first, symbol.signature_last, symbol.last)
+    };
+    // Documentation and attributes begin a declaration, and a `where` clause ends its signature.
+    assert_eq!(rows("start"), (0, 6, 9));
+    assert_eq!(rows("Worker::run"), (12, 12, 14));
+    assert_eq!(rows("Worker::fmt"), (17, 17, 17));
+    assert_eq!(rows("Worker::fmt#2"), (20, 20, 20));
+
+    fn name(symbol: &SourceSymbol) -> &str {
+        &symbol.name
+    }
+    let resolved = |authored| resolve_symbol(&symbols, authored, name).map(name);
+    assert_eq!(resolved("Worker::run"), Some("Worker::run"));
+    assert_eq!(resolved("run"), Some("Worker::run"));
+    assert_eq!(resolved("Worker::fmt#2"), Some("Worker::fmt#2"));
+    // An implementation block qualifies its members without being a symbol itself.
+    assert_eq!(
+        symbols.iter().map(name).collect::<Vec<_>>(),
+        [
+            "start",
+            "Worker",
+            "Worker::run",
+            "Worker::fmt",
+            "Worker::fmt#2"
+        ]
+    );
+    assert_eq!(resolved("Worker"), Some("Worker"));
+    // `fmt` is the final segment of two declarations.
+    assert_eq!(resolved("fmt"), None);
+    assert_eq!(resolved("absent"), None);
+}
+
 async fn analysis(
     language: SyntaxLanguage,
     old: &str,

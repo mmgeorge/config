@@ -75,6 +75,9 @@
 ---@field delete ForgeKeymap delete the comment under the cursor
 ---@field next_comment ForgeKeymap jump to the next comment
 ---@field prev_comment ForgeKeymap jump to the previous comment
+---@field walkthrough_generate ForgeKeymap ask the active Harness session to write the pull request walkthrough
+---@field walkthrough_next ForgeKeymap jump to the next walkthrough comment
+---@field walkthrough_previous ForgeKeymap jump to the previous walkthrough comment
 ---@field sync ForgeKeymap sync dirty review comments to GitHub
 ---@field submit ForgeKeymap submit the review to GitHub
 
@@ -311,6 +314,9 @@ M.defaults = {
       delete = "J",
       next_comment = "y",
       prev_comment = "z",
+      walkthrough_generate = "ow",
+      walkthrough_next = { "z", "]w" },
+      walkthrough_previous = { "y", "[w" },
       sync = "<C-s>",
       submit = "cc",
     },

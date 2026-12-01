@@ -583,6 +583,14 @@ pub(crate) fn section_prefix(path: &str) -> String {
     format!("section:Files:{:016x}", hash.finish())
 }
 
+/// Get the block identity prefix shared by every diff row of a pull request file.
+pub(crate) fn source_prefix(path: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::hash::DefaultHasher::new();
+    path.hash(&mut hash);
+    format!("file:{:016x}", hash.finish())
+}
+
 pub(crate) fn continuation_block(path: &str) -> Result<BufferBlock> {
     Ok(BufferBlock {
         id: BlockId(format!("{}:more", section_prefix(path))),
@@ -621,18 +629,15 @@ fn project_next(file: &mut RetainedFile) -> Result<()> {
 
 pub(super) fn project_current(file: &mut RetainedFile) -> Result<()> {
     use forge_diff::source_projection::SourceDiffElement;
-    use std::hash::{Hash, Hasher};
     let revision = file.identity.head_commit.clone();
     let path = file.summary.path.clone();
     let projection = file
         .source_projection
         .as_ref()
         .context("source projection is missing")?;
-    let mut hash = std::hash::DefaultHasher::new();
-    file.summary.path.hash(&mut hash);
     let prefix = match &file.commit {
-        Some(commit) => format!("commit:{commit}:file:{:016x}", hash.finish()),
-        None => format!("file:{:016x}", hash.finish()),
+        Some(commit) => format!("commit:{commit}:{}", source_prefix(&path)),
+        None => source_prefix(&path),
     };
     let mut target = std::collections::BTreeMap::new();
     let block = projection.render(&prefix, |element, block| {

@@ -54,6 +54,9 @@ The [GitHub request and result schemas](github-schemas.md) define remote reads, 
 | `github.review.document.thread.get` | [github](github.md#githubreviewdocumentthreadget) | Session ID forbidden |
 | `github.review.document.transition` | [github](github.md#githubreviewdocumenttransition) | Session ID forbidden |
 | `github.review.document.view.set` | [github](github.md#githubreviewdocumentviewset) | Session ID forbidden |
+| `github.review.document.walkthrough.prompt` | [github](github.md#githubreviewdocumentwalkthroughprompt) | Session ID forbidden |
+| `github.review.document.walkthrough.reveal` | [github](github.md#githubreviewdocumentwalkthroughreveal) | Session ID forbidden |
+| `github.review.document.walkthrough.set` | [github](github.md#githubreviewdocumentwalkthroughset) | Session ID forbidden |
 | `github.review.draft.get` | [github](github.md#githubreviewdraftget) | Session ID forbidden |
 | `github.review.draft.save` | [github](github.md#githubreviewdraftsave) | Session ID forbidden |
 | `github.review.mutate` | [github](github.md#githubreviewmutate) | Session ID forbidden |

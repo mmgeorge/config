@@ -686,6 +686,72 @@ Requires `document`, `view`, and `width` ([ReviewViewParams](native-schemas.md#r
 
 These calls use host-owned document identities, not Harness session IDs. Unknown input fields fail decoding. They emit no request-progress stream. The terminal response completes this operation; it does not promise that all future document loading or previously admitted remote work has finished.
 
+## `github.review.document.walkthrough.prompt`
+
+Get the prompt that asks a Harness session to write a pull request's walkthrough.
+
+- **Context:** Native GitHub review document; no session envelope.
+- **Input:** document and directory.
+- **Result and effects:** Returns the prompt text and the head commit it describes. Changes no state.
+- **Boundary:** The host builds the prompt and never sends it. The caller submits it to a session.
+- **Inspected source:** [`nvim/rust/forge/src/router.rs`](../../../rust/forge/src/router.rs).
+
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+
+**Parameter schema:** [ReviewWalkthroughPromptParams](native-schemas.md#reviewwalkthroughpromptparams).
+
+### Contract
+
+Requires `document` and `directory` ([ReviewWalkthroughPromptParams](native-schemas.md#reviewwalkthroughpromptparams)). Returns [WalkthroughPrompt](review-schemas.md#walkthroughprompt). The prompt names the pull request, the `git diff <base>...<head>` command for the published comparison, every changed file the document has loaded with its status, and the authoring rules for the JSON answer. It fails until the overview and the file list are loaded. The caller passes `head` back to `github.review.document.walkthrough.set`.
+
+These calls use host-owned document identities, not Harness session IDs. Unknown input fields fail decoding. They emit no request-progress stream. The terminal response completes this operation; it does not promise that all future document loading or previously admitted remote work has finished.
+
+## `github.review.document.walkthrough.reveal`
+
+Publish the diff rows that show one walkthrough step.
+
+- **Context:** Native GitHub review document; no session envelope.
+- **Input:** document, directory, and the zero-based step.
+- **Result and effects:** Returns the file rows this call published and the current walkthrough.
+- **Boundary:** Loads and continues the step's file only. Fold state and the cursor stay with the editor.
+- **Inspected source:** [`nvim/rust/forge/src/router.rs`](../../../rust/forge/src/router.rs).
+
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+
+**Parameter schema:** [ReviewWalkthroughRevealParams](native-schemas.md#reviewwalkthroughrevealparams).
+
+### Contract
+
+Requires `document`, `directory`, and `step` ([ReviewWalkthroughRevealParams](native-schemas.md#reviewwalkthroughrevealparams)). Returns [ReviewWalkthroughDelivery](review-schemas.md#reviewwalkthroughdelivery) with an empty `diagnostic`. The host reads the step's file when it is not loaded, then continues its diff until a published row or heading lies inside the step's rows or the file has no more rows. `patch` holds those publications in application order and is empty when the rows were already published. A missing walkthrough, a walkthrough for an earlier head commit, a step out of range, and a file read failure fail explicitly.
+
+These calls use host-owned document identities, not Harness session IDs. Unknown input fields fail decoding. They emit no request-progress stream. The terminal response completes this operation; it does not promise that all future document loading or previously admitted remote work has finished.
+
+## `github.review.document.walkthrough.set`
+
+Validate authored walkthrough text and store it as the pull request's walkthrough.
+
+- **Context:** Native GitHub review document; no session envelope.
+- **Input:** document, directory, head commit, and the authored text.
+- **Result and effects:** Returns the stored walkthrough, or the diagnostics that rejected the text. Persists an accepted walkthrough in the review draft.
+- **Boundary:** Never contacts GitHub and never posts the comments.
+- **Inspected source:** [`nvim/rust/forge/src/router.rs`](../../../rust/forge/src/router.rs).
+
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+
+**Parameter schema:** [ReviewWalkthroughSetParams](native-schemas.md#reviewwalkthroughsetparams).
+
+### Contract
+
+Requires `document`, `directory`, `head`, and `text` ([ReviewWalkthroughSetParams](native-schemas.md#reviewwalkthroughsetparams)). Returns [ReviewWalkthroughDelivery](review-schemas.md#reviewwalkthroughdelivery).
+
+`text` is a JSON array of objects with `path`, `symbol`, optional `title`, and `comment`, optionally inside one code fence. Unknown fields are rejected. `path` must be a changed file of the pull request. `symbol` must name exactly one declaration the diff changes in that file, by qualified name or by an unambiguous final segment. An empty `symbol` comments on the whole file, and a file without changed declarations takes only that form. One file and symbol pair takes one entry.
+
+Every problem with the text returns in `diagnostic` and leaves the stored walkthrough unchanged, so the caller can ask the author to correct it. Resolving a symbol needs the file's source, so the host reads each referenced file that is not loaded and returns the published rows in `patch`, including when the text is rejected. An accepted walkthrough replaces the previous one and is written to the review draft under the `walkthrough` key when draft recovery is configured.
+
+The call fails when `head` differs from the published comparison's head commit, because the text describes another commit. A draft write failure is an error.
+
+These calls use host-owned document identities, not Harness session IDs. Unknown input fields fail decoding. They emit no request-progress stream. The terminal response completes this operation; it does not promise that all future document loading or previously admitted remote work has finished.
+
 ## `github.review.draft.get`
 
 Read a locally persisted draft for a GitHub resource.

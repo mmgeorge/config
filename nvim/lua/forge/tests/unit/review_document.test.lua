@@ -1492,4 +1492,239 @@ T["semantic"] = function()
   wait_until(function() return not state.active end, "deleting the review buffer did not close the document")
 end
 
+--- Open a pull request review whose file list holds two unloaded files, answering host requests
+--- from `routes`. A route receives the request parameters and the reply callback.
+---@param routes table<string, fun(params: table, reply: fun(result: any, failure: string?))>
+---@param walkthrough? ForgeReviewWalkthrough
+local function open_walkthrough_review(routes, walkthrough)
+  local adapter = require("forge.review_document")
+  local document = "walkthrough-review"
+  local function block(id, text, rows)
+    return { id = id, text = { text }, metadata = {
+      target = {}, decoration = {}, visible_decoration = {}, gutter = {}, fold = {}, editable_region = {},
+      source_anchor = rows and { owner = "comparison", after = { start = rows[1], ["end"] = rows[2] } } or nil,
+    } }
+  end
+  local fixture = {
+    document = document,
+    errors = {},
+    scope = { "file:00000000000000aa", "file:00000000000000bb" },
+    signature = block("file:00000000000000aa:source:3:3", "fn run() {", { 3, 4 }),
+    first_row = block("file:00000000000000bb:source:0:0", "export const limit = 4", { 0, 1 }),
+  }
+  local presentation = { snapshot = { document = document, revision = 1, block = {
+    block("title", "Pull request"), block("first", "src/worker.rs"), block("second", "config.ts"),
+  } }, field = {}, comment = {}, inline_anchor = {}, walkthrough = walkthrough }
+  adapter._set_runner_for_test(function(method, params, reply)
+    if routes[method] then routes[method](params, reply)
+    elseif method == "github.review.document.open" then reply({ document = document, field = {} })
+    elseif method == "github.review.document.render" then reply(presentation)
+    elseif method == "github.review.document.header.load" or method == "github.review.document.load"
+      or method == "github.review.document.close" then reply({})
+    elseif method == "github.review.document.view.set" then reply(vim.NIL)
+    else error("unexpected route " .. method) end
+  end)
+  local state = adapter.open({ directory = vim.fn.getcwd(), target = { number = 9 },
+    on_error = function(message) fixture.errors[#fixture.errors + 1] = message end })
+  wait_until(function()
+    return state.view_ready and state.initial_sections_complete and not state.rendering and state.local_comment_view
+  end, "review did not open", { errors = fixture.errors })
+  fixture.state = state
+  --- Build the delivery that publishes one more diff row at a block index.
+  function fixture.reveal(index, entry)
+    local base = state.replica.revision
+    return { patch = { { document = document, base = base, next = base + 1,
+      base_rows = base + 2, next_rows = base + 3, base_blocks = base + 2, next_blocks = base + 3,
+      text_edit = { { start_row = index, removed_rows = 0, text = entry.text } },
+      block_edit = { { start_block = index, removed_blocks = 0, inserted = { entry.id } } },
+      metadata_edit = { { block = entry.id, row_count = 1, metadata = entry.metadata } }, removed_block = {},
+    } }, diagnostic = {}, walkthrough = walkthrough }
+  end
+  --- Find the one-based buffer row whose text contains `text`.
+  function fixture.row(text)
+    for row, line in ipairs(buffer.lines(state.replica.buffer)) do
+      if line:find(text, 1, true) then return row end
+    end
+  end
+  function fixture.winbar()
+    return vim.wo[state.window].winbar
+  end
+  return fixture
+end
+
+T["walkthrough keys reveal each step and move to its card"] = function()
+  local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
+  local warnings = notify.capture({ notifications = true })
+  local walkthrough = { stale = false, step = {
+    { path = "src/worker.rs", symbol = "Worker::run", title = "Start the run", comment = "Runs once.",
+      side = "after", anchor = 3, first = 3, last = 5, scope = "file:00000000000000aa" },
+    { path = "config.ts", symbol = "", title = vim.NIL, comment = "Raises the limit.",
+      side = "after", anchor = vim.NIL, first = 0, last = 0, scope = "file:00000000000000bb" },
+  } }
+  local reveal
+  local fixture = open_walkthrough_review({
+    ["github.review.document.walkthrough.reveal"] = function(params, reply)
+      assert(not reveal, "a second reveal started before the first settled")
+      reveal = { step = params.step, directory = params.directory, reply = reply }
+    end,
+  }, walkthrough)
+  local state = fixture.state
+  local function press(key, step)
+    keymap.invoke(key, { buffer = state.replica.buffer })
+    wait_until(function() return reveal ~= nil end, key .. " did not ask the host to reveal a step")
+    eq(reveal.step, step)
+    local pending = reveal
+    reveal = nil
+    return pending
+  end
+  local function settle(index)
+    wait_until(function() return state.walkthrough_step == index and not state.action_running end,
+      "walkthrough step did not settle", { errors = fixture.errors })
+  end
+
+  -- Neither file is loaded, so the buffer holds no card and the title bar counts from zero.
+  assert(not fixture.row("Runs once."), "an unloaded file showed its walkthrough card")
+  assert(fixture.winbar():find("Walkthrough 0/2", 1, true), fixture.winbar())
+
+  press("z", 0).reply(fixture.reveal(2, fixture.signature))
+  settle(1)
+  local signature, card = fixture.row("fn run() {"), fixture.row("1/2 Start the run")
+  eq(card, signature + 1)
+  assert(buffer.lines(state.replica.buffer)[card]:find("Worker::run", 1, true), "card did not name its symbol")
+  assert(fixture.row("Runs once.") > card)
+  eq(vim.api.nvim_win_get_cursor(state.window)[1], card)
+  assert(fixture.winbar():find("Walkthrough 1/2", 1, true), fixture.winbar())
+  assert(not vim.bo[state.replica.buffer].modified, "a walkthrough card marked the review as modified")
+  eq(require("forge.draft_comments").capture(state.replica.buffer), {})
+
+  press("]w", 1).reply(fixture.reveal(4, fixture.first_row))
+  settle(2)
+  card = fixture.row("2/2 Walkthrough")
+  eq(card, fixture.row("export const limit = 4") + 1)
+  assert(buffer.lines(state.replica.buffer)[card]:find("config.ts", 1, true), "card did not name its file")
+  eq(vim.api.nvim_win_get_cursor(state.window)[1], card)
+  assert(fixture.row("Runs once."), "revealing a later step dropped an earlier card")
+
+  -- Next stops at the last step. Previous moves relative to the card under the cursor.
+  press("z", 1).reply({ patch = {}, diagnostic = {}, walkthrough = walkthrough })
+  wait_until(function() return not state.action_running end, "repeated step did not settle")
+  eq(vim.api.nvim_win_get_cursor(state.window)[1], card)
+  state.walkthrough_step = nil
+  press("y", 0).reply({ patch = {}, diagnostic = {}, walkthrough = walkthrough })
+  settle(1)
+  eq(vim.api.nvim_win_get_cursor(state.window)[1], fixture.row("1/2 Start the run"))
+  press("[w", 0).reply(nil, "The walkthrough describes an earlier head commit. Generate it again.")
+  wait_until(function() return #fixture.errors == 1 end, "a failed reveal was not reported")
+  assert(not state.action_running)
+  eq(#warnings, 0)
+
+  -- A stale walkthrough has no steps to move through, and says how to replace it.
+  walkthrough = { stale = true, step = {} }
+  press("z", 1).reply({ patch = {}, diagnostic = {}, walkthrough = walkthrough })
+  wait_until(function() return state.walkthrough.stale end, "stale walkthrough was not adopted")
+  assert(not fixture.row("Runs once."), "a stale walkthrough kept its cards")
+  assert(fixture.winbar():find("Walkthrough outdated", 1, true), fixture.winbar())
+  keymap.invoke("z", { buffer = state.replica.buffer })
+  eq(warnings:messages(),
+    { "The walkthrough describes an earlier commit of this pull request. Press ow to have the active session write one." })
+  assert(not reveal, "a stale walkthrough asked the host to reveal a step")
+  vim.api.nvim_buf_delete(state.replica.buffer, { force = true })
+end
+
+T["walkthrough generation asks the active session and returns rejected answers to it"] = function()
+  local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local warnings = notify.capture({ notifications = true })
+  local session = { harness_by_id = {} }
+  function session.active_session_id() return session.active end
+  local asked, unavailable, stopped = {}, nil, 0
+  stub(package.loaded, "forge.session", session)
+  stub(package.loaded, "forge.views.harness.prompt_answer", {
+    unavailable = function() return unavailable end,
+    submit = function(harness, text, changed)
+      asked[#asked + 1] = { harness = harness, text = text, changed = changed }
+      changed({ model = {}, label = "Queued" })
+      return function() stopped = stopped + 1 end
+    end,
+  })
+  local prompted, stored = 0, {}
+  local fixture = open_walkthrough_review({
+    ["github.review.document.walkthrough.prompt"] = function(params, reply)
+      prompted = prompted + 1
+      eq(params.directory, vim.fn.getcwd())
+      reply({ head = "head-commit", prompt = "Write a review walkthrough." })
+    end,
+    ["github.review.document.walkthrough.set"] = function(params, reply)
+      stored[#stored + 1] = { head = params.head, text = params.text, reply = reply }
+    end,
+  })
+  local state = fixture.state
+  local function generate()
+    keymap.invoke("ow", { buffer = state.replica.buffer })
+  end
+  local function answer(text, delivery)
+    local turn, count = asked[#asked], #stored
+    turn.changed({ model = {}, text = text })
+    wait_until(function() return #stored == count + 1 end, "answer was not sent to the host")
+    eq({ stored[#stored].head, stored[#stored].text }, { "head-commit", text })
+    stored[#stored].reply(delivery)
+  end
+  local rejected = { patch = {}, diagnostic = { "entry 1: `run` names no single changed declaration" } }
+
+  -- Generation needs an active, available session before it asks the host for anything.
+  generate()
+  unavailable = "Reopen the active Harness session before sending a question."
+  session.active, session.harness_by_id.active = "active", { session = { id = "active" } }
+  generate()
+  eq(warnings:messages(), { "Activate a Harness session before generating a walkthrough.", unavailable })
+  eq({ prompted, #asked }, { 0, 0 })
+  warnings:clear()
+  unavailable = nil
+
+  generate()
+  wait_until(function() return #asked == 1 end, "the prompt did not reach the session", { errors = fixture.errors })
+  eq({ asked[1].harness, asked[1].text }, { session.harness_by_id.active, "Write a review walkthrough." })
+  assert(fixture.winbar():find("Walkthrough: Queued", 1, true), fixture.winbar())
+  asked[1].changed({ model = {} })
+  assert(fixture.winbar():find("Walkthrough: Writing", 1, true), fixture.winbar())
+  generate()
+  eq(warnings:messages(), { "A session is already writing this walkthrough." })
+  eq(prompted, 1)
+
+  -- The host's diagnostics go back to the same session, twice at most.
+  answer("[first]", rejected)
+  wait_until(function() return #asked == 2 end, "the rejection did not return to the session")
+  assert(asked[2].text:find("- entry 1: `run` names no single changed declaration", 1, true), asked[2].text)
+  asked[2].changed({ model = {} })
+  assert(fixture.winbar():find("Walkthrough: Correcting", 1, true), fixture.winbar())
+  answer("[second]", rejected)
+  wait_until(function() return #asked == 3 end, "the second rejection did not return to the session")
+  answer("[third]", rejected)
+  wait_until(function() return #fixture.errors == 1 end, "the final rejection was not reported")
+  assert(fixture.errors[1]:find("entry 1: `run` names no single changed declaration", 1, true), fixture.errors[1])
+  eq({ #asked, state.walkthrough_run, state.walkthrough }, { 3, nil, nil })
+  assert(not fixture.winbar():find("Walkthrough", 1, true), fixture.winbar())
+
+  -- A failed turn ends the run, and an accepted answer becomes the pull request's walkthrough.
+  generate()
+  wait_until(function() return #asked == 4 end, "a second run did not start")
+  asked[4].changed({ model = {}, failure = "The exchange was interrupted." })
+  eq({ fixture.errors[2], state.walkthrough_run }, { "The exchange was interrupted.", nil })
+  generate()
+  wait_until(function() return #asked == 5 end, "a third run did not start")
+  local walkthrough = { stale = false, step = { { path = "src/worker.rs", symbol = "Worker::run", title = "Start the run",
+    comment = "Runs once.", side = "after", anchor = 3, first = 3, last = 5, scope = "file:00000000000000aa" } } }
+  state.walkthrough_step = 1
+  local delivery = fixture.reveal(2, fixture.signature)
+  delivery.walkthrough = walkthrough
+  answer("[accepted]", delivery)
+  wait_until(function() return state.walkthrough ~= nil end, "the accepted walkthrough was not adopted")
+  eq({ state.walkthrough, state.walkthrough_run, state.walkthrough_step }, { walkthrough, nil, nil })
+  eq(fixture.row("1/1 Start the run"), fixture.row("fn run() {") + 1)
+  assert(fixture.winbar():find("Walkthrough 0/1", 1, true), fixture.winbar())
+  assert(not vim.bo[state.replica.buffer].modified, "a generated walkthrough marked the review as modified")
+  eq({ prompted, #fixture.errors, stopped }, { 3, 2, 3 })
+  vim.api.nvim_buf_delete(state.replica.buffer, { force = true })
+end
+
 return T

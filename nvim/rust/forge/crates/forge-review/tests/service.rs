@@ -2435,3 +2435,252 @@ async fn local_commit_diff_reads_the_first_parent_and_binary_patch() {
         .unwrap();
     assert!(patch.contains("Binary files"));
 }
+
+#[tokio::test]
+async fn walkthrough_anchors_changed_declarations_and_survives_reopening() {
+    use forge_diff::{cache::CacheLimits, engine::DiffEngine, syntax::SyntaxEngine};
+    use forge_github::review_api::ReviewPage;
+    use forge_review::service::{ReviewSectionKind, WalkthroughSide};
+    let remote = remote();
+    let directory = remote.recovery.path().to_path_buf();
+    forge_git::test_support::init_repository(&directory);
+    let base = commit_file(
+        &directory,
+        "source.rs",
+        b"pub fn visible() {\n    previous();\n}\nfn hidden() {\n    old_private();\n}\nfn unchanged() {\n    same();\n}\n",
+        "base",
+    );
+    let head = commit_file(
+        &directory,
+        "source.rs",
+        b"pub fn visible() {\n    updated();\n}\nfn hidden() {\n    new_private();\n}\nfn unchanged() {\n    same();\n}\n",
+        "head",
+    );
+    let blob = forge_git::test_support::resolve_revision(&directory, "HEAD:source.rs").to_string();
+    let overview = |head: &str| ReviewPage {
+        records: vec![
+            serde_json::json!({"number":7,"node_id":"PR_test","title":"Initial title",
+            "state":"open", "html_url":"https://example.invalid/owner/repo/pull/7",
+            "base":{"sha":base},"head":{"sha":head,"repo":{"full_name":"fork/project"}}}),
+        ],
+        next_cursor: None,
+        complete: true,
+    };
+    let files = || ReviewPage {
+        records: vec![
+            serde_json::json!({"filename":"source.rs","status":"modified","sha":blob,"additions":2,"deletions":2}),
+        ],
+        next_cursor: None,
+        complete: true,
+    };
+    remote
+        .section_page
+        .lock()
+        .unwrap()
+        .extend([overview(&head), files()]);
+    let diff = DiffEngine::new(CacheLimits::default(), 2);
+    let syntax = SyntaxEngine::new(diff.analysis_pool());
+    let service = ReviewService::with_engines(github(&remote), Arc::default(), diff, syntax);
+    let document = service
+        .open_pr(remote.clone(), target())
+        .await
+        .unwrap()
+        .document;
+    for section in [ReviewSectionKind::Overview, ReviewSectionKind::Files] {
+        service
+            .read_section(&document, directory.clone(), remote.clone(), section, None)
+            .await
+            .unwrap();
+    }
+    let frame = service
+        .materialize(&document, Default::default())
+        .await
+        .unwrap();
+    assert!(frame.walkthrough.is_none());
+
+    let prompt = service
+        .walkthrough_prompt(&document, directory.clone())
+        .unwrap();
+    assert_eq!(prompt.head, head);
+    assert!(prompt.prompt.contains("- `source.rs` (modified)"));
+    assert!(prompt.prompt.contains(&format!("git diff {base}...{head}")));
+
+    // A rejected answer names every problem, stores nothing, and still returns the rows it read.
+    let rejected = service
+        .walkthrough_set(
+            &document,
+            directory.clone(),
+            head.clone(),
+            serde_json::json!([
+                {"path":"source.rs","symbol":"unchanged","title":"Keep same","comment":"Unchanged."},
+                {"path":"missing.rs","symbol":"","comment":"Absent."},
+                {"path":"source.rs","symbol":"hidden","comment":" "},
+            ])
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rejected.diagnostic,
+        [
+            "entry 2: `missing.rs` is not a changed file of this pull request",
+            "entry 1: `unchanged` names no single changed declaration in `source.rs`. Changed declarations: visible, hidden",
+            "entry 3: `comment` must contain text and no NUL bytes",
+        ]
+    );
+    assert!(rejected.walkthrough.is_none());
+    assert_eq!(rejected.patch.len(), 1);
+    let malformed = service
+        .walkthrough_set(
+            &document,
+            directory.clone(),
+            head.clone(),
+            "not json".into(),
+        )
+        .await
+        .unwrap();
+    assert!(malformed.diagnostic[0].starts_with("invalid walkthrough JSON:"));
+    assert!(
+        service
+            .walkthrough_set(&document, directory.clone(), base.clone(), "[]".into())
+            .await
+            .unwrap()
+            .diagnostic[0]
+            .contains("no entries")
+    );
+    let earlier_head = service
+        .walkthrough_set(
+            &document,
+            directory.clone(),
+            base.clone(),
+            serde_json::json!([{"path":"source.rs","symbol":"","comment":"Whole file."}])
+                .to_string(),
+        )
+        .await
+        .unwrap_err();
+    assert!(earlier_head.to_string().contains("head changed"));
+
+    // A fenced answer is accepted, and a short name resolves to its declaration rows.
+    let stored = service
+        .walkthrough_set(
+            &document,
+            directory.clone(),
+            head.clone(),
+            format!(
+                "```json\n{}\n```",
+                serde_json::json!([
+                    {"path":"source.rs","symbol":"hidden","title":" Replace private call ","comment":"Calls the new helper."},
+                    {"path":"source.rs","symbol":"","comment":"Both functions change."},
+                ])
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(stored.diagnostic.is_empty(), "{:?}", stored.diagnostic);
+    assert!(stored.patch.is_empty());
+    let walkthrough = stored.walkthrough.unwrap();
+    assert!(!walkthrough.stale);
+    let step = &walkthrough.step[0];
+    assert_eq!(step.step.symbol, "hidden");
+    assert_eq!(step.step.title.as_deref(), Some("Replace private call"));
+    assert_eq!(step.step.side, WalkthroughSide::After);
+    assert_eq!(
+        (step.step.anchor, step.step.first, step.step.last),
+        (Some(3), 3, 5)
+    );
+    let whole = &walkthrough.step[1].step;
+    assert_eq!(
+        (whole.symbol.as_str(), whole.anchor, whole.first, whole.last),
+        ("", None, 0, 8)
+    );
+
+    // The step's scope prefixes the row that shows its signature, which is already published.
+    let frame = service
+        .materialize(&document, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(frame.walkthrough.as_ref().unwrap().step.len(), 2);
+    let signature = format!("{}:source:3:3", step.scope);
+    assert!(
+        frame
+            .snapshot
+            .block
+            .iter()
+            .any(|block| block.id.0 == signature)
+    );
+    let revealed = service
+        .walkthrough_reveal(&document, directory.clone(), 0)
+        .await
+        .unwrap();
+    assert!(revealed.patch.is_empty());
+    assert!(
+        service
+            .walkthrough_reveal(&document, directory.clone(), 2)
+            .await
+            .is_err()
+    );
+
+    // A second document of the same pull request restores the steps, and revealing one loads
+    // its file. A document whose head moved reports the stored steps as stale.
+    remote
+        .section_page
+        .lock()
+        .unwrap()
+        .extend([overview(&head), files()]);
+    let reopened = service
+        .open_pr(remote.clone(), target())
+        .await
+        .unwrap()
+        .document;
+    for section in [ReviewSectionKind::Overview, ReviewSectionKind::Files] {
+        service
+            .read_section(&reopened, directory.clone(), remote.clone(), section, None)
+            .await
+            .unwrap();
+    }
+    let frame = service
+        .materialize(&reopened, Default::default())
+        .await
+        .unwrap();
+    let restored = frame.walkthrough.unwrap();
+    assert!(!restored.stale);
+    assert_eq!(restored.step[0].step, step.step);
+    let revealed = service
+        .walkthrough_reveal(&reopened, directory.clone(), 0)
+        .await
+        .unwrap();
+    assert_eq!(revealed.patch.len(), 1);
+
+    remote
+        .section_page
+        .lock()
+        .unwrap()
+        .push_back(overview(&base));
+    let moved = service
+        .open_pr(remote.clone(), target())
+        .await
+        .unwrap()
+        .document;
+    service
+        .read_section(
+            &moved,
+            directory.clone(),
+            remote.clone(),
+            ReviewSectionKind::Overview,
+            None,
+        )
+        .await
+        .unwrap();
+    let frame = service
+        .materialize(&moved, Default::default())
+        .await
+        .unwrap();
+    let stale = frame.walkthrough.unwrap();
+    assert!(stale.stale && stale.step.is_empty());
+    assert!(
+        service
+            .walkthrough_reveal(&moved, directory, 0)
+            .await
+            .is_err()
+    );
+}

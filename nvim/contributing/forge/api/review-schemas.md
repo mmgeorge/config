@@ -175,6 +175,100 @@ pub struct ReviewMaterialization {
     pub timing: std::collections::BTreeMap<&'static str, u64>,
     pub snapshot: BufferSnapshot,
     pub patch: Option<BufferPatch>,
+    /// Authored review steps for the published comparison. Absent when there are none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub walkthrough: Option<super::WalkthroughPresentation>,
+}
+```
+
+## WalkthroughPresentation
+
+Source: [service/walkthrough.rs](../../../rust/forge/crates/forge-review/src/service/walkthrough.rs).
+
+`anchor`, `first`, and `last` are zero-based rows of the comparison source that `side` names. They match the `before` and `after` ranges in a diff block's `source_anchor` metadata, which is how the editor finds the row a step's card follows.
+
+```rust
+#[derive(Debug, Serialize)]
+pub struct WalkthroughPresentation {
+    /// True when the pull request head moved after the steps were resolved. `step` is then
+    /// empty, because the stored rows describe another commit.
+    pub stale: bool,
+    /// Steps in authored order.
+    pub step: Vec<WalkthroughStepPresentation>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WalkthroughStepPresentation {
+    /// The resolved step.
+    #[serde(flatten)]
+    pub step: WalkthroughStep,
+    /// Block identity prefix shared by every diff row of the step's file.
+    pub scope: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WalkthroughStep {
+    /// Changed file, at its path in the head commit.
+    pub path: String,
+    /// Qualified declaration name, or empty for a comment on the whole file.
+    pub symbol: String,
+    /// Plain-text card heading.
+    pub title: Option<String>,
+    /// Markdown card body.
+    pub comment: String,
+    /// Source that `anchor`, `first`, and `last` count rows in.
+    pub side: WalkthroughSide,
+    /// Last row of the declaration's signature. Absent for a whole-file comment.
+    pub anchor: Option<usize>,
+    /// First row of the declaration, or of the file.
+    pub first: usize,
+    /// Last row of the declaration, or of the file.
+    pub last: usize,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WalkthroughSide {
+    /// The merge base, used for a removed file.
+    Before,
+    /// The head commit.
+    After,
+}
+```
+
+## WalkthroughPrompt
+
+Source: [service/walkthrough.rs](../../../rust/forge/crates/forge-review/src/service/walkthrough.rs).
+
+```rust
+#[derive(Debug, Serialize)]
+pub struct WalkthroughPrompt {
+    /// Head commit the prompt describes. `walkthrough_set` takes it back to reject an answer
+    /// written for a commit the pull request has since left.
+    pub head: String,
+    /// Complete prompt text.
+    pub prompt: String,
+}
+```
+
+## ReviewWalkthroughDelivery
+
+Source: [service/walkthrough.rs](../../../rust/forge/crates/forge-review/src/service/walkthrough.rs).
+
+```rust
+#[derive(Debug, Default, Serialize)]
+pub struct ReviewWalkthroughDelivery {
+    /// The walkthrough after this operation. Absent when the pull request has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub walkthrough: Option<WalkthroughPresentation>,
+    /// File rows this operation published, in application order.
+    pub patch: Vec<BufferPatch>,
+    /// Inline comment anchors for the targets `patch` supplies.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub inline_anchor: BTreeMap<TargetId, crate::comments::CommentAnchor>,
+    /// Reasons the authored text was rejected. Empty when the walkthrough was stored.
+    pub diagnostic: Vec<String>,
 }
 ```
 

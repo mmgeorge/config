@@ -102,6 +102,8 @@ pub struct ReviewDocument {
     comment_target: BTreeMap<crate::comments::CommentId, forge_github::comment::CommentTarget>,
     pub(crate) batched_operation: Option<String>,
     pub(crate) batched_capture: Option<ReviewMutation>,
+    /// Authored review steps, stored beside the draft under their own key.
+    pub(crate) walkthrough: Option<crate::service::walkthrough::ReviewWalkthrough>,
 }
 
 impl ReviewDocument {
@@ -165,6 +167,7 @@ impl ReviewDocument {
             comment_target: BTreeMap::new(),
             batched_operation: None,
             batched_capture: None,
+            walkthrough: None,
         })
     }
 

@@ -1156,7 +1156,7 @@ fn sync_walkthrough_symbols(
             .context("walkthrough anchor is missing before rename")?;
         let updated = &after[index].name;
         ensure!(
-            super::design_artifact::resolve_walkthrough_symbol(&after, updated).is_some(),
+            forge_diff::syntax::resolve_symbol(&after, updated, |symbol| &symbol.name).is_some(),
             "rename made walkthrough anchor `{updated}` ambiguous"
         );
         name.clone_from(updated);

@@ -202,6 +202,30 @@ struct ReviewSetViewedParams {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ReviewWalkthroughPromptParams {
+    document: DocumentId,
+    directory: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewWalkthroughSetParams {
+    document: DocumentId,
+    directory: PathBuf,
+    head: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewWalkthroughRevealParams {
+    document: DocumentId,
+    directory: PathBuf,
+    step: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReviewBatchSubmitParams {
     document: DocumentId,
     verdict: forge_review::review::ReviewVerdict,
@@ -388,6 +412,9 @@ pub(crate) enum RoutedMethod {
     GithubReviewDocumentFileViewedSet,
     GithubReviewDocumentBatchSubmit,
     GithubReviewDocumentBatchRecover,
+    GithubReviewDocumentWalkthroughPrompt,
+    GithubReviewDocumentWalkthroughSet,
+    GithubReviewDocumentWalkthroughReveal,
     GithubIssueDocument,
     GithubReviewDocumentSave,
     GithubReviewDocumentReconcile,
@@ -476,6 +503,15 @@ fn decode_method(method: &str) -> Result<RoutedMethod> {
         "github.review.document.batch.submit" => Ok(RoutedMethod::GithubReviewDocumentBatchSubmit),
         "github.review.document.batch.recover" => {
             Ok(RoutedMethod::GithubReviewDocumentBatchRecover)
+        }
+        "github.review.document.walkthrough.prompt" => {
+            Ok(RoutedMethod::GithubReviewDocumentWalkthroughPrompt)
+        }
+        "github.review.document.walkthrough.set" => {
+            Ok(RoutedMethod::GithubReviewDocumentWalkthroughSet)
+        }
+        "github.review.document.walkthrough.reveal" => {
+            Ok(RoutedMethod::GithubReviewDocumentWalkthroughReveal)
         }
         "github.review.document.save" => Ok(RoutedMethod::GithubReviewDocumentSave),
         "github.review.document.reconcile" => Ok(RoutedMethod::GithubReviewDocumentReconcile),
@@ -1019,6 +1055,32 @@ impl HostRouter {
                         params.operation_id,
                         params.resolution,
                     )
+                    .await?;
+                send_completed_result(sink, request.id, result).await?;
+            }
+            RoutedMethod::GithubReviewDocumentWalkthroughPrompt => {
+                let params: ReviewWalkthroughPromptParams = serde_json::from_value(request.params)?;
+                let result = self
+                    .host
+                    .review
+                    .walkthrough_prompt(&params.document, params.directory)?;
+                send_completed_result(sink, request.id, result).await?;
+            }
+            RoutedMethod::GithubReviewDocumentWalkthroughSet => {
+                let params: ReviewWalkthroughSetParams = serde_json::from_value(request.params)?;
+                let result = self
+                    .host
+                    .review
+                    .walkthrough_set(&params.document, params.directory, params.head, params.text)
+                    .await?;
+                send_completed_result(sink, request.id, result).await?;
+            }
+            RoutedMethod::GithubReviewDocumentWalkthroughReveal => {
+                let params: ReviewWalkthroughRevealParams = serde_json::from_value(request.params)?;
+                let result = self
+                    .host
+                    .review
+                    .walkthrough_reveal(&params.document, params.directory, params.step)
                     .await?;
                 send_completed_result(sink, request.id, result).await?;
             }
