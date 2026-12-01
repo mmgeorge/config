@@ -1164,7 +1164,7 @@ impl SessionInputQueue {
                         update.removed.push(edit.id);
                     } else {
                         let message = &mut snapshot.messages[index];
-                        message.text = edit.text;
+                        message.replace_text(edit.text);
                         message.attachments = edit.attachments;
                         if edit.config.is_some() {
                             message.config = edit.config;

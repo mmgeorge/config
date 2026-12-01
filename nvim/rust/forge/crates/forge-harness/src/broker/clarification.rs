@@ -177,7 +177,9 @@ impl HarnessBroker {
                     ProviderInput::new(prompt),
                 )?
             }
-            InputSubmissionTarget::Conversation | InputSubmissionTarget::Question { .. } => {
+            InputSubmissionTarget::Conversation
+            | InputSubmissionTarget::StatusDiff { .. }
+            | InputSubmissionTarget::Question { .. } => {
                 anyhow::bail!("clarification source is not supported")
             }
         };

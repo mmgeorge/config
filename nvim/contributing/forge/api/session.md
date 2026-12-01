@@ -652,6 +652,13 @@ Accepts [InputOperation](runtime-schemas.md#inputoperation): nonempty `id`, inte
 
 `submit` accepts user-purpose input only. It requires a new nonempty message identity and nonblank text unless model configuration is present. `intent` is `auto` or `queue`. Client configuration can select only `model`, `effort`, `service_tier`, and `context_window`. Harness alone generates task-entry and task-continuation purposes. `reserve` captures a message revision for editing, `status::commit` validates every edit before changing the queue, and `release` drops that reservation from every message it holds, or with `id` from that message alone. `remove` and `retry` require the captured editable revision. A `retry` also resumes a paused queue, because it asks to send the message now. `resume` requires the current control revision.
 
+For a ForgeStatus request, submit the literal user text and a top-level `target`
+with `owner: "status_diff"`, `action: "ask"` or `"request_changes"`, and `context`.
+Context carries `location`, an array of diff lines in `excerpt`, optional `quote`,
+and `thread` entries with an earlier `request` and an array of `replies`.
+Harness queues the request, chooses the instruction from the action, and sends
+the context as data. The target grants no additional access.
+
 A clarification uses the same `submit` operation with a top-level `target`.
 For independent questions, supply `{ "owner": "question", "question_id": "...", "revision": 1 }`.
 For planning, exchange, or review questions, supply `owner` (`plan`, `interaction`,

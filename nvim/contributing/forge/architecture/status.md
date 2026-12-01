@@ -27,10 +27,15 @@ Display grouping merges adjacent hunks whose scopes are equal or nested and whos
 
 Status opens the shared Plan Review comment composer on `A` or `C` and quotes a
 Visual selection before leaving Visual mode. `A` requests an answer without
-edits; `C` requests changes. Only the prompt instruction differs, so a change
-request does not alter session write or approval permissions. The composer captures the diff
+edits; `C` requests changes. The host chooses the fixed instruction from the
+typed action, without changing session write or approval permissions. The composer captures the diff
 excerpt and the active session at invocation. It submits through the session’s
-ordinary input queue, using the session’s model and conversation. The card
+ordinary input queue, using the session’s model and conversation. The queue
+retains the request text separately from the captured diff, unchanged Visual
+quote, and earlier discussion. Forge renders the instruction through
+`<instructions>` and the evidence through `<status_diff>` in the
+[provider context](providers.md#turn-context); only the request text opens the
+timeline exchange. The card
 observes the exchange by input ID through `session.exchange.answer.get` and shows its model, progress, and response
 using the same physical comment projection and Markdown regions as Plan Review.
 The host supplies the exchange's active clock and successful/total tool counts.

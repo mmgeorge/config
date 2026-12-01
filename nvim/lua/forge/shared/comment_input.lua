@@ -8,10 +8,11 @@ local popup = require("forge.infra.popup_window")
 ---@field filetype? string
 ---@field session_model? boolean Display the active session model without changing its settings.
 ---@field replica? ForgeStatusReplica Include diff gutters in quotes selected with the gutter command.
+---@field separate_quote? boolean Pass an untouched generated quote to save separately from the user's text.
 
 ---@param target ForgeCommentInputTarget
 ---@param question boolean
----@param save fun()
+---@param save fun(quote?: string)
 ---@param harness? ForgeHarnessPresentationState
 ---@param options? ForgeCommentComposerOptions
 function M.open(target, question, save, harness, options)
@@ -77,6 +78,14 @@ function M.open(target, question, save, harness, options)
   local function finish(submit)
     if run_slash_command() then return end
     local body = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+    local captured_quote
+    if options.separate_quote and quote then
+      local prefix = table.concat(quote, "\n"):gsub("\n+$", "")
+      if body == prefix or vim.startswith(body, prefix .. "\n") then
+        captured_quote = prefix
+        body = body:sub(#prefix + 2):gsub("^\n+", "")
+      end
+    end
     if vim.trim(body) == "" then popup.close(win) return end
     local changedtick = vim.api.nvim_buf_get_changedtick(buf)
     model.when_configured(function()
@@ -87,7 +96,7 @@ function M.open(target, question, save, harness, options)
         return
       end
       popup.close(win)
-      if submit then save() end
+      if submit then save(captured_quote) end
     end)
   end
   local function cancel() popup.close(win) end

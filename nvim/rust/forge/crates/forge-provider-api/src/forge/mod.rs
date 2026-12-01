@@ -32,7 +32,8 @@ pub use turn::{
     AgentMessage, AgentResult, AgentTask, AnswerValue, CheckFailure, CheckRepair, Notice,
     PendingPlanReview, PendingQuestion, PendingQuestions, PendingScope, PlanEdit, PlanFeedback,
     PlanReview, PlanTestScope, QuestionOption, RecordedAnswer, ResolvedQuestions, ReviewFeedback,
-    SessionMessage, TaskStep, TurnInput, TurnKind,
+    SessionMessage, StatusDiffAction, StatusDiffContext, StatusDiffExchange, TaskStep, TurnInput,
+    TurnKind,
 };
 
 pub use check::{

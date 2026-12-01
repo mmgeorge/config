@@ -45,6 +45,12 @@ pub enum TurnKind {
     },
     /// The user asked about the plan in a forked review session.
     PlanReviewQuestion { input: PromptInput },
+    /// The user asked about or requested edits to a captured Status diff.
+    StatusDiff {
+        input: PromptInput,
+        action: StatusDiffAction,
+        context: StatusDiffContext,
+    },
     /// Questions were answered, and the original request without a task continues.
     QuestionsResolved { original: PromptInput },
     /// The user responded to one question in the question UI.
@@ -73,6 +79,41 @@ pub enum TurnKind {
     TaskStep { step: TaskStep },
     /// A Background generation request: plain text, outside the `<forge>` protocol.
     Background { input: PromptInput },
+}
+
+/// Select the fixed instruction for one Status diff request.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusDiffAction {
+    /// Explain the selected change without editing.
+    Ask,
+    /// Make the requested changes within the session's permissions.
+    RequestChanges,
+}
+
+/// Evidence captured from the Status view for one turn, not an instruction source.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusDiffContext {
+    /// Repository and diff location described by the view.
+    pub location: String,
+    /// Captured lines from the original diff.
+    pub excerpt: Vec<String>,
+    /// Still-unchanged quote inserted by the editor from the current Visual selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    /// Earlier messages on this discussion branch, oldest first.
+    pub thread: Vec<StatusDiffExchange>,
+}
+
+/// A prior request and its replies on a Status discussion branch.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusDiffExchange {
+    /// Earlier user request.
+    pub request: String,
+    /// Earlier assistant replies in display order.
+    pub replies: Vec<String>,
 }
 
 /// Harness-started task steps, each with fixed instruction text.
@@ -483,6 +524,7 @@ impl TurnInput {
             | TurnKind::ChecksSetup { input }
             | TurnKind::PendingQuestions { input, .. }
             | TurnKind::PlanReviewQuestion { input }
+            | TurnKind::StatusDiff { input, .. }
             | TurnKind::Background { input }
             | TurnKind::QuestionsResolved { original: input } => Some(input),
             TurnKind::QuestionResponse { .. }
@@ -508,6 +550,7 @@ impl TurnInput {
             | TurnKind::ChecksSetup { input }
             | TurnKind::PendingQuestions { input, .. }
             | TurnKind::PlanReviewQuestion { input }
+            | TurnKind::StatusDiff { input, .. }
             | TurnKind::Background { input }
             | TurnKind::QuestionsResolved { original: input } => input,
             _ => return,
@@ -537,6 +580,7 @@ impl TurnInput {
             | TurnKind::ChecksSetup { input }
             | TurnKind::PendingQuestions { input, .. }
             | TurnKind::PlanReviewQuestion { input }
+            | TurnKind::StatusDiff { input, .. }
             | TurnKind::Background { input } => input.display_text(),
             TurnKind::QuestionsResolved { .. } => "Questions resolved".into(),
             TurnKind::QuestionBatch { responses } => responses
@@ -621,6 +665,23 @@ impl TurnInput {
     pub(crate) fn write_data(&self, writer: &mut Writer) {
         match self.kind.as_ref() {
             TurnKind::PendingQuestions { questions, .. } => questions.write(writer),
+            TurnKind::StatusDiff { context, .. } => {
+                writer.open("status_diff", &[]);
+                writer.element("location", &[], &context.location);
+                writer.element("excerpt", &[], &context.excerpt.join("\n"));
+                if let Some(quote) = &context.quote {
+                    writer.element("quote", &[], quote);
+                }
+                for exchange in &context.thread {
+                    writer.open("earlier_exchange", &[]);
+                    writer.element("request", &[], &exchange.request);
+                    for reply in &exchange.replies {
+                        writer.element("reply", &[], reply);
+                    }
+                    writer.close();
+                }
+                writer.close();
+            }
             TurnKind::QuestionResponse { response } => write_question_response(response, writer),
             TurnKind::QuestionBatch { responses } => {
                 for response in responses {

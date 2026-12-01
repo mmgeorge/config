@@ -705,14 +705,14 @@ impl HarnessBroker {
         let turn = message.turn().cloned();
         let previous_purpose = std::mem::replace(&mut self.input_purpose, message.purpose);
         let previous_submission = self.input_submission.take();
-        let result = self.begin_foreground_dispatch(
-            Request {
+        let scoped = sink.clone();
+        let result = self.with_publication_sink(&scoped, |broker| {
+            broker.begin_foreground_dispatch_inner(Request {
                 id: 0,
                 method: "session.prompt.submit".into(),
                 params: json!({"text":message.text}),
-            },
-            sink,
-        );
+            }, sink, turn)
+        });
         self.input_purpose = previous_purpose;
         self.input_submission = previous_submission;
         let mut dispatch = result?;
@@ -721,7 +721,6 @@ impl HarnessBroker {
             unreachable!("queued input begins at foreground admission")
         };
         admission.input_submission = Some(submission);
-        admission.turn = turn;
         Ok(dispatch)
     }
 
@@ -1084,6 +1083,7 @@ impl HarnessBroker {
                     return Ok(ForegroundAction::Wait);
                 }
                 if matches!(&admission.purpose, crate::input::InputPurpose::User)
+                    && admission.turn.is_none()
                     && admission.text.trim() == "/plan"
                 {
                     admission.command_result = Some(self.observer.list_replanning_choices());
@@ -1369,7 +1369,7 @@ impl HarnessBroker {
     ) -> Result<TurnTransaction> {
         let scoped = sink.clone();
         self.with_publication_sink(&scoped, |broker| {
-            broker.begin_foreground_dispatch_inner(request, sink)
+            broker.begin_foreground_dispatch_inner(request, sink, None)
         })
     }
 
@@ -1377,6 +1377,7 @@ impl HarnessBroker {
         &mut self,
         request: Request,
         sink: publication::SessionUpdateSink,
+        turn: Option<forge_provider_api::forge::TurnInput>,
     ) -> Result<TurnTransaction> {
         anyhow::ensure!(
             RuntimeMethod::decode(&request.method)? == RuntimeMethod::SessionPromptSubmit,
@@ -1384,7 +1385,7 @@ impl HarnessBroker {
         );
         self.require_restore_recovered()?;
         let text = required_text(&request.params, "text")?;
-        let command = if matches!(self.input_purpose, crate::input::InputPurpose::User) {
+        let command = if turn.is_none() && matches!(self.input_purpose, crate::input::InputPurpose::User) {
             let operation_id = request
                 .params
                 .get("operation_id")
@@ -1404,7 +1405,7 @@ impl HarnessBroker {
             text,
             attachments: Vec::new(),
             purpose,
-            turn: None,
+            turn,
             command,
             command_result: None,
             command_response: None,
@@ -1654,6 +1655,9 @@ impl HarnessBroker {
         admission: &mut ForegroundAdmission,
     ) -> Result<StagedInteraction> {
         let text = admission.text.clone();
+        let status_diff = admission.turn.as_ref().filter(|turn| {
+            matches!(turn.kind(), forge_provider_api::forge::TurnKind::StatusDiff { .. })
+        }).cloned();
         if let crate::input::InputPurpose::CheckResult { exchange_id, .. } = &admission.purpose {
             let target = crate::provider::ExchangeId::from(exchange_id.clone());
             let turn = admission
@@ -1697,7 +1701,7 @@ impl HarnessBroker {
                     additional_replies,
                     ..
                 } => ProviderInput::question_replies(reply, additional_replies),
-                _ => ProviderInput::from_user_text(text),
+                _ => status_diff.map_or_else(|| ProviderInput::from_user_text(text), ProviderInput::new),
             };
             return self.stage_foreground_interaction(
                 &visible,
@@ -1842,13 +1846,13 @@ impl HarnessBroker {
             matches!(&admission.purpose, crate::input::InputPurpose::User),
             "unsupported prompt purpose"
         );
-        if text.split_whitespace().next() == Some("/tui") {
+        if status_diff.is_none() && text.split_whitespace().next() == Some("/tui") {
             return Err(super::PromptRefused(
                 "Submit /tui directly in the composer to toggle tui-test.".into(),
             )
             .into());
         }
-        if matches!(
+        if status_diff.is_none() && matches!(
             text.split_whitespace().next(),
             Some(
                 "/read"
@@ -1880,7 +1884,7 @@ impl HarnessBroker {
                 &text,
                 PromptMode::ExecutePlan,
                 Some(&ExchangeAdmission::chat(text.clone())),
-                ProviderInput::parse(&text),
+                status_diff.map_or_else(|| ProviderInput::parse(&text), ProviderInput::new),
             );
         }
         // A task that is not running takes a typed prompt as conversation: a paused task, one
@@ -1898,7 +1902,7 @@ impl HarnessBroker {
                 &text,
                 PromptMode::Chat,
                 Some(&ExchangeAdmission::chat(text.clone())),
-                ProviderInput::parse(&text),
+                status_diff.map_or_else(|| ProviderInput::parse(&text), ProviderInput::new),
             );
         }
         let active_plan = self
@@ -1958,7 +1962,7 @@ impl HarnessBroker {
         }
         // In Plan and plan-discussion modes the `<task kind="plan">` section names the plan, so
         // the user's message is sent as typed.
-        let input = ProviderInput::parse(&text);
+        let input = status_diff.map_or_else(|| ProviderInput::parse(&text), ProviderInput::new);
         self.stage_foreground_interaction(
             &text,
             mode,
@@ -1996,6 +2000,7 @@ impl HarnessBroker {
         }
         if admission.staged_interaction.is_none()
             && matches!(&admission.purpose, crate::input::InputPurpose::User)
+            && admission.turn.is_none()
             && !self.questions.snapshot()?.required_pending()
         {
             if admission.text == "/clear" {

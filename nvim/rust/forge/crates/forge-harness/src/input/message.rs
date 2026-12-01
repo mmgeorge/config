@@ -37,7 +37,7 @@ pub struct InputMessage {
     /// that drew it would show a `delivery unknown` row that vanishes a moment later.
     resend_unsettled: bool,
     /// Typed Harness input for messages Harness produces, such as task entries; `text` is then
-    /// only its display label. User messages carry none. Boxed so queue events stay small.
+    /// its display text. A Status diff request retains its typed context here too.
     turn: Option<Box<forge_provider_api::forge::TurnInput>>,
     state: DeliveryState,
 }
@@ -149,6 +149,17 @@ impl InputMessage {
     /// Get the typed Harness input, when Harness produced this message.
     pub(crate) fn turn(&self) -> Option<&forge_provider_api::forge::TurnInput> {
         self.turn.as_deref()
+    }
+
+    /// Replace queued text without discarding the context captured for a Status diff request.
+    pub(crate) fn replace_text(&mut self, text: String) {
+        use forge_provider_api::{PromptInput, forge::TurnKind};
+        if let Some(turn) = &mut self.turn
+            && matches!(turn.kind(), TurnKind::StatusDiff { .. })
+        {
+            turn.map_user_input(|_| PromptInput::Text(text.clone()));
+        }
+        self.text = text;
     }
 
     /// Permit unsuccessful check evidence through the check-running input gate.

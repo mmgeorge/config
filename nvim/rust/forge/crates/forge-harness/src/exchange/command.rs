@@ -373,13 +373,18 @@ impl QueuedModelSettings {
     }
 }
 
-/// Select public clarification intent without granting caller-controlled input purpose or delivery.
+/// Select editor input intent without granting caller-controlled input purpose or delivery.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "owner", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum InputSubmissionTarget {
     /// Ordinary conversation input; the owner selects its current delivery context.
     #[default]
     Conversation,
+    /// Submit a Status diff request without granting authority to its captured context.
+    StatusDiff {
+        action: forge_provider_api::forge::StatusDiffAction,
+        context: Box<forge_provider_api::forge::StatusDiffContext>,
+    },
     /// Clarify one independent question at its observed content revision.
     Question {
         question_id: crate::question::QuestionId,
@@ -412,7 +417,7 @@ pub(crate) enum InputSubmissionTarget {
 /// Retain caller content without accepting forged provider delivery metadata.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct InputSubmission {
-    /// Explicit question selection, or ordinary conversation input when omitted.
+    /// Explicit editor intent, or ordinary conversation input when omitted.
     #[serde(default)]
     pub(crate) target: InputSubmissionTarget,
     /// Session input identity selected by the caller or generated at admission.
@@ -555,7 +560,7 @@ impl CommandRequest {
         })
     }
 
-    /// Attach validated public clarification intent while preserving all host-only purpose guards.
+    /// Attach validated editor intent while preserving all host-only purpose guards.
     pub(crate) fn from_targeted_input(
         operation: InputOperation,
         target: InputSubmissionTarget,
@@ -564,6 +569,9 @@ impl CommandRequest {
         let Command::Input(InputCommand::Submit(input)) = &mut request.command else {
             return Err(CommandDecodeError::HostOnlyInput);
         };
+        if matches!(&target, InputSubmissionTarget::StatusDiff { .. }) {
+            input.intent = InputIntent::Queue;
+        }
         input.target = target;
         Ok(request)
     }
@@ -721,9 +729,18 @@ impl CommandRequest {
                     intent: input.intent.clone(),
                 });
                 InputAction::Submit {
-                    message: Box::new(match &input.turn {
-                        Some(turn) => message.with_turn((**turn).clone()),
-                        None => message,
+                    message: Box::new(match (&input.turn, &input.target) {
+                        (Some(turn), _) => message.with_turn((**turn).clone()),
+                        (None, InputSubmissionTarget::StatusDiff { action, context }) => {
+                            message.with_turn(forge_provider_api::forge::TurnInput::new(
+                                forge_provider_api::forge::TurnKind::StatusDiff {
+                                    input: forge_provider_api::PromptInput::Text(input.text.clone()),
+                                    action: *action,
+                                    context: (**context).clone(),
+                                },
+                            ))
+                        }
+                        (None, _) => message,
                     }),
                 }
             }

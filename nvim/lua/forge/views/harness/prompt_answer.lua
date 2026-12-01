@@ -133,9 +133,10 @@ end
 ---@param text string
 ---@param changed fun(update: ForgePromptAnswerUpdate)
 ---@param accepted? fun(input_id: string)
+---@param target? ForgeStatusDiffTarget
 ---@return fun() stop_observing
 ---@return string input_id
-function M.submit(state, text, changed, accepted)
+function M.submit(state, text, changed, accepted, target)
   local close, finish, input_id
   changed({ model = model(state.session), label = "Queued" })
   input_id = input_state.submit(state, text, {}, "queue", nil, function(failure)
@@ -143,7 +144,7 @@ function M.submit(state, text, changed, accepted)
       if failure then finish(nil, failure)
       elseif accepted then accepted(input_id) end
     end)
-  end)
+  end, nil, target)
   close, finish = M.observe(state, input_id, changed)
   return close, input_id
 end

@@ -14,11 +14,10 @@ local client = require("forge.client")
 
 local namespace = vim.api.nvim_create_namespace("forge.status.diff_questions")
 
-local instruction_by_action = {
-  ask = "Answer this Forge Status question about the captured Git diff. Do not change files or the Git index.",
-  request_changes = "Make the changes requested by the user below, using the captured Forge Status Git diff as context.",
-}
-
+---@class ForgeStatusDiffTarget
+---@field owner "status_diff"
+---@field action "ask"|"request_changes"
+---@field context { location: string, excerpt: string[], quote?: string, thread: { request: string, replies: string[] }[] }
 local function live_scope(replica)
   local inventory = replica.inventory
   if not inventory or not inventory.view or inventory.view.kind ~= "status" then return end
@@ -400,23 +399,21 @@ function M.attach(replica)
     end
     local failure = prompt_answer.unavailable(harness)
     if failure then notifications.warn(failure, "Forge diff question") return end
-    require("forge.shared.comment_input").open(target, true, function()
-      local parts = {
-        instruction_by_action[action],
-        assert(context),
-        "Captured diff excerpt:\n" .. table.concat(vim.tbl_map(function(line) return "    " .. line end, excerpt), "\n"),
-      }
+    require("forge.shared.comment_input").open(target, true, function(quote)
+      ---@type ForgeStatusDiffTarget
+      local submission = { owner = "status_diff", action = action,
+        context = { location = assert(context), excerpt = excerpt, quote = quote, thread = {} } }
       local ancestors, ancestor = {}, parent
       while ancestor do ancestors[#ancestors + 1] = ancestor.annotation; ancestor = ancestor.parent end
       for index = #ancestors, 1, -1 do
         local message = ancestors[index]
-        parts[#parts + 1] = "Earlier question: " .. message.body
+        local replies = {}
         for _, reply in ipairs(message.replies or {}) do
-          if reply.body_lines then parts[#parts + 1] = "Earlier answer: " .. table.concat(reply.body_lines, "\n") end
+          if reply.body_lines then replies[#replies + 1] = table.concat(reply.body_lines, "\n") end
         end
+        submission.context.thread[#submission.context.thread + 1] = { request = message.body, replies = replies }
       end
-      parts[#parts + 1] = card.annotation.body
-      card.close, card.input_id = prompt_answer.submit(harness, table.concat(parts, "\n\n"),
+      card.close, card.input_id = prompt_answer.submit(harness, card.annotation.body,
         function(update) update_answer(card, update) end, function(input_id)
           card.input_id = input_id
           by_input[active_id .. ":" .. input_id] = card
@@ -427,8 +424,9 @@ function M.attach(replica)
           } }, function(_, failure)
             if failure then notifications.error(failure, "Save Forge diff question") end
           end)
-        end)
-    end, harness, { heading = "Diff question", filetype = "ForgeDiffQuestionInput", session_model = true, replica = replica })
+        end, submission)
+    end, harness, { heading = "Diff question", filetype = "ForgeDiffQuestionInput", session_model = true,
+      replica = replica, separate_quote = true })
   end
 
   function owner.close()

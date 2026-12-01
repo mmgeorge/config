@@ -115,7 +115,8 @@ Press `A` on a file heading, a diff line, or a Visual selection to ask the
 active Harness session about the change without editing. Press `C` on the same
 targets to ask the session to make changes instead. Both use the same composer
 and session permissions. Submit with `Ctrl-S` or Normal-mode
-`Enter`. The reply appears beneath the diff and in that session’s timeline.
+`Enter`. The timeline shows your request and the reply, not the captured diff
+or the instruction Forge sends with it. The reply also appears beneath the diff.
 Move the cursor into a question or answer and press `A` or `C` to follow up in the
 same thread. To quote a particular phrase, select it in Visual mode before
 opening the composer. The box borders are not part of the selection.

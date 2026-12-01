@@ -1915,6 +1915,7 @@ pub(crate) fn input_content(
         | TurnKind::ChecksSetup { .. }
         | TurnKind::PendingQuestions { .. }
         | TurnKind::PlanReviewQuestion { .. }
+        | TurnKind::StatusDiff { .. }
         | TurnKind::QuestionsResolved { .. }
         | TurnKind::PlanFeedback { .. }
         | TurnKind::WorkflowAnswers { .. }

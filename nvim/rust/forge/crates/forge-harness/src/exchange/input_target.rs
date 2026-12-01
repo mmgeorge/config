@@ -96,7 +96,9 @@ pub(crate) fn is_current(
                         )
                 })
         }
-        InputSubmissionTarget::Conversation | InputSubmissionTarget::Question { .. } => false,
+        InputSubmissionTarget::Conversation
+        | InputSubmissionTarget::StatusDiff { .. }
+        | InputSubmissionTarget::Question { .. } => false,
     })
 }
 
@@ -112,7 +114,7 @@ pub(super) fn prepare(
         return Err(reject());
     };
     match target {
-        InputSubmissionTarget::Conversation => Ok(None),
+        InputSubmissionTarget::Conversation | InputSubmissionTarget::StatusDiff { .. } => Ok(None),
         InputSubmissionTarget::Question {
             question_id,
             revision,
