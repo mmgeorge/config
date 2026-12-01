@@ -418,6 +418,10 @@ For a command such as `git merge-tree main feature`, the approval picker offers
 `git merge-tree *` as a persistent allow or deny rule alongside `git *`. Choose
 the subcommand rule to cover other revisions without granting every Git command.
 
+Editors share saved approval rules. An allow saved in one editor can satisfy
+the next request in another without a popup. Answering an open popup does not
+overwrite a restriction another editor saved in the meantime.
+
 File-write permission popups offer **Always allow writes in this workspace** for
 paths inside the current workspace. The choice persists a workspace-specific rule,
 not filesystem-wide access. Explicit denials and protected files remain restricted.

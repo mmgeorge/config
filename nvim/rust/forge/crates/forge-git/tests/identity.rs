@@ -1,4 +1,6 @@
 use forge_git::RepositoryPath;
+#[cfg(unix)]
+use forge_git::{resolve_argument, validate_path};
 
 #[test]
 fn paths_reject_empty_absolute_and_escaping_components() {

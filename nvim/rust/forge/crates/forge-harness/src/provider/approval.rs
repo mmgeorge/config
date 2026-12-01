@@ -679,10 +679,11 @@ impl PermissionCoordinator {
             .flatten();
         let (mut evaluation, precheck_notice, policy_epoch) = (async {
             let (workspace, evaluation, policy_epoch) = {
-                let store = self
+                let mut store = self
                     .store
-                    .read()
+                    .write()
                     .map_err(|_| anyhow::anyhow!("permission store lock poisoned"))?;
+                store.refresh()?;
                 let workspace = store.compiled().workspace().to_path_buf();
                 let evaluation = if let Some(policy) = &directory_policy {
                     let mut evaluation = policy.evaluate(&store.compiled(), &mut request)?;
@@ -2774,7 +2775,11 @@ mod test {
         let coordinator = PermissionCoordinator::load(&path, directory.path())?;
         let original = coordinator.store().read().unwrap().revocation_epoch();
         let mut other = PermissionStore::load(&path, directory.path())?;
-        other.set_rule_list(&[(CATEGORY_BASH.into(), "probe".into(), PermissionDecision::Allow)])?;
+        other.set_rule_list(&[(
+            CATEGORY_BASH.into(),
+            "probe".into(),
+            PermissionDecision::Allow,
+        )])?;
         let request = normalized_permission(
             "shared-grant",
             vec![PermissionTarget::Command {
@@ -2783,10 +2788,15 @@ mod test {
             }],
         );
         assert_eq!(
-            coordinator.authorize(ApprovalMode::Deny, request, None, None).await?,
+            coordinator
+                .authorize(ApprovalMode::Deny, request, None, None)
+                .await?,
             ApprovalResolution::AllowOnce
         );
-        assert_eq!(coordinator.store().read().unwrap().revocation_epoch(), original);
+        assert_eq!(
+            coordinator.store().read().unwrap().revocation_epoch(),
+            original
+        );
         Ok(())
     }
 

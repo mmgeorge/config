@@ -157,7 +157,8 @@ impl FormatAdapter for RustFormatAdapter {
         selection: &PathSelection,
         events: &mut FormatSink,
     ) -> Result<RunExit, AdapterError> {
-        self.run(context, selection, events, FormatOperation::Check).await
+        self.run(context, selection, events, FormatOperation::Check)
+            .await
     }
 
     async fn apply(
@@ -166,7 +167,8 @@ impl FormatAdapter for RustFormatAdapter {
         selection: &PathSelection,
         events: &mut FormatSink,
     ) -> Result<RunExit, AdapterError> {
-        self.run(context, selection, events, FormatOperation::Apply).await
+        self.run(context, selection, events, FormatOperation::Apply)
+            .await
     }
 }
 
@@ -279,7 +281,8 @@ async fn workspace_format(
 
 /// Translate rustfmt's listed filename to the format contract's repository-relative path.
 fn workspace_relative(context: &AdapterContext<'_>, output: &str) -> Result<String, AdapterError> {
-    let path = dunce::canonicalize(context.directory.join(output)).map_err(AdapterError::Storage)?;
+    let path =
+        dunce::canonicalize(context.directory.join(output)).map_err(AdapterError::Storage)?;
     let relative = path
         .strip_prefix(dunce::simplified(context.workspace))
         .ok()

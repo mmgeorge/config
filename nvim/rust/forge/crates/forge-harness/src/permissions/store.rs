@@ -82,12 +82,31 @@ impl PermissionStore {
         self.commit(document, disk, PermissionEdit::Replacement)
     }
 
+    /// Refresh the evaluator before deciding whether a request needs approval.
+    pub(crate) fn refresh(&mut self) -> Result<()> {
+        let source = fs::read_to_string(&self.path)
+            .with_context(|| format!("read permission document {}", self.path.display()))?;
+        if source != self.source {
+            self.observe(parse_permission_document(&source)?)?;
+        }
+        Ok(())
+    }
+
+    /// Adopt the shared rules without revoking callbacks for additions that only grant access.
+    fn observe(&mut self, document: PermissionDocument) -> Result<()> {
+        if self.compiled.document != document {
+            let source = serialize_permission_document(&document)?;
+            let epoch = if preserves_approval_policy(&self.compiled.document, &document) {
+                self.revocation_epoch.clone()
+            } else {
+                PermissionRevocationEpoch(Arc::new(()))
+            };
+            self.install(document, source, epoch);
+        }
+        Ok(())
+    }
+
     /// Install `document` in memory and on disk while the caller holds the writer lock.
-    ///
-    /// `disk` is the document read under that lock. Equivalent documents keep compiled identity,
-    /// even when disk formatting changed. An approved allow keeps the revocation epoch only when
-    /// it extended exactly the policy this store already enforced; when another process changed
-    /// the file, the merged result may be stricter, so captured callbacks are revoked.
     fn commit(
         &mut self,
         document: PermissionDocument,
@@ -100,12 +119,9 @@ impl PermissionStore {
         if !disk_matches {
             atomic_write(&self.path, &source)?;
         }
-        let extends_enforced = disk.as_ref() == Some(&self.compiled.document);
         let epoch = match edit {
-            PermissionEdit::ApprovedAllow if extends_enforced => self.revocation_epoch.clone(),
-            PermissionEdit::ApprovedAllow | PermissionEdit::Replacement => {
-                PermissionRevocationEpoch(Arc::new(()))
-            }
+            PermissionEdit::ApprovedAllow => self.revocation_epoch.clone(),
+            PermissionEdit::Replacement => PermissionRevocationEpoch(Arc::new(())),
         };
         self.install(document, source, epoch);
         Ok(())
@@ -118,19 +134,20 @@ impl PermissionStore {
         rules: &[(String, String, PermissionDecision)],
         save_directory_grants: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        let _writer = permission_writer_lock(&self.path)?;
+        let disk = read_disk_document(&self.path)?.context("permission policy was removed")?;
+        self.observe(disk.clone())?;
         anyhow::ensure!(
             self.revocation_epoch == *expected,
             "permission policy changed after approval was requested"
         );
-        let _writer = permission_writer_lock(&self.path)?;
-        let disk = read_disk_document(&self.path)?.context("permission policy was removed")?;
-        if !preserves_approval_policy(&self.compiled.document, &disk) {
-            let source = serialize_permission_document(&disk)?;
-            self.install(disk, source, PermissionRevocationEpoch(Arc::new(())));
-            anyhow::bail!("permission policy changed after approval was requested");
-        }
         save_directory_grants()?;
-        if rules.is_empty() {
+        if rules.iter().all(|(category, pattern, decision)| {
+            disk.permission
+                .get(category)
+                .and_then(|rules| rules.get(pattern))
+                == Some(decision)
+        }) {
             return Ok(());
         }
         let edit = if rules

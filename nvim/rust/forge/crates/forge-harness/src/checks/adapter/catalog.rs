@@ -217,10 +217,7 @@ mod tests {
             CheckCategory::Build,
             CheckCategory::Custom,
         ] {
-            assert_eq!(
-                config.build(category).is_ok(),
-                supports("script", category)
-            );
+            assert_eq!(config.build(category).is_ok(), supports("script", category));
             assert_eq!(
                 AdapterConfig::RustNextest(RustNextestOptions::default())
                     .build(category)
