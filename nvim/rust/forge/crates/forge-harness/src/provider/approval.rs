@@ -2357,14 +2357,10 @@ mod test {
         for command in [
             "tui-test --session forge-smoke run --cols 140 nvim -i NONE",
             "tui-test state",
-            r#"Write-Output ready; & "C:/tools/TUI-TEST.exe" --session forge-smoke state"#,
+            "Write-Output ready; C:/tools/TUI-TEST.exe --session forge-smoke state",
         ] {
-            assert!(
-                request(command, ApprovalMode::Allow)
-                    .await
-                    .unwrap_err()
-                    .is::<TuiTestDisabled>()
-            );
+            let error = request(command, ApprovalMode::Allow).await.unwrap_err();
+            assert!(error.is::<TuiTestDisabled>(), "{command}: {error:#}");
         }
         settings.patch(
             SettingTarget {
@@ -2388,6 +2384,13 @@ mod test {
         assert_eq!(
             request("tui-test run nu -c 'print example'", ApprovalMode::Deny).await?,
             ApprovalResolution::AllowOnce
+        );
+        let error = request(r#"& "C:/tools/tui-test.exe" state"#, ApprovalMode::Allow)
+            .await
+            .unwrap_err();
+        assert!(
+            error.is::<crate::permissions::matcher::CommandAnalysisError>(),
+            "{error:#}"
         );
         assert_eq!(
             request("tui-test state; Write-Output ready", ApprovalMode::Deny).await?,
