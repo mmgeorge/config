@@ -81,6 +81,54 @@ struct RenderState<'profile> {
 }
 
 impl MarkdownRenderer {
+    /// Extract the first sentence or standalone heading for a single-line status preview.
+    pub fn sentence_preview(source: &str) -> Option<String> {
+        let mut prose = String::new();
+        let mut first_break = None;
+        let mut leading_strong = false;
+        let mut closed_heading = false;
+        for event in Parser::new(source) {
+            match event {
+                Event::Start(Tag::Strong) if closed_heading => break,
+                Event::Start(Tag::Strong) if prose.trim().is_empty() => leading_strong = true,
+                Event::End(TagEnd::Strong) if leading_strong => {
+                    leading_strong = false;
+                    closed_heading = true;
+                }
+                Event::Text(text) | Event::Code(text) => {
+                    if closed_heading && !text.trim().is_empty() {
+                        closed_heading = false;
+                    }
+                    prose.push_str(&text);
+                }
+                Event::SoftBreak if closed_heading => break,
+                Event::SoftBreak => {
+                    if !prose.trim().is_empty() {
+                        first_break.get_or_insert(prose.len());
+                    }
+                    prose.push(' ');
+                }
+                Event::HardBreak
+                | Event::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item)
+                    if !prose.trim().is_empty() =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let sentence = prose.unicode_sentences().next()?.trim_end();
+        let ending = sentence.trim_end_matches(['"', '\'', '’', '”', ')', ']', '}']);
+        let sentence = if ending.ends_with(['.', '!', '?', '…', '。', '！', '？']) {
+            sentence
+        } else {
+            sentence
+                .get(..first_break.unwrap_or(sentence.len()))
+                .unwrap_or(sentence)
+        };
+        Some(sentence.split_whitespace().collect::<Vec<_>>().join(" "))
+    }
+
     /// Return inline code spans and their byte ranges in the original Markdown.
     pub fn inline_code(source: &str) -> Vec<(Range<usize>, String)> {
         Parser::new_ext(source, Options::all())
@@ -734,6 +782,21 @@ impl RenderState<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sentence_preview_preserves_punctuation_and_stops_before_later_thoughts() {
+        for (summary, first) in [
+            ("Checking version 2.4. Running tests next.", "Checking version 2.4."),
+            ("Is the fixture ready? Checking logs.", "Is the fixture ready?"),
+            ("**Wrapping up tests and docs** **Configuring test fixtures**", "Wrapping up tests and docs"),
+            ("Wrapping up tests and docs\n\nConfiguring test fixtures", "Wrapping up tests and docs"),
+            ("Wrapping up tests and docs\nConfiguring test fixtures", "Wrapping up tests and docs"),
+            ("Checking the\nremaining fixtures. Then rebuilding.", "Checking the remaining fixtures."),
+        ] {
+            assert_eq!(MarkdownRenderer::sentence_preview(summary).as_deref(), Some(first), "{summary:?}");
+        }
+        assert_eq!(MarkdownRenderer::sentence_preview(" \n\t "), None);
+    }
 
     fn labelled(source: &str) -> RenderedMarkdown {
         MarkdownRenderer::link_labels(BlockId("response".into()), source, &WidthProfile::default())

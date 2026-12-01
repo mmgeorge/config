@@ -897,7 +897,8 @@ phase and its controls, after a `│` separator. The thought uses the remaining 
 with an ellipsis when it does not fit, and disappears when the controls need the whole
 row. The option defaults to On, persists across sessions, and applies without interrupting an
 active response. Thoughts never appear as commentary in the timeline. Only the latest
-readable reasoning summary appears in status when this option is On.
+readable reasoning summary appears in status when this option is On. The preview
+keeps its first sentence or standalone heading, including any ending punctuation.
 Copilot supplies these summaries through its concise reasoning stream, independently of
 the commentary shown in exchanges.
 Reasoning completion updates the existing summary without restarting Thinking,

@@ -306,7 +306,7 @@ impl StatusView<'_> {
                 ..
             } = status
         {
-            append_reasoning_preview(&mut block, width, summary)?;
+            append_reasoning_preview(&mut block, summary)?;
         }
         Ok(RenderedStatus {
             block: Some(block),
@@ -762,8 +762,7 @@ fn append_agents(
         let thought = agent
             .reasoning_summary
             .as_deref()
-            .map(|summary| summary.split_whitespace().collect::<Vec<_>>().join(" "))
-            .filter(|summary| !summary.is_empty());
+            .and_then(forge_buffer::markdown::MarkdownRenderer::sentence_preview);
         if let Some(thought) = thought {
             row.push_str(" │ ");
             let column = row.len();
@@ -813,21 +812,10 @@ fn finalization_label(exchange_outcome: Option<crate::exchange::ExchangeOutcome>
     }
 }
 
-fn append_reasoning_preview(
-    block: &mut BufferBlock,
-    width: &WidthProfile,
-    summary: &str,
-) -> Result<()> {
-    let normalized = summary.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
+fn append_reasoning_preview(block: &mut BufferBlock, summary: &str) -> Result<()> {
+    let Some(preview) = forge_buffer::markdown::MarkdownRenderer::sentence_preview(summary) else {
         return Ok(());
-    }
-    let rendered = forge_buffer::markdown::MarkdownRenderer::render(
-        BlockId(format!("{}:reasoning", block.id.0)),
-        &normalized,
-        width,
-    )?;
-    let preview = rendered.block.text.wire_rows().join(" ");
+    };
     let start = block.text.row_count();
     let mut rows = block.text.wire_rows();
     rows.push(&preview);
@@ -1362,7 +1350,7 @@ mod tests {
                 "code-explorer-1",
                 0,
                 (6, 6),
-                Some("Tracing   reservation admission"),
+                Some("**Tracing   reservation admission**\n**Checking the queue**"),
             ),
             running_agent("code-explorer-2", 0, (12, 13), None),
             running_agent("nested-reviewer", 1, (0, 0), None),
@@ -1371,7 +1359,7 @@ mod tests {
             duration_ms: 0,
             started_at_ms: Some(0),
             activity: WorkflowActivity::Working,
-            reasoning_summary: Some("Waiting on the explorers".into()),
+            reasoning_summary: Some("Waiting on the explorers. The queue is still running.".into()),
             running_tool: None,
             execution: None,
         };
@@ -1386,6 +1374,7 @@ mod tests {
         .block
         .unwrap();
         let rows = block.text.wire_rows();
+        assert_eq!(rows.last().copied(), Some("Waiting on the explorers."));
         assert_eq!(
             &rows[..5],
             &[
