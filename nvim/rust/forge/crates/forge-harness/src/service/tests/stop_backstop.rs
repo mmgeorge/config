@@ -16,15 +16,64 @@ const BOUND: Duration = Duration::from_secs(600);
 /// Poll on the paused clock, which lets the bound expire instead of starving it.
 const POLL: Duration = Duration::from_secs(1);
 
-/// A Stop whose native interrupt never settles terminates and restarts the provider.
+/// A Stop whose native interrupt never returns warns, then reports the interrupt timeout.
+///
+/// The Stop itself acknowledges at once, and the prompt behind it waits for the interrupt.
+/// The status hides that wait: it reads idle from the Stop and working from the prompt.
+/// The user reads a warning after five seconds and the interrupt timeout after twenty. Only
+/// then is the provider, whose state is unknown, restarted, and the waiting prompt runs.
 #[tokio::test(start_paused = true)]
-async fn a_stop_whose_interrupt_never_returns_settles_cancelled() -> Result<()> {
-    let trace = stop_held_turn(HeldTurn::InterruptHeld).await?;
+async fn a_stop_whose_interrupt_never_returns_reports_the_timeout() -> Result<()> {
+    let stopped = stop_held_turn(HeldTurn::InterruptHeld).await?;
+    // The interrupt stays unanswered for twenty seconds, and the status shows none of it.
+    stopped.ensure_instant_status(Duration::from_millis(1))?;
+    let StoppedTurn {
+        trace,
+        errors,
+        unavailable,
+        followed,
+        timeline: _,
+        resend_rows: _,
+    } = stopped;
     anyhow::ensure!(
+        followed == Some(crate::exchange::ExchangeState::Complete),
+        "the prompt behind the timed-out interrupt did not run on the restarted provider: {followed:?}"
+    );
+    let codes: Vec<_> = errors
+        .iter()
+        .filter_map(|error| error["code"].as_str())
+        .collect();
+    anyhow::ensure!(
+        codes == ["stop_interrupt_slow", "stop_interrupt_timeout"],
+        "the unanswered interrupt was not reported as a warning and then a timeout: {errors:?}"
+    );
+    anyhow::ensure!(
+        errors[0]["data"]["severity"] != "error" && errors[1]["data"]["severity"] == "error",
+        "the warning and the timeout carry the wrong severities: {errors:?}"
+    );
+    let timeout = errors[1]["text"].as_str().unwrap_or_default();
+    anyhow::ensure!(
+        timeout.contains("Interrupt timeout") && timeout.contains("20 seconds"),
+        "the timeout does not name itself or its deadline: {timeout}"
+    );
+    anyhow::ensure!(
+        unavailable.is_none(),
+        "the session closed after the timeout: {unavailable:?}"
+    );
+    let position = |event: &str| {
         trace
             .iter()
-            .any(|event| event == "exchange.restart.finished"),
-        "an unanswered interrupt did not restart the provider: {trace:?}"
+            .position(|traced| traced == event)
+            .with_context(|| format!("the trace does not record {event}: {trace:?}"))
+    };
+    let slow = position("exchange.stop.interrupt.slow")?;
+    let finished = position("exchange.stop.interrupt.finished")?;
+    let restarted = position("exchange.restart.finished")?;
+    anyhow::ensure!(
+        position("exchange.stop.interrupt.started")? < slow
+            && slow < finished
+            && finished < restarted,
+        "the provider restarted before the interrupt deadline: {trace:?}"
     );
     anyhow::ensure!(
         !trace
@@ -38,119 +87,98 @@ async fn a_stop_whose_interrupt_never_returns_settles_cancelled() -> Result<()> 
 /// A Stop whose native interrupt settles keeps the provider process and its conversation.
 #[tokio::test(start_paused = true)]
 async fn a_stop_whose_interrupt_settles_keeps_the_provider() -> Result<()> {
-    let trace = stop_held_turn(HeldTurn::Interruptible).await?;
+    stop_held_turn(HeldTurn::Interruptible)
+        .await?
+        .ensure_interrupted()
+}
+
+/// A Stop after an earlier turn called a tool that is no shell command keeps the provider.
+#[tokio::test(start_paused = true)]
+async fn a_stop_after_an_earlier_turn_ran_another_tool_keeps_the_provider() -> Result<()> {
+    stop_held_turn(HeldTurn::AfterReadTurn)
+        .await?
+        .ensure_interrupted()
+}
+
+/// A prompt submitted directly behind a Stop runs once the Stop settles, without a resume.
+///
+/// The prompt reaches the owner while the Stop is still collecting the turn. It follows the Stop,
+/// so it resumes the queue the Stop paused instead of waiting in it.
+#[tokio::test(start_paused = true)]
+async fn a_prompt_submitted_behind_a_stop_runs_without_a_resume() -> Result<()> {
+    stop_held_turn(HeldTurn::PromptBehindStop)
+        .await?
+        .ensure_interrupted()
+}
+
+/// A Stop of a running turn whose start the provider has not answered interrupts it.
+///
+/// The turn reports its native start and runs while its start request stays open, as an ACP
+/// prompt does for the whole turn. The Stop discards the send, the provider acknowledges it
+/// afterwards, and the interrupt ends the turn that acknowledgment started. The provider
+/// keeps its process, and the copy the Stop queued for resend is withdrawn.
+///
+/// The editor never draws that copy. The Stop cannot know yet whether the provider took the
+/// prompt, so it publishes the copy as unsettled, and the acknowledgment withdraws it before
+/// any publication calls it final. Published as final at the Stop, the copy showed as a
+/// `delivery unknown` queue row until the acknowledgment removed it a moment later.
+#[tokio::test(start_paused = true)]
+async fn a_stop_with_an_unanswered_start_keeps_the_provider() -> Result<()> {
+    let stopped = stop_held_turn(HeldTurn::StartUnanswered).await?;
+    stopped.ensure_interrupted()?;
     anyhow::ensure!(
-        trace
-            .iter()
-            .any(|event| event == "exchange.stop.interrupted"),
-        "a settled interrupt was not recorded: {trace:?}"
-    );
-    anyhow::ensure!(
-        !trace
-            .iter()
-            .any(|event| event == "exchange.restart.requested"),
-        "a settled interrupt still restarted the provider: {trace:?}"
+        stopped.resend_rows.is_empty(),
+        "the editor drew a resend copy of a prompt the provider acknowledged: {:?}",
+        stopped.resend_rows
     );
     Ok(())
 }
 
-/// A Stop of a running turn whose start the provider has not answered terminates the provider.
+/// A Stop of a turn that ran a shell command interrupts and keeps the provider.
 ///
-/// The turn reports its native start and runs while its start request stays open. An interrupt
-/// sent then failed with the open request, the bridge closed the binding under the fallback
-/// termination, and the restart failed, which left the session unavailable.
+/// The provider owns the processes of the commands it starts. A Stop sends the provider's own
+/// interrupt and does not end the provider to sweep its process tree, so a command the
+/// interrupt leaves running stays the provider's to end.
 #[tokio::test(start_paused = true)]
-async fn a_stop_with_an_unanswered_start_restarts_the_provider() -> Result<()> {
-    let trace = stop_held_turn(HeldTurn::StartUnanswered).await?;
-    anyhow::ensure!(
-        trace
-            .iter()
-            .any(|event| event == "exchange.restart.finished"),
-        "the provider did not restart after the Stop: {trace:?}"
-    );
-    anyhow::ensure!(
-        !trace.iter().any(|event| {
-            event == "exchange.stop.interrupted" || event == "exchange.restart.failed"
-        }),
-        "the Stop interrupted an unanswered start or failed its restart: {trace:?}"
-    );
-    Ok(())
+async fn a_stop_of_a_turn_that_ran_a_command_keeps_the_provider() -> Result<()> {
+    stop_held_turn(HeldTurn::RanCommand)
+        .await?
+        .ensure_interrupted()
 }
 
-/// A Stop of a turn that ran a shell command terminates the provider.
+/// A Stop after an earlier turn ran a shell command interrupts and keeps the provider.
 ///
-/// A provider's interrupt ends the wrapper it launched for a command and can leave the command
-/// itself running, so an interrupted Stop left `nu -c "sleep 40sec; ..."` alive on Codex and
-/// Copilot. Only the termination sweeps the provider's process tree.
+/// A command an earlier turn ran does not change how a later Stop ends the turn. Remembering
+/// it made every later Stop of the session terminate and restart the provider.
 #[tokio::test(start_paused = true)]
-async fn a_stop_of_a_turn_that_ran_a_command_restarts_the_provider() -> Result<()> {
-    let trace = stop_held_turn(HeldTurn::RanCommand).await?;
-    anyhow::ensure!(
-        trace
-            .iter()
-            .any(|event| event == "exchange.restart.finished"),
-        "the provider did not restart after the Stop: {trace:?}"
-    );
-    anyhow::ensure!(
-        !trace.iter().any(|event| {
-            event == "exchange.stop.interrupted" || event == "exchange.restart.failed"
-        }),
-        "the Stop interrupted a turn that ran a command or failed its restart: {trace:?}"
-    );
-    Ok(())
+async fn a_stop_after_an_earlier_turn_ran_a_command_keeps_the_provider() -> Result<()> {
+    stop_held_turn(HeldTurn::AfterCommandTurn)
+        .await?
+        .ensure_interrupted()
 }
 
-/// A Stop terminates the provider while a command of an earlier turn may still run on it.
-///
-/// Antigravity ended a turn with its command still running in the background and listed no
-/// terminal for it, so a later Stop interrupted, or did nothing, and the command ran on.
+/// A Stop that meets a steer its provider has not answered interrupts and keeps the provider.
 #[tokio::test(start_paused = true)]
-async fn a_stop_after_an_earlier_turn_ran_a_command_restarts_the_provider() -> Result<()> {
-    let trace = stop_held_turn(HeldTurn::AfterCommandTurn).await?;
-    anyhow::ensure!(
-        trace
-            .iter()
-            .any(|event| event == "exchange.restart.finished"),
-        "the provider did not restart after the Stop: {trace:?}"
-    );
-    anyhow::ensure!(
-        !trace.iter().any(|event| {
-            event == "exchange.stop.interrupted" || event == "exchange.restart.failed"
-        }),
-        "the Stop kept a provider that may still run a command: {trace:?}"
-    );
-    Ok(())
-}
-
-/// A Stop that meets a steer its provider has not answered terminates the provider.
-///
-/// An interrupt aborts the open steer request. Antigravity, which answers a steer only when the
-/// turn ends, then failed both requests, so the Stop showed "TurnStart failed: Protocol" and
-/// "Session observation failed" before the provider restarted anyway.
-#[tokio::test(start_paused = true)]
-async fn a_stop_with_an_unanswered_steer_restarts_the_provider() -> Result<()> {
-    let trace = stop_held_turn(HeldTurn::SteerUnanswered).await?;
-    anyhow::ensure!(
-        trace
-            .iter()
-            .any(|event| event == "exchange.restart.finished"),
-        "the provider did not restart after the Stop: {trace:?}"
-    );
-    anyhow::ensure!(
-        !trace.iter().any(|event| {
-            event == "provider.interrupt.started"
-                || event == "exchange.stop.interrupted"
-                || event == "exchange.restart.failed"
-        }),
-        "the Stop interrupted a turn with an unanswered steer or failed its restart: {trace:?}"
-    );
-    Ok(())
+async fn a_stop_with_an_unanswered_steer_keeps_the_provider() -> Result<()> {
+    stop_held_turn(HeldTurn::SteerUnanswered)
+        .await?
+        .ensure_interrupted()
 }
 
 /// Script a turn that answers, runs one shell command to completion when `command` is set,
 /// then holds at `barrier` when one is named.
+/// Select the tool call an answered script makes before it ends or holds.
+#[derive(Clone, Copy, PartialEq)]
+enum ScriptTool {
+    None,
+    /// A shell command, which can outlive its call.
+    Command,
+    /// A file read, which leaves nothing behind.
+    Read,
+}
+
 fn answering_script(
-    command: bool,
+    tool: ScriptTool,
     barrier: Option<&str>,
 ) -> Result<forge_provider_api::testing::TestPromptScript> {
     use forge_provider_api::testing::{
@@ -169,10 +197,17 @@ fn answering_script(
                 descriptor: forge_provider_api::ToolDescriptor {
                     name: "shell".into(),
                     title: "nu -c 1".into(),
-                    semantics: forge_provider_api::tool::ToolSemantics::Command {
-                        text: "nu -c 1".into(),
-                        shell: None,
-                        directory: None,
+                    semantics: if tool == ScriptTool::Read {
+                        forge_provider_api::tool::ToolSemantics::Read {
+                            paths: vec!["README.md".into()],
+                            directory: None,
+                        }
+                    } else {
+                        forge_provider_api::tool::ToolSemantics::Command {
+                            text: "nu -c 1".into(),
+                            shell: None,
+                            directory: None,
+                        }
                     },
                     arguments: forge_provider_api::InspectableArguments::new(serde_json::json!({})),
                 },
@@ -189,7 +224,7 @@ fn answering_script(
             },
         },
     ];
-    if !command {
+    if tool == ScriptTool::None {
         steps.truncate(1);
     }
     if let Some(barrier) = barrier {
@@ -216,14 +251,19 @@ enum HeldTurn {
     RanCommand,
     /// An earlier turn ran a shell command and ended; the stopped turn ran none.
     AfterCommandTurn,
+    /// An earlier turn ran a tool that is no shell command and ended; the stopped turn ran none.
+    AfterReadTurn,
     /// The turn answered, and the provider holds a steer sent to it.
     SteerUnanswered,
+    /// As `Interruptible`, and the next prompt is submitted directly behind the Stop: it reaches
+    /// the owner before the Stop acknowledges, names the Stop it follows, and carries the queue
+    /// control revision from before the Stop.
+    PromptBehindStop,
 }
 
-/// Stop a held turn, inspect history at acknowledgment, then run a new prompt.
-///
-/// Returns the session trace's event names.
-async fn stop_held_turn(held_turn: HeldTurn) -> Result<Vec<String>> {
+/// Stop a held turn, inspect history at acknowledgment, then submit a new prompt and wait until
+/// it ran or the session closed.
+async fn stop_held_turn(held_turn: HeldTurn) -> Result<StoppedTurn> {
     let root = tempfile::tempdir()?;
     crate::checks::configure_fixture(root.path());
     let service = service();
@@ -237,11 +277,47 @@ async fn stop_held_turn(held_turn: HeldTurn) -> Result<Vec<String>> {
     let (sink, mut output) = forge_protocol::outbound::channel();
     let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let reported = errors.clone();
+    let timeline = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(
+        String,
+        tokio::time::Instant,
+    )>::new()));
+    let published = timeline.clone();
+    let resend_rows = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let drawn = resend_rows.clone();
     let reader = tokio::spawn(async move {
         while let Some(frame) = output.recv().await? {
             let event: serde_json::Value = serde_json::from_slice(frame.bytes())?;
             if event["event"] == "provider_event" && event["payload"]["kind"] == "error" {
                 reported.lock().unwrap().push(event["payload"].clone());
+            }
+            // Every resend copy the editor is told to draw, from a queue snapshot or an upsert.
+            for messages in [
+                &event["payload"]["snapshot"]["messages"],
+                &event["payload"]["upsert"],
+            ] {
+                for message in messages.as_array().into_iter().flatten() {
+                    if message["resend_of"].is_string()
+                        && message["delivery"] == "queued"
+                        && message["resend_unsettled"] != true
+                    {
+                        drawn
+                            .lock()
+                            .unwrap()
+                            .push(message["text"].as_str().unwrap_or_default().to_owned());
+                    }
+                }
+            }
+            // Every status the editor is told, from either publication that carries one.
+            let payload = &event["payload"];
+            let status = match payload["status"]["kind"].as_str() {
+                Some(_) => &payload["status"],
+                None => &payload["snapshot"]["status"],
+            };
+            if let Some(kind) = status["kind"].as_str() {
+                let mut published = published.lock().unwrap();
+                if published.last().map(|(last, _)| last.as_str()) != Some(kind) {
+                    published.push((kind.to_owned(), tokio::time::Instant::now()));
+                }
             }
         }
         Ok::<(), anyhow::Error>(())
@@ -260,12 +336,22 @@ async fn stop_held_turn(held_turn: HeldTurn) -> Result<Vec<String>> {
             .provider_handle()
             .mock_response_control()
             .context("mock controls missing")?;
-        if matches!(held_turn, HeldTurn::AfterCommandTurn) {
+        if matches!(
+            held_turn,
+            HeldTurn::AfterCommandTurn | HeldTurn::AfterReadTurn
+        ) {
             script
                 .dispatch(
                     &session,
                     MockResponseCommand::Script {
-                        script: answering_script(true, None)?,
+                        script: answering_script(
+                            if matches!(held_turn, HeldTurn::AfterReadTurn) {
+                                ScriptTool::Read
+                            } else {
+                                ScriptTool::Command
+                            },
+                            None,
+                        )?,
                     },
                 )
                 .await?;
@@ -299,14 +385,21 @@ async fn stop_held_turn(held_turn: HeldTurn) -> Result<Vec<String>> {
         }
         let hold = if matches!(
             held_turn,
-            HeldTurn::RanCommand | HeldTurn::AfterCommandTurn | HeldTurn::SteerUnanswered
+            HeldTurn::RanCommand
+                | HeldTurn::AfterCommandTurn
+                | HeldTurn::AfterReadTurn
+                | HeldTurn::SteerUnanswered
         ) {
             script
                 .dispatch(
                     &session,
                     MockResponseCommand::Script {
                         script: answering_script(
-                            matches!(held_turn, HeldTurn::RanCommand),
+                            if matches!(held_turn, HeldTurn::RanCommand) {
+                                ScriptTool::Command
+                            } else {
+                                ScriptTool::None
+                            },
                             Some("answered"),
                         )?,
                     },
@@ -364,8 +457,7 @@ async fn stop_held_turn(held_turn: HeldTurn) -> Result<Vec<String>> {
             .dispatch(&session, MockResponseCommand::Wait { id: hold })
             .await?;
         // Let the owner apply the turn's native start, which the provider reported before the
-        // hold, so the Stop meets a running turn rather than a send in flight. A Stop that
-        // outran the owner terminated by design and failed the interrupt cases under load.
+        // hold, so the Stop meets a running turn rather than a send in flight.
         tokio::time::sleep(POLL).await;
         if matches!(held_turn, HeldTurn::SteerUnanswered) {
             script
@@ -385,17 +477,46 @@ async fn stop_held_turn(held_turn: HeldTurn) -> Result<Vec<String>> {
             tokio::time::sleep(POLL).await;
         }
         let started = tokio::time::Instant::now();
-        let cancelled = controller
-            .exchange_owner
-            .execute_identified(
-                CommandRequest {
-                    id: CommandId::new("stuck-cancel")?,
-                    command: Command::CancelExchange(CancelExchangeRequest::default()),
-                    input_control: InputControl::AtExecution,
-                },
-                sink.clone(),
-            )
-            .await;
+        timeline
+            .lock()
+            .unwrap()
+            .push((STOP_REQUESTED.into(), started));
+        let stale_control_revision = controller
+            .coordinator
+            .submissions
+            .snapshot()?
+            .control_revision;
+        let stop = controller.exchange_owner.execute_identified(
+            CommandRequest {
+                id: CommandId::new("stuck-cancel")?,
+                command: Command::CancelExchange(CancelExchangeRequest::default()),
+                input_control: InputControl::AtExecution,
+            },
+            sink.clone(),
+        );
+        let behind_stop = matches!(held_turn, HeldTurn::PromptBehindStop);
+        let cancelled = if behind_stop {
+            let (cancelled, submitted) = tokio::join!(
+                stop,
+                service.dispatch(
+                    Some(session.clone()),
+                    forge_protocol::message::Request {
+                        id: 3,
+                        method: "session.input.apply".into(),
+                        params: serde_json::json!({"id":"after-stop",
+                            "control_revision":stale_control_revision,
+                            "after_control":"stuck-cancel",
+                            "action":{"kind":"submit","message":{
+                            "id":"after-stop","text":"After","intent":"auto","attachments":[]}}}),
+                    },
+                    &sink,
+                ),
+            );
+            submitted?;
+            cancelled
+        } else {
+            stop.await
+        };
         let cancelled = cancelled.context("Stop must acknowledge with native interrupt held")?;
         anyhow::ensure!(
             matches!(
@@ -416,21 +537,30 @@ async fn stop_held_turn(held_turn: HeldTurn) -> Result<Vec<String>> {
             "Stop acknowledged before committing cancellation: {:?}",
             exchange.state()
         );
-        anyhow::ensure!(
-            controller.coordinator.submissions.snapshot()?.suspended,
-            "Stop acknowledged before pausing queued input"
-        );
-        submit_input(
-            &service,
-            &controller,
-            &session,
-            3,
-            "after-stop",
-            "After",
-            &sink,
-        )
-        .await?;
-        tokio::time::timeout(BOUND, async {
+        if !behind_stop {
+            anyhow::ensure!(
+                controller.coordinator.submissions.snapshot()?.suspended,
+                "Stop acknowledged before pausing queued input"
+            );
+            // Let the reader take what the Stop published before the prompt follows it.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            timeline
+                .lock()
+                .unwrap()
+                .push((PROMPT_SUBMITTED.into(), tokio::time::Instant::now()));
+            submit_input(
+                &service,
+                &controller,
+                &session,
+                3,
+                "after-stop",
+                "After",
+                &sink,
+            )
+            .await?;
+        }
+        // The prompt after the Stop runs, or the session closes and says why.
+        let unavailable = tokio::time::timeout(BOUND, async {
             loop {
                 let finished = SqliteStore::read_only(&controller.data_root)?
                     .list_exchange(&session)?
@@ -440,22 +570,32 @@ async fn stop_held_turn(held_turn: HeldTurn) -> Result<Vec<String>> {
                             && exchange.is_finished()
                     });
                 if finished {
-                    return Ok::<(), anyhow::Error>(());
+                    return Ok::<_, anyhow::Error>(None);
+                }
+                let activity = controller
+                    .observer
+                    .activity
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                if activity.phase == crate::exchange::ActivityPhase::Unavailable {
+                    return Ok(Some(activity.unavailable_reason.unwrap_or_default()));
                 }
                 tokio::time::sleep(POLL).await;
             }
         })
         .await
-        .context("the session ran no prompt after Stop")??;
+        .context("the session neither ran a prompt after Stop nor closed")??;
+        let followed = SqliteStore::read_only(&controller.data_root)?
+            .list_exchange(&session)?
+            .iter()
+            .find(|exchange| exchange.input_message_id.as_deref() == Some("after-stop"))
+            .map(|exchange| exchange.state());
         let errors = errors.lock().unwrap().clone();
-        anyhow::ensure!(
-            errors.is_empty(),
-            "the Stop or the prompt after it reported an error: {errors:?}"
-        );
         controller.trace.flush()?;
         let path = controller.trace.session_status(&session).path;
-        Ok::<_, anyhow::Error>(
-            std::fs::read_to_string(path)?
+        Ok::<_, anyhow::Error>(StoppedTurn {
+            trace: std::fs::read_to_string(path)?
                 .lines()
                 .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
                 .filter_map(|record| {
@@ -468,14 +608,114 @@ async fn stop_held_turn(held_turn: HeldTurn) -> Result<Vec<String>> {
                     record["event"].as_str().map(str::to_owned)
                 })
                 .collect::<Vec<_>>(),
-        )
+            errors,
+            unavailable,
+            followed,
+            timeline: timeline.lock().unwrap().clone(),
+            resend_rows: resend_rows.lock().unwrap().clone(),
+        })
     }
     .await;
     let stopped = tokio::time::timeout(BOUND, service.shutdown(Duration::from_secs(5))).await;
     reader.abort();
-    let trace = scenario?;
+    let outcome = scenario?;
     stopped.context("the host never shut down")??;
-    Ok(trace)
+    Ok(outcome)
+}
+
+/// Report what a stopped turn left behind.
+struct StoppedTurn {
+    /// The session trace's event names, in order.
+    trace: Vec<String>,
+    /// The error events the host published.
+    errors: Vec<serde_json::Value>,
+    /// Why the session stopped accepting prompts, when it did.
+    unavailable: Option<String>,
+    /// How the prompt submitted after the Stop ended, when it ran.
+    followed: Option<crate::exchange::ExchangeState>,
+    /// Each change of the status kind the editor was told and when, with [`STOP_REQUESTED`]
+    /// and [`PROMPT_SUBMITTED`] marking where the Stop and the prompt after it entered.
+    timeline: Vec<(String, tokio::time::Instant)>,
+    /// The text of each resend copy the editor was told to draw, once per publication.
+    resend_rows: Vec<String>,
+}
+
+impl StoppedTurn {
+    /// Require that the status hid the time the provider took to stop.
+    ///
+    /// The status reads idle from the Stop on and working from the next prompt on, each
+    /// within `within` of its cause, and never names the collection in between.
+    fn ensure_instant_status(&self, within: Duration) -> Result<()> {
+        let timeline = &self.timeline;
+        anyhow::ensure!(
+            timeline.iter().all(|(kind, _)| kind != "stopping"),
+            "the status named the Stop's collection: {timeline:?}"
+        );
+        let follows = |marker: &str, expected: &str| {
+            let at = timeline
+                .iter()
+                .position(|(kind, _)| kind == marker)
+                .with_context(|| format!("the timeline has no {marker}: {timeline:?}"))?;
+            let (kind, when) = timeline
+                .get(at + 1)
+                .with_context(|| format!("no status followed {marker}: {timeline:?}"))?;
+            anyhow::ensure!(
+                kind == expected && when.duration_since(timeline[at].1) <= within,
+                "the status after {marker} was not {expected} within {within:?}: {timeline:?}"
+            );
+            Ok(())
+        };
+        follows(STOP_REQUESTED, "idle")?;
+        follows(PROMPT_SUBMITTED, "working")
+    }
+}
+
+/// Mark the Stop request in a [`StoppedTurn::timeline`].
+const STOP_REQUESTED: &str = "<stop>";
+/// Mark the submission of the prompt after the Stop in a [`StoppedTurn::timeline`].
+const PROMPT_SUBMITTED: &str = "<prompt>";
+
+impl StoppedTurn {
+    /// Require that the Stop interrupted, kept the provider, and ran the next prompt.
+    fn ensure_interrupted(&self) -> Result<()> {
+        let Self {
+            trace,
+            errors,
+            unavailable,
+            followed,
+            timeline,
+            resend_rows: _,
+        } = self;
+        anyhow::ensure!(
+            timeline.iter().all(|(kind, _)| kind != "stopping"),
+            "the status named the Stop's collection: {timeline:?}"
+        );
+        anyhow::ensure!(
+            *followed == Some(crate::exchange::ExchangeState::Complete),
+            "the prompt after the Stop did not complete: {followed:?}"
+        );
+        anyhow::ensure!(
+            trace
+                .iter()
+                .any(|event| event == "exchange.stop.interrupted"),
+            "the Stop did not interrupt: {trace:?}"
+        );
+        anyhow::ensure!(
+            !trace
+                .iter()
+                .any(|event| event == "exchange.restart.requested"),
+            "the Stop restarted the provider: {trace:?}"
+        );
+        anyhow::ensure!(
+            errors.is_empty(),
+            "the Stop or the prompt after it reported an error: {errors:?}"
+        );
+        anyhow::ensure!(
+            unavailable.is_none(),
+            "the Stop closed the session: {unavailable:?}"
+        );
+        Ok(())
+    }
 }
 
 /// Stop a turn that still holds a steer its provider refused, then submit a new prompt.

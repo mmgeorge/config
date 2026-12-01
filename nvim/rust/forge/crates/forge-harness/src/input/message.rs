@@ -29,6 +29,13 @@ pub struct InputMessage {
     pub config: Option<Value>,
     pub intent: InputIntent,
     resend_of: Option<SubmissionId>,
+    /// Whether the Stop that queued this resend copy still waits for its interrupt to settle.
+    ///
+    /// The Stop keeps the provider, which can acknowledge the stopped send until then, and an
+    /// acknowledged send withdraws its copy. The copy is queued and durable from the Stop on,
+    /// so a crash never loses the prompt, but whether it stays is undecided, and an editor
+    /// that drew it would show a `delivery unknown` row that vanishes a moment later.
+    resend_unsettled: bool,
     /// Typed Harness input for messages Harness produces, such as task entries; `text` is then
     /// only its display label. User messages carry none. Boxed so queue events stay small.
     turn: Option<Box<forge_provider_api::forge::TurnInput>>,
@@ -78,6 +85,8 @@ struct InputRecord {
     intent: InputIntent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resend_of: Option<SubmissionId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    resend_unsettled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     turn: Option<Box<forge_provider_api::forge::TurnInput>>,
     #[serde(default)]
@@ -125,6 +134,7 @@ impl InputMessage {
             config,
             intent,
             resend_of: None,
+            resend_unsettled: false,
             turn: None,
             state: DeliveryState::Queued { reservation: None },
         }
@@ -195,6 +205,7 @@ impl InputMessage {
             config,
             intent: _,
             resend_of: _,
+            resend_unsettled: _,
             turn,
             state: _,
         } = self;
@@ -207,6 +218,7 @@ impl InputMessage {
             config: config.clone(),
             intent: InputIntent::Queue,
             resend_of: None,
+            resend_unsettled: false,
             turn: turn.clone(),
             state: DeliveryState::Failed {
                 route: None,
@@ -218,16 +230,35 @@ impl InputMessage {
     }
 
     /// Give an uncertain send a fresh identity while retaining its previous receipt.
-    pub(super) fn queue_resend(&mut self, previous: SubmissionId) {
+    ///
+    /// `unsettled` marks a copy whose Stop keeps the provider and still waits for its
+    /// interrupt, which decides whether the copy stays. See [`Self::resend_unsettled`].
+    pub(super) fn queue_resend(&mut self, previous: SubmissionId, unsettled: bool) {
         self.id = format!("resend:{}", previous.as_str());
         self.intent = InputIntent::Queue;
         self.resend_of = Some(previous);
         self.queue();
+        self.resend_unsettled = unsettled;
     }
 
     /// Get whether this entry is the unsent copy a Stop queued for a prompt of unknown delivery.
     pub(super) fn awaits_resend(&self) -> bool {
         self.resend_of.is_some() && matches!(self.state, DeliveryState::Queued { .. })
+    }
+
+    /// Get whether the Stop that queued this resend copy has not settled its interrupt yet.
+    pub(super) fn resend_unsettled(&self) -> bool {
+        self.resend_unsettled && self.awaits_resend()
+    }
+
+    /// Record that the Stop's interrupt settled without an acknowledgment of the stopped send.
+    pub(super) fn settle_resend(&mut self) {
+        self.resend_unsettled = false;
+    }
+
+    /// Get whether this entry is the unsent copy a Stop queued for the send `previous` names.
+    pub(super) fn awaits_resend_of(&self, previous: &SubmissionId) -> bool {
+        self.awaits_resend() && self.resend_of.as_ref() == Some(previous)
     }
 
     /// Consume content independently of the queue's delivery authority.
@@ -241,6 +272,7 @@ impl InputMessage {
             config,
             intent,
             resend_of: _,
+            resend_unsettled: _,
             turn: _,
             state: _,
         } = self;
@@ -316,6 +348,7 @@ impl InputMessage {
     /// Reset edited or explicitly retried content to unsent state, retiring old receipt authority.
     pub(super) fn queue(&mut self) {
         self.state = DeliveryState::Queued { reservation: None };
+        self.resend_unsettled = false;
     }
 
     /// Claim unsent content for the route chosen by the exchange owner.
@@ -324,6 +357,8 @@ impl InputMessage {
             route,
             submission: None,
         };
+        // A claimed copy is being sent, so no Stop decides its place in the queue any more.
+        self.resend_unsettled = false;
     }
 
     /// Reserve or release only content whose delivery has not begun.
@@ -384,6 +419,7 @@ impl TryFrom<InputRecord> for InputMessage {
             config,
             intent,
             resend_of,
+            resend_unsettled,
             turn,
             delivery,
             route,
@@ -449,6 +485,7 @@ impl TryFrom<InputRecord> for InputMessage {
             config,
             intent,
             resend_of,
+            resend_unsettled,
             turn,
             state,
         })
@@ -471,6 +508,7 @@ impl From<InputMessage> for InputRecord {
             config,
             intent,
             resend_of,
+            resend_unsettled,
             turn,
             state: _,
         } = message;
@@ -483,6 +521,7 @@ impl From<InputMessage> for InputRecord {
             config,
             intent,
             resend_of,
+            resend_unsettled,
             turn,
             delivery,
             route,

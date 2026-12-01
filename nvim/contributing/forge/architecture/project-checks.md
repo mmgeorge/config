@@ -125,7 +125,11 @@ Each check owner retains its run and process ownership through collection.
 The exchange owner acknowledges Stop before that collection completes. The
 open-time system prompt tells the model that an interrupt stops the check runs
 its turn started and that no `<check_result>` follows, because a model once
-treated its stopped run as still in progress and waited for it.
+treated its stopped run as still in progress and waited for it. The prompt
+alone did not change that on Claude Code, so `check_run`, `check_status`, and
+`check_list` also name the runs whose result authority a Stop retired under
+`stopped_runs` (`checks::owner::retired_runs`), with a note that no result
+follows.
 
 One Rust runner serves the automatic gate and `check_run`. Ordinary completion and successful goal completion enter the gate, while intermediate goal turns, questions, approvals, cancellation, and active children do not. The gate defaults to `after_queue`, which checks the entire queued batch, and `/config` can select `between_work`. Automatic completion checks are off until the user enables them. The broker checks that setting before capture, admission, revalidation, and result-driven retries. A check already running may finish, but disabling automatic checks prevents another run or repair from being scheduled.
 

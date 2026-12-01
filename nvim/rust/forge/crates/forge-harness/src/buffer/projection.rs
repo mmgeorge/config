@@ -3854,9 +3854,11 @@ fn token_display(tokens: u64) -> String {
     }
 }
 
+/// Label an exchange whose result is being saved. A cancelled exchange reads as cancelled
+/// already, because the reader is not shown the interval its settlement takes.
 fn finalization_label(outcome: Option<crate::exchange::ExchangeOutcome>) -> &'static str {
     if outcome == Some(crate::exchange::ExchangeOutcome::Cancelled) {
-        "Stopping"
+        "Cancelled"
     } else {
         "Saving exchange"
     }
@@ -3867,8 +3869,19 @@ fn exchange_activity_label(interaction: &Exchange, now_ms: i64) -> String {
     let status = interaction.activity();
     let paused = status == ExchangeActivity::Paused;
     let mut duration = interaction.elapsed(now_ms) / 1000;
-    let activity = if let Some(collection) = interaction.collection {
-        collection.label()
+    let activity = if let Some(overdue) = interaction
+        .collection
+        .and_then(crate::exchange::ExchangeCollection::overdue_label)
+    {
+        overdue
+    } else if interaction.collection.is_some() {
+        // The turn is still being collected, which the reader is not shown: a cancelled
+        // exchange already reads as cancelled, and a turn stopped to run again as thinking.
+        if interaction.cancellation_requested {
+            "Cancelled"
+        } else {
+            "Thinking"
+        }
     } else if interaction.state() == ExchangeState::Cancelled {
         "Cancelled"
     } else if interaction.state() == ExchangeState::Finalizing {

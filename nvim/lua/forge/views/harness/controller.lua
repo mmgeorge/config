@@ -144,12 +144,22 @@ end
 
 ---Cancel the root exchange independently of the selected child timeline.
 ---@param state table
-local function cancel_exchange(state)
+---@param reserved? ForgeReservedStop Identity a key handler reserved for this stop before it could run.
+local function cancel_exchange(state, reserved)
   local session_id = state.session and state.session.id
-  if not session_id or state.stop_request_id then return end
+  if reserved and reserved.input ~= state.input then
+    M.withdraw_reserved_stop(reserved)
+    reserved = nil
+  end
+  if not session_id or state.stop_request_id then
+    if reserved then M.withdraw_reserved_stop(reserved) end
+    return
+  end
   local epoch = state.runtime_epoch
-  local operation_id = require("forge.command").identity()
-  local previous_control = state.input and state.input.pause_operation_id
+  local operation_id = reserved and reserved.operation_id or require("forge.command").identity()
+  local previous_control
+  if reserved then previous_control = reserved.previous
+  else previous_control = state.input and state.input.pause_operation_id end
   local foreground_id = state.activity and state.activity.foreground_id
   local check_run_id
   local terminals_visible
@@ -1400,15 +1410,50 @@ begin_request = function(text, from_composer, attachments, captured_prompt, queu
   }, function() M.refresh_winbar() end)
 end
 
----@return nil
-function M.cancel_turn()
+---@class ForgeReservedStop
+---@field input table Input projection whose queue control names the stop.
+---@field operation_id string Identity the stop request will carry.
+---@field previous? string Queue control the projection named before the reservation.
+
+---Name a stop at the moment its key is pressed, for a stop whose request runs a step later.
+---
+---A prompt submitted between the key and the request reads the queue control when its own key is
+---pressed. Without the reservation it named the control from before the stop, and the host kept it
+---in the queue that the stop paused.
+---@return ForgeReservedStop?
+function M.reserve_stop()
   local state = harness_state()
-  if state.host_error then M.render() return end
-  if state.selected_agent_run_id then
+  local input = state.input
+  if not input or state.host_error or state.selected_agent_run_id or state.stop_request_id
+    or not (state.session and state.session.id) then
+    return nil
+  end
+  local reserved = { input = input, operation_id = require("forge.command").identity(),
+    previous = input.pause_operation_id }
+  input.pause_operation_id = reserved.operation_id
+  return reserved
+end
+
+---Return the queue control to what it named before a reserved stop that never ran.
+---@param reserved ForgeReservedStop
+function M.withdraw_reserved_stop(reserved)
+  if reserved.input.pause_operation_id == reserved.operation_id then
+    reserved.input.pause_operation_id = reserved.previous
+  end
+end
+
+---@param reserved? ForgeReservedStop
+---@return nil
+function M.cancel_turn(reserved)
+  if type(reserved) ~= "table" or type(reserved.operation_id) ~= "string" then reserved = nil end
+  local state = harness_state()
+  if state.host_error or state.selected_agent_run_id then
+    if reserved then M.withdraw_reserved_stop(reserved) end
+    if state.host_error then M.render() return end
     M.agent_action("interrupt", state.selected_agent_run_id)
     return
   end
-  cancel_exchange(state)
+  cancel_exchange(state, reserved)
 end
 function M.compact(completed)
   if not (harness_state().capability and harness_state().capability.native_compact) then
@@ -3405,7 +3450,7 @@ function M.attach()
   keymaps.setup_view_keymaps(state.composer_buf, "harness", M.composer_command_set())
   require("forge.views.harness.composer_interrupt").attach(composer_buffer,
     function() return harness_state() == state and state.composer_buf == composer_buffer end,
-    function() M.cancel_turn() end)
+    function(reserved) M.cancel_turn(reserved) end, M.reserve_stop, M.withdraw_reserved_stop)
   if state.transcript_win and vim.api.nvim_win_is_valid(state.transcript_win) then
     require("forge.views.harness.workspace").attach(state)
   end

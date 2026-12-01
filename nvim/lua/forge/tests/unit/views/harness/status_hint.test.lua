@@ -81,14 +81,14 @@ T["notice_follows_the_status_row_ahead_of_staged_input"] = function()
   local commands = require("forge.shared.view_command_set").new()
   local hint = require("forge.views.harness.status_hint")
   local snapshot = { block = {
-    { text = { "Stopping" }, metadata = { status = { row = 0, animated = true } } },
+    { text = { "Paused" }, metadata = { status = { row = 0, animated = false } } },
     { text = { "" } },
     { text = { "Queued follow-up inputs", "└─ Then summarize it" } },
   } }
-  local content = hint.compose(snapshot, { status_notice = { text = "Cancellation still pending" } }, commands, 80)
+  local content = hint.compose(snapshot, { status_notice = { text = "Provider health is degraded" } }, commands, 80)
   -- The notice explains the phase row, so staged input below it must not separate the two.
   MiniTest.expect.equality(content.lines, {
-    "  Stopping", "  Cancellation still pending", "  ", "  Queued follow-up inputs", "  └─ Then summarize it",
+    "  Paused", "  Provider health is degraded", "  ", "  Queued follow-up inputs", "  └─ Then summarize it",
   })
   MiniTest.expect.equality(content.animated, nil)
   local animated = hint.compose(snapshot, { status_notice = { text = "Reconnecting", animated = true } }, commands, 80)

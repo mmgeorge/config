@@ -2004,6 +2004,37 @@ T["a_cancelled_held_approval_withdraws_its_notice"] = function()
   eq(opened, {})
 end
 
+-- A Stop reads as finished at once while the provider may still be answering its interrupt. The
+-- host reports an interrupt that is slow as a warning and one that timed out or failed as an
+-- error, and those two notifications are all the user sees of the wait.
+T["a_slow_stop_interrupt_warns_and_a_timed_out_one_reports_an_error"] = function()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local state = require("forge.session").harness
+  local controller = require("forge.views.harness.controller")
+  local client = require("forge.client")
+  local receive
+  client.session_events_subscribe = function(callback) receive = callback return function() end end
+  quiet_state_read(controller)
+  mock_client.record()
+  require("forge.views.harness.workspace").attach = function() end
+  require("forge.views.harness.prompt_history").attach = function() end
+  local notifications = require("forge.infra.notifications")
+  local shown = {}
+  stub(notifications, "warn", function(message) shown[#shown + 1] = { "warn", message } end)
+  stub(notifications, "error", function(message) shown[#shown + 1] = { "error", message } end)
+  state.session = { id = "stopped" }
+  state.transcript_win = vim.api.nvim_get_current_win()
+  state.transcript_buf = buffer.scratch()
+  state.composer_buf = buffer.scratch()
+  controller.attach()
+  local slow = "The provider has not answered the interrupt after 5 seconds."
+  local timeout = "Interrupt timeout: the provider did not answer the Stop's interrupt within 20 seconds."
+  receive("provider_event", { kind = "error", code = "stop_interrupt_slow", text = slow }, "stopped")
+  receive("provider_event", { kind = "error", code = "stop_interrupt_timeout", text = timeout,
+    data = { severity = "error" } }, "stopped")
+  eq(shown, { { "warn", slow }, { "error", timeout } })
+end
+
 -- Held popups share one list, so holding a question keeps the approval held before it, and the
 -- approval opens first.
 T["held_popups_open_in_order_after_insert_mode"] = function()

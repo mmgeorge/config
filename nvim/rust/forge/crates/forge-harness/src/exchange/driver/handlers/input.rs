@@ -191,6 +191,9 @@ impl ExchangeDriver {
                         "input_id":input.id.as_str(),"input_revision":input.revision,"update_step":step,
                         "code":error.code(),"reason":error.diagnostic(),"collection_required":!safe,
                     }));
+                // The record above keeps only metadata, and the published text names a code.
+                // The cause itself goes to the local log.
+                tracing::error!(session_id, input_id = input.id.as_str(), code = error.code(), error = ?error, "input delivery failed");
                 publish_input_events(
                     vec![forge_protocol::message::SessionEvent {
                         session_id: session_id.clone(),

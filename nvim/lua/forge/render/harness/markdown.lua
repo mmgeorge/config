@@ -5,6 +5,13 @@ local failed = false
 local renderer_incompatible = false
 local language_registered = false
 local layout_ranges = {}
+--- Buffers that render-markdown has been given the transcript configuration for.
+--- render-markdown keeps the configuration of the first update it runs for a buffer, and `M.render`
+--- passes the transcript's configuration only once its parse has finished. An update requested
+--- before then would leave the buffer on render-markdown's defaults, which do not render this
+--- filetype, so every later update would clear the rendering.
+---@type table<integer, boolean>
+local renderer_configured = {}
 local code_indent_namespace = vim.api.nvim_create_namespace("ForgeHarnessCodeIndent")
 local rust_fence_query
 local layout_handlers = false
@@ -335,10 +342,13 @@ end
 --- A scroll that keeps the same messages near the window needs no new parser regions, but
 --- render-markdown renders only the rows around the window, and nothing else tells it the window
 --- moved when the cursor did not. `after_render` then waits for the rows this call renders.
+--- A buffer whose first render is still parsing has nothing to follow yet: that render covers the
+--- window once it runs, and an update before it would fix the buffer on render-markdown's defaults.
 ---@param buf integer
 ---@param win integer
 function M.follow_view(buf, win)
-  if not layout_ranges[buf] or not vim.api.nvim_win_is_valid(win) or vim.api.nvim_win_get_buf(win) ~= buf then return end
+  if not renderer_configured[buf] or not layout_ranges[buf]
+    or not vim.api.nvim_win_is_valid(win) or vim.api.nvim_win_get_buf(win) ~= buf then return end
   if require("render-markdown.request.context").contains(buf, win) then return end
   local pending = render_pending[buf]
   if pending and pending.rendered ~= nil then
@@ -439,6 +449,7 @@ function M.clear(buf)
   if pending then finish_render(buf, pending.epoch, false) end
   render_pending[buf] = nil
   layout_ranges[buf] = nil
+  renderer_configured[buf] = nil
   local math_handler = package.loaded["markdown_math.display_handler"]
   if math_handler then math_handler.invalidate(buf) end
   if not vim.api.nvim_buf_is_valid(buf) then return end
@@ -689,12 +700,14 @@ function M.render(buf, win, range_list)
       end
       vim.api.nvim_create_autocmd("BufWipeout", { callback = function(event)
         layout_ranges[event.buf] = nil
+        renderer_configured[event.buf] = nil
         local pending = render_pending[event.buf]
         if pending then finish_render(event.buf, pending.epoch, false) end
         render_pending[event.buf] = nil
       end })
       layout_handlers = true
     end
+    renderer_configured[buf] = true
     local render_ok, render_error = pcall(perf.trace, "harness", "ui.markdown.render", { buf = buf }, function()
       return render_markdown.render({
         buf = buf,

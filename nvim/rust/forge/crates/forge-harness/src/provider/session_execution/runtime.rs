@@ -2906,25 +2906,9 @@ impl Driver {
                     let _ = admitted.send(Err(protocol("abandoned exchange has no live owner")));
                     return;
                 }
-                // A send the provider has not accepted cannot be interrupted: the interrupt
-                // fails or races the send, and the bridge then closes the binding under the
-                // owner's fallback termination. Refuse before any provider call, so the owner
-                // terminates a provider this actor has not touched. A start request that stays
-                // open after its acceptance, as an ACP prompt does for the whole turn, is
-                // interruptible.
-                if self.attempts.iter().any(|(scope, attempt)| {
-                    scope.exchange_id == exchange
-                        && !*attempt.finished.borrow()
-                        && !attempt.submission.record().is_ok_and(|record| {
-                            matches!(
-                                record.delivery,
-                                crate::provider::submission::SubmissionState::Accepted { .. }
-                            )
-                        })
-                }) {
-                    let _ = admitted.send(Err(ProviderError::DeliveryUncertain));
-                    return;
-                }
+                // A send the provider has not accepted is abandoned like any other. The Stop
+                // interrupts it natively, and the attempt's cancellation withdraws the send or
+                // interrupts the turn it started.
                 let _ = admitted.send(Ok(()));
                 self.abandoned_exchanges
                     .insert(exchange.clone(), Some(reply));
@@ -3001,6 +2985,7 @@ impl Driver {
                             && matches!(invocation.host_collection, HostCollection::Settled)
                     })
                 {
+                    self.trace_cancellation(&scope, "already_settled");
                     reply.complete(Ok(()));
                     return;
                 }
@@ -3011,6 +2996,7 @@ impl Driver {
                             .retire_prepared_attempt(&reservation.attempt_id)
                         {
                             Ok(crate::provider::submission::SubmissionRetirement::Cancelled) => {
+                                self.trace_cancellation(&scope, "reservation_prevented");
                                 self.prevented_invocations.insert(
                                     scope,
                                     PreventedInput {
@@ -3024,16 +3010,19 @@ impl Driver {
                                 crate::provider::submission::SubmissionRetirement::Sending
                                 | crate::provider::submission::SubmissionRetirement::Accepted,
                             ) => {
+                                self.trace_cancellation(&scope, "reservation_in_flight");
                                 self.reservations.insert(scope, reservation);
                                 reply.complete(Err(ProviderError::DeliveryUncertain));
                             }
                             Err(error) => {
+                                self.trace_cancellation(&scope, "reservation_unreadable");
                                 self.reservations.insert(scope, reservation);
                                 reply.complete(Err(error));
                             }
                         }
                         return;
                     }
+                    self.trace_cancellation(&scope, "not_admitted");
                     self.cancelled_admissions.insert(scope);
                     reply.complete(Ok(()));
                     return;
@@ -3064,6 +3053,13 @@ impl Driver {
                         CancellationKind::Native
                     }
                 };
+                self.trace_cancellation(
+                    &scope,
+                    match &kind {
+                        CancellationKind::Prevented(_) => "send_prevented",
+                        CancellationKind::Native => "native_interrupt",
+                    },
+                );
                 let commands = self.commands.clone();
                 self.deliveries.spawn(async move {
                     let result = match &kind {
@@ -3105,6 +3101,20 @@ impl Driver {
                 result,
                 reply,
             } => {
+                self.trace.record(
+                    self.owner.session_id().as_str(),
+                    "provider.cancel.finished",
+                    serde_json::json!({
+                        "kind":match &outcome {
+                            CancellationKind::Prevented(_) => "send_prevented",
+                            CancellationKind::Native => "native_interrupt",
+                        },
+                        "exchange_id":scope.exchange_id,
+                        "invocation_id":scope.invocation_id,
+                        "success":result.is_ok(),
+                        "error":result.as_ref().err().map(ToString::to_string),
+                    }),
+                );
                 if result.is_ok() && matches!(outcome, CancellationKind::Native) {
                     match self.state.cancel_unstarted(&scope) {
                         Ok(true) => {
@@ -4315,6 +4325,20 @@ impl Driver {
         false
     }
 
+    /// Record which route a cancellation of `scope` takes, so a Stop that left the provider
+    /// working can be traced to the step that did not interrupt it.
+    fn trace_cancellation(&self, scope: &InvocationScope, kind: &'static str) {
+        self.trace.record(
+            self.owner.session_id().as_str(),
+            "provider.cancel.route",
+            serde_json::json!({
+                "kind":kind,
+                "exchange_id":scope.exchange_id,
+                "invocation_id":scope.invocation_id,
+            }),
+        );
+    }
+
     /// Answer the owner once a stopped exchange owns no invocation.
     fn answer_abandoned(&mut self, exchange: &crate::provider::ExchangeId) {
         if self
@@ -4329,6 +4353,11 @@ impl Driver {
             .get_mut(exchange)
             .and_then(Option::take)
         {
+            self.trace.record(
+                self.owner.session_id().as_str(),
+                "provider.abandon.released",
+                serde_json::json!({"exchange_id":exchange}),
+            );
             let _ = reply.send(Ok(()));
         }
     }
@@ -4373,9 +4402,19 @@ impl Driver {
                 .abandoned_exchanges
                 .get_mut(&invocation.scope.exchange_id)
             {
-                // The owner already stopped this exchange and terminates the provider when the
-                // release fails, so the unproven state is its answer, not a session failure.
+                // The owner already stopped this exchange, so the unproven state is the answer
+                // to its release, not a session failure.
                 if let Some(reply) = reply.take() {
+                    self.trace.record(
+                        self.owner.session_id().as_str(),
+                        "provider.abandon.unproven",
+                        serde_json::json!({
+                            "exchange_id":invocation.scope.exchange_id,
+                            "invocation_id":invocation.scope.invocation_id,
+                            "kind":format!("{failure:?}"),
+                            "state":format!("{:?}", invocation.terminal.as_ref().map(|terminal| terminal.as_ref().map(drop))),
+                        }),
+                    );
                     let _ = reply.send(Err(ProviderError::Observation(failure)));
                 }
                 return;

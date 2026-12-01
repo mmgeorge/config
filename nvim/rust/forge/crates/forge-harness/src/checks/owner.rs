@@ -240,6 +240,46 @@ impl CheckOwnerSender {
     }
 }
 
+/// Read every tool-run receipt under one check runner root.
+fn receipts(root: &std::path::Path) -> anyhow::Result<Vec<CheckToolReceipt>> {
+    let directory = root.join("owner-receipts");
+    if !directory.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let mut receipts = Vec::new();
+    for entry in std::fs::read_dir(directory)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        receipts.push(crate::codec::from_slice(&std::fs::read(path)?)?);
+    }
+    Ok(receipts)
+}
+
+/// List the tool runs whose result authority an explicit Stop retired, oldest first.
+///
+/// Harness delivers no `<check_result>` for these runs. A model that started one before the
+/// Stop still holds its run id and once waited for a result that could not arrive, so the
+/// check tools name these runs in their replies.
+pub(crate) fn retired_runs(root: &std::path::Path) -> anyhow::Result<Vec<String>> {
+    let generation: u64 = match std::fs::read(root.join("check-result-generation.json")) {
+        Ok(bytes) => crate::codec::from_slice(&bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut retired = receipts(root)?
+        .into_iter()
+        .filter(|receipt| {
+            matches!(receipt.state, CheckToolReceiptState::Admitted)
+                && receipt.result_generation < generation
+        })
+        .map(|receipt| receipt.run_id)
+        .collect::<Vec<_>>();
+    retired.sort();
+    Ok(retired)
+}
+
 /// Preserve native admission evidence across a host restart without replaying a reserved operation.
 #[derive(Deserialize, Serialize)]
 struct CheckToolReceipt {
@@ -345,19 +385,7 @@ impl CheckOwnerRuns {
     }
 
     fn receipts(&self) -> anyhow::Result<Vec<CheckToolReceipt>> {
-        let directory = self.runner.root.join("owner-receipts");
-        if !directory.try_exists()? {
-            return Ok(Vec::new());
-        }
-        let mut receipts = Vec::new();
-        for entry in std::fs::read_dir(directory)? {
-            let path = entry?.path();
-            if path.extension().is_none_or(|extension| extension != "json") {
-                continue;
-            }
-            receipts.push(crate::codec::from_slice(&std::fs::read(path)?)?);
-        }
-        Ok(receipts)
+        receipts(&self.runner.root)
     }
 
     /// Retire the result authority of every tool check admitted before an explicit Stop.
@@ -738,8 +766,11 @@ mod tests {
             owner.result_sources()?,
             vec![("run".into(), "exchange".into())]
         );
+        assert!(retired_runs(&owner.runner.root)?.is_empty());
         owner.retire_results()?;
         assert!(owner.result_sources()?.is_empty());
+        // The Stop retired the run, so the check tools can tell the model not to wait for it.
+        assert_eq!(retired_runs(&owner.runner.root)?, vec!["run".to_owned()]);
         Ok(())
     }
 

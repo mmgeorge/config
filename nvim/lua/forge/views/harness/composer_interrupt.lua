@@ -36,10 +36,18 @@ end
 --- Neovim then bypasses the composer's Insert-mode mapping and runs the built-in `i_CTRL-C`, which
 --- leaves Insert mode. The interrupt cancels the turn exactly as the mapping does, so the composer
 --- returns to Insert mode at the same cursor once the cancellation has started.
+---
+--- The cancellation runs one scheduled step after the key, because the built-in `i_CTRL-C` still
+--- has to run. A key typed directly behind the interrupt is handled before that step, so `announce`
+--- runs at the key itself and its result reaches `cancel`: the owner records there that a stop was
+--- pressed, and a prompt submitted behind it follows that stop instead of preceding it.
+---@generic Announced
 ---@param buffer integer
 ---@param is_current fun(): boolean
----@param cancel fun()
-function M.attach(buffer, is_current, cancel)
+---@param cancel fun(announced: Announced?)
+---@param announce? fun(): Announced?
+---@param withdraw? fun(announced: Announced) Called instead of `cancel` when the composer went away first.
+function M.attach(buffer, is_current, cancel, announce, withdraw)
   local namespace = vim.api.nvim_create_namespace("ForgeComposerInterrupt" .. buffer)
   local interrupt = vim.api.nvim_replace_termcodes("<C-c>", true, false, true)
   local pending = false
@@ -61,10 +69,14 @@ function M.attach(buffer, is_current, cancel)
       insertion = { window = window, cursor = vim.api.nvim_win_get_cursor(window) }
     end
     pending = true
+    local announced = announce and announce()
     vim.schedule(function()
       pending = false
-      if not (alive and is_current() and vim.api.nvim_buf_is_valid(buffer)) then return end
-      cancel()
+      if not (alive and is_current() and vim.api.nvim_buf_is_valid(buffer)) then
+        if announced ~= nil and withdraw then withdraw(announced) end
+        return
+      end
+      cancel(announced)
       if insertion then resume_insert(buffer, insertion) end
     end)
   end, namespace)

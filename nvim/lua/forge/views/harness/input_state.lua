@@ -146,6 +146,13 @@ end
 -- drops a staged copy once the exchange holds the message, so the section never lists it twice. A
 -- message the editor is removing is drawn nowhere, so a deleted or retracted entry never
 -- reappears while the host confirms the removal.
+--
+-- A resend copy the host marks `resend_unsettled` is in no list either. A Stop queues that copy
+-- for a send it met in flight and keeps the provider, which can still acknowledge the send until
+-- the Stop's interrupt settles. The host then withdraws the copy or publishes it without the
+-- mark. Drawn from the Stop on, it showed a `delivery unknown` row that vanished a moment later
+-- whenever the provider had taken the prompt. It is no pending submission either, so a second
+-- interrupt in that interval acts as it does on an idle session.
 local function render(state)
   local input = state.input
   local queue, steering, handoff, submitting, retained, known = {}, {}, {}, {}, {}, {}
@@ -189,6 +196,8 @@ local function render(state)
         else
           destination = (input.follow_up[entry.id] or input.waiting_steer[entry.id]) and handoff or submitting
         end
+      elseif entry.resend_unsettled == true then
+        destination = nil
       else
         if host_produced(entry) and entry.delivery == "queued" and not input.follow_up[entry.id]
           and not input.awaiting_claim[entry.id] then

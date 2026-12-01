@@ -1423,6 +1423,24 @@ impl Submission {
                 forge_provider_api::ProviderFailureKind::WrongInvocation,
             ))
         );
+        // A Stop discards a send that is still in flight and keeps the provider, so the
+        // provider can acknowledge that send afterwards. The acknowledgment proves the
+        // delivery the Stop could not, so the record becomes accepted and the owner withdraws
+        // the copy it queued for resend. The record keeps its Stop retirement, which tells
+        // every reader that the stopped exchange no longer settles this input. Input the user
+        // discarded stays discarded.
+        if matches!(record.delivery, SubmissionState::Discarded) {
+            let stopped = record.resends_after_stop();
+            self.store.trace.record(
+                &record.request.harness_session_id,
+                "submission.acceptance.after_discard",
+                json!({"submission_id":record.id,"state":if stopped { "stopped" } else { "discarded" }}),
+            );
+            if !stopped {
+                return Ok(());
+            }
+            record.delivery = SubmissionState::Sending { target: None };
+        }
         ensure!(
             attempt.is_none()
                 || matches!(
@@ -1450,11 +1468,8 @@ impl Submission {
             return Ok(());
         }
         ensure!(
-            !matches!(
-                record.delivery,
-                SubmissionState::Cancelled | SubmissionState::Discarded
-            ),
-            "cancelled or discarded submission cannot be acknowledged"
+            !matches!(record.delivery, SubmissionState::Cancelled),
+            "cancelled submission cannot be acknowledged"
         );
         let target = match &record.delivery {
             SubmissionState::Sending { target } => target.clone(),
@@ -1506,6 +1521,11 @@ impl Submission {
         }
         drop(connection);
         for changed in &changed {
+            // The exchange that sent a Stop-retired input is already cancelled, so nothing
+            // waits to act on its acceptance.
+            if changed.retired_for_stop() {
+                continue;
+            }
             let live = self
                 .store
                 .live

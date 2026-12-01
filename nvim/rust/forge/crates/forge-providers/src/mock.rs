@@ -1775,8 +1775,9 @@ impl MockProvider {
         request: SteeringRequest,
     ) -> Result<session::SteeringAcceptance, ProviderError> {
         let session = self.binding(binding, ProviderOperation::TurnSteer).await?;
-        // A held steer answers only once termination has removed its binding, as a killed
-        // process ends the requests still waiting on it.
+        // A held steer answers once its turn is interrupted, as a provider does that answers a
+        // steer only when the turn ends, or once termination has removed its binding, as a
+        // killed process ends the requests still waiting on it.
         if self
             .control
             .held_steer
@@ -1784,6 +1785,13 @@ impl MockProvider {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(&session.owner)
         {
+            let mut interrupted = session
+                .active
+                .lock()
+                .await
+                .as_ref()
+                .filter(|invocation| invocation.scope == request.scope)
+                .map(|invocation| invocation.cancelled.subscribe());
             loop {
                 let terminated = self.control.terminated.notified();
                 tokio::pin!(terminated);
@@ -1794,7 +1802,22 @@ impl MockProvider {
                         ProviderFailureKind::BindingClosed,
                     ));
                 }
-                terminated.await;
+                let Some(turn) = interrupted.as_mut() else {
+                    terminated.await;
+                    continue;
+                };
+                if *turn.borrow() {
+                    // The interrupted turn refuses the steer below.
+                    break;
+                }
+                tokio::select! {
+                    () = &mut terminated => {}
+                    changed = turn.changed() => {
+                        if changed.is_err() {
+                            interrupted = None;
+                        }
+                    }
+                }
             }
         }
         let _admission = session.admission.lock().await;
@@ -3171,6 +3194,9 @@ async fn run_prompt_inner(
     }
     // Streamed messages the script started, by its own name, with their accumulated text.
     let mut streamed: HashMap<String, (ItemId, String)> = HashMap::new();
+    // A scripted shell command is a command item from its announcement to its completion, as
+    // every real adapter reports one.
+    let mut command_items = std::collections::HashSet::new();
     for step in steps {
         match step {
             TestPromptStep::CollectionBarrier { id } => {
@@ -3408,7 +3434,12 @@ async fn run_prompt_inner(
                 ensure_open(&session, ProviderOperation::TurnStart)?;
                 let event = match event {
                     forge_provider_api::testing::TestToolEvent::Announced { descriptor } => {
-                        ItemEvent::Started(ItemStart::ToolCall(descriptor))
+                        if matches!(descriptor.semantics, tool::ToolSemantics::Command { .. }) {
+                            command_items.insert(id.clone());
+                            ItemEvent::Started(ItemStart::CommandExecution(descriptor))
+                        } else {
+                            ItemEvent::Started(ItemStart::ToolCall(descriptor))
+                        }
                     }
                     forge_provider_api::testing::TestToolEvent::ExecutionStarted => {
                         ItemEvent::Tool {
@@ -3416,12 +3447,17 @@ async fn run_prompt_inner(
                         }
                     }
                     forge_provider_api::testing::TestToolEvent::Completed { outcome } => {
-                        ItemEvent::Completed(ItemCompletion::ToolCall(ToolCompletion {
+                        let completion = ToolCompletion {
                             outcome,
                             descriptor: None,
                             output: None,
                             changes: ProviderChangeSet::default(),
-                        }))
+                        };
+                        ItemEvent::Completed(if command_items.contains(&id) {
+                            ItemCompletion::CommandExecution(completion)
+                        } else {
+                            ItemCompletion::ToolCall(completion)
+                        })
                     }
                 };
                 sink.send_wait(AdapterActivity::Item {

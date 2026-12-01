@@ -41,4 +41,30 @@ T["unmapped_interrupt_cancels_and_restores_insert_mode"] = function()
   MiniTest.expect.equality(child.api.nvim_buf_get_lines(0, 0, -1, true), { "draft text" })
 end
 
+-- A key typed directly behind the interrupt is handled before the scheduled cancellation, so the
+-- stop is announced at the interrupt key and the cancellation receives what was announced. The
+-- step scheduled from the announcement stands for that key: it runs before the cancellation.
+T["interrupt_is_announced_at_the_key_before_the_cancellation_step"] = function()
+  local child = MiniTest.new_child_neovim()
+  child.start({ "-u", "NONE" })
+  MiniTest.finally(function() pcall(child.stop) end)
+  child.lua([[
+    vim.opt.runtimepath:prepend(vim.fn.getcwd() .. "/nvim")
+    _G.order = {}
+    local buffer = vim.api.nvim_get_current_buf()
+    require("forge.views.harness.composer_interrupt").attach(buffer,
+      function() return true end,
+      function(announced) table.insert(_G.order, "cancel:" .. tostring(announced)) end,
+      function()
+        table.insert(_G.order, "announce")
+        vim.schedule(function() table.insert(_G.order, "next step") end)
+        return "stop-1"
+      end)
+  ]])
+  child.type_keys("i")
+  child.type_keys("<C-c>")
+  wait_until(function() return #child.lua_get("_G.order") == 3 end, "the interrupt never reached the cancel callback")
+  MiniTest.expect.equality(child.lua_get("_G.order"), { "announce", "next step", "cancel:stop-1" })
+end
+
 return T

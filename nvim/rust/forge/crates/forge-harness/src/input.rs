@@ -475,7 +475,7 @@ impl SessionInputQueue {
                         crate::provider::submission::SubmissionState::Discarded
                             if channel == InputChannel::User && record.resends_after_stop() =>
                         {
-                            message.queue_resend(submission.receipt_id().clone());
+                            message.queue_resend(submission.receipt_id().clone(), false);
                             state.submitted.insert(message.id.clone());
                         }
                         crate::provider::submission::SubmissionState::Cancelled
@@ -483,6 +483,15 @@ impl SessionInputQueue {
                             cancelled.insert(message.id.clone());
                         }
                     }
+                    message.revision = message
+                        .revision
+                        .checked_add(1)
+                        .context("input message revision exhausted")?;
+                } else if message.resend_unsettled() {
+                    // The Stop that queued this copy never settled its interrupt, and the
+                    // provider it waited on is gone. The copy stays, as after an interrupt that
+                    // brought no acknowledgment.
+                    message.settle_resend();
                     message.revision = message
                         .revision
                         .checked_add(1)
@@ -1219,10 +1228,15 @@ impl SessionInputQueue {
     /// `unproven` names the input whose accepted receipt proves nothing, because the Stop ends
     /// the provider process before the provider showed that it took the input. That input is
     /// queued for resend like a send of unknown delivery.
+    ///
+    /// `interrupted` names the send that the Stop's interrupt settles: the stopped turn's own
+    /// send, when the Stop keeps the provider. The provider can still acknowledge it, so a
+    /// copy queued for it is marked unsettled until [`Self::settle_stop_resend`] decides it.
     pub(crate) fn suspend_for_stop(
         &self,
         operation_id: &str,
         unproven: Option<&str>,
+        interrupted: Option<&forge_provider_api::SubmissionId>,
     ) -> Result<InputUpdate> {
         ensure!(
             self.channel == InputChannel::User,
@@ -1306,7 +1320,9 @@ impl SessionInputQueue {
                 match disposition {
                     StopDisposition::QueuedForResend => {
                         let submission = submission.context("a resend has a receipt")?;
-                        message.queue_resend(submission.receipt_id().clone());
+                        let previous = submission.receipt_id().clone();
+                        let unsettled = interrupted == Some(&previous);
+                        message.queue_resend(previous, unsettled);
                         state.submitted.insert(message.id.clone());
                     }
                     StopDisposition::QueuedUnsent => {
@@ -1381,6 +1397,61 @@ impl SessionInputQueue {
         messages.extend(ahead);
         messages.extend(returned);
         messages.extend(behind);
+    }
+
+    /// Decide the resend copy of a stopped send once the Stop's interrupt has settled.
+    ///
+    /// A Stop that lands while a send is in flight cannot know whether the provider took the
+    /// prompt, so it queues a copy for resend and marks it unsettled. The Stop keeps the
+    /// provider, which can still acknowledge the send before the Stop's interrupt settles.
+    /// `acknowledged` names a send the provider acknowledged by then. That prompt is in the
+    /// provider's conversation as the stopped exchange, and sending the copy would deliver it
+    /// twice, so its copy leaves the queue. A copy that already left the queue is not touched.
+    /// Every other unsettled copy stays and loses its mark, because nothing can acknowledge
+    /// its send any more: it reads as a prompt of unknown delivery from here on.
+    ///
+    /// Call this for every collected Stop, whatever its interrupt answered, so that no copy
+    /// stays unsettled. Returns `None` when the queue holds nothing to decide.
+    pub(crate) fn settle_stop_resend(
+        &self,
+        acknowledged: Option<&forge_provider_api::SubmissionId>,
+    ) -> Result<Option<InputUpdate>> {
+        let mut retained = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("input queue lock poisoned"))?;
+        let mut state = retained.clone();
+        let mut update = InputUpdate::default();
+        if let Some(previous) = acknowledged
+            && let Some(index) = state
+                .snapshot
+                .messages
+                .iter()
+                .position(|message| message.awaits_resend_of(previous))
+        {
+            let message = state.snapshot.messages.remove(index);
+            state.submitted.remove(&message.id);
+            update.removed.push(message.id);
+        }
+        for message in &mut state.snapshot.messages {
+            if !message.resend_unsettled() {
+                continue;
+            }
+            message.settle_resend();
+            message.revision = message
+                .revision
+                .checked_add(1)
+                .context("input message revision exhausted")?;
+            update.upsert.push(message.clone());
+        }
+        if update.removed.is_empty() && update.upsert.is_empty() {
+            return Ok(None);
+        }
+        Self::advance(&mut state.snapshot, &mut update);
+        self.commit(&mut retained, state)?;
+        drop(retained);
+        self.changed.notify_one();
+        Ok(Some(update))
     }
 
     /// Retract the newest user prompt that no owner has claimed yet.

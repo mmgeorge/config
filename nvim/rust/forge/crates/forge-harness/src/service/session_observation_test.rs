@@ -497,9 +497,12 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
     Ok(())
 }
 
-/// A held background terminal still gives an idle conversation work for Stop to retire.
+/// A Stop of an idle conversation leaves a background terminal and its provider alone.
+///
+/// A background terminal belongs to the provider that started it. A Stop interrupts a turn and
+/// never terminates the provider to end a terminal, so with no turn running it has no work.
 #[tokio::test]
-async fn stop_from_idle_retires_the_background_terminal_binding() -> Result<()> {
+async fn stop_from_idle_keeps_the_background_terminal_binding() -> Result<()> {
     use crate::exchange::command::{
         CancelExchangeRequest, CancellationOutcome, Command, CommandOutcome,
     };
@@ -542,13 +545,23 @@ async fn stop_from_idle_retires_the_background_terminal_binding() -> Result<()> 
         })
         .await?;
     let bound = std::time::Duration::from_secs(2);
+    let terminal_changes = || -> Result<Vec<serde_json::Value>> {
+        Ok(controller
+            .publications
+            .after(None, std::num::NonZeroU16::new(100).unwrap())?
+            .iter()
+            .map(|publication| publication.event().payload.clone())
+            .filter(|payload| payload["kind"] == "terminals_changed")
+            .collect())
+    };
     tokio::time::timeout(bound, async {
-        while !provider.terminals_present(&owner).await {
+        while terminal_changes()?.is_empty() {
             tokio::task::yield_now().await;
         }
+        Ok::<_, anyhow::Error>(())
     })
     .await
-    .context("terminal inventory never reached the owner")?;
+    .context("terminal inventory never reached the owner")??;
 
     let result = tokio::time::timeout(
         bound,
@@ -557,38 +570,18 @@ async fn stop_from_idle_retires_the_background_terminal_binding() -> Result<()> 
             .execute_command(Command::CancelExchange(CancelExchangeRequest::default())),
     )
     .await
-    .context("Stop did not acknowledge terminal work")??;
+    .context("Stop did not answer")??;
     assert!(matches!(
         result.outcome,
-        CommandOutcome::Cancelled(CancellationOutcome::Stopped)
+        CommandOutcome::Cancelled(CancellationOutcome::NoWork)
     ));
-    let snapshot = controller.observer.snapshot()?;
+    assert_eq!(provider.ready_binding(&owner).as_ref(), Some(&old_binding));
     assert!(
-        snapshot
-            .exchange
+        terminal_changes()?
             .iter()
-            .all(|exchange| exchange.state() == crate::exchange::ExchangeState::Complete)
+            .all(|payload| payload["data"]["terminal"] != json!([])),
+        "the Stop cleared the terminal inventory"
     );
-    assert!(controller.coordinator.submissions.snapshot()?.suspended);
-    tokio::time::timeout(bound, async {
-        loop {
-            let terminal_cleared = controller
-                .publications
-                .after(None, std::num::NonZeroU16::new(100).unwrap())?
-                .iter()
-                .any(|publication| {
-                    let payload = &publication.event().payload;
-                    payload["kind"] == "terminals_changed"
-                        && payload["data"]["terminal"] == json!([])
-                });
-            if terminal_cleared && provider.ready_binding(&owner).as_ref() != Some(&old_binding) {
-                break Ok::<_, anyhow::Error>(());
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("the stopped terminal remained in the live inventory")??;
     controller.finish_exchange_owner().await?;
     reader.abort();
     Ok(())

@@ -194,6 +194,10 @@ pub struct ProviderIntegration {
     /// Register a private, binding-owned HTTP endpoint for Harness tools.
     #[serde(skip)]
     pub host_tool_endpoint: bool,
+    /// Advertise shortened definitions for large Harness tools, because the provider drops a
+    /// tool whose definition does not fit its declaration budget.
+    #[serde(skip)]
+    pub compact_tool_definitions: bool,
     pub background_generation: bool,
     /// Generate text in fresh history separate from the main conversation.
     pub isolated_generation: bool,

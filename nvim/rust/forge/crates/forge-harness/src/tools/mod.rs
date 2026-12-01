@@ -1,4 +1,5 @@
 mod authority;
+mod compact;
 pub(crate) mod control_server;
 pub(crate) mod control_session;
 mod error;

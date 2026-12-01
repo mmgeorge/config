@@ -236,24 +236,39 @@ impl TurnTransaction {
         )
     }
 
-    /// Report whether the exchange may own processes that only a termination ends.
+    /// Name this turn's send, which a Stop that keeps the provider leaves for it to answer.
     ///
-    /// A provider's interrupt ends the wrapper it launched for a command and can leave the
-    /// command itself running, so a Stop with a tool call in progress terminates the provider
-    /// and sweeps its process tree. Codex, interrupted during a shell command, kept the
-    /// provider and left the command to write its file 25 seconds later. A finished command
-    /// counts as well, because a provider can end the call and leave the command running:
-    /// Antigravity moved a slow command to the background, reported the call over, and an
-    /// interrupt-path Stop then left that command alive.
-    pub(crate) fn may_own_processes(&self) -> bool {
-        match self {
-            Self::Running { transaction, .. } | Self::Finalizing { transaction, .. } => {
-                transaction.state.interaction.tools().any(|(_, tool)| {
-                    tool.kind == "command" || tool.state() == crate::turn::ToolState::Running
-                })
-            }
-            Self::Admitting(_) | Self::Done(_) | Self::Transitioning => false,
-        }
+    /// The provider can acknowledge the send until the Stop's interrupt settles, so a copy the
+    /// Stop queues for it stays unsettled until then.
+    pub(crate) fn interrupted_send(&self) -> Option<forge_provider_api::SubmissionId> {
+        let (Self::Running { transaction, .. } | Self::Finalizing { transaction, .. }) = self
+        else {
+            return None;
+        };
+        transaction
+            .request
+            .submission
+            .as_ref()
+            .map(|submission| submission.receipt_id().clone())
+    }
+
+    /// Name this turn's send once the provider acknowledged it.
+    ///
+    /// A Stop that met the send in flight queued a copy for resend. The owner reads this after
+    /// the Stop's interrupt settled, and withdraws that copy when the provider took the prompt.
+    pub(crate) fn acknowledged_send(&self) -> Result<Option<forge_provider_api::SubmissionId>> {
+        let (Self::Running { transaction, .. } | Self::Finalizing { transaction, .. }) = self
+        else {
+            return Ok(None);
+        };
+        let Some(submission) = transaction.request.submission.as_ref() else {
+            return Ok(None);
+        };
+        Ok(matches!(
+            submission.record()?.delivery,
+            crate::provider::submission::SubmissionState::Accepted { .. }
+        )
+        .then(|| submission.receipt_id().clone()))
     }
 
     /// Name the opening user input whose acceptance a terminating Stop cannot rely on.

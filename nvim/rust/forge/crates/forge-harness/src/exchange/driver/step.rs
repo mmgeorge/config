@@ -161,7 +161,6 @@ impl ExchangeDriver {
         // Read admission again, because the turn started above changes its facts.
         let run_turn_effects = self.admission(services, state, closed).run_turn_effects;
         if let Some(runtime) = state.foreground.as_mut() {
-            self.command_residue |= runtime.transaction.may_own_processes();
             let gate = if run_turn_effects {
                 ForegroundEffectGate::Open
             } else {
@@ -658,16 +657,10 @@ impl ExchangeDriver {
         };
         let provider = broker.lock().await.provider_handle();
         let owner = crate::provider::ThreadOwner::root(session_id);
-        let (terminals, opening) = tokio::join!(
-            provider.terminals_present(&owner),
-            provider.opening_pending(&owner),
-        );
-        // Commands of earlier turns can still run on this provider, reported or not.
-        let terminals = terminals || self.command_residue;
+        let opening = provider.opening_pending(&owner).await;
         let mut provider_work = state.foreground.is_some()
             || self.input_delivery.is_some()
             || !self.steering.is_empty()
-            || terminals
             || opening;
         let child_work = services.children.collection_count().has_work();
         let active = provider_work
@@ -686,24 +679,13 @@ impl ExchangeDriver {
         let mut broker = broker.lock().await;
         let mut stops_work = false;
         let mut quiescence = None;
-        // A root interrupt reaches only the root turn. Terminals, an opening provider, and
-        // child agents are outside it, so their presence selects termination. So does a send
-        // the provider has not answered with the turn's start: an interrupt cannot prove that
-        // such a send was withdrawn, and a provider can run it after reporting the abort. An
-        // unsent turn terminates too, because its send can start between this commit and the
-        // interrupt, which then meets the same in-flight send. A running tool call
-        // or any command of the exchange terminates as well, because an interrupt can leave
-        // the command's own processes alive. A steer the provider has not answered
-        // terminates too: the interrupt aborts that send, Antigravity then fails both
-        // requests, and the Stop would end in a provider failure notice and a restart anyway.
-        let mut interrupt = !terminals
-            && !opening
-            && !child_work
-            && self.steering.is_empty()
-            && state.foreground.as_ref().is_some_and(|runtime| {
-                !runtime.transaction.may_own_processes()
-                    && runtime.transaction.dispatch_stage() == crate::broker::DispatchStage::Settled
-            });
+        // A Stop sends the provider's own interrupt and keeps the provider, in every state of
+        // the turn: a command running or finished, a background terminal, a send the provider
+        // has not answered, an unanswered steer, and an opening provider. What the interrupt
+        // leaves behind is the provider's to end. Forge does not terminate and restart a
+        // provider to stop a turn. Child agents are the one exception, because a root
+        // interrupt does not reach their sessions.
+        let mut interrupt = !child_work;
         let result = (|| -> anyhow::Result<_> {
             let native_children = broker.live_native_child_parents();
             let native_child_work = native_children
@@ -734,6 +716,30 @@ impl ExchangeDriver {
                     || task_has_work
                     || !services.check_inbox.snapshot()?.messages.is_empty());
             if stops_work {
+                // The trace store keeps only allowlisted scalar fields, so the choice between
+                // interrupt and termination goes into `route`, the send's progress into
+                // `stage`, and every blocker of an interrupt into `kind`.
+                let foreground = state.foreground.as_ref();
+                let blockers = [
+                    (child_work, "child_work"),
+                    (native_child_work, "native_child_work"),
+                ]
+                .into_iter()
+                .filter_map(|(blocks, name)| blocks.then_some(name))
+                .collect::<Vec<_>>()
+                .join(",");
+                trace.record(
+                    session_id,
+                    "exchange.stop.path",
+                    serde_json::json!({
+                        "update_step": step,
+                        "route": if interrupt { "interrupt" } else { "terminate" },
+                        "kind": blockers,
+                        "stage": foreground.map(|runtime| {
+                            format!("{:?}", runtime.transaction.dispatch_stage())
+                        }),
+                    }),
+                );
                 let checks = services.checks.retire_active();
                 if provider_work || child_work {
                     services.cancellation.request();
@@ -788,17 +794,34 @@ impl ExchangeDriver {
                 }
             }
             if stops_work {
-                let unproven = state
-                    .foreground
-                    .as_ref()
-                    .map(|runtime| runtime.transaction.stop_unproven_prompt())
-                    .transpose()?
-                    .flatten();
-                input.push(
-                    services
-                        .input
-                        .suspend_for_stop(id.as_str(), unproven.as_deref())?,
-                );
+                // Only a Stop that terminates the provider can lose an input the adapter
+                // already handed over. An interrupted provider keeps the input it accepted.
+                let unproven = if interrupt {
+                    None
+                } else {
+                    state
+                        .foreground
+                        .as_ref()
+                        .map(|runtime| runtime.transaction.stop_unproven_prompt())
+                        .transpose()?
+                        .flatten()
+                };
+                // An interrupted provider can still acknowledge the turn's own send, which
+                // decides the copy this Stop queues for it. The turn's collection settles
+                // that copy, and every Stop with a foreground turn starts one.
+                let interrupted = if interrupt {
+                    state
+                        .foreground
+                        .as_ref()
+                        .and_then(|runtime| runtime.transaction.interrupted_send())
+                } else {
+                    None
+                };
+                input.push(services.input.suspend_for_stop(
+                    id.as_str(),
+                    unproven.as_deref(),
+                    interrupted.as_ref(),
+                )?);
             }
             let (outcome, mut events) = if stops_work {
                 let unrecorded_provider_work = state
@@ -843,14 +866,15 @@ impl ExchangeDriver {
                 .execution_registry()
                 .existing_owner(&crate::provider::ThreadOwner::root(session_id))
             {
-                // An interrupted actor keeps running; the collection fences it only when the
-                // interrupt falls back to termination.
+                // An interrupted actor keeps running. Only a Stop that also ends child agents
+                // fences it, because that Stop terminates the provider.
                 Ok(Some(actor)) if interrupt => engine = Some(actor),
                 Ok(Some(actor)) => actor.begin_forced_stop(),
-                Ok(None) => interrupt = false,
+                // No actor means no turn reached the provider, so there is nothing to
+                // interrupt and nothing to terminate.
+                Ok(None) => {}
                 Err(error) => {
-                    interrupt = false;
-                    tracing::error!(session_id, %error, "could not fence stopped execution actor")
+                    tracing::error!(session_id, %error, "could not read the stopped execution actor")
                 }
             }
         }
@@ -880,6 +904,7 @@ impl ExchangeDriver {
                     settlement,
                     children,
                     quiescence,
+                    publications: services.publications.clone(),
                 },
                 services.permissions.clone(),
                 session_id.clone(),

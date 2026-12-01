@@ -495,6 +495,20 @@ impl SlowCollectionFixture {
             .count()
     }
 
+    /// List the names of the events the session trace holds, in order.
+    fn trace_events(&self) -> Result<Vec<String>> {
+        let session = self.controller.observer.session_id();
+        let _ = self.controller.trace.flush();
+        let path = self.controller.trace.session_status(session).path;
+        std::fs::read_to_string(path)?
+            .lines()
+            .map(|line| {
+                let record: serde_json::Value = serde_json::from_str(line)?;
+                Ok(record["event"].as_str().unwrap_or_default().to_owned())
+            })
+            .collect()
+    }
+
     /// Cancel the running prompt as the editor's `Ctrl+C` does and wait for its retraction.
     async fn cancel_restoring_prompt(&self) -> Result<()> {
         use crate::exchange::command::{CancelExchangeRequest, CancelledInputPolicy, Command};
@@ -754,7 +768,8 @@ async fn owner_overdue_reconfiguration_preserves_stopped_clock_and_uncertain_sta
             "cleanup timeout was not persisted on its original exchange: {retained}");
         let status = crate::session::state_machine::SessionPhase::resolve_status(None, None, Some(&exchange));
         ensure!(matches!(status, crate::session::state_machine::SessionPhase::Stopping {
-            collection: crate::exchange::ExchangeCollection::TimedOut
+            collection: crate::exchange::ExchangeCollection::TimedOut,
+            ..
         }) && !status.animated(), "overdue cleanup still advertises active generation");
         ensure!(exchange.elapsed(exchange.created_at_ms + 2_000_000) == exchange.duration_ms(),
             "overdue cleanup kept accumulating display duration");
@@ -961,11 +976,14 @@ async fn repeated_stop_keeps_the_committed_exchange_cancelled() -> Result<()> {
     fixture.finish(scenario).await
 }
 
-/// A stop that fails while the prompt is still held before dispatch leaves the session usable.
+/// A Stop whose interrupt the adapter fails restores the unsent prompt, reports the cause, and
+/// leaves the session usable.
 ///
-/// Restoring Stop acknowledges the definitely unsent prompt and replaces its provider binding.
+/// The Stop sends the provider's own interrupt. The adapter answers it with a failure, which
+/// leaves the provider's state unknown, so the user reads the cause and the provider restarts
+/// as after any such failure.
 #[tokio::test(start_paused = true)]
-async fn stopping_a_prompt_before_dispatch_restores_it_and_allows_new_input() -> Result<()> {
+async fn a_stop_whose_interrupt_fails_reports_it_and_allows_new_input() -> Result<()> {
     let mut fixture =
         slow_collection_fixture(Duration::ZERO, CollectionBoundary::HeldBeforeDispatch).await?;
     let scenario = async {
@@ -982,7 +1000,39 @@ async fn stopping_a_prompt_before_dispatch_restores_it_and_allows_new_input() ->
             }),
             "the unsent draft did not survive Stop"
         );
-        fixture.run_prompt(804, "New prompt after Stop").await
+        let reported = loop {
+            let changed = fixture.events_changed.notified();
+            let reported = fixture
+                .events
+                .lock()
+                .expect("fixture events poisoned")
+                .iter()
+                .find(|(_, event)| event["payload"]["code"] == "stop_interrupt_failed")
+                .map(|(_, event)| event["payload"]["text"].as_str().unwrap_or_default().to_owned());
+            if let Some(reported) = reported {
+                break reported;
+            }
+            changed.await;
+        };
+        ensure!(
+            reported.contains("failed the Stop's interrupt at step `cancel`")
+                && reported.contains("restarts the provider"),
+            "the failed interrupt was reported without its step or recovery: {reported}"
+        );
+        fixture.run_prompt(804, "New prompt after Stop").await?;
+        let trace = fixture.trace_events()?;
+        for event in [
+            "exchange.stop.interrupt.started",
+            "provider.cancel.route",
+            "provider.cancel.finished",
+            "exchange.stop.interrupt.finished",
+        ] {
+            ensure!(
+                trace.iter().any(|traced| traced == event),
+                "the trace does not record {event}: {trace:?}"
+            );
+        }
+        Ok(())
     }
     .await;
     fixture.finish(scenario).await
@@ -1383,7 +1433,10 @@ async fn stop_revokes_task_creation_while_control_is_held() -> Result<()> {
 }
 
 /// A settings change waiting for a native interrupt cannot occupy the lane ahead of Stop.
-#[tokio::test]
+///
+/// The provider never answers the interrupt, and the paused clock runs the Stop's interrupt
+/// deadline out at once.
+#[tokio::test(start_paused = true)]
 async fn stop_supersedes_a_settings_change_collecting_the_foreground() -> Result<()> {
     use crate::provider::mock_response::MockResponseCommand;
 

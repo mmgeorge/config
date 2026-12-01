@@ -879,7 +879,7 @@ it to resume the queue in its order. Submitting a new prompt also resumes the qu
 that prompt runs first, ahead of the explicitly queued follow-ups and of any message the
 interrupt returned to the queue. If you interrupt that prompt too, it joins the queue behind
 the messages earlier interrupts returned: they wait in the order you sent them, ahead of
-the explicitly queued follow-ups, and a resume runs the oldest first. Ctrl-C with nothing running leaves the queue in its current state, including a steer an earlier Ctrl-C returned to it unsent. A queued message that is interrupted before the provider takes it stays at its place in the queue marked `[failed]`, ahead of the messages queued after it, and the retry key sends it first. With a child
+the explicitly queued follow-ups, and a resume runs the oldest first. Ctrl-C with nothing running leaves the queue in its current state, including a steer an earlier Ctrl-C returned to it unsent. A queued message that is interrupted before the provider takes it stays at its place in the queue marked `[failed]`, ahead of the messages queued after it, and the retry key sends it first. Each press retries one failed message: with two failed messages in the queue, press the key once for each, and the queue heading reads `retry` until none is left and `resume` after that. With a child
 timeline selected, Ctrl-C interrupts that child and leaves the composer draft in place.
 A message sent to a selected child returns to the composer if the child rejects it.
 
@@ -888,26 +888,41 @@ provisional exchange and keeps the prompt in the paused queue as an unsent entry
 can retry or edit, without waiting for the provider to restart. The composer keeps
 whatever you typed meanwhile. A prompt the provider accepted stays in the
 cancelled exchange. When the delivery of a prompt or steer is unknown, Forge queues
-one copy marked `delivery unknown · queued for resend`. That includes a prompt the
-provider had accepted but shown no sign of starting when the Stop ended its process. Sending a new prompt or resuming
-the queue also releases that copy. You can edit or remove it first.
+one copy marked `delivery unknown · queued for resend`. The provider can still confirm
+the stopped turn's own prompt while it handles the interrupt, so the copy of that prompt
+appears only once the interrupt has settled without a confirmation. A prompt the
+provider confirms by then is part of the cancelled exchange, and no copy is shown.
+Sending a new prompt or resuming the queue also releases a copy that remains. You can
+edit or remove it first.
 
-Ctrl-C keeps the provider process when no turn has run a shell command on it, so the
-next prompt starts without a provider restart. Once a turn has run a shell command, the
-next Ctrl-C ends the provider process and every process it started, then restarts the
-provider, because a command can outlive the turn that ran it. Ctrl-C also restarts the
-provider when it lands while a tool call is running, before the provider has answered the
-prompt, or while a steering message is unanswered. That includes Ctrl-C with
-nothing running: it ends a command the provider left in the background. The first prompt
-after such a restart takes a few seconds longer. Ctrl-C does not interrupt a context
-compaction that the provider has already begun, which runs to its end.
+Ctrl-C sends the provider's own interrupt and keeps the provider process and its
+conversation, whatever the turn was doing: answering, running a tool or a shell command,
+waiting for the provider to confirm the prompt, or holding an unanswered steering
+message. Forge does not end the provider's processes to stop a turn. A command that
+the provider leaves running after its interrupt is the provider's to end, and Ctrl-C
+with nothing running does not end it either. The exception is a turn with child agents:
+a root interrupt does not reach them, so Forge ends the provider processes and restarts
+the provider. Ctrl-C does not interrupt a context compaction that the provider has
+already begun, which runs to its end.
+
+The session reads as stopped as soon as you press Ctrl-C, and a prompt, `/goal resume`,
+`/plan resume`, or `/task resume` sent afterwards reads as working at once. The provider
+may still be handling the interrupt in the background, and the new work starts when it
+has. Forge warns after 5 seconds without an answer to the interrupt. After 20 seconds,
+or when the provider fails the interrupt, Forge reports an interrupt timeout or failure
+that names the step it waited on, then restarts the provider, since its state is
+unknown. A prompt still queued behind the interrupt runs on the restarted provider, and
+a turn the host had already admitted fails with the same error.
 
 Antigravity confirms a prompt only when its turn ends. Forge therefore treats a prompt as
 accepted once Antigravity shows activity for it, such as reasoning, answer text, or a tool
 call, and a Stop after that point keeps the prompt in the cancelled exchange without a
-copy. A Stop before the first activity leaves the delivery unknown, and so does a Stop
-while a steering message is still unanswered, because Antigravity does not say which
-message its output answers.
+copy. A Stop before the first activity leaves the delivery unknown until Antigravity
+answers the interrupt. It normally confirms the prompt with the cancelled turn's result
+within a fraction of a second, and the prompt then stays in the cancelled exchange
+without a copy. A Stop while a steering message is still unanswered keeps that message
+queued as a `delivery unknown` copy, because Antigravity does not say which message its
+output answers.
 
 Stopping the first turn of a goal or plan preserves its start row. A goal or plan
 stopped before its first turn begins has no row yet, and the row appears when you

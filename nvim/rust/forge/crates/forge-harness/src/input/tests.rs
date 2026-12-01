@@ -394,7 +394,7 @@ fn idle_stop_leaves_a_prompt_the_paused_queue_holds() -> Result<()> {
         operation
     };
     input.apply(automatic("held-steer"))?;
-    input.suspend_for_stop("stop", None)?;
+    input.suspend_for_stop("stop", None, None)?;
     let held = input.snapshot()?;
 
     assert!(

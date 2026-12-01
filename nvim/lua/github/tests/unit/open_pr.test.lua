@@ -126,11 +126,12 @@ T["open_pr"] = function()
     end,
   })
   package.loaded["ai"] = { generate = function() error("PR generation bypassed Harness") end }
-  package.loaded["forge.integrations.background_settings"] = {
+  -- PR descriptions use the settings saved for commit generation, not the Background ones.
+  package.loaded["forge.integrations.commit_settings"] = {
     request = function(_, _, callback) callback({ settings = { provider = "fixture_gamma" } }) end,
     selection = function(snapshot)
-      return { provider = snapshot.settings.provider, model = "test-background-model", reasoning_effort = "low" },
-        { model = "test-background-model", thinking = "low" }
+      return { provider = snapshot.settings.provider, model = "test-commit-model", reasoning_effort = "low" },
+        { model = "test-commit-model", thinking = "low" }
     end,
   }
   vim.notify = function(message) notices[#notices + 1] = tostring(message) end
@@ -145,7 +146,7 @@ T["open_pr"] = function()
         assert(params.workspace == root and params.comparison == "pull_request", "PR generation lost workspace")
         assert(params.head == captured_head, "PR generation lost its captured HEAD")
         assert(params.generation ~= nil and params.generation.reasoning_effort == "low", "PR generation lost Harness configuration")
-        eq(params.generation.provider.kind, "fixture_gamma", { fail_reason = "PR generation ignored the saved Background provider" })
+        eq(params.generation.provider.kind, "fixture_gamma", { fail_reason = "PR generation ignored the saved commit provider" })
         generated_model = params.generation.model
         generated_prompt = params.input
         if generation_failure then callback(nil, generation_failure) return end
@@ -331,7 +332,7 @@ T["open_pr"] = function()
       return vim.tbl_contains(buffer.lines(0), "Base: main")
     end, "create flow base confirmation did not render", { context = notice_text })
     keymap.feed("y", "x")
-    wait_until(function() return generated_model == "test-background-model" end, "PR create did not use saved Background model", { context = notice_text })
+    wait_until(function() return generated_model == "test-commit-model" end, "PR create did not use the saved commit model", { context = notice_text })
     assert(generated_prompt:find(open_pr._pr_system_prompt_for_test, 1, true), "PR generation lost its response instructions")
     assert(
       generated_prompt:find("Compact diff context:", 1, true) ~= nil,

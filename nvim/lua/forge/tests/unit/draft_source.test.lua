@@ -25,7 +25,8 @@ T["draft_source"] = function()
   local state = comments.attach(buffer, window, { "First", "Last WaveDirector Weapon" }, {}, {
     source_provider = function() return source end,
   })
-  local replica = { sequence = { count = function() return 0 end } }
+  -- The canonical document has 44 rows, of which the buffer shows the first and the last.
+  local replica = { row_count = 44, sequence = { count = function() return 0 end } }
   mapping.attach(replica, state, source)
   assert(replica.physical_row(43) == 1)
   assert(replica.physical_row(12) == 1, "omitted canonical rows must resolve to the following source boundary")

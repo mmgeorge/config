@@ -667,6 +667,21 @@ impl CheckToolScope {
         if let Some(authority) = &self.task_authority {
             authority.validate_scope()?;
         }
+        let mut result = result;
+        if matches!(name, "check_run" | "check_status" | "check_list")
+            && let Some(reply) = result.as_object_mut()
+        {
+            let retired = super::owner::retired_runs(&self.runner.root)?;
+            if !retired.is_empty() {
+                reply.insert(
+                    "stopped_runs".into(),
+                    json!({
+                        "run_ids": retired,
+                        "note": "A user interrupt stopped these runs. No check_result will be delivered for them, so do not wait for one. Run a check again when its result is still needed.",
+                    }),
+                );
+            }
+        }
         Ok(serde_json::to_string(&result)?)
     }
 

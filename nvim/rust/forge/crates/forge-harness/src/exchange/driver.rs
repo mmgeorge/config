@@ -93,13 +93,6 @@ pub(crate) struct ExchangeDriver {
     acceptance_followers: Vec<(CommandId, super::queue::QueuedCommand)>,
     input_receipts: InputReceipts,
     input_delivery: Option<InputDeliveryRun>,
-    /// A turn ran a shell command on the provider process that is still in use.
-    ///
-    /// A provider can end a command's tool call, and the turn, while the command runs on:
-    /// Antigravity moves a slow command to the background and reports no terminal for it. Only
-    /// a termination sweeps the provider's process tree, so a Stop terminates while this is
-    /// set, including an idle Stop. The provider restart clears it.
-    command_residue: bool,
     question_inputs: super::question_input::QuestionInputs,
     check_results: super::check_result::CheckResults,
     question_waits: super::question_wait::QuestionWaits,
@@ -189,7 +182,6 @@ impl ExchangeDriver {
             acceptance_followers: Vec::new(),
             input_receipts: InputReceipts::default(),
             input_delivery: None,
-            command_residue: false,
             question_inputs: super::question_input::QuestionInputs::default(),
             check_results: super::check_result::CheckResults::default(),
             question_waits: super::question_wait::QuestionWaits::default(),
@@ -624,6 +616,26 @@ impl ExchangeDriver {
         };
         match update {
             Ok(update) => {
+                // Explain a submission that stays in a paused queue: `operation_id` is the
+                // queue control the client says it follows, `route` whether the submission
+                // resumed the queue, and `state` the queue's state after the commit.
+                trace.record(
+                    session,
+                    "exchange.input.applied",
+                    serde_json::json!({
+                        "command_id": run.command.record.request.id.as_str(),
+                        "update_step": step,
+                        "operation_id": match &run.command.record.request.input_control {
+                            super::command::InputControl::Observed { after, .. } => {
+                                after.as_ref().map(|id| id.as_str().to_owned())
+                            }
+                            super::command::InputControl::AtExecution => None,
+                        },
+                        "route": if update.prepend { "resumed" } else { "kept" },
+                        "state": if update.suspended { "suspended" } else { "delivering" },
+                        "error_code": update.error.as_deref(),
+                    }),
+                );
                 if update.error.is_none()
                     && !update.suspended
                     && update
@@ -1404,6 +1416,8 @@ struct FailedForeground {
     catalog: Option<Box<crate::provider::ProviderCatalogRequest>>,
     unpublished: Vec<crate::broker::publication::SessionUpdate>,
     stop: Option<StopCollection>,
+    /// Why a Stop's native interrupt did not settle, worded for the user.
+    stop_failure: Option<String>,
     stopped_settlement: Option<Arc<crate::provider::session_execution::SettlementCell>>,
     collected_children: Vec<(crate::provider::ThreadOwner, String)>,
 }
@@ -1537,11 +1551,19 @@ fn retain_publication(
     Ok(())
 }
 
-/// Bound the native interrupt an explicit Stop sends before it terminates the provider.
+/// Bound how long an explicit Stop waits for the provider to answer its native interrupt.
 ///
 /// The Stop is already committed and visible when the interrupt is sent, so this deadline only
-/// bounds how long the next prompt can wait for a provider that ignores its interrupt.
-const STOP_INTERRUPT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+/// bounds how long the next prompt can wait for a provider that ignores its interrupt. The
+/// provider is kept either way. An interrupt that outlives the deadline is reported as
+/// `stop_interrupt_timeout`, and the prompts that waited behind it fail with that cause.
+const STOP_INTERRUPT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Wait this long for the interrupt before warning the user that it is still outstanding.
+const STOP_INTERRUPT_WARNING: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Name the steps of a Stop's interrupt, in order, for its trace records.
+const STOP_INTERRUPT_STEPS: [&str; 4] = ["abandon", "cancel", "release", "done"];
 
 /// Bound the termination of a stopped provider and its child agents.
 ///
@@ -1553,7 +1575,7 @@ const STOP_TERMINATION_DEADLINE: std::time::Duration = std::time::Duration::from
 /// Record how an explicit Stop ended the provider work it stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StopCollection {
-    /// The provider settled its own interrupt. Its process and conversation stay usable.
+    /// The Stop sent the provider's own interrupt. Its process and conversation are kept.
     Interrupted,
     /// The provider processes were terminated, so the provider restarts before the next turn.
     Terminated,
@@ -1564,9 +1586,9 @@ enum ForegroundRetirement {
     Interrupt,
     /// Collect an explicit Stop that the owner already committed.
     ///
-    /// The root turn is interrupted natively when `interrupt` holds. The provider is terminated
-    /// when the interrupt fails or outlives `STOP_INTERRUPT_DEADLINE`, and whenever the stopped
-    /// work includes anything a root interrupt cannot reach.
+    /// The root turn is interrupted natively when `interrupt` holds, and the provider is kept
+    /// whatever the interrupt answers. The provider is terminated only when the Stop also ends
+    /// child agents, whose sessions a root interrupt does not reach.
     Stop {
         interrupt: bool,
         engine: Option<Arc<crate::provider::session_execution::SessionExecution>>,
@@ -1574,6 +1596,8 @@ enum ForegroundRetirement {
         settlement: Option<Arc<crate::provider::session_execution::SettlementCell>>,
         children: Vec<crate::broker::ChildStopTarget>,
         quiescence: crate::agent::AgentQuiescence,
+        /// Carries the warning for an interrupt that is slow to settle.
+        publications: Arc<super::publication::SessionPublications>,
     },
 }
 
@@ -1599,6 +1623,7 @@ async fn collect_failed_foreground(
     }
     let owner = crate::provider::ThreadOwner::root(&session);
     let mut stop = None;
+    let mut stop_failure = None;
     let stopped_settlement = match &retirement {
         ForegroundRetirement::Interrupt => None,
         ForegroundRetirement::Stop { settlement, .. } => settlement.clone(),
@@ -1634,24 +1659,132 @@ async fn collect_failed_foreground(
                 provider,
                 children,
                 quiescence,
+                publications,
                 ..
             } => {
-                if interrupt
-                    && let Some((engine, Ok(Some(scope)))) = invocation
-                    && matches!(
-                        tokio::time::timeout(STOP_INTERRUPT_DEADLINE, async {
-                            let release =
-                                engine.abandon_exchange(scope.exchange_id.clone()).await?;
-                            engine.cancel_exchange(scope).await?;
-                            release.released().await
-                        })
-                        .await,
-                        Ok(Ok(()))
-                    )
-                {
-                    stop = Some(StopCollection::Interrupted);
-                    drop(quiescence);
-                    return Ok(());
+                if interrupt {
+                    // The provider's own interrupt is the whole Stop, and the provider keeps
+                    // its process and its conversation. The user is warned once the interrupt
+                    // has gone unanswered for `STOP_INTERRUPT_WARNING`. Only an interrupt that
+                    // fails or stays unanswered for `STOP_INTERRUPT_DEADLINE` is an error: it
+                    // is reported, and the provider, whose state is then unknown, restarts.
+                    //
+                    // `exchange.stop.interrupt.finished` names how the interrupt ended, so a
+                    // Stop that did not end the turn can be traced to its cause: `settled`,
+                    // `failed` or `timeout` with the step that did not finish, or the reason
+                    // no interrupt was sent.
+                    let started = tokio::time::Instant::now();
+                    let step = std::sync::atomic::AtomicUsize::new(0);
+                    let reached =
+                        || STOP_INTERRUPT_STEPS[step.load(std::sync::atomic::Ordering::Relaxed)];
+                    let (outcome, error) = match invocation {
+                        Some((engine, Ok(Some(scope)))) => {
+                            trace.record(
+                                &session,
+                                "exchange.stop.interrupt.started",
+                                serde_json::json!({"exchange_id":scope.exchange_id.to_string()}),
+                            );
+                            let advance =
+                                || step.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let interrupt = async {
+                                let release =
+                                    engine.abandon_exchange(scope.exchange_id.clone()).await?;
+                                advance();
+                                engine.cancel_exchange(scope).await?;
+                                advance();
+                                release.released().await?;
+                                advance();
+                                Ok::<_, crate::provider::ProviderError>(())
+                            };
+                            tokio::pin!(interrupt);
+                            let interrupted = match tokio::time::timeout(
+                                STOP_INTERRUPT_WARNING,
+                                &mut interrupt,
+                            )
+                            .await
+                            {
+                                Ok(result) => Ok(result),
+                                Err(_) => {
+                                    trace.record(
+                                        &session,
+                                        "exchange.stop.interrupt.slow",
+                                        serde_json::json!({
+                                            "stage":reached(),
+                                            "elapsed_ms":started.elapsed().as_secs_f64() * 1000.0,
+                                        }),
+                                    );
+                                    let warning = forge_protocol::message::SessionEvent {
+                                        session_id: session.clone(),
+                                        event: "provider_event".into(),
+                                        payload: serde_json::json!({
+                                            "kind":"error",
+                                            "code":"stop_interrupt_slow",
+                                            "text":format!(
+                                                "The provider has not answered the interrupt after {} seconds. Forge keeps waiting for up to {} seconds.",
+                                                STOP_INTERRUPT_WARNING.as_secs(),
+                                                STOP_INTERRUPT_DEADLINE.as_secs(),
+                                            ),
+                                        }),
+                                    };
+                                    if let Err(error) = publications.publish(warning, None) {
+                                        tracing::error!(session_id = %session, %error, "could not publish the slow interrupt warning");
+                                    }
+                                    tokio::time::timeout(
+                                        STOP_INTERRUPT_DEADLINE - STOP_INTERRUPT_WARNING,
+                                        &mut interrupt,
+                                    )
+                                    .await
+                                }
+                            };
+                            match interrupted {
+                                Ok(Ok(())) => ("settled", None),
+                                Ok(Err(error)) => ("failed", Some(format!("{error:#}"))),
+                                Err(_) => ("timeout", None),
+                            }
+                        }
+                        Some((_, Ok(None))) => ("no_invocation", None),
+                        Some((_, Err(error))) => ("scope_unreadable", Some(format!("{error:#}"))),
+                        None => ("no_turn", None),
+                    };
+                    trace.record(
+                        &session,
+                        "exchange.stop.interrupt.finished",
+                        serde_json::json!({
+                            "outcome":outcome,
+                            "stage":reached(),
+                            "elapsed_ms":started.elapsed().as_secs_f64() * 1000.0,
+                            "error":error,
+                        }),
+                    );
+                    if !matches!(outcome, "failed" | "timeout" | "scope_unreadable") {
+                        stop = Some(StopCollection::Interrupted);
+                        drop(quiescence);
+                        return Ok(());
+                    }
+                    // The interrupt did not end the turn, so the provider's state is unknown.
+                    // The user reads the cause, and the provider is then replaced the way it
+                    // is after any failure that leaves its state unknown: its processes are
+                    // ended below and the owner restarts it. This is the only way a Stop
+                    // without child agents ends a provider.
+                    tracing::warn!(
+                        session_id = %session,
+                        outcome,
+                        stage = reached(),
+                        error = error.as_deref().unwrap_or(""),
+                        "the Stop's native interrupt did not settle; the provider restarts"
+                    );
+                    stop_failure = Some(match outcome {
+                        "timeout" => format!(
+                            "Interrupt timeout: the provider did not answer the Stop's interrupt within {} seconds (waiting on step `{}`). Forge restarts the provider. A command the stopped turn started may still be running.",
+                            STOP_INTERRUPT_DEADLINE.as_secs(),
+                            reached(),
+                        ),
+                        _ => format!(
+                            "The provider failed the Stop's interrupt at step `{}`: {}. Forge restarts the provider. A command the stopped turn started may still be running.",
+                            reached(),
+                            error.as_deref().unwrap_or("no cause reported"),
+                        ),
+                    });
                 }
                 stop = Some(StopCollection::Terminated);
                 // The stream release is announced before the termination reaches the bridge,
@@ -1764,6 +1897,7 @@ async fn collect_failed_foreground(
         catalog,
         unpublished,
         stop,
+        stop_failure,
         stopped_settlement,
         collected_children,
     }

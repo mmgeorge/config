@@ -435,6 +435,7 @@ fn capability(id: &str) -> ProviderCapability {
         "antigravity" => ProviderCapability {
             integration: ProviderIntegration {
                 host_tool_endpoint: true,
+                compact_tool_definitions: true,
                 isolated_generation: true,
                 tracked_submission: true,
                 resource_target: Some("antigravity-cli".into()),

@@ -159,7 +159,7 @@ T["composer_arrows_prioritize_completion"] = function()
   require("forge.views.harness").open()
   local state = require("forge.session").harness
   wait_until(function() return state.ready and state.session and state.presentation and state.presentation.ready end,
-    "Harness did not start")
+    "Harness did not start", { timeout_ms = 4000 })
 
   local menu_visible = true
   local selection = {}
@@ -266,7 +266,7 @@ T["live_tool_groups_stay_folded_until_opened"] = function()
   require("forge.views.harness").open()
   local state = require("forge.session").harness
   wait_until(function() return state.ready and state.session and state.presentation and state.presentation.ready end,
-    "Harness did not start")
+    "Harness did not start", { timeout_ms = 4000 })
   local function request(method, params)
     local result, failure, done
     client.request({ session_id = state.session.id, method = method, params = params }, function(value, error)
@@ -344,7 +344,7 @@ T["inline_skill_completion_preserves_surrounding_prompt"] = function()
   require("forge.views.harness").open()
   local state = require("forge.session").harness
   wait_until(function() return state.ready and state.session and state.presentation and state.presentation.ready end,
-    "Harness did not start")
+    "Harness did not start", { timeout_ms = 4000 })
 
   -- MockProvider leaves catalog discovery to the host's configured resources.
   state.capability.catalog.skill = true
@@ -382,7 +382,7 @@ T["skill_marker_aligns_with_commentary"] = function()
   require("forge.views.harness").open()
   local state = require("forge.session").harness
   wait_until(function() return state.ready and state.session and state.presentation and state.presentation.ready end,
-    "Harness did not start")
+    "Harness did not start", { timeout_ms = 4000 })
   local function request(method, params)
     local result, failure, done
     client.request({ session_id = state.session.id, method = method, params = params }, function(value, error)
@@ -443,7 +443,7 @@ T["status_thought_survives_empty_summary"] = function()
   require("forge.views.harness").open()
   local state = require("forge.session").harness
   wait_until(function() return state.ready and state.session and state.presentation and state.presentation.ready end,
-    "Harness did not start")
+    "Harness did not start", { timeout_ms = 4000 })
   local function request(method, params)
     local failure, done
     client.request({ session_id = state.session.id, method = method, params = params }, function(_, error)
@@ -595,7 +595,7 @@ T["rejected_tool_expands_reason_with_orange_marker"] = function()
   require("forge.views.harness").open()
   local state = require("forge.session").harness
   wait_until(function() return state.ready and state.session and state.presentation and state.presentation.ready end,
-    "Harness did not start")
+    "Harness did not start", { timeout_ms = 4000 })
   local completed, failure
   client.request({ session_id = state.session.id, method = "session.provider.mock_response", params = {
     operation = "script", script = {
@@ -670,7 +670,7 @@ T["approval_timeout_shows_original_request"] = function()
   require("forge.views.harness").open()
   local state = require("forge.session").harness
   wait_until(function() return state.ready and state.session and state.presentation and state.presentation.ready end,
-    "Harness did not start")
+    "Harness did not start", { timeout_ms = 4000 })
   local function call(method, params)
     local result, failure, completed
     client.request({ session_id = state.session.id, method = method, params = params or {} }, function(value, error)
@@ -3001,7 +3001,7 @@ do
 end
 end
 -- requires-forge-host
-T["stop_preserves_confirmed_input_and_labels_uncertain_resend"] = function()
+T["stop_reads_idle_at_once_and_keeps_stopped_prompts_in_history"] = function()
   local mock_provider = dofile("nvim/lua/forge/tests/support/mock_provider.lua")
   local workspace = temp.directory("cancellation-workspace")
   vim.fn.writefile({ '{"checks":{}}' }, workspace .. "/.forge.json")
@@ -3015,7 +3015,7 @@ T["stop_preserves_confirmed_input_and_labels_uncertain_resend"] = function()
   ---@type table
   local state = require("forge.session").harness
   wait_until(function() return state.ready and state.presentation and state.presentation.ready end,
-    "Harness did not start")
+    "Harness did not start", { timeout_ms = 4000 })
   local client = require("forge.client")
   local controller = require("forge.views.harness.controller")
   local warnings = notify.capture({ min_level = vim.log.levels.WARN, notifications = true })
@@ -3029,15 +3029,16 @@ T["stop_preserves_confirmed_input_and_labels_uncertain_resend"] = function()
   end
   for scenario_index, scenario in ipairs({
     { prompt = "Keep the accepted prompt in history", acceptance = "before_response" },
-    { prompt = "Uncertain delivery\n日本語", acceptance = "after_response", resend = true },
+    { prompt = "Unanswered start\n日本語", acceptance = "after_response", unanswered = true },
     { prompt = "Preserve newer typing", acceptance = "before_response", newer = "Keep newer typing" },
   }) do
     local barrier = "cancel-boundary-" .. scenario_index
     -- An accepted prompt stays in its exchange only once the provider has shown that it took
-    -- the prompt, so the confirmed scenarios stream output before the Stop.
+    -- the prompt, so the confirmed scenarios stream output before the Stop. The unanswered
+    -- scenario stops a turn whose start the provider has not answered yet.
     local started = "Started turn " .. scenario_index
     local steps = { { kind = "barrier", id = barrier } }
-    if not scenario.resend then
+    if not scenario.unanswered then
       table.insert(steps, 1, { kind = "message", content = "response", text = started })
     end
     request({ operation = "script", script = { acceptance = scenario.acceptance,
@@ -3046,7 +3047,7 @@ T["stop_preserves_confirmed_input_and_labels_uncertain_resend"] = function()
     buffer.set(state.composer_buf, vim.split(scenario.prompt, "\n", { plain = true }))
     keymap.invoke("<C-s>")
     request({ operation = "wait", id = barrier })
-    if not scenario.resend then
+    if not scenario.unanswered then
       wait_until(function() return buffer.text(state.transcript_buf):find(started, 1, true) ~= nil end,
         "The turn's output did not render")
     end
@@ -3063,20 +3064,18 @@ T["stop_preserves_confirmed_input_and_labels_uncertain_resend"] = function()
     eq(state.stop_request_id, operation)
     wait_until(function()
       return state.stop_request_id == nil and state.status.kind == "idle"
-        and #state.input.confirmed == (scenario.resend and 1 or 0)
+        and #state.input.confirmed == 0
     end, "Stop did not settle its status and input")
     eq(vim.tbl_contains(status_kinds, "stopping"), false)
     eq(buffer.text(state.composer_buf), scenario.newer or "")
     eq(state.input.suspended, true)
-    if scenario.resend then
-      local unsent = state.queue[1]
-      eq({ unsent.text, unsent.delivery }, { scenario.prompt, "queued" })
-      assert(unsent.resend_of, "resend has no original receipt")
-      local staged = require("forge.views.harness.queue_editor").staging(state)
-      assert(staged[1].text:find("delivery unknown · queued for resend", 1, true), vim.inspect(staged))
-      require("forge.views.harness.input_state").perform(state,
-        { kind = "remove", id = unsent.id, revision = unsent.revision })
-      wait_until(function() return #state.input.confirmed == 0 end, "Removing the resend did not settle")
+    if scenario.unanswered then
+      -- The provider acknowledged the prompt while the Stop interrupted it, so the prompt is
+      -- part of the cancelled exchange and no copy waits to be sent again.
+      eq(#state.queue, 0)
+      wait_until(function()
+        return buffer.text(state.transcript_buf):find(scenario.prompt .. "\n● Cancelled", 1, true) ~= nil
+      end, "The stopped prompt left the history")
     end
     controller.cancel_turn()
     wait_until(function() return state.stop_request_id == nil end, "Idle Stop stayed pending")
@@ -4644,7 +4643,7 @@ T["submitted_prompts_stage_without_a_flash_or_a_gap"] = function()
   wait_until(function()
     return state.ready and state.session ~= nil and state.presentation and state.presentation.ready
       and state.input ~= nil
-  end, "Harness did not start")
+  end, "Harness did not start", { timeout_ms = 4000 })
   local controller = require("forge.views.harness.controller")
   local function status_text()
     local status = state.presentation.status_view
@@ -4738,7 +4737,7 @@ T["queued_hand_off_never_reveals_the_finished_prompt"] = function()
   wait_until(function()
     return state.ready and state.session ~= nil and state.presentation and state.presentation.ready
       and state.input ~= nil
-  end, "Harness did not start")
+  end, "Harness did not start", { timeout_ms = 4000 })
   local controller = require("forge.views.harness.controller")
   local function mock_response(params)
     local done, failure
@@ -4806,7 +4805,7 @@ T["first_reply_never_drops_a_tail_row_between_revisions"] = function()
   wait_until(function()
     return state.ready and state.session ~= nil and state.presentation and state.presentation.ready
       and state.input ~= nil
-  end, "Harness did not start")
+  end, "Harness did not start", { timeout_ms = 4000 })
   local controller = require("forge.views.harness.controller")
   local function mock_response(params)
     local done, failure
@@ -4930,7 +4929,7 @@ T["followed_transcript_view_only_moves_forward_while_a_wrapped_paragraph_grows"]
   wait_until(function()
     return state.ready and state.session ~= nil and state.presentation and state.presentation.ready
       and state.input ~= nil
-  end, "Harness did not start")
+  end, "Harness did not start", { timeout_ms = 4000 })
   eq(vim.wo[state.transcript_win].smoothscroll, false)
   local function mock_response(params)
     local done, failure

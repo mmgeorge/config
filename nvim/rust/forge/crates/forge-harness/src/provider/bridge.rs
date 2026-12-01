@@ -430,7 +430,6 @@ struct ObservationState {
     closed: bool,
     capabilities: Option<forge_provider_api::CapabilityManifest>,
     identity: Option<forge_provider_api::ProviderSessionId>,
-    terminals_present: bool,
     last_configuration: Option<forge_provider_api::OperationId>,
     pending: std::collections::BTreeMap<forge_provider_api::EventSequence, BindingMetadata>,
     ownership: Option<Arc<std::sync::Mutex<super::ownership::OwnershipRegistry>>>,
@@ -439,7 +438,6 @@ struct ObservationState {
 enum BindingMetadata {
     Capabilities(forge_provider_api::CapabilityManifest),
     Identity(forge_provider_api::ProviderSessionId),
-    TerminalsPresent(bool),
 }
 
 struct NativeProcessLease(Arc<dyn forge_shell::process::ProcessOwner>);
@@ -623,7 +621,10 @@ impl ProviderBridge {
                     && request.mode != super::PromptMode::Background
                 {
                     let endpoint = session.endpoint.get_or_try_init(|| async {
-                        let control = Arc::new(BindingControl::new(tools.clone()));
+                        let control = Arc::new(BindingControl::new(
+                            tools.clone(),
+                            descriptor.capability.integration.compact_tool_definitions,
+                        ));
                         let server = ControlServer::start(control.clone()).await.map_err(|error| {
                             ProviderError::Explained {
                                 cause: Box::new(failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Runtime)),
@@ -1965,17 +1966,6 @@ impl ProviderBridge {
         Ok((binding, HostObservation { host }))
     }
 
-    /// Read terminal presence from the last committed observation of this binding.
-    pub(crate) async fn terminals_present(&self, owner: &ThreadOwner) -> bool {
-        let host = self.sessions.lock().await.get(owner).cloned();
-        host.is_some_and(|host| {
-            host.observation
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .terminals_present
-        })
-    }
-
     /// Read terminals from an existing exact binding without opening a missing session.
     pub async fn terminal_list(
         &self,
@@ -2008,16 +1998,8 @@ impl ProviderBridge {
         self.register_binding_operation(&context, &binding).await?;
         let native = self.native.clone();
         tokio::spawn(async move {
-            let inventory = native.terminal_list(context, &binding).await?;
-            if inventory.complete || !inventory.terminal.is_empty() {
-                permit
-                    .host
-                    .observation
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .terminals_present = !inventory.terminal.is_empty();
-            }
-            Ok(inventory)
+            let _permit = permit;
+            native.terminal_list(context, &binding).await
         })
         .await
         .map_err(|_| {
@@ -3242,7 +3224,6 @@ impl ProviderBridge {
                     }
                 }
                 BindingMetadata::Identity(identity) => state.identity = Some(identity),
-                BindingMetadata::TerminalsPresent(present) => state.terminals_present = present,
             }
         }
         state.consumed = sequence;
@@ -3564,13 +3545,9 @@ fn binding_metadata(event: &ProviderEvent, owner: &ThreadOwner) -> Option<Bindin
             forge_provider_api::ThreadEvent::IdentityResolved(identity) => (thread_id
                 == &owner.thread_id())
                 .then(|| BindingMetadata::Identity(identity.clone())),
-            forge_provider_api::ThreadEvent::TerminalsUpdated(Ok(inventory)) => (thread_id
-                == &owner.thread_id()
-                && (inventory.complete || !inventory.terminal.is_empty()))
-            .then(|| BindingMetadata::TerminalsPresent(!inventory.terminal.is_empty())),
             forge_provider_api::ThreadEvent::Error { .. }
             | forge_provider_api::ThreadEvent::ContextUsage(_)
-            | forge_provider_api::ThreadEvent::TerminalsUpdated(Err(_))
+            | forge_provider_api::ThreadEvent::TerminalsUpdated(_)
             | forge_provider_api::ThreadEvent::CompactionUpdated(_) => None,
         },
         ProviderEvent::Turn { .. } | ProviderEvent::Item { .. } | ProviderEvent::Agent { .. } => {

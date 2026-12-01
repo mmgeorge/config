@@ -128,7 +128,7 @@ fn stop_removes_a_task_input_the_provider_had_not_accepted() -> Result<()> {
         None,
     )?;
     submission.sending(None)?;
-    let update = queue.suspend_for_stop("stop", None)?;
+    let update = queue.suspend_for_stop("stop", None, None)?;
     assert_eq!(update.removed, vec![id.as_str().to_owned()]);
     assert!(queue.snapshot()?.messages.is_empty());
     assert!(submission.record()?.retired_for_stop());
@@ -168,7 +168,7 @@ fn stop_requeues_a_claimed_prompt_whose_receipt_was_retired_unsent() -> Result<(
     )?;
     let attempt = submission.record()?.attempt_id;
     submission.retire_prepared_for_restoration(&attempt)?;
-    queue.suspend_for_stop("stop", None)?;
+    queue.suspend_for_stop("stop", None, None)?;
     let stopped = queue.snapshot()?;
     assert!(stopped.suspended);
     assert_eq!(stopped.messages.len(), 1);
@@ -208,9 +208,9 @@ fn stop_queues_a_resend_for_an_accepted_input_the_provider_never_started() -> Re
     submission.sending(None)?;
     submission.accepted(None)?;
     // Without the unproven mark the accepted input stays in its exchange.
-    queue.suspend_for_stop("stop-1", None)?;
+    queue.suspend_for_stop("stop-1", None, None)?;
     assert_eq!(queue.snapshot()?.messages[0].id, "unproven");
-    queue.suspend_for_stop("stop-2", Some("unproven"))?;
+    queue.suspend_for_stop("stop-2", Some("unproven"), None)?;
     let stopped = queue.snapshot()?;
     assert_eq!(stopped.messages.len(), 1);
     assert_eq!(
@@ -218,6 +218,170 @@ fn stop_queues_a_resend_for_an_accepted_input_the_provider_never_started() -> Re
         format!("resend:{}", submission.id())
     );
     assert_eq!(stopped.messages[0].delivery(), InputDelivery::Queued);
+    Ok(())
+}
+
+/// An acknowledgment that follows a Stop withdraws the copy the Stop queued for resend.
+///
+/// A Stop interrupts the provider and keeps it, so a send the Stop met in flight can still be
+/// acknowledged. Refusing that acknowledgment failed the provider's turn start, and keeping
+/// the copy delivered the prompt a second time on resume.
+#[test]
+fn an_acknowledgment_after_stop_withdraws_the_queued_resend() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let submissions = submission_store(root.path())?;
+    let open =
+        || SessionInputQueue::open(root.path(), "session", &submissions, &Default::default());
+    let queue = open()?;
+    for id in ["in-flight", "next"] {
+        queue.apply(queued_operation(id))?;
+    }
+    let message = queue
+        .claim("in-flight", 1, InputRoute::Turn)?
+        .context("claim the queued prompt")?;
+    let mut request = fixture_request();
+    request.input = crate::provider::ProviderInput::from_message(&message);
+    let submission = submissions.prepare_input_request(
+        &request,
+        forge_providers::registry::default_id(),
+        crate::provider::submission::SubmissionOrigin::QueuedInput(
+            crate::exchange::command::InputId::new("in-flight")?,
+        ),
+    )?;
+    queue.delivery(
+        "in-flight",
+        Some(InputDelivery::Delivering),
+        Some(submission.id().into()),
+        None,
+    )?;
+    submission.sending(None)?;
+    let stopped = queue.suspend_for_stop("stop-1", None, Some(submission.receipt_id()))?;
+    let resend_id = format!("resend:{}", submission.id());
+    assert_eq!(queue.snapshot()?.messages[0].id, resend_id);
+    // The Stop publishes the copy as unsettled, which keeps the editor from drawing it.
+    let published = serde_json::to_value(&stopped)?;
+    assert_eq!(published["snapshot"]["messages"][0]["resend_unsettled"], true);
+
+    submission.accepted(None)?;
+    let record = submission.record()?;
+    assert!(matches!(
+        record.delivery,
+        crate::provider::submission::SubmissionState::Accepted { .. }
+    ));
+    assert!(record.retired_for_stop());
+    let update = queue
+        .settle_stop_resend(Some(submission.receipt_id()))?
+        .context("the acknowledged resend was not withdrawn")?;
+    assert_eq!(update.removed, [resend_id]);
+    assert!(
+        queue
+            .settle_stop_resend(Some(submission.receipt_id()))?
+            .is_none()
+    );
+    drop(queue);
+
+    let recovered = open()?.snapshot()?;
+    assert!(recovered.suspended);
+    assert_eq!(
+        recovered
+            .messages
+            .iter()
+            .map(|message| message.id.as_str())
+            .collect::<Vec<_>>(),
+        ["next"]
+    );
+    Ok(())
+}
+
+/// A resend copy stays unsettled until its Stop is collected, and then reads as final.
+///
+/// The interrupt can settle without an acknowledgment of the stopped send, and the host can
+/// exit before the Stop is collected. Either way nothing acknowledges the send any more, so
+/// the copy keeps its place and loses the mark that hides it from the editor. A mark that
+/// stayed would leave a queued prompt the user cannot see.
+#[test]
+fn an_unacknowledged_stop_settles_its_resend_copy() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let submissions = submission_store(root.path())?;
+    let open =
+        || SessionInputQueue::open(root.path(), "session", &submissions, &Default::default());
+    let queue = open()?;
+    queue.apply(queued_operation("in-flight"))?;
+    let message = queue
+        .claim("in-flight", 1, InputRoute::Turn)?
+        .context("claim the queued prompt")?;
+    let mut request = fixture_request();
+    request.input = crate::provider::ProviderInput::from_message(&message);
+    let submission = submissions.prepare_input_request(
+        &request,
+        forge_providers::registry::default_id(),
+        crate::provider::submission::SubmissionOrigin::QueuedInput(
+            crate::exchange::command::InputId::new("in-flight")?,
+        ),
+    )?;
+    queue.delivery(
+        "in-flight",
+        Some(InputDelivery::Delivering),
+        Some(submission.id().into()),
+        None,
+    )?;
+    submission.sending(None)?;
+    queue.suspend_for_stop("stop-1", None, Some(submission.receipt_id()))?;
+    let unsettled = |queue: &SessionInputQueue| -> Result<serde_json::Value> {
+        Ok(serde_json::to_value(&queue.snapshot()?.messages[0])?["resend_unsettled"].clone())
+    };
+    assert_eq!(unsettled(&queue)?, true);
+    drop(queue);
+
+    // A host that exits before the Stop is collected restores the copy as final.
+    let queue = open()?;
+    let resend_id = format!("resend:{}", submission.id());
+    assert_eq!(queue.snapshot()?.messages[0].id, resend_id);
+    assert!(unsettled(&queue)?.is_null());
+
+    // A second Stop of the same receipt has nothing left in flight to mark.
+    queue.suspend_for_stop("stop-2", None, Some(submission.receipt_id()))?;
+    assert!(unsettled(&queue)?.is_null());
+    assert!(queue.settle_stop_resend(None)?.is_none());
+    drop(queue);
+
+    // A collected Stop without an acknowledgment publishes the copy as final.
+    let other = tempfile::tempdir()?;
+    let submissions = submission_store(other.path())?;
+    let queue =
+        SessionInputQueue::open(other.path(), "session", &submissions, &Default::default())?;
+    queue.apply(queued_operation("in-flight"))?;
+    let message = queue
+        .claim("in-flight", 1, InputRoute::Turn)?
+        .context("claim the queued prompt")?;
+    let mut request = fixture_request();
+    request.input = crate::provider::ProviderInput::from_message(&message);
+    let submission = submissions.prepare_input_request(
+        &request,
+        forge_providers::registry::default_id(),
+        crate::provider::submission::SubmissionOrigin::QueuedInput(
+            crate::exchange::command::InputId::new("in-flight")?,
+        ),
+    )?;
+    queue.delivery(
+        "in-flight",
+        Some(InputDelivery::Delivering),
+        Some(submission.id().into()),
+        None,
+    )?;
+    submission.sending(None)?;
+    queue.suspend_for_stop("stop-1", None, Some(submission.receipt_id()))?;
+    let update = queue
+        .settle_stop_resend(None)?
+        .context("the unacknowledged resend was not settled")?;
+    assert!(update.removed.is_empty());
+    assert_eq!(update.upsert.len(), 1);
+    assert!(serde_json::to_value(&update.upsert[0])?["resend_unsettled"].is_null());
+    assert!(unsettled(&queue)?.is_null());
+    assert_eq!(
+        queue.snapshot()?.messages[0].delivery(),
+        InputDelivery::Queued
+    );
     Ok(())
 }
 
@@ -252,7 +416,6 @@ fn stop_recovers_the_resend_from_a_retired_receipt() -> Result<()> {
     )?;
     submission.sending(None)?;
     assert!(submission.retire_for_stop()?.resends_after_stop());
-    assert!(submission.accepted(None).is_err());
     drop(queue);
 
     let resend_id = format!("resend:{}", submission.id());
@@ -347,7 +510,7 @@ fn successive_stops_keep_returned_prompts_in_submission_order() -> Result<()> {
 
     queue.apply(automatic_operation("first", None))?;
     send_in_flight(&queue, &submissions, "first")?;
-    queue.suspend_for_stop("stop-1", None)?;
+    queue.suspend_for_stop("stop-1", None, None)?;
     queue.apply(queued_operation("follow-up"))?;
     assert_eq!(queued_texts(&queue)?, ["draft first", "draft follow-up"]);
 
@@ -365,7 +528,7 @@ fn successive_stops_keep_returned_prompts_in_submission_order() -> Result<()> {
             "draft follow-up"
         ]
     );
-    queue.suspend_for_stop("stop-2", None)?;
+    queue.suspend_for_stop("stop-2", None, None)?;
     let stopped = queue.snapshot()?;
     assert!(stopped.suspended);
     assert_eq!(
@@ -392,7 +555,7 @@ fn successive_stops_keep_returned_prompts_in_submission_order() -> Result<()> {
         action: InputAction::Resume,
     })?;
     send_in_flight(&queue, &submissions, &stopped.messages[0].id)?;
-    queue.suspend_for_stop("stop-3", None)?;
+    queue.suspend_for_stop("stop-3", None, None)?;
     assert_eq!(
         queued_texts(&queue)?,
         [
@@ -417,7 +580,7 @@ fn stopped_queue_entry_keeps_its_place_when_its_send_is_retracted() -> Result<()
     let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
     queue.apply(automatic_operation("first", None))?;
     send_in_flight(&queue, &submissions, "first")?;
-    queue.suspend_for_stop("stop-1", None)?;
+    queue.suspend_for_stop("stop-1", None, None)?;
     queue.apply(queued_operation("second"))?;
     queue.apply(queued_operation("third"))?;
     let paused = queue.snapshot()?;
@@ -439,7 +602,7 @@ fn stopped_queue_entry_keeps_its_place_when_its_send_is_retracted() -> Result<()
     queue
         .retract(&resend.id, InputDeliveryGuard::Claimed(resend.revision))?
         .context("the Stop could not retract the unsent resend")?;
-    queue.suspend_for_stop("stop-2", None)?;
+    queue.suspend_for_stop("stop-2", None, None)?;
 
     let stopped = queue.snapshot()?;
     assert_eq!(
@@ -474,7 +637,7 @@ fn recovered_stop_places_the_resend_behind_an_older_resend() -> Result<()> {
     let queue = open()?;
     queue.apply(automatic_operation("first", None))?;
     send_in_flight(&queue, &submissions, "first")?;
-    queue.suspend_for_stop("stop-1", None)?;
+    queue.suspend_for_stop("stop-1", None, None)?;
     queue.apply(queued_operation("follow-up"))?;
     queue.apply(automatic_operation("second", Some("stop-1")))?;
     let submission = send_in_flight(&queue, &submissions, "second")?;

@@ -337,7 +337,7 @@ separate presentation concern, and other buffers retain Blink's default sorting.
 
 Accepted input must survive a closed window or a crash without ever being sent twice. `SessionCoordinator` owns accepted messages through `SessionInputQueue`, and the `session.input.*` methods work without the provider execution lock. Ctrl-S sends input that steers an active turn as soon as the provider allows, and Ctrl-Q queues an explicit follow-up. Each group stays in FIFO order. Steering never bypasses uncertain delivery, pending configuration, or a pause.
 
-An interrupt pauses the queue, and only a submission that follows the pause resumes it. Each `session.input.apply` carries the queue `control_revision` the editor had seen and, as `after_control`, the newest interrupt it had requested; `SessionInputQueue::apply_action` resumes a paused queue for an automatic submission only when one of them names the pause, so a submission the host orders after a stop but the user made before it lands in the paused queue. The editor captures both values when the key is pressed. `composer_draft.after_pending_paste` runs a composer send one main-loop turn after its key, so a paste still arriving joins the draft, while `Ctrl-C` cancels at once; stamped at send time, `Ctrl-S Ctrl-C` produced a submission that claimed to follow the interrupt, and the host ran it by itself once the stop settled. `input_state.control_fence` records the control at the key, and `input_state.under_fence` applies it to the submissions the deferred action makes. A submission that resumes a paused queue runs first: `apply_action` turns every held automatic prompt, including a steer that a stop returned to the queue, into an ordinary follow-up before it places the new prompt ahead of them, so none of them runs first or joins the new prompt's turn as steering. A new automatic prompt also enters ahead of a failed message, which keeps waiting for its explicit retry, so a prompt sent after a failed exchange runs as the next exchange instead of waiting unsent behind the failure. Running first does not make a prompt older than the queue it passed. When a Stop returns such a prompt, as a resend copy or as an unsent follow-up, or finds it still unclaimed, `SessionInputQueue::order_behind_resends` moves it directly behind the resend copies earlier Stops queued, keeping the order of the prompts it moves. The paused queue therefore lists the prompts successive Stops returned in the order they were submitted, ahead of explicitly queued follow-ups, and a resume runs them in that order; converted in place, each stopped prompt stayed ahead of the older copies and a resume ran them newest first. An entry that was no automatic prompt when the Stop found it, such as a resend copy stopped again while it ran in queue order, keeps its position, and recovery applies the same placement to the queue it restores paused, which also completes a Stop whose receipt retirement committed before its queue update. Only a resend copy carries a durable mark (`resend_of`), so a held prompt that a later submission turned into a follow-up is not recognized as older, and a prompt stopped after it is placed ahead of it. `controller.paused_queue_hint` gives the queue heading `· paused` in every frame in which nothing sends the queue's messages: from the stop until the queue resumes, also while the stop settles, a submission sent as it landed still reads `[submitting]`, or a compaction or rollback runs, and while a failed message holds follow-ups behind it. The hint names the retry key with `retry` when the queue holds a message that key sends again, and with `resume` otherwise.
+An interrupt pauses the queue, and only a submission that follows the pause resumes it. Each `session.input.apply` carries the queue `control_revision` the editor had seen and, as `after_control`, the newest interrupt it had requested; `SessionInputQueue::apply_action` resumes a paused queue for an automatic submission only when one of them names the pause, so a submission the host orders after a stop but the user made before it lands in the paused queue. The editor captures both values when the key is pressed. `composer_draft.after_pending_paste` runs a composer send one main-loop turn after its key, so a paste still arriving joins the draft, while `Ctrl-C` cancels at once; stamped at send time, `Ctrl-S Ctrl-C` produced a submission that claimed to follow the interrupt, and the host ran it by itself once the stop settled. `input_state.control_fence` records the control at the key, and `input_state.under_fence` applies it to the submissions the deferred action makes. One interrupt does not cancel at its key. While Neovim is busy, as it is during a streaming turn, it delivers `Ctrl-C` as an interrupt that bypasses the composer mapping, and `composer_interrupt` cancels one scheduled step later, after the built-in `i_CTRL-C` ran. A submit typed directly behind that interrupt was handled before the step, captured the control from before the stop, and stayed in the paused queue until a resume. `composer_interrupt` therefore calls `controller.reserve_stop` at the key, which names the stop's operation id in the input projection at once, and the scheduled `controller.cancel_turn` sends the stop under that id. `controller.withdraw_reserved_stop` restores the earlier control when the reserved stop never runs. A submission that resumes a paused queue runs first: `apply_action` turns every held automatic prompt, including a steer that a stop returned to the queue, into an ordinary follow-up before it places the new prompt ahead of them, so none of them runs first or joins the new prompt's turn as steering. A new automatic prompt also enters ahead of a failed message, which keeps waiting for its explicit retry, so a prompt sent after a failed exchange runs as the next exchange instead of waiting unsent behind the failure. Running first does not make a prompt older than the queue it passed. When a Stop returns such a prompt, as a resend copy or as an unsent follow-up, or finds it still unclaimed, `SessionInputQueue::order_behind_resends` moves it directly behind the resend copies earlier Stops queued, keeping the order of the prompts it moves. The paused queue therefore lists the prompts successive Stops returned in the order they were submitted, ahead of explicitly queued follow-ups, and a resume runs them in that order; converted in place, each stopped prompt stayed ahead of the older copies and a resume ran them newest first. An entry that was no automatic prompt when the Stop found it, such as a resend copy stopped again while it ran in queue order, keeps its position, and recovery applies the same placement to the queue it restores paused, which also completes a Stop whose receipt retirement committed before its queue update. Only a resend copy carries a durable mark (`resend_of`), so a held prompt that a later submission turned into a follow-up is not recognized as older, and a prompt stopped after it is placed ahead of it. `controller.paused_queue_hint` gives the queue heading `· paused` in every frame in which nothing sends the queue's messages: from the stop until the queue resumes, also while the stop settles, a submission sent as it landed still reads `[submitting]`, or a compaction or rollback runs, and while a failed message holds follow-ups behind it. The hint names the retry key with `retry` when the queue holds a message that key sends again, and with `resume` otherwise.
 
 An active `SteeringLane` accepts consecutive steering messages in FIFO order
 without waiting for earlier provider acknowledgments. The input worker holds an
@@ -433,60 +433,127 @@ accepts a root prompt at the agent's first activity for it
 Stop freezes active child presentation, retires child launches and check inputs,
 and collects the stopped provider work after the acknowledgement, while the
 owner fences execution (`ExecutionState::Retiring`) and retains the stopped
-turn. `ForegroundRetirement::Stop` in `exchange/driver.rs` selects one of two
-collections:
+turn.
 
-- **Native interrupt.** When the stopped work is one root turn whose send the
-  provider answered (`DispatchStage::Settled`), `collect_failed_foreground`
-  first registers the exchange as abandoned
-  (`SessionExecution::abandon_exchange`) and then sends the provider's own
-  interrupt (`cancel_exchange`). The actor refuses the abandonment, before any
-  provider call, while the exchange's start request is still open, so the
-  collection terminates a provider the interrupt never touched. The execution actor
-  releases an abandoned exchange's invocations when their native work ends,
-  without the settlement commit a host waiter would make, because the owner
-  already committed the exchange and nothing will read the turn's result.
-  `failed_foreground_wake` then records `exchange.stop.interrupted`, drops the
-  retained turn, and `restart_advance` reopens execution once the owner is
-  idle. The provider process and its conversation stay in use, and the next
-  prompt starts on them.
-- **Termination.** The interrupt and the release share
-  `STOP_INTERRUPT_DEADLINE`, two seconds. When they have not finished by then,
-  or the interrupt fails, or the actor cannot prove the provider idle, the
-  collection terminates the provider processes and the owner restarts the
-  provider before the next turn. Stops that a root interrupt cannot cover
-  terminate at once: a send still in flight (`DispatchStage::InFlight`, where a
-  provider can run the prompt after reporting the abort), an unsent turn
-  (`DispatchStage::Unsent`, whose send can start between the commit and the
-  interrupt), an opening provider, background terminals, child agents, and an
-  exchange that may own processes (`ForegroundDispatch::may_own_processes`): a
-  tool call still running, or any shell command the exchange ran. A provider's
-  interrupt ends the wrapper it launched for a command and can leave the
-  command itself running, as Codex did, and a provider can report a command's
-  call over while the command runs on in the background, as Antigravity did.
-  Only the termination sweeps the provider's process tree. The driver also
-  remembers that a turn ran a command on the provider still in use
-  (`command_residue`), because a provider can end the turn itself while the
-  command runs on and report no terminal for it. While that is set every Stop
-  terminates, including an idle Stop, which is how an idle Stop ends a command
-  Antigravity left in the background. The provider restart clears it. A Stop
-  therefore keeps the provider process only when no turn has run a command
-  since that process started. A steer the provider has not answered also
-  selects termination. The interrupt aborts that send, and Antigravity, which
-  answers a steer only when the turn ends, then failed both requests and left
-  a provider failure notice before the restart. The termination ends the open
-  steer request, and `InputDeliveryRun` does not report that failure as
-  `input_steering_failed` when the Stop retired the steer, because the Stop has
-  already returned it to the queue or queued its resend.
-  `STOP_TERMINATION_DEADLINE`, thirty seconds, bounds the termination itself,
-  and a termination that outlives it is reported as a failed stop cleanup.
-  Output of the turn settles a send as well as the native start does, because
-  Claude Code reports reasoning before the turn's start.
+A Stop ends a turn with the provider's own interrupt and with nothing else.
+Forge never terminates or restarts a provider as a way to stop a turn, to end a
+command the turn started, or to clear what a turn left behind. The provider
+CLIs own the processes of the commands they run, and ending those processes is
+the purpose of their interrupt. Earlier revisions terminated the provider
+whenever a turn had run a shell command, a tool call was running, a background
+terminal existed, the start or a steer was unanswered, or the provider was
+still opening. Each rule was added for one provider's leftover process, and
+together they restarted the provider on most Stops. Do not add such a rule
+again: a process that outlives an interrupt is a defect to report to the
+provider or to handle in its adapter's interrupt, not a reason to end the
+provider. `ForegroundRetirement::Stop` in `exchange/driver.rs` carries the
+route that `ExchangeDriver::step` chose:
 
-A terminating Stop never trusts an acceptance the provider has not acted on. An
-adapter records `Accepted` when it hands the input over, which can precede the
-provider beginning the turn, and ending the process in that moment loses the
-input. `ForegroundDispatch::stop_unproven_prompt` names the opening user input of a
+- **Native interrupt.** Every Stop without child agents takes this route, in
+  every state of the turn: sent or unsent, answered or not, with a tool call or
+  a command running, with a steer the provider has not answered, and while the
+  provider opens. `collect_failed_foreground` first registers the exchange as
+  abandoned (`SessionExecution::abandon_exchange`) and then sends the
+  provider's own interrupt (`cancel_exchange`). The execution actor chooses how
+  to cancel from what the exchange holds, and records the choice as
+  `provider.cancel.route`: a reservation or an attempt that never reached the
+  provider is withdrawn without a provider call (`reservation_prevented`,
+  `not_admitted`, `send_prevented`), and an invocation the provider holds gets
+  the interrupt (`native_interrupt`), which first waits for the send's own
+  confirmation. The actor releases an abandoned exchange's invocations when
+  their native work ends, without the settlement commit a host waiter would
+  make, because the owner already committed the exchange and nothing will read
+  the turn's result. `failed_foreground_wake` then records
+  `exchange.stop.interrupted`, drops the retained turn, and `restart_advance`
+  reopens execution once the owner is idle. The provider process and its
+  conversation stay in use, and the next prompt starts on them.
+- **Child agents.** A root interrupt does not reach a child agent's session, so
+  a Stop with managed children (`child_work`) or provider-native children
+  (`native_child_work`) terminates the provider processes and the owner
+  restarts the provider. This is the only Stop that terminates by design.
+- **Path record.** Every Stop that has work to end records `exchange.stop.path`
+  in the session log. `route` is `interrupt` or `terminate`, `stage` is the
+  turn's `DispatchStage`, and `kind` lists what blocked an interrupt, which is
+  only `child_work` or `native_child_work`. The record uses these three field
+  names because the trace store keeps only allowlisted scalar fields.
+- **Interrupt deadline.** The abandonment, the interrupt, and the release
+  share `STOP_INTERRUPT_DEADLINE`, twenty seconds, the longest settlement grace
+  any adapter allows. After `STOP_INTERRUPT_WARNING`, five seconds, the
+  collection records `exchange.stop.interrupt.slow` and publishes the
+  `stop_interrupt_slow` warning. An interrupt that fails, or that is still
+  unanswered at the deadline, is an error and not a route: the collection
+  publishes `stop_interrupt_failed` or `stop_interrupt_timeout` with error
+  severity, naming the step it waited on (`abandon`, `cancel`, or `release`)
+  and the cause, and fails every turn already queued behind the Stop with that
+  text. The provider's state is then unknown, so the collection terminates its
+  processes and `restart_after_failure` restarts it, as after any failed turn
+  that leaves the provider's state unknown. `STOP_TERMINATION_DEADLINE`, thirty
+  seconds, bounds that termination, and one that outlives it is reported as a
+  failed stop cleanup.
+
+The status never shows the interval an interrupt takes. The stop commit
+finishes the exchange as `Cancelled` before the interrupt is sent, so the
+session reads idle from the acknowledgement, and a prompt or task resume sent
+afterwards reads `Working` at once while it waits for the collection behind
+it. `a_stop_whose_interrupt_never_returns_reports_the_timeout` in
+`service/tests/stop_backstop.rs` holds the mock provider's interrupt for the
+whole deadline and requires exactly that sequence of statuses, the warning,
+the timeout error, and the restart, in that order.
+
+These records explain a Stop that did not end its turn. Each keeps only
+allowlisted scalar fields, and the cause text of a failure goes to the host
+log as a `tracing` event beside it.
+
+| Record | Fields | Meaning |
+| --- | --- | --- |
+| `exchange.stop.path` | `route`, `kind`, `stage` | The route the Stop chose and the send's progress. |
+| `exchange.stop.interrupt.started` | `exchange_id` | The collection began interrupting this exchange. |
+| `exchange.stop.interrupt.slow` | `stage`, `elapsed_ms` | Five seconds passed, with the step still waiting. |
+| `exchange.stop.interrupt.finished` | `outcome`, `stage`, `elapsed_ms` | `settled`, `failed`, `timeout`, or why no interrupt was sent: `no_invocation`, `no_turn`, `scope_unreadable`. |
+| `provider.cancel.route` | `kind`, `exchange_id`, `invocation_id` | How the actor cancelled the exchange. |
+| `provider.cancel.finished` | `kind`, `success` | The cancellation's result. |
+| `provider.abandon.released` | `exchange_id` | The abandoned exchange's native work ended. |
+| `provider.abandon.unproven` | `kind`, `state` | The actor could not prove the provider idle, with the failure and the terminal state it saw. |
+| `submission.acceptance.after_discard` | `state` | The provider acknowledged a send after the Stop discarded it. |
+| `exchange.stop.resend_withdrawn` | `update_step` | The acknowledged send's resend copy left the queue. |
+
+A provider can acknowledge a send after the Stop discarded it, as an ACP agent
+does when it answers the prompt request with the turn's cancelled result. The
+Stop had recorded that send as `Discarded` and queued a resend copy, because
+it could not know whether the provider took the prompt.
+`Submission::commit_acceptance` then records the acknowledgment on the retired
+receipt, keeps its `ResendAfterStop` retirement so the input receipt tracker
+still settles it as stopped, and sends no acceptance wake.
+`failed_foreground_wake` reads `TurnTransaction::acknowledged_send` and
+removes the copy through `SessionInputQueue::settle_stop_resend`, so the
+prompt lives once, in the cancelled exchange. A discarded send that is never
+acknowledged keeps its copy, marked as delivery unknown.
+
+The copy of the stopped turn's own send is undecided until the Stop is
+collected, and the editor must not draw it before then. An Antigravity turn
+stopped before its first activity is acknowledged about 50 to 100 ms after the
+Stop and its copy left the queue 140 to 260 ms after it, so a copy published
+as final showed a `delivery unknown` row under a paused queue heading for that
+long on every such Stop. `commit_explicit_stop` therefore passes
+`TurnTransaction::interrupted_send` to `suspend_for_stop` when the Stop keeps
+the provider, and the queue marks the copy of that receipt
+`resend_unsettled`. The copy is queued, ordered, and journaled exactly as a
+final one, so a crash keeps the at-least-once rule. Only its presentation
+waits: `input_state` places a marked copy in no list. `settle_stop_resend`
+runs for every collected Stop, on the interrupted, failed, timed-out, and
+terminated paths and when the collection task is lost. It withdraws the
+acknowledged copy, clears the mark on any other, and publishes the result, so
+the row appears with the interrupt's outcome or not at all. Claiming, retrying,
+or editing a copy clears the mark, and so does restoring the queue, because a
+restored session has no interrupt left to wait for. A steer keeps its unmarked
+copy from the Stop on: its acknowledgment does not place it in the cancelled
+exchange, so the copy is its only visible form.
+
+A terminating Stop, which only child agents select, never trusts an acceptance
+the provider has not acted on. An adapter records `Accepted` when it hands the
+input over, which can precede the provider beginning the turn, and ending the
+process in that moment loses the input.
+`TurnTransaction::stop_unproven_prompt` names the opening user input of a
 turn that is accepted, in flight, and output-free, and
 `SessionInputQueue::suspend_for_stop` retires its receipt through
 `Submission::retire_unproven_for_stop` and queues one resend copy.
@@ -512,15 +579,16 @@ resume that reaches a model with no request at all.
 The deadline bounds only how long the next prompt can wait, because the
 exchange is already `Cancelled` in the transcript when the interrupt is sent.
 An abandoned exchange whose interrupt cannot be proven answers the release with
-the cause instead of failing the session's observation, so the fallback
-termination is the only consequence. Registering the abandonment before the
-interrupt is what guarantees that order.
+the cause instead of failing the session's observation, so the reported
+interrupt failure and the restart that follows it are the only consequences.
+Registering the abandonment before the interrupt is what guarantees that order.
 
 A provider operation that fails collection reports its cause. Conversation
 undo requires an existing provider checkpoint, which a stopped turn may not
 have published.
 
-The two halves of a terminating stop run on different tasks. The collection revokes the
+The two halves of a termination, whether for child agents or after a failed
+interrupt, run on different tasks. The collection revokes the
 actor through `SessionExecution::begin_forced_stop`, so the session-execution
 driver exits and drops its event stream. The spawned `collect_failed_foreground`
 reaches `ProviderBridge::session_terminate_native` afterwards, and only that
@@ -546,7 +614,7 @@ Failure finalization settles every turn still `Running` as the exchange outcome 
 
 Typed provider cancellation enters the same collection path for root and managed-child requests. A native interruption remains `TurnOutcome::Interrupted` after a settings change; finishing host cleanup cannot turn it into normal completion. `Completed { stop_reason: Normal }` alone permits automatic continuation. Token limits, request limits, and refusals retain their exact stop reason and stop automatic retry or task/agent continuation until the user authorizes more work. It stops retries and cancels unsent child submissions while retaining evidence for uncertain or accepted sends. Provider error text does not determine cancellation, and a child cleanup failure remains a failure that requires collection.
 
-Changing workflow mode interrupts the provider and pauses the exchange, which keeps its request, plan, goal, and initial checkpoint. Task controls collect running work through the same parking. The next admission closes a parked exchange, so a control that leaves no current task, such as Clear, closes it before releasing control. Collection whose provider turn already completed instead leaves the exchange finalizing, with its final checkpoint deferred to that next admission. When the control leaves no current task, the task command therefore runs a follow-up cancellation settlement (`TaskStage::SettlingFinalization`) that captures the checkpoint and finishes the exchange before the control reports completion; otherwise the transcript showed **Saving exchange** until unrelated input arrived. A configuration change or task control that fails after its collection parked the exchange schedules no continuation, so the exchange once kept the collection's `Stopping` label with nothing running until the next Ctrl-C. Its failure path records the command in `ExchangeDriver::failed_parking_command`, and once no turn, queued turn, command, or retained stop remains, `ExchangeDriver::failed_parking_release` has `HarnessBroker::owner_fail_parked_exchange` close the exchange as failed, stating that the change that stopped the turn failed. A closed exchange that never started a provider turn is cancelled rather than reported as completed work. A parked continuation in which the model produced nothing, such as one `/goal pause` stopped before its provider answered, is deleted rather than closed: `Exchange::is_output_free_continuation` admits only an `ExchangeOpening::TaskContinuation` with no nodes, tool calls, check runs, checklist, or host edits, and `HarnessBroker::close_parked_exchange` removes it, so the next prompt draws no continuation notice above an empty `Thought 0s` heading. An exchange that a user prompt or a task start (`/goal …`, `/plan …`) opened always stays, with its start row. A cleanup or checkpoint failure leaves the exchange finalizing and blocks new admission, and Ctrl-C, new prompts, and goal resume retry finalization first. Every finalization path, including that retry, first calls `SqliteStore::require_settled_descendants`, which fails with a typed `DescendantUnsettled` naming the unsettled child exchange, its owner, its delegating parent, its state, and the missing obligation; the caller adds its operation, such as checkpoint save or rollback. Child admission and stop handling keep that guard satisfiable: no admitted task can wait behind a stopped child's authorization gate. Each finalization path also settles its children before asking for the checkpoint: normal completion parks while children run, cancellation collects them through its control transition, and failure settlement interrupts the failed exchange's children and services their completions. Startup recovery interrupts unfinished children without replay, so prior finalization then succeeds. Recovery cannot capture a checkpoint inside its storage transaction, so `SqliteStore::interrupt_detached_execution` leaves a running primary exchange that holds a baseline finalizing instead of finishing it; child exchanges and exchanges without a baseline still finish there. The outcome is cancelled when a cancellation had begun collecting the exchange, which the foreground records as `Exchange::cancellation_requested` together with the collection's `Stopping` label, and interrupted otherwise. `Exchange::start_turn` clears the flag when it adds a turn, because a stop describes only the turn it stopped: a check result delivered after a cancel continues the same exchange, and an exit during that later turn interrupts it. The host's shutdown stop on an editor exit is such a cancellation, so an exchange that the exit was stopping reopens cancelled even when the host ended before the stop settled; recovery once read only the label, which a reconfiguration's restart leaves as well, and interrupted it. `SessionController::new` then calls `HarnessBroker::settle_recovered_finalization` before its first snapshot, which runs the same finalization retry for every exchange recovery left finalizing. Without that step an exchange interrupted by host loss kept no closing checkpoint, and a recovered finalizing exchange showed **Saving exchange** until the next prompt. A capture that fails there stays on the exchange as its finalization error and does not fail session start. The per-exchange settlement is `storage::interrupt_detached_exchange`; `HarnessBroker::preview_session` applies it in memory with `DetachedSettlement::Outcome` when `SqliteStore::session_owner_live` finds no process holding the session's owner lock, so the Resume Session preview of a killed session shows the interrupted exchange that resuming shows rather than a clock measured to the preview instant. The terminal checkpoint and the exchange outcome commit together. When the host exits, Lua shows a reconnect error over the retained transcript, and only reopening Harness reconnects.
+Changing workflow mode interrupts the provider and pauses the exchange, which keeps its request, plan, goal, and initial checkpoint. Task controls collect running work through the same parking. The next admission closes a parked exchange, so a control that leaves no current task, such as Clear, closes it before releasing control. Collection whose provider turn already completed instead leaves the exchange finalizing, with its final checkpoint deferred to that next admission. When the control leaves no current task, the task command therefore runs a follow-up cancellation settlement (`TaskStage::SettlingFinalization`) that captures the checkpoint and finishes the exchange before the control reports completion; otherwise the transcript showed **Saving exchange** until unrelated input arrived. A configuration change or task control that fails after its collection parked the exchange schedules no continuation, so the exchange once kept its collection, and the label the collection then had, with nothing running until the next Ctrl-C. Its failure path records the command in `ExchangeDriver::failed_parking_command`, and once no turn, queued turn, command, or retained stop remains, `ExchangeDriver::failed_parking_release` has `HarnessBroker::owner_fail_parked_exchange` close the exchange as failed, stating that the change that stopped the turn failed. A closed exchange that never started a provider turn is cancelled rather than reported as completed work. A parked continuation in which the model produced nothing, such as one `/goal pause` stopped before its provider answered, is deleted rather than closed: `Exchange::is_output_free_continuation` admits only an `ExchangeOpening::TaskContinuation` with no nodes, tool calls, check runs, checklist, or host edits, and `HarnessBroker::close_parked_exchange` removes it, so the next prompt draws no continuation notice above an empty `Thought 0s` heading. An exchange that a user prompt or a task start (`/goal …`, `/plan …`) opened always stays, with its start row. A cleanup or checkpoint failure leaves the exchange finalizing and blocks new admission, and Ctrl-C, new prompts, and goal resume retry finalization first. Every finalization path, including that retry, first calls `SqliteStore::require_settled_descendants`, which fails with a typed `DescendantUnsettled` naming the unsettled child exchange, its owner, its delegating parent, its state, and the missing obligation; the caller adds its operation, such as checkpoint save or rollback. Child admission and stop handling keep that guard satisfiable: no admitted task can wait behind a stopped child's authorization gate. Each finalization path also settles its children before asking for the checkpoint: normal completion parks while children run, cancellation collects them through its control transition, and failure settlement interrupts the failed exchange's children and services their completions. Startup recovery interrupts unfinished children without replay, so prior finalization then succeeds. Recovery cannot capture a checkpoint inside its storage transaction, so `SqliteStore::interrupt_detached_execution` leaves a running primary exchange that holds a baseline finalizing instead of finishing it; child exchanges and exchanges without a baseline still finish there. The outcome is cancelled when a cancellation had begun collecting the exchange, which the foreground records as `Exchange::cancellation_requested` together with the exchange's `ExchangeCollection`, and interrupted otherwise. `Exchange::start_turn` clears the flag when it adds a turn, because a stop describes only the turn it stopped: a check result delivered after a cancel continues the same exchange, and an exit during that later turn interrupts it. The host's shutdown stop on an editor exit is such a cancellation, so an exchange that the exit was stopping reopens cancelled even when the host ended before the stop settled; recovery once read only the label, which a reconfiguration's restart leaves as well, and interrupted it. `SessionController::new` then calls `HarnessBroker::settle_recovered_finalization` before its first snapshot, which runs the same finalization retry for every exchange recovery left finalizing. Without that step an exchange interrupted by host loss kept no closing checkpoint, and a recovered finalizing exchange showed **Saving exchange** until the next prompt. A capture that fails there stays on the exchange as its finalization error and does not fail session start. The per-exchange settlement is `storage::interrupt_detached_exchange`; `HarnessBroker::preview_session` applies it in memory with `DetachedSettlement::Outcome` when `SqliteStore::session_owner_live` finds no process holding the session's owner lock, so the Resume Session preview of a killed session shows the interrupted exchange that resuming shows rather than a clock measured to the preview instant. The terminal checkpoint and the exchange outcome commit together. When the host exits, Lua shows a reconnect error over the retained transcript, and only reopening Harness reconnects.
 
 ## Tasks and recovery
 
@@ -584,7 +652,7 @@ Provider usage normalizes into durable `ContextUsage`. `AutoCompaction` is a per
 
 `Compaction` is a separate lifecycle with an operation identity, observed start and completion, and an outcome. Its after-compaction token count is accepted only once the provider confirms completion, and a turn that ends first records an unconfirmed outcome. `native_compact` gates manual `/compact`, which uses Codex `thread/compact/start` or Copilot `session.history.compact` and creates no user exchange. The sole stream returned by `thread_open` remains attached across turns for provider-initiated compaction. Manual `thread_compact` requires settled foreground work and correlated completion evidence; its result carries an observation watermark. `HarnessBroker::commit_owned_compaction` starts from the attempt's row as notifications left it, so a result that omits token figures keeps the ones the notifications reported, and the result's own fields win where both exist. A provider that declines the request returns a failed compaction whose `CompactionResult::provider_explanation` holds its sanitized words, such as Copilot's "Nothing to compact." or Claude Code's "Not enough messages to compact."; the command then fails with `ContextCompactionFailure::Declined` (`compaction_declined`), and both the row and the notice show those words instead of a normalized `Transport` category. A provider's terminal answer that is not a confirmed compaction, whether declined, failed, unconfirmed, or overtaken by an authority change, leaves `ContextCompactionRun` in its `Unsuccessful` stage with the failure and reports `CompactionProgress::Unsuccessful`. `NativeCommandRun` completes that exactly as it completes `Committed`, through `prepare_completion` and the replacement turn of the exchange the collection stopped, and only then finishes the command with `NativeCommandProgress::CompactionUnsuccessful`, which the owner reports as `CommandFailure::Compaction`. Failing the command at the provider's answer left the stopped turn paused with nothing to resume it; only a deadline or lost worker observation, where the native side may still be compacting, still fails the command before any turn is handed back. A queued `/compact` input (`InputDelivery`) still fails its input on an unsuccessful answer, because it reports through the input rather than through a command outcome.
 
-`/compact` during a turn follows the configuration restart described under [Commands and operations](#commands-and-operations): the owner collects the turn, compacts, and resumes the same exchange. `ContextCompactionRun::update` passes the exchange the collection stopped to `HarnessBroker::prepare_owned_compaction`, which records the attempt as an `ExchangeNode::Compaction` inside that still-running exchange instead of as a session event, and clears its `ExchangeCollection` label because the collection has finished. The heading therefore reads `Compacting`, since `Exchange::activity` follows a Running compaction node, rather than `Stopping` for the length of the compaction. `heading_compaction` in the projection gives the heading the compaction's own interval, from its start to now or to its end, which is what the status row counts; the stopped turn's clock is paused and would hold the heading at the second the turn stopped. The heading advances between host events the way a running turn's does: the editor synchronizes again after each `activity_due_in_ms`, and `SessionPresentation::sync` redraws the headings of the timeline's ticking entries. `heading_clock_runs` decides which headings count, the execution clock or a Running compaction, for the timeline's `ticking` set, `timing_blocks`, and `timing_label_due` alike; reading only the execution clock left the heading at `Compacting 0s` while the status row counted, because a fresh projection gave the right figure but no refresh ever drew it. `SessionPhase::Compacting::turn_waiting` says whether an unfinished exchange's turn waits for the compaction; the editor's `activity.turn_awaited` reads it, so a compaction between turns, such as one while a plan waits in review, keeps the winbar at `plan · review` instead of the draft label a pending planning turn gets. It also keeps a completed manual compaction on the heading while the exchange waits, paused, for its replay, until a turn starts after the compaction began, so the heading never reads `Paused` between the compaction and the restart; the row sits above the output the resumed turn appends; and the projection appends `turn ran again` to a completed manual compaction that a later turn of the same exchange followed. A session-wide row placed the replayed output above the compaction, and an attempt that failed left the collection label, so the heading read `Stopping` until the next prompt.
+`/compact` during a turn follows the configuration restart described under [Commands and operations](#commands-and-operations): the owner collects the turn, compacts, and resumes the same exchange. `ContextCompactionRun::update` passes the exchange the collection stopped to `HarnessBroker::prepare_owned_compaction`, which records the attempt as an `ExchangeNode::Compaction` inside that still-running exchange instead of as a session event, and clears its `ExchangeCollection` label because the collection has finished. The heading therefore reads `Compacting`, since `Exchange::activity` follows a Running compaction node, rather than the stopped turn's label for the length of the compaction. `heading_compaction` in the projection gives the heading the compaction's own interval, from its start to now or to its end, which is what the status row counts; the stopped turn's clock is paused and would hold the heading at the second the turn stopped. The heading advances between host events the way a running turn's does: the editor synchronizes again after each `activity_due_in_ms`, and `SessionPresentation::sync` redraws the headings of the timeline's ticking entries. `heading_clock_runs` decides which headings count, the execution clock or a Running compaction, for the timeline's `ticking` set, `timing_blocks`, and `timing_label_due` alike; reading only the execution clock left the heading at `Compacting 0s` while the status row counted, because a fresh projection gave the right figure but no refresh ever drew it. `SessionPhase::Compacting::turn_waiting` says whether an unfinished exchange's turn waits for the compaction; the editor's `activity.turn_awaited` reads it, so a compaction between turns, such as one while a plan waits in review, keeps the winbar at `plan · review` instead of the draft label a pending planning turn gets. It also keeps a completed manual compaction on the heading while the exchange waits, paused, for its replay, until a turn starts after the compaction began, so the heading never reads `Paused` between the compaction and the restart; the row sits above the output the resumed turn appends; and the projection appends `turn ran again` to a completed manual compaction that a later turn of the same exchange followed. A session-wide row placed the replayed output above the compaction, and an attempt that failed left the collection label, so the heading read `Stopping` until the next prompt.
 
 Codex runs `thread/compact/start` as an ordinary turn on the compacted thread. While its normalizer is bound to the compaction's `SessionOperation`, that turn belongs to the operation: it admits no host invocation, its turn and item notifications contribute only thread-level facts, and an error on it settles the attempt as failed. Admitting it as an invocation would publish activity under a scope Harness never created, which `validate_native_event` rejects as an ownership conflict. The native `contextCompaction` item also takes the host operation ID as its compaction ID, so the host attempt and native progress settle one record. Every adapter keeps this rule: Claude names its `/compact` attempt after the operation ID rather than after the input frame's uuid, and Copilot's `CompactionMonitor` maps the native start notification onto the operation ID, so a second identity would draw a second row for one compaction. A manual compaction releases the binding afterward, so later provider-initiated compaction keeps its native identity. Because `SessionPhase::Compacting` follows any Running compaction record, an attempt that ends without completion evidence, through a failed result, unconfirmed evidence, or lost worker observation, marks every Running root-thread compaction Unconfirmed. The `provider.observation_failed` trace records the failing stage as `error_code` and the normalized `ObservationFailure` as `kind`, because the trace policy drops free-form error text.
 

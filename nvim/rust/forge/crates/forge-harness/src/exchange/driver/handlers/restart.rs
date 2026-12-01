@@ -107,7 +107,6 @@ impl ExchangeDriver {
             ..
         } = env;
         state.failed_work = None;
-        self.command_residue = false;
         services.cancellation.arm();
         self.execution_reopen(services);
         trace.record(

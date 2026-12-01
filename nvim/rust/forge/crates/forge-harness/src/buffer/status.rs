@@ -249,7 +249,7 @@ impl StatusView<'_> {
                 checks.completed_count, checks.total_count
             );
         }
-        // Both phases read `Stopping` until the interrupted exchange settles.
+        // Both phases keep the status area's height until the interrupted exchange settles.
         let stopping = matches!(
             status,
             SessionPhase::Stopping { .. }
@@ -386,7 +386,16 @@ fn primary_text(status: &SessionPhase, now_ms: i64) -> String {
             format!("Blocked · {reason} · /task resume · /task clear")
         }
         SessionPhase::PreparingFork => "Preparing fork · copying the source conversation".into(),
-        SessionPhase::Stopping { collection } => collection.label().into(),
+        // The reader is not shown the interval a collection takes: a cancelled turn reads as
+        // stopped at once, and a turn stopped to run again keeps reading as work.
+        SessionPhase::Stopping {
+            collection,
+            cancelled,
+        } => match collection.overdue_label() {
+            Some(overdue) => overdue.into(),
+            None if *cancelled => "Stopped".into(),
+            None => "Working".into(),
+        },
         SessionPhase::Compacting { .. } => {
             let elapsed_seconds = status.elapsed_ms(now_ms) / 1_000;
             format!("Compacting · {}", elapsed_label(elapsed_seconds))
@@ -794,9 +803,11 @@ fn append_agents(
     Ok(())
 }
 
+/// Label the status row while an exchange's result is saved. A cancelled exchange reads as
+/// stopped already, because the reader is not shown the interval its settlement takes.
 fn finalization_label(exchange_outcome: Option<crate::exchange::ExchangeOutcome>) -> &'static str {
     if exchange_outcome == Some(crate::exchange::ExchangeOutcome::Cancelled) {
-        "Stopping"
+        "Stopped"
     } else {
         "Saving exchange"
     }
@@ -1529,24 +1540,31 @@ mod tests {
         Ok(())
     }
 
-    /// Keep one animated row from the interrupt until settlement.
+    /// Never name the interval a collection takes.
     ///
-    /// Native collection usually ends within a few hundred milliseconds, so a row that renamed
-    /// itself and dropped its spinner when host settlement began changed twice under the reader.
-    /// A cleanup that outlives its response deadline is the only state that reads differently.
+    /// A cancelled turn reads as stopped from the interrupt on, and a turn stopped to run
+    /// again keeps reading as work, through both collection and settlement. A row that read
+    /// `Stopping` told the reader about an interval that is an implementation detail. A
+    /// cleanup that outlives its response deadline is the only state that reads differently.
     #[test]
-    fn stopping_reads_the_same_through_collection_and_settlement() -> Result<()> {
+    fn a_collection_reads_as_its_result_through_collection_and_settlement() -> Result<()> {
         use crate::exchange::ExchangeCollection;
-        for (collection, text, animated) in [
-            (ExchangeCollection::Pending, "Stopping", true),
-            (ExchangeCollection::Settling, "Stopping", true),
+        for (collection, cancelled, text, animated) in [
+            (ExchangeCollection::Pending, true, "Stopped", false),
+            (ExchangeCollection::Settling, true, "Stopped", false),
+            (ExchangeCollection::Pending, false, "Working", true),
+            (ExchangeCollection::Settling, false, "Working", true),
             (
                 ExchangeCollection::TimedOut,
+                true,
                 "Cleanup timed out - provider state uncertain",
                 false,
             ),
         ] {
-            let status = SessionPhase::Stopping { collection };
+            let status = SessionPhase::Stopping {
+                collection,
+                cancelled,
+            };
             let block = StatusView {
                 id: "status",
                 status: &status,
@@ -1591,6 +1609,7 @@ mod tests {
         let waiting = render(&SessionPhase::WaitingForAgent { agent_count: 2 })?;
         let stopping = render(&SessionPhase::Stopping {
             collection: crate::exchange::ExchangeCollection::Pending,
+            cancelled: true,
         })?;
         let finalizing = render(&SessionPhase::Finalizing {
             exchange_id: "exchange".into(),
@@ -1607,8 +1626,9 @@ mod tests {
             "└─ ⠋ 2s code-explorer-6 · codex · gpt-6-luna +",
         ];
         assert_eq!(waiting.text.wire_rows()[1..], children);
-        assert_eq!(stopping.text.wire_rows()[0], "Stopping");
+        assert_eq!(stopping.text.wire_rows()[0], "Stopped");
         assert_eq!(stopping.text.wire_rows()[1..], children);
+        assert_eq!(finalizing.text.wire_rows()[0], "Stopped");
         assert_eq!(finalizing.text.wire_rows()[1..], children);
         let flag = |block: &BufferBlock| block.metadata.status.as_ref().unwrap().stopping;
         assert!(!flag(&waiting));

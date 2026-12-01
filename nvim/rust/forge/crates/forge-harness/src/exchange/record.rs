@@ -110,16 +110,17 @@ pub enum ExchangeCollection {
 }
 
 impl ExchangeCollection {
-    /// Describe cleanup without claiming productive execution or successful cancellation.
+    /// Name the one collection state a reader is told about, a cleanup past its deadline.
     ///
-    /// Collection and settlement share one label. Native collection usually ends within a few
-    /// hundred milliseconds, so naming the settlement step renamed the status row and the
-    /// exchange heading under the reader on every interrupt. The cancellation notice names the
-    /// step once cleanup outlives a reporting boundary.
-    pub fn label(self) -> &'static str {
+    /// A collection still in progress has no label of its own. Ending a turn takes the
+    /// provider some time, and the reader is not shown that interval: a cancelled exchange
+    /// reads as cancelled and a turn stopped to run again reads as running from the moment
+    /// the collection begins. A label such as `Stopping` once named the interval and renamed
+    /// the status row and the exchange heading under the reader on every interrupt.
+    pub fn overdue_label(self) -> Option<&'static str> {
         match self {
-            Self::Pending | Self::Settling => "Stopping",
-            Self::TimedOut => "Cleanup timed out - provider state uncertain",
+            Self::Pending | Self::Settling => None,
+            Self::TimedOut => Some("Cleanup timed out - provider state uncertain"),
         }
     }
 }

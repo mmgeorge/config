@@ -195,8 +195,12 @@ pub enum SessionPhase {
     /// The provider is still copying the source conversation into this forked session, and
     /// provider-bound input waits until it finishes.
     PreparingFork,
+    /// The owner is collecting the exchange's turn. The status never names this interval:
+    /// it reads as stopped when the turn was cancelled and as work when the turn runs again.
     Stopping {
         collection: crate::exchange::ExchangeCollection,
+        /// The turn was cancelled, as opposed to stopped so that it can run again.
+        cancelled: bool,
     },
     Compacting {
         started_at_ms: i64,
@@ -384,8 +388,15 @@ impl SessionPhase {
         active_wait: Option<&ActiveWait>,
         exchange: Option<&Exchange>,
     ) -> Self {
-        if let Some(collection) = exchange.and_then(|exchange| exchange.collection) {
-            return Self::Stopping { collection };
+        if let Some((collection, cancelled)) = exchange.and_then(|exchange| {
+            exchange
+                .collection
+                .map(|collection| (collection, exchange.cancellation_requested))
+        }) {
+            return Self::Stopping {
+                collection,
+                cancelled,
+            };
         }
         if let Some(exchange) = exchange
             && let Some(started_at_ms) = exchange.compaction_started_at_ms()
@@ -587,11 +598,16 @@ impl SessionPhase {
                 | Self::Compacting { .. }
                 | Self::WaitingForAgent { .. }
                 | Self::PreparingFork
-                | Self::Finalizing { error: None, .. }
                 | Self::Stopping {
                     collection: crate::exchange::ExchangeCollection::Pending
-                        | crate::exchange::ExchangeCollection::Settling
+                        | crate::exchange::ExchangeCollection::Settling,
+                    cancelled: false,
                 }
+        ) || matches!(
+            self,
+            // A cancelled exchange reads as stopped while its result is saved.
+            Self::Finalizing { error: None, outcome, .. }
+                if *outcome != Some(crate::exchange::ExchangeOutcome::Cancelled)
         )
     }
 
@@ -627,6 +643,7 @@ mod paused_tests {
     fn paused_keeps_stopping_and_a_waiting_review() {
         let stopping = SessionPhase::Stopping {
             collection: crate::exchange::ExchangeCollection::Pending,
+            cancelled: true,
         };
         assert_eq!(stopping.clone().paused(), stopping);
         assert_eq!(

@@ -124,9 +124,15 @@ Copilot keeps an accepted `user.message` even when Harness interrupted its turn 
 
 For a root binding, the bridge persists the process containment identity before
 the provider starts its first owned process. On Windows, Forge assigns each
-process to the conversation's named kill-on-close job before it runs. Stop
-closes the spawn gate and terminates that job, including when the adapter has
-yet to return a binding. Recovery checks the job under the session owner lock
+process to the conversation's named kill-on-close job before it runs. A
+termination closes the spawn gate and terminates that job, including when the
+adapter has yet to return a binding. A termination ends a provider that is
+closing, restarting after a failure, or stopping with child agents. A Stop
+itself does not terminate: it sends the provider's interrupt and keeps the
+process, and the processes an interrupt leaves running are the provider's to
+end ([Exchanges and cancellation](harness.md#exchanges-and-cancellation)). The
+containment described here is therefore not a way to stop a turn, and no Stop
+rule may be built on it. Recovery checks the job under the session owner lock
 before admitting a replacement. When a platform cannot recover containment,
 Forge retains the ownership record and reports the unavailable session.
 Configured Copilot commands and valid `COPILOT_CLI_PATH` overrides use this
@@ -174,6 +180,30 @@ whatever of the named tree still runs. A record that names no process, written
 in the moment between registration and adoption, still refuses the session,
 because nothing identifies what the previous host left behind.
 
+Copilot is the only adapter that ends processes as part of a Stop's interrupt, and
+it does so on purpose. Copilot's cancel for a shell task
+(`session.tasks.cancel`) ends the per-command `pwsh` wrapper and leaves what
+the wrapper started running. The standalone Copilot CLI behaves the same way:
+with CLI 1.0.117, Ctrl-C during an approved `nu -c "sleep 45sec"` ended the
+wrapper, and the `nu` process ran on with a dead parent until its sleep
+finished. Harness adds one step because a stopped build or server would
+otherwise keep running with no owner, hold locks and ports, and appear nowhere
+in the UI. The step stays inside the adapter's interrupt and is narrow.
+`ShellSession` runs it only for a foreground command the stopped turn still
+waits on, so a command that became a background terminal keeps running.
+`command_processes` asks Copilot for the wrapper's process id, reads the process
+table once before the cancel, and selects the wrapper's descendants through
+`process_tree::command_descendants`, which returns nothing unless the wrapper's
+parent is a process the host launched. After the cancel,
+`stop_surviving_processes` ends each captured process whose id and creation time
+still match. A child started after that one read is missed, and a failed lookup
+leaves the command to Copilot's cancel alone. This is not a termination route:
+the runtime, its session, and the conversation survive, and the Stop still
+settles through the native interrupt. Codex, Claude Code, and ACP have no such
+step, and none gets one unless its provider is shown to leave an interrupted
+command running. Remove the step when Copilot's cancel ends the whole command
+tree itself.
+
 A process outside the job also keeps the pipes it inherited open. The Codex
 app-server passes its diagnostic pipe to every process it starts, so the pipe
 reaches end of file only when the last of them exits. `CodexAppServer::collect`
@@ -181,6 +211,19 @@ once awaited that end of file after the server's job was empty, which held the
 stop's collection, the provider restart, and the next prompt until the escaped
 command finished on its own. `DiagnosticReader::stop` now aborts and joins the
 reader once the job is collected.
+
+A process that both left the job and lost its parent survives a Stop. The
+stop ends the job's members and every process `process_tree` reaches from
+them by parent id, so it cannot find a process whose parent has exited. A
+child can leave the job without asking: children of the Store build of
+`pwsh.exe`, a packaged app, were observed in no job at all. A command the
+model waits for stays reachable through its live parent. A
+command the model detaches, for example with PowerShell `Start-Process`,
+outlives the wrapper that started it: Claude Code reported such a call done
+after 760 ms, the idle Stop terminated and restarted the provider
+(`command_residue,no_turn`), and the detached `nu` process ran on and wrote
+its file. Closing that gap needs the scope to record descendants while
+their parents still run, which it does not do.
 
 Codex writes a thread's rollout with the thread's first turn. A Stop that
 terminates the app-server before that write leaves a thread id with nothing
@@ -277,7 +320,7 @@ Attachments resolve against the Harness data root at admission and stay separate
 
 Harness workflow intent never crosses the provider boundary. `PromptRequest` carries a provider-neutral `ExecutionMode`, which is `Planning` for plan drafting, discussion, and review questions and `Default` otherwise; ACP maps `Planning` to a native plan mode when the agent offers one. Task starts arrive as host-prepared text: Harness renders the "Goal started", "Plan started", or "Execution started" heading ahead of the task's own input before the request reaches any adapter, so every provider receives the same announcement and none inspects task kinds.
 
-Native adapters signal stop before collecting local callbacks. Codex sends `turn/interrupt`, Copilot sends abort and repeats it to cover a pending send, and ACP revokes callback authority and stops its process tree.
+Native adapters signal stop before collecting local callbacks. Codex sends `turn/interrupt`, Copilot sends abort and repeats it to cover a pending send, and ACP revokes callback authority and sends `session/cancel`, which keeps the agent process and its response reader. With the Antigravity CLI, that cancel ends an interrupted shell command together with its `powershell` wrapper, so ACP needs no process step of its own.
 
 Codex rejects callbacks whose host authority was revoked during a stop and continues reading the turn's terminal evidence. A revoked callback can arrive before the native interrupt signal reaches the turn reader. Treating it as a protocol failure closed the observation stream during an otherwise valid stop.
 
@@ -355,6 +398,8 @@ A tool update reports its execution start when the native status is `in_progress
 Antigravity reports MCP approval targets through `session/request_permission` as `mcp_<server>_<tool>`. Forge resolves the name against the launches sent when the binding opened. An unambiguous external name selects the `server/tool` permission rule. Unknown or ambiguous MCP names cancel the request. Disabled catalog entries have no effect on approval routing.
 
 An ACP request for the explicitly mounted Forge server permits delivery to its HTTP endpoint. A tool search limited to that server can discover its schemas the same way `tools/list` can. `ProviderTools::call_http_reply` applies the active invocation's current host-tool policy to the actual HTTP call, including explicit Ask and Deny rules. Retries share that call's permission decision and result. ACP and HTTP use independent request IDs, so the approval belongs to the invocation and does not identify an ACP tool item. Other native tools without file or command targets use their programmatic name or title as an askable `Tool` target. A nameless request stays `Unknown`, which Harness denies without opening a prompt.
+
+Antigravity does not declare every MCP tool to the model. `agy acp` marks every tool of a server passed in `session/new` as eager, fills one 20,000-token budget across all MCP servers with the smallest definitions first, and drops the tools that do not fit instead of loading them lazily ([antigravity-cli #1530](https://github.com/google-antigravity/antigravity-cli/issues/1530), [#2055](https://github.com/google-antigravity/antigravity-cli/issues/2055)). A dropped tool is absent from the model's declarations, and a call to it fails with `unknown tool`. The budget is shared with the MCP servers the user selected, so the cut-off depends on them: with five other servers selected, CLI 1.5 declared the 34 Forge tools whose definition is under about 950 bytes and dropped the 21 larger ones before Forge shortened them, among them `check_run`, `check_detail`, `check_discover`, `plan_submit`, `plan_edit`, `plan_read`, `question_ask`, and most `lsp_*` tools. Forge therefore advertises shortened definitions to a provider whose capability sets `compact_tool_definitions`, which only Antigravity does. `tools::compact` leaves a definition of at most 700 serialized bytes unchanged. For a larger one it keeps the leading sentences of the description that fit, appends a pointer to the contract request, and replaces the input schema with an outline (properties, types, enums, and required names, without annotations) or, when the outline does not fit or the schema uses `$ref`, with an open object that declares only `contract`. The open object sets `additionalProperties` to true, because the CLI validates a call against the advertised schema and rejected every real argument without it. `BindingControl` serves the shortened catalog and answers a call whose arguments are `{"contract":true}` with the tool's full description and input schema, without an invocation. Every other call runs unchanged and Harness validates it against the full schema. With this, CLI 1.5 declared all 55 tools with the same five other servers selected, and a model read the `check_run` contract and then ran the check. The limit sits well under the observed cut-off because the shortened definitions add to the declared total and lower it. To see what a session received, ask the model to quote the `Eager:` list under `forge-harness-control` in its `<mcp_servers>` section, or list the schema copies under the session's `antigravity-cli/mcp/forge-harness-control` directory.
 
 Workspace model discovery uses a disposable ACP session before the first lazy open. Skill and MCP queries read the selected resources from an existing binding. The Antigravity picker reports unavailable readiness for configured MCP servers because the ACP adapter has no live readiness or tool inventory. It keeps preparation errors on the affected server rows.
 

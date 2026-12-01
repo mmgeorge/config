@@ -30,7 +30,9 @@ local function start_directory_plan()
     local result, failure, done
     started.client.request({ method = method, params = params, session_id = session_id or state.session.id },
       function(value, problem) result, failure, done = value, problem, true end)
-    wait_until(function() return done end, method .. " did not settle")
+    -- A request to the real host can wait on provider progress, as a mock barrier `wait` does
+    -- until its turn reaches the barrier, so it gets the bound the host's own start gets.
+    wait_until(function() return done end, method .. " did not settle", { timeout_ms = 4000 })
     assert(not failure, tostring(failure))
     return result
   end

@@ -19,13 +19,20 @@ pub(crate) trait ControlEndpoint: Send + Sync {
 /// Route one binding's stable HTTP endpoint to the invocation active at admission.
 pub(crate) struct BindingControl {
     definitions: Vec<ControlToolDefinition>,
+    /// The shortened catalog served in place of `definitions`, for a provider that drops large
+    /// definitions.
+    compact: Option<Vec<ControlToolDefinition>>,
     active: StdMutex<Option<std::sync::Weak<ControlSession>>>,
 }
 
 impl BindingControl {
     /// Create an idle endpoint with the binding's stable tool catalog.
-    pub(crate) fn new(definitions: Vec<ControlToolDefinition>) -> Self {
+    ///
+    /// `compact` serves shortened definitions for the large tools and answers a contract
+    /// request for one of them with its full definition.
+    pub(crate) fn new(definitions: Vec<ControlToolDefinition>, compact: bool) -> Self {
         Self {
+            compact: compact.then(|| super::compact::compact_definitions(&definitions)),
             definitions,
             active: StdMutex::new(None),
         }
@@ -57,10 +64,23 @@ impl BindingControl {
 #[async_trait]
 impl ControlEndpoint for BindingControl {
     async fn definitions(&self) -> Vec<ControlToolDefinition> {
-        self.definitions.clone()
+        self.compact.as_ref().unwrap_or(&self.definitions).clone()
     }
 
     async fn call(&self, call: ToolCall) -> ToolResult<ControlReply> {
+        // A contract request reads a definition and runs nothing, so it needs no invocation.
+        if self.compact.is_some()
+            && let Some(definition) = self
+                .definitions
+                .iter()
+                .find(|definition| definition.name == call.name)
+            && super::compact::requests_contract(definition, &call.arguments)
+        {
+            return Ok(ControlReply {
+                message: super::compact::contract(definition),
+                outcome: ToolOutcome::Succeeded,
+            });
+        }
         let invocation = self
             .active
             .lock()
@@ -389,10 +409,52 @@ mod binding_tests {
         }
     }
 
+    /// A compact binding serves shortened definitions and answers a contract request for a
+    /// shortened tool with its full definition, with no invocation installed.
+    #[tokio::test]
+    async fn a_compact_binding_answers_a_contract_request() {
+        let definitions = crate::tools::ControlToolRegistry.definition_list();
+        let full = definitions
+            .iter()
+            .find(|definition| definition.name == "check_run")
+            .unwrap()
+            .clone();
+        let endpoint = BindingControl::new(definitions.clone(), true);
+        let served = endpoint.definitions().await;
+        let shortened = served
+            .iter()
+            .find(|definition| definition.name == "check_run")
+            .unwrap();
+        assert!(shortened.description.len() < full.description.len());
+        let reply = endpoint
+            .call(ToolCall {
+                id: ToolCallId::new("fixture-call").unwrap(),
+                name: "check_run".into(),
+                arguments: serde_json::json!({"contract": true}),
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.outcome, ToolOutcome::Succeeded);
+        assert!(reply.message.contains(full.description));
+        // A binding that does not compact serves the catalog unchanged and runs the call.
+        let plain = BindingControl::new(definitions.clone(), false);
+        assert_eq!(plain.definitions().await, definitions);
+        assert!(
+            plain
+                .call(ToolCall {
+                    id: ToolCallId::new("fixture-call").unwrap(),
+                    name: "check_run".into(),
+                    arguments: serde_json::json!({"contract": true}),
+                })
+                .await
+                .is_err()
+        );
+    }
+
     /// Keep one URL while the bound tool authority changes and retires.
     #[tokio::test]
     async fn binding_routes_only_to_the_installed_invocation() {
-        let endpoint = BindingControl::new(Vec::new());
+        let endpoint = BindingControl::new(Vec::new(), false);
         let call = || ToolCall {
             id: ToolCallId::new("fixture-call").unwrap(),
             name: "fixture".into(),

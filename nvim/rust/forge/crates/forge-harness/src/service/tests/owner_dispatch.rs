@@ -388,6 +388,8 @@ async fn stop_during_dispatch_acknowledges_before_the_send_releases() -> Result<
         assert_eq!(resend.text, "First prompt");
         assert_eq!(resend.delivery(), crate::input::InputDelivery::Queued);
         assert!(serde_json::to_value(resend)?["resend_of"].is_string());
+        // The provider can still acknowledge the held send, so the copy is not final yet.
+        assert_eq!(serde_json::to_value(resend)?["resend_unsettled"], true);
 
         fixture.end_send(HeldSendEnd::Fail);
         fixture.submit(801, "after-cancel", "Second prompt").await?;
@@ -395,6 +397,10 @@ async fn stop_during_dispatch_acknowledges_before_the_send_releases() -> Result<
             fixture.dispatches.recv().await.as_deref(),
             Some("Second prompt")
         );
+        // The next turn starts only once the Stop is collected, which settles the copy.
+        for message in fixture.controller.coordinator.submissions.snapshot()?.messages {
+            assert!(serde_json::to_value(&message)?["resend_unsettled"].is_null());
+        }
         assert_eq!(
             fixture.dispatches.recv().await.as_deref(),
             Some("First prompt")
