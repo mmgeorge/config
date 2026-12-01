@@ -446,6 +446,8 @@ impl HarnessBroker {
         admission: Option<&ExchangeAdmission>,
         input_message_id: Option<String>,
         selected: Option<&crate::provider::ExchangeId>,
+        restarted_steering: impl Iterator<Item = impl AsRef<str>>,
+        submission_id: &str,
     ) -> Result<(Exchange, bool, Vec<SessionEvent>, Vec<AppliedProviderEvent>)> {
         let now_ms = self.clock.now_ms();
         let admitted_prompt = admission.map(|value| value.prompt.as_str()).unwrap_or(text);
@@ -524,6 +526,13 @@ impl HarnessBroker {
                     now_ms,
                 )?;
             }
+        }
+        for input_id in restarted_steering {
+            let prompt = interaction.node_list.iter_mut().find_map(|node| match node {
+                ExchangeNode::ExchangeInput { prompt } if prompt.id == input_id.as_ref() => Some(prompt),
+                _ => None,
+            }).context("restarted steer missing from originating exchange")?;
+            prompt.restarted_submission = Some(forge_provider_api::SubmissionId::try_from(submission_id.to_owned())?);
         }
         interaction.resume(self.clock.now_ms())?;
         self.store.save_exchange(&interaction)?;

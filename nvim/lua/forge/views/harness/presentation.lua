@@ -512,6 +512,7 @@ function M.open(options, callback)
     owner.ready = true
     owner.status_view:schedule_refresh(opened.activity_due_in_ms)
     response_reveal:publish(owner.transcript, owner.views, true)
+    owner.exchange_speed = type(opened.exchange_speed) == "string" and opened.exchange_speed or nil
     owner.diff_view = opened.diff_view and opened.diff_view ~= vim.NIL and opened.diff_view or { visibility = "all", presentation = "full" }
     flush_staging()
     render_markdown()
@@ -742,6 +743,9 @@ function M.open(options, callback)
       local status_applied, transcript_settled
       local function complete()
         owner.applying, owner.syncing = false, false
+        local speed = type(result.exchange_speed) == "string" and result.exchange_speed or nil
+        local speed_changed = owner.exchange_speed ~= speed
+        owner.exchange_speed = speed
         if result.diff_view and result.diff_view ~= vim.NIL then owner.diff_view = result.diff_view end
         publish_openings()
         local switched_timeline = owner.restore_timeline ~= nil
@@ -756,7 +760,7 @@ function M.open(options, callback)
         if exchange_preview_update then exchange_preview_update() end
         render_markdown(switched_timeline)
         owner.observe_sections()
-        if options.on_update then options.on_update() end
+        if options.on_update then options.on_update(speed_changed) end
         local revision = owner.transcript.revision
         markdown.after_render(options.transcript_buffer, guard(function(rendered)
           if owner.transcript.revision ~= revision then return end
@@ -1014,7 +1018,7 @@ function M.open(options, callback)
     request({ operation = "input", input = captured }, function(action, action_error)
       if not alive() then return end
       if action_error then notice(action_error) return end
-      if not current_input(view, captured, action.kind == "tool") then return end
+      if not current_input(view, captured, action.kind == "tool" or action.kind == "url") then return end
       callback(action, captured)
     end)
   end

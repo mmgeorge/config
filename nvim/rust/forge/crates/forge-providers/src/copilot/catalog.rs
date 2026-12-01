@@ -8,7 +8,6 @@ pub fn model_descriptor(model: Model) -> ProviderModel {
         .and_then(|limits| limits.max_context_window_tokens)
         .and_then(|limit| u64::try_from(limit).ok())
         .filter(|limit| *limit > 0);
-    let output_tokens = limits.and_then(|limits| limits.max_output_tokens);
     let token_prices = model
         .billing
         .as_ref()
@@ -17,7 +16,7 @@ pub fn model_descriptor(model: Model) -> ProviderModel {
     #[allow(deprecated)] // Copilot used contextMax for the same prompt budget.
     let default_capacity = token_prices.and_then(|prices| {
         let prompt_tokens = prices.max_prompt_tokens.or(prices.context_max);
-        tier_capacity(prompt_tokens, output_tokens)
+        tier_limit(prompt_tokens)
     });
     let mut context_window = vec![ProviderContextWindow {
         id: "default".into(),
@@ -32,7 +31,7 @@ pub fn model_descriptor(model: Model) -> ProviderModel {
         let prompt_tokens = long_context.max_prompt_tokens.or(long_context.context_max);
         context_window.push(ProviderContextWindow {
             id: "long_context".into(),
-            token_limit: tier_capacity(prompt_tokens, output_tokens),
+            token_limit: tier_limit(prompt_tokens),
         });
     }
     let vision = model
@@ -63,14 +62,9 @@ pub fn model_descriptor(model: Model) -> ProviderModel {
     }
 }
 
-/// Calculate the total window only when Copilot reports both component budgets.
-fn tier_capacity(prompt_tokens: Option<i64>, output_tokens: Option<i64>) -> Option<u64> {
-    let prompt_tokens = u64::try_from(prompt_tokens?).ok()?;
-    if prompt_tokens == 0 {
-        return None;
-    }
-    let output_tokens = u64::try_from(output_tokens?).ok()?;
-    prompt_tokens.checked_add(output_tokens)
+/// Get the context limit advertised for this tier.
+fn tier_limit(prompt_tokens: Option<i64>) -> Option<u64> {
+    u64::try_from(prompt_tokens?).ok().filter(|limit| *limit > 0)
 }
 
 /// Order this provider's native effort vocabulary before publishing its model catalog.

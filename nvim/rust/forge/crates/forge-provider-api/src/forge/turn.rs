@@ -25,6 +25,9 @@ pub struct TurnInput {
     /// Other collected checks delivered with the primary check result.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     additional_check_results: Vec<super::CheckResult>,
+    /// User messages carried forward because the interrupted invocation did not confirm them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    restarted_steering: Vec<(String, String)>,
 }
 
 /// Why one turn happens.
@@ -440,6 +443,7 @@ impl TurnInput {
             pending_review: None,
             child_results: Vec::new(),
             additional_check_results: Vec::new(),
+            restarted_steering: Vec::new(),
         }
     }
 
@@ -456,12 +460,20 @@ impl TurnInput {
             pending_review: None,
             child_results: results,
             additional_check_results: Vec::new(),
+            restarted_steering: Vec::new(),
         })
     }
 
     /// Get the turn kind.
     pub fn kind(&self) -> &TurnKind {
         &self.kind
+    }
+
+    /// Reclassify ordinary user input without dropping restart steering or other turn context.
+    pub fn retype_user_message(&mut self, kind: impl FnOnce(PromptInput) -> TurnKind) {
+        if let TurnKind::UserMessage { input } = self.kind.as_ref() {
+            self.kind = Box::new(kind(input.clone()));
+        }
     }
 
     /// Get the side conditions this turn carries.
@@ -488,6 +500,16 @@ impl TurnInput {
     /// Get the child results this turn reports.
     pub fn child_results(&self) -> &[AgentResult] {
         &self.child_results
+    }
+
+    /// Replace the steering accompanying a restart, in original delivery order.
+    pub fn set_restarted_steering(&mut self, messages: Vec<(String, String)>) {
+        self.restarted_steering = messages;
+    }
+
+    /// Get the logical input identities included in this replacement request.
+    pub fn restarted_steering_ids(&self) -> impl Iterator<Item = &str> {
+        self.restarted_steering.iter().map(|(id, _)| id.as_str())
     }
 
     /// Attach collected checks to the same input while retaining each run's identity.
@@ -658,11 +680,17 @@ impl TurnInput {
         for notice in &self.notices {
             parts.push(instructions::for_notice(notice));
         }
+        if !self.restarted_steering.is_empty() {
+            parts.push("Apply the user's steering messages in order to the interrupted request. They may already have reached the previous turn; do not repeat completed actions.".into());
+        }
         writer.element("instructions", &[], &parts.join("\n\n"));
     }
 
     /// Write the elements that report what the user said or what happened.
     pub(crate) fn write_data(&self, writer: &mut Writer) {
+        for (_, text) in &self.restarted_steering {
+            writer.element("steering_message", &[], text);
+        }
         match self.kind.as_ref() {
             TurnKind::PendingQuestions { questions, .. } => questions.write(writer),
             TurnKind::StatusDiff { context, .. } => {

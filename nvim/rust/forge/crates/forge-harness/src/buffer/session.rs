@@ -185,6 +185,8 @@ struct EntryPresentation {
 
 #[derive(Serialize)]
 pub struct PresentationOpen {
+    /// Throughput for the newest exchange on this timeline, independent of heading verbosity.
+    pub exchange_speed: Option<String>,
     pub diff_view: forge_diff::view::DiffViewOptions,
     pub status: BufferSnapshot,
     pub syntax_pending: bool,
@@ -196,6 +198,8 @@ pub struct PresentationOpen {
 
 #[derive(Serialize)]
 pub struct PresentationSync {
+    /// Current exchange throughput, absent until the provider reports complete timing.
+    pub exchange_speed: Option<String>,
     pub diff_view: forge_diff::view::DiffViewOptions,
     pub status: BufferSnapshot,
     pub syntax_pending: bool,
@@ -823,6 +827,7 @@ impl SessionPresentation {
             open.sections.register(view.clone());
             open.input.entry(view).or_insert(InputSequence(0));
             return Ok(PresentationOpen {
+                exchange_speed: timeline_speed(self.timeline.entry_list(), open.agent_scope.as_deref()),
                 diff_view: open.diff.view.committed(),
                 status: open.status.snapshot(),
                 syntax_pending: syntax_pending(open),
@@ -949,6 +954,7 @@ impl SessionPresentation {
         update_staging_block(&mut open)?;
         self.activity_due_ms = activity_label_due(&open, self.timeline.ticking_entries(), now_ms);
         let opened = PresentationOpen {
+            exchange_speed: timeline_speed(self.timeline.entry_list(), None),
             diff_view: forge_diff::view::DiffViewOptions::default(),
             status: open.status.snapshot(),
             syntax_pending,
@@ -993,6 +999,7 @@ impl SessionPresentation {
             .map(|due_ms| due_ms.saturating_sub(now_ms).max(0) as u64);
         let open = self.document(document)?;
         let current = open.sections.document.document.revision();
+        let exchange_speed = timeline_speed(self.timeline.entry_list(), open.agent_scope.as_deref());
         ensure!(
             revision <= current,
             "transcript revision is ahead of its native owner"
@@ -1011,6 +1018,7 @@ impl SessionPresentation {
         }
         if cursor == current {
             Ok(PresentationSync {
+                exchange_speed,
                 diff_view: open.diff.view.committed(),
                 status: open.status.snapshot(),
                 syntax_pending: syntax_pending(open),
@@ -1020,6 +1028,7 @@ impl SessionPresentation {
             })
         } else {
             Ok(PresentationSync {
+                exchange_speed,
                 diff_view: open.diff.view.committed(),
                 status: open.status.snapshot(),
                 syntax_pending: syntax_pending(open),
@@ -1265,15 +1274,17 @@ impl SessionPresentation {
             .document
             .block(&input.block)
             .context("transcript input block disappeared")?;
-        // A tool row and a spawn row keep their target across revisions: the block that carries
-        // the target still names the same call or child, so activating it from an older
-        // revision opens what the user saw. Running children revise the transcript several
-        // times a second, so a spawn row's revision was often stale by the time the input arrived.
+        // These targets name the same tool, child, or destination across refreshes. A changed
+        // Markdown destination gets a new identity even when its label and position stay put.
         let stable_target = input.action == "activate"
             && input.target.as_ref().is_some_and(|target| {
                 matches!(
                     open.action.get(target),
-                    Some(TranscriptAction::Tool { .. } | TranscriptAction::Agent { .. })
+                    Some(
+                        TranscriptAction::Tool { .. }
+                            | TranscriptAction::Agent { .. }
+                            | TranscriptAction::Url { .. }
+                    )
                 ) && block
                     .metadata
                     .target
@@ -1697,6 +1708,18 @@ fn settle_responses(projected: &mut ProjectedEntry) {
     for block in &mut projected.entry.block {
         super::message::settle(block);
     }
+}
+
+/// Select the newest exchange before checking its metrics, so older speeds cannot leak forward.
+fn timeline_speed(source: &[TimelineEntry], agent: Option<&str>) -> Option<String> {
+    let exchange = match agent {
+        Some(run_id) => find_agent_exchanges(source, run_id)?.last()?,
+        None => source.iter().rev().find_map(|entry| match entry {
+            TimelineEntry::Exchange { exchange, .. } => Some(exchange.as_ref()),
+            _ => None,
+        })?,
+    };
+    super::projection::exchange_speed(exchange)
 }
 
 fn find_agent_exchanges<'source>(

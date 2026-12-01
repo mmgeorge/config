@@ -120,18 +120,17 @@ end
 ---@field on_confirm fun(config: {model: string, effort: string?, context_window: string|vim.NIL})
 
 ---@param options ForgeHarnessModelPickerOptions
-function ModelPicker.open(options)
+---@param owner string
+---@param pinned_id_set table<string, boolean>
+local function show(options, owner, pinned_id_set)
   local source_model_list = vim.deepcopy(options.model_list)
   if options.hide_context then
     for _, model in ipairs(source_model_list) do
       model.context_window, model.observed_context_token_limit = nil, nil
     end
   end
-  local provider = assert(options.provider, "model picker requires provider identity")
-  local pinned_id_set = model_pins.get(provider) or {}
+  local provider = options.provider
   local model_list = model_order.order(source_model_list, pinned_id_set)
-  lifetime = lifetime + 1
-  local owner = "harness-model-" .. lifetime
   local function is_current()
     return picker.is_open(owner) and (not options.is_current or options.is_current())
   end
@@ -274,7 +273,28 @@ function ModelPicker.open(options)
   end
 
   api = picker
-  return picker.open(build_spec())
+  picker.update(build_spec())
+end
+
+--- Open a cancellable loading view and show the models once the provider's saved pins arrive.
+---@param options ForgeHarnessModelPickerOptions
+function ModelPicker.open(options)
+  local provider = assert(options.provider, "model picker requires provider identity")
+  lifetime = lifetime + 1
+  local owner = "harness-model-" .. lifetime
+  picker.open({ owner = owner, host = options.host, on_close = options.on_close, page_list = { {
+    id = "model-pins-loading", title = "Select Model", option_list = {}, empty_text = "Loading model pins...",
+  } }, on_confirm = function() return false end })
+  model_pins.refresh(provider, function(pinned_id_set, failure)
+    if not picker.is_open(owner) then return end
+    if options.is_current and not options.is_current() then picker.close(false) return end
+    if failure then
+      notifications.error("Failed to load Harness model pins: " .. failure, "Harness model")
+      picker.close()
+      return
+    end
+    show(options, owner, assert(pinned_id_set))
+  end)
 end
 
 ModelPicker._format_token_count = format_token_count

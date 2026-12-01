@@ -210,6 +210,9 @@ pub struct ExchangeInput {
     /// The provider submission that delivered this input, which its native echo carries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission_id: Option<forge_provider_api::SubmissionId>,
+    /// Replacement submission whose model-facing input also carries this message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) restarted_submission: Option<forge_provider_api::SubmissionId>,
     /// What the provider has reported about this input joining its running turn.
     #[serde(default, skip_serializing_if = "InputConsumption::is_consumed")]
     pub consumption: InputConsumption,

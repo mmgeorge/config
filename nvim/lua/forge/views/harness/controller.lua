@@ -13,7 +13,6 @@ local prompt_history = require("forge.views.harness.prompt_history")
 local provider_picker = require("forge.views.harness.provider_picker")
 local context_status = require("forge.views.harness.context_status")
 local model_picker = require("forge.views.harness.model_picker")
-local model_pins = require("forge.views.harness.model_pins")
 local snapshot = require("forge.views.harness.snapshot")
 local picker = require("forge.views.picker")
 local question_presentation = require("forge.views.harness.question_presentation")
@@ -392,6 +391,7 @@ local function status_text()
     vim.list_extend(segment_list, require("forge.render.harness.model_status").segments(text, service_tier))
   end
   if yolo then append_status("YOLO", "ForgeHarnessYoloIndicator") end
+  if active_session.id == session.active_session_id() then append_status("active", "ForgeStatusLabel") end
   append_status(policy_label, "ForgeStatusLabel")
   if (active_session.access or {}).sandbox ~= false then
     append_status("sandbox", "ForgeStatusLabel")
@@ -435,7 +435,13 @@ local function write_winbar(state)
   if not state.command_set then return end
   local active_session = not state.initial_snapshot_pending and state.session or nil
   tabline.refresh()
-  local right_status = context_status.segment(active_session and active_session.context_usage) or {}
+  local policy = active_session and state.capability and state.capability.native_compact and active_session.auto_compaction
+  local right_status = context_status.segment(active_session and active_session.context_usage, policy or nil) or {}
+  local speed = active_session and state.presentation and state.presentation.exchange_speed
+  if speed then
+    if #right_status > 0 then table.insert(right_status, 1, keymaps.winbar_separator) end
+    table.insert(right_status, 1, { text = speed, group = "ForgeStatusHint" })
+  end
   local artifact_count = active_session and #(state.artifact or {}) or 0
   if artifact_count > 0 then
     if #right_status > 0 then table.insert(right_status, 1, keymaps.winbar_separator) end
@@ -468,6 +474,19 @@ function M.refresh_winbar()
   if active_id and state.session and state.session.id == active_id and not state.initial_snapshot_pending then
     M.activate_for_editor(state)
   end
+
+  vim.api.nvim_create_autocmd("User", {
+    group = vim.api.nvim_create_augroup("ForgeHarnessActiveWinbars", { clear = true }),
+    pattern = "ForgeActiveSessionChanged",
+    callback = function()
+      for _, state in pairs(session.harness_by_id) do
+        if state.transcript_buf and vim.api.nvim_buf_is_valid(state.transcript_buf)
+          and state.transcript_win and vim.api.nvim_win_is_valid(state.transcript_win) then
+          M.with_state(state, function() write_winbar(state) end)
+        end
+      end
+    end,
+  })
   if not state.command_set then return end
   write_winbar(state)
   render_status_hint(state)
@@ -593,7 +612,8 @@ local function render()
     transcript_window = state.transcript_win, composer_window = not state.pending_rebuild and state.composer_win or nil,
     is_alive = function() return vim.api.nvim_buf_is_valid(state.transcript_buf) and vim.api.nvim_buf_is_valid(state.composer_buf) end,
     notice = function(message) if owns_presentation() then notifications.error(message, "ForgeHarness") end end,
-    on_update = function()
+    on_update = function(speed_changed)
+      if speed_changed and owns_presentation() then M.with_state(state, function() write_winbar(state) end) end
       render_status_hint(state)
       if render_observer_for_test then render_observer_for_test(vim.api.nvim_buf_get_lines(state.transcript_buf, 0, -1, false), { native = true }) end
     end,
@@ -2661,6 +2681,24 @@ function M.submit()
     notifications.warn("Use /agents, /agents on|off, /agents edit [profile], or /agents spawn [--read|--write] [profile] [text]", "ForgeHarness")
     return
   end
+  if text:match("^%s*(%S+)") == "/autocompact" then
+    local argument = text:match("^%s*/autocompact%s+(%S+)%s*$")
+    local thousands = argument and argument:match("^%d+$") and tonumber(argument)
+    if argument ~= "clear" and (not thousands or thousands < 1 or thousands * 1000 > 9007199254740991) then
+      notifications.warn("Use /autocompact <positive whole number in thousands of tokens> or /autocompact clear.", "ForgeHarness")
+      return
+    end
+    if thousands and not state.capability.native_compact then
+      notifications.warn("The current provider does not support automatic context compaction.", "ForgeHarness")
+      return
+    end
+    local policy = vim.deepcopy(state.session.auto_compaction or { threshold_tokens = 128000 })
+    policy.enabled = argument ~= "clear"
+    if thousands then policy.threshold_tokens = thousands * 1000 end
+    set_composer_text(state.composer_buf, "")
+    M.configure({ auto_compaction = policy })
+    return
+  end
   if text == "/compact" then
     set_composer_text(state.composer_buf, "")
     if state.capability.native_compact ~= true then
@@ -2782,6 +2820,7 @@ end
 function M.steer_submit()
   local state = harness_state()
   local text = composer_text(state.composer_buf)
+  if not state.queue_edit and text:match("^%s*(%S+)") == "/autocompact" then M.submit() return end
   if handle_activation_command(state, text) then return end
   if not admit_composer_input(state) then return end
   if not admit_execution(state) then return end
@@ -3004,22 +3043,14 @@ function M.select_model(on_confirm)
       on_confirm = on_confirm,
     })
   end
-  model_pins.refresh(provider, function(_, pin_error)
-    if pin_error then
+  require("forge.views.harness.provider_catalog").models(false, function(model_list, request_error)
+    if not is_current() then return end
+    if request_error then
       if loading and picker.is_open(loading_owner) then picker.close() end
-      notifications.error("Failed to load Harness model pins: " .. pin_error, "Harness model")
+      notifications.error(request_error, "Harness model")
       return
     end
-    if not is_current() then return end
-    require("forge.views.harness.provider_catalog").models(false, function(model_list, request_error)
-      if request_error then
-        if loading and picker.is_open(loading_owner) then picker.close() end
-        notifications.error(request_error, "Harness model")
-        return
-      end
-      if not is_current() then return end
-      open_model_picker(model_list or {})
-    end)
+    open_model_picker(model_list or {})
   end)
 end
 
@@ -3375,6 +3406,17 @@ function M.command_set()
   command_set.register(set, "next_prompt", function() M.jump_prompt(1) end)
   command_set.register(set, "toggle_activity", M.toggle_activity)
   command_set.register(set, "open_active", function()
+    local state = harness_state()
+    if vim.api.nvim_get_current_buf() == state.transcript_buf then
+      if not state.session or state.initial_snapshot_pending then
+        M.report_uninitialized(state, "ForgeHarness")
+      elseif session.active_session_id() == state.session.id then
+        session.deactivate_session(state.session.id)
+      else
+        M.activate_for_editor(state)
+      end
+      return
+    end
     if not require("forge.views.harness").open_active() then M.toggle_activity() end
   end)
   command_set.register(set, "open_artifact", M.open_artifact_picker)

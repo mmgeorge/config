@@ -778,7 +778,7 @@ impl CopilotEventDecoder {
             // A subagent reports its own context window under its `agentId`. Harness shows one
             // figure, the root conversation's, and the child writer may publish only the child's
             // thread, so a child report is dropped rather than readdressed to the root.
-            "session.usage_info" if thread != self.scope.thread_id.as_str() => {}
+            "session.usage_info" if event.agent_id.is_some() => {}
             "session.usage_info" => {
                 if let Some(usage) =
                     super::decode::unsigned_field(&event.data, &["currentTokens", "used"])

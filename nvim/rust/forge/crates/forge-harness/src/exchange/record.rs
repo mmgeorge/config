@@ -1907,6 +1907,7 @@ impl Exchange {
             text,
             created_at_ms: now_ms,
             submission_id,
+            restarted_submission: None,
             consumption,
         };
         let node = ExchangeNode::ExchangeInput {
@@ -2121,6 +2122,14 @@ impl Exchange {
         anchor: ExchangeNode,
     ) -> Option<ExchangeInput> {
         let invocation = self.turn[turn_index].provider().scope.clone();
+        for node in &mut self.node_list {
+            if let ExchangeNode::ExchangeInput { prompt } = node
+                && prompt.restarted_submission.as_ref() == Some(submission)
+            {
+                prompt.consumption = InputConsumption::Consumed;
+                prompt.restarted_submission = None;
+            }
+        }
         if let Some(position) = self.node_list.iter().position(|node| {
             matches!(node, ExchangeNode::ExchangeInput { prompt }
                 if prompt.submission_id.as_ref() == Some(submission))
@@ -2733,6 +2742,29 @@ mod test {
             displayed(&exchange),
             [original_row, prompt.id, continuation_row]
         );
+    }
+
+    /// Only the matching replacement echo confirms the steer; neither echo creates a user row.
+    #[test]
+    fn replacement_echo_confirms_the_existing_steer() {
+        let mut exchange = interaction();
+        exchange.resume(1).unwrap();
+        let first = running_turn(&mut exchange, "first", 1);
+        let prompt = acknowledge(&mut exchange, &first, &submission("steer"), 2);
+        exchange.pause_for_restart(3).unwrap();
+        exchange.resume(4).unwrap();
+        let next = running_turn(&mut exchange, "second", 4);
+        let replacement = submission("replacement");
+        for node in &mut exchange.node_list {
+            if let ExchangeNode::ExchangeInput { prompt } = node {
+                prompt.restarted_submission = Some(replacement.clone());
+            }
+        }
+        observe(&mut exchange, &echo(&next, "foreign", &submission("other")), 5);
+        assert_eq!(consumption(&exchange, &prompt.id), InputConsumption::Unconfirmed);
+        observe(&mut exchange, &echo(&next, "replacement-echo", &replacement), 6);
+        assert_eq!(consumption(&exchange, &prompt.id), InputConsumption::Consumed);
+        assert_eq!(displayed(&exchange).iter().filter(|id| **id == prompt.id).count(), 1);
     }
 
     /// Acknowledgement waits for consumption, and the echo places the row where it arrived.

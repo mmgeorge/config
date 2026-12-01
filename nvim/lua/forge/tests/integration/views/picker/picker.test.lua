@@ -555,6 +555,7 @@ T["picker"] = function()
     eq(picker_state.page(active.state, active.spec).id, "second", { fail_reason = "multi-page forms must advance after a decision" })
     picker.close(false)
 
+    dofile("nvim/lua/forge/tests/support/mock_client.lua").respond({ ["provider.model.pin.list"] = {} })
     require("forge.views.harness.model_picker").open({
       provider = "fixture",
       host = { window_list = { origin_win, composer_win }, control_win = composer_win },
@@ -1101,6 +1102,9 @@ T["navigation"] = function()
         { id = "first", reasoning = { "low", "high" }, default_reasoning = "low" },
         { id = "second", reasoning = { "low", "high" }, default_reasoning = "low" },
       })
+      elseif request.method == "provider.model.pin.list" then
+        eq(request.params.provider, "fixture_alpha")
+        callback({ "second" })
       elseif request.method == "session.agent.model.list" then
         assert(request.params.provider == "fixture_alpha", "Background catalog ignored the saved provider")
         callback({ capability = {}, models = {
@@ -1133,6 +1137,8 @@ T["navigation"] = function()
       select_field("main-model")
       keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
       assert(not picker.is_open("harness-config"), "main selector did not open")
+      eq(picker._state_for_test().spec.page_list[1].option_list[1].label, "* second",
+        { fail_reason = "opening the model picker from settings must show saved pins on a cold cache" })
       keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
       assert(pending_response and not picker.is_open(), "model completion was not deferred")
       pending_response()

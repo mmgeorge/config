@@ -21,8 +21,10 @@ then the model and thinking level. While that session works, its current thinkin
 summary and running tool appear to the left of the model. The Harness **Status
 thoughts** setting controls the thinking summary. Navigating to another session
 or project, or closing the session's tab, keeps the selection.
-Press `oa` to focus or reopen the active session. With no active session, `oa`
-opens Harness from the editor and toggles activity from a Harness pane.
+In a timeline, press `oa` to make its session active, or press it again to deactivate
+it. The active session's timeline winbar displays `active`. From the composer or
+an ordinary buffer, `oa` still focuses or reopens the active session. With none
+selected, it opens Harness from the editor and toggles activity from the composer.
 
 Run `/deactivate` from any Harness composer to clear it. Deleting the selected
 session, clearing Harness history, or exiting Neovim also clears the selection.
@@ -322,6 +324,10 @@ file list but have no excerpts, including license files with Markdown or text ex
 
 ## Harness and permissions
 
+Markdown links in the transcript appear in light blue and underlined. Move the
+cursor onto a link and press `.` or `Enter`. HTTP and HTTPS links open in your
+default browser. File links open in the current window at the linked line.
+
 `Up` and `Down` move through suggestions while the completion menu is open.
 With the menu closed, `Up` starts browsing prompt history from an empty composer.
 Once browsing, `Up` moves to older prompts and `Down` moves toward the empty composer.
@@ -357,7 +363,18 @@ it could have meant, the command stays in the composer, and the winbar never sho
 selection.
 
 For Copilot models with two context tiers, the `/model` picker shows each tier's
-total token capacity when Copilot reports the limits needed to calculate it.
+reported context limit without adding the model's output budget.
+When the provider reports live usage, the timeline winbar shows the percentage
+free and the reported window size on the right, for example `75% free · 272K`.
+If automatic compaction is enabled and its threshold is lower, the winbar measures
+free space against that threshold instead and marks it `(A)`, as in `32% free · 100K (A)`.
+The model picker still shows the provider's context size.
+Use `/autocompact N` to enable automatic compaction for the session's main model at
+`N` thousand tokens. For example, `/autocompact 100` sets a 100,000-token threshold.
+Use `/autocompact clear` to disable it without changing the saved threshold.
+The winbar shows the current exchange's output tokens per second immediately before
+the context meter when the provider supplies timing. **System → Token usage**
+controls the timeline heading only, not the winbar.
 
 New interactive sessions start with full reads, workspace writes, and `ask` approval.
 Reopening a session preserves its filesystem access and tool approval independently.
@@ -1053,8 +1070,9 @@ provider takes it; the heading identifies the pending delivery.
 A steered message stays there after the provider accepts it, until the provider reports that the message joined the running turn; it then moves
 into the transcript at that point, before the output that used it. If the exchange ends
 without that report, for example after an interruption, the message appears in the
-transcript as `Steering (not confirmed read)`. Harness never resends such a message,
-because the provider did accept it. Once the exchange settles and its heading folds,
+transcript as the original message. If Harness restarts the exchange, it carries that
+steering in the replacement request without adding a second row. Stopping the
+exchange does not start a replacement. Once the exchange settles and its heading folds,
 a steered message stays visible directly below that heading. An unsent message still waiting to steer moves to the paused queue. Explicitly
 queued messages remain visible while execution is paused or idle. When the main timeline
 is idle and nothing is queued, sending a prompt shows its text immediately. The
@@ -1326,6 +1344,10 @@ without a display name keep their identifier. The winbar shows the identifier
 until the provider session reports its model catalog. Before a Claude Code or
 Antigravity session's first message, `/model` starts a short-lived adapter to
 read the catalog, so the first listing takes a few seconds.
+
+Press `p` in the model picker to pin or unpin the highlighted model without
+selecting it. Pins are shared per provider. Both `/model` and **Model** in
+`/config` show pinned models first and mark them with `*`.
 
 The model picker's **Context** value uses the provider's explicit context limit.
 For the active model and tier, it uses the live session limit shown in the winbar.

@@ -31,6 +31,7 @@ T["context_catalog"] = function()
   }
   local requests = mock_client.respond({
     ["session.provider.model.list"] = function(_, callback) callback(vim.deepcopy(source), nil) end,
+    ["provider.model.pin.list"] = {},
   })
   local state = session.harness
   state.session = {
@@ -75,13 +76,13 @@ T["context_catalog"] = function()
   assert(vim.iter(picker_view.frame.lines):any(function(line)
     return line:find("gpt-test", 1, true) and line:find("272K", 1, true)
   end), "rendered picker did not show the live capacity")
-  assert(context_status.segment(state.session.context_usage)[1].text == "78% · 272K",
+  assert(context_status.segment(state.session.context_usage)[1].text == "78% free · 272K",
     "winbar did not show the same capacity as the picker")
   picker.close(false)
 
   state.session.context_usage.size = 264000
   assert(models()[1].context_window[1].token_limit == 264000, "cache reuse ignored updated live capacity")
-  assert(#requests == 1, "usage changes unnecessarily reloaded the model catalog")
+  assert(#requests == 2, "usage changes unnecessarily reloaded the model catalog")
 
   state.session.context_window = "long_context"
   state.session.context_usage.size = 1000000
@@ -123,7 +124,8 @@ T["context_catalog"] = function()
   state.session.provider = "fixture_alpha"
   state.model_list, state.model_provider = nil, nil
   delivered = models()
-  assert(#requests == 2, "switching sessions did not request an independent catalog")
+  assert(#requests == 4 and requests[4].spec.method == "session.provider.model.list",
+    "switching sessions did not request an independent catalog")
   assert(delivered[1].context_window[1].token_limit == 400000, "session switch retained another session's limit")
 end
 
@@ -144,6 +146,7 @@ T["default_thinking_names_one_level_in_winbar_and_picker"] = function()
   }
   mock_client.respond({
     ["session.provider.model.list"] = function(_, callback) callback(vim.deepcopy(source), nil) end,
+    ["provider.model.pin.list"] = {},
   })
   local header = ""
   require("forge.shared.keymaps").apply_view_winbar = function(_, _, _, _, segments)
@@ -240,6 +243,7 @@ end
 T["empty_catalog_has_no_model_to_confirm"] = function()
   local model_picker = require("forge.views.harness.model_picker")
   local picker = require("forge.views.picker")
+  mock_client.respond({ ["provider.model.pin.list"] = {} })
   local window = vim.api.nvim_get_current_win()
   local confirmed = false
   model_picker.open({ host = { window_list = { window }, control_win = window }, provider = "antigravity",

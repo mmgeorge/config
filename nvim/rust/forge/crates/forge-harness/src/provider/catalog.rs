@@ -143,26 +143,21 @@ impl ProviderInput {
     ///
     /// Inputs of any other kind are returned unchanged.
     pub(crate) fn retype_user_message(
-        self,
+        mut self,
         kind: impl FnOnce(forge_provider_api::PromptInput) -> forge_provider_api::forge::TurnKind,
     ) -> Self {
-        let forge_provider_api::forge::TurnKind::UserMessage { input } = self.turn.kind() else {
-            return self;
-        };
-        let mut retyped = forge_provider_api::forge::TurnInput::new(kind(input.clone()));
-        retyped.push_child_results(self.turn.child_results().iter().cloned());
-        for notice in self.turn.notices() {
-            retyped.push_notice(notice.clone());
-        }
-        Self {
-            turn: retyped,
-            attachments: self.attachments,
-        }
+        self.turn.retype_user_message(kind);
+        self
     }
 
     /// Add a side condition, such as an approval timeout, to this input.
     pub(crate) fn push_notice(&mut self, notice: forge_provider_api::forge::Notice) {
         self.turn.push_notice(notice);
+    }
+
+    /// Carry outstanding user steers with the replacement request, not as new timeline inputs.
+    pub(crate) fn set_restarted_steering(&mut self, messages: Vec<(String, String)>) {
+        self.turn.set_restarted_steering(messages);
     }
 
     /// Report settled child results with this input.

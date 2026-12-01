@@ -217,7 +217,7 @@ impl MarkdownRenderer {
                     if labels {
                         labelled_link = Some((range.clone(), None));
                     }
-                    let target = TargetId(format!("markdown-source-link:{}:{}", id.0, range.start));
+                    let target = link_target(&id, range.start, &dest_url);
                     let first = start
                         .partition_point(|offset| *offset <= range.start)
                         .saturating_sub(1);
@@ -432,10 +432,7 @@ impl MarkdownRenderer {
                             state.quote_depth += 1;
                         }
                         Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
-                            let mut hash = DefaultHasher::new();
-                            id.hash(&mut hash);
-                            source_range.start.hash(&mut hash);
-                            let target = TargetId(format!("markdown-link:{:016x}", hash.finish()));
+                            let target = link_target(&id, source_range.start, &dest_url);
                             state.link.push(MarkdownLink {
                                 target: target.clone(),
                                 destination: dest_url.into_string(),
@@ -519,6 +516,13 @@ impl MarkdownRenderer {
             code: state.code_block,
         })
     }
+}
+
+/// Bind activation to the original destination even when a refresh reuses the link's position.
+fn link_target(block: &BlockId, start: usize, destination: &str) -> TargetId {
+    let mut hash = DefaultHasher::new();
+    (block, start, destination).hash(&mut hash);
+    TargetId(format!("markdown-link:{:016x}", hash.finish()))
 }
 
 fn project_link_labels(
@@ -841,6 +845,20 @@ mod tests {
             (target.range.start.column, target.range.end.column),
             (15, 35)
         );
+    }
+
+    /// Keep a link target across unrelated edits but retire it when its destination changes.
+    #[test]
+    fn link_target_tracks_the_destination_across_refreshes() {
+        let original = labelled("See [the guide](https://example.com/first).");
+        let extended = labelled("See [the guide](https://example.com/first). More.");
+        let redirected = labelled("See [the guide](https://example.com/second).");
+        assert_eq!(original.link[0].target, extended.link[0].target);
+        assert_eq!(
+            original.block.metadata.target[0].range,
+            redirected.block.metadata.target[0].range
+        );
+        assert_ne!(original.link[0].target, redirected.link[0].target);
     }
 
     #[test]

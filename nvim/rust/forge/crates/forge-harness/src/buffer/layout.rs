@@ -397,9 +397,7 @@ mod test {
         let rows = visible_rows(&exchange)?;
         let steer = rows
             .iter()
-            .filter(|row| {
-                row.contains("Steering (not confirmed read): Also mention the word anchor once.")
-            })
+            .filter(|row| row.as_str() == "● Also mention the word anchor once.")
             .count();
         assert_eq!(steer, 1, "{rows:#?}");
         Ok(())

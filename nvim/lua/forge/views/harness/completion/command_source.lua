@@ -72,6 +72,8 @@ local command_list = {
   { label = "/clear", detail = "Start a new session" },
   { label = "/new", detail = "Start a new session in another tab" },
   { label = "/compact", detail = "Compact provider-owned context", capability = "native_compact" },
+  { label = "/autocompact", detail = "Set the main model's compaction threshold in thousands of tokens", capability = "native_compact" },
+  { label = "/autocompact clear", detail = "Disable automatic compaction for the main model", capability = "native_compact" },
   { label = "/fork", detail = "Fork the current session with provider-owned context", capability = "native_fork" },
   { label = "/btw", detail = "Ask about this session in an aside fork that can inspect and message it", capability = "native_fork" },
   { label = "/rename", detail = "Generate a short session name, or set an explicit name" },

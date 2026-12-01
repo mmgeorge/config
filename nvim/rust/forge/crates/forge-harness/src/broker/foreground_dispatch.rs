@@ -976,7 +976,8 @@ impl HarnessBroker {
         };
         let admission = user_admission.as_ref().or(admission);
         let (exchange, new_runtime, events, effects) =
-            self.stage_admit_interaction(text, mode, admission, input_message_id, selected)?;
+            self.stage_admit_interaction(text, mode, admission, input_message_id, selected,
+                input.turn().restarted_steering_ids(), submission.id())?;
         Ok(StagedInteraction {
             exchange,
             new_runtime,

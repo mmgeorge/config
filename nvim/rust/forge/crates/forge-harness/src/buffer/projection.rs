@@ -260,25 +260,6 @@ pub fn project<'source>(
     )
 }
 
-/// Identify the provider turn that produced a content part, so a turn restarted after
-/// an interruption (for example by a mid-turn access or thinking change) can be
-/// separated from the partial output it replaces.
-fn part_turn_id<'source>(
-    content: &crate::exchange::ExchangeContentView<'source>,
-    part: &crate::exchange::EntryPart<'source>,
-) -> Option<&'source str> {
-    match part {
-        crate::exchange::EntryPart::Event(nodes) => nodes.iter().find_map(|node| match node {
-            ExchangeNode::TurnContent { turn_id, .. } => Some(turn_id.as_str()),
-            _ => None,
-        }),
-        crate::exchange::EntryPart::Commentary(index) => {
-            let commentary = content.commentary.get(*index)?;
-            commentary.turn.map(crate::turn::Turn::id)
-        }
-    }
-}
-
 /// Render a group's tool count and occupied execution time without counting overlaps twice.
 fn tool_group_label<'tool>(
     calls: impl IntoIterator<Item = &'tool crate::turn::ToolCall>,
@@ -2058,25 +2039,7 @@ impl TimelineRenderer<'_> {
         questions: Option<&super::question::QuestionHistory<'exchange>>,
         response_role: MarkdownRole,
     ) -> Result<()> {
-        let mut previous_turn: Option<&str> = None;
         for part in &content.part {
-            if let Some(turn_id) = part_turn_id(&content, part) {
-                if let Some(previous) = previous_turn
-                    && previous != turn_id
-                    && interaction.turn.iter().any(|turn| {
-                        turn.id() == previous
-                            && matches!(
-                                turn.state(),
-                                crate::turn::TurnState::Finished {
-                                    outcome: crate::turn::TurnOutcome::Interrupted
-                                }
-                            )
-                    })
-                {
-                    self.literal(&format!("{turn_id}:resumed"), "◇ Resumed", None)?;
-                }
-                previous_turn = Some(turn_id);
-            }
             match part {
                 crate::exchange::EntryPart::Event(nodes) => {
                     if let [
@@ -2373,15 +2336,11 @@ Action",
                                     && lifecycle.answer.as_deref() == Some(prompt.text.as_str())))) {
                         continue;
                     }
-                    // An unconfirmed steer reached the provider, but no report shows the model read
-                    // it, so its row keeps the text and states that limit.
+                    // The marker keeps response navigation from treating a delivery attempt as a read.
                     let unconfirmed =
                         prompt.consumption == crate::exchange::InputConsumption::Unconfirmed;
                     let label = match &prompt.intent {
                         crate::exchange::InputIntent::User { content } => match content {
-                            crate::input::UserInputContent::UserText { .. } if unconfirmed => {
-                                Some("Steering (not confirmed read)")
-                            }
                             crate::input::UserInputContent::UserText { .. } => None,
                             crate::input::UserInputContent::QuestionResponse { .. } => {
                                 Some("Question response")
@@ -3482,9 +3441,18 @@ Action",
                 forge_buffer::markdown::MarkdownRenderer::render(BlockId(id.into()), text, &width)?
             }
         };
-        if rendered.block.metadata.markdown && !matches!(role, MarkdownRole::Commentary) {
-            rendered.block.metadata.decoration.clear();
+        let metadata = &mut rendered.block.metadata;
+        if metadata.markdown && !matches!(role, MarkdownRole::Commentary) {
+            metadata.decoration.clear();
         }
+        // Paint the same ranges that activate links, above nested Markdown such as inline code.
+        metadata
+            .decoration
+            .extend(metadata.target.iter().map(|target| Decoration {
+                range: target.range.clone(),
+                capture: "ForgeHarnessLink".into(),
+                priority: 200,
+            }));
         if comment {
             rendered.block.metadata.layout = Some(ContentLayout {
                 indent: 4,
@@ -4084,20 +4052,20 @@ fn exchange_token_label(interaction: &Exchange) -> Option<String> {
     if let Some(usage) = token_usage_label(&usage) {
         tokens.push(usage);
     }
-    if let Some((output, duration)) = interaction
+    tokens.extend(exchange_speed(interaction));
+    (!tokens.is_empty()).then(|| tokens.join(" · "))
+}
+
+/// Format throughput only when output and native duration cover the same calls.
+pub(super) fn exchange_speed(interaction: &Exchange) -> Option<String> {
+    interaction
         .metrics
         .reported_output_tokens
         .zip(interaction.metrics.reported_response_ms)
         .filter(|(output, duration)| {
             *output > 0 && *duration > 0 && interaction.metrics.timing_complete
         })
-    {
-        tokens.push(format!(
-            "{:.0} tps",
-            output as f64 * 1000.0 / duration as f64
-        ));
-    }
-    (!tokens.is_empty()).then(|| tokens.join(" · "))
+        .map(|(output, duration)| format!("{:.0} tps", output as f64 * 1000.0 / duration as f64))
 }
 
 /// Format an exchange's successful and total tool calls with their union execution time.
@@ -5630,7 +5598,7 @@ pub(crate) mod tests {
         exchange.finish(crate::exchange::ExchangeOutcome::Interrupted, 4)?;
         let settled = render(&exchange)?;
         assert!(
-            text(&settled).contains("Steering (not confirmed read): Prefer the short form"),
+            text(&settled).lines().filter(|row| *row == "● Prefer the short form").count() == 1,
             "{}",
             text(&settled)
         );

@@ -1404,7 +1404,7 @@ mod tests {
         }
     }
 
-    /// Publish both native tiers with their own total sizes, not the model-wide ceiling.
+    /// Publish each tier's context limit without adding the model's output budget.
     #[tokio::test]
     async fn model_list_publishes_context_tier_sizes() {
         let (client, peer) = super::super::test_peer::client(|request| {
@@ -1414,10 +1414,10 @@ mod tests {
                 "name": "Tiered",
                 "capabilities": {"limits": {
                     "max_context_window_tokens": 1100000,
-                    "max_output_tokens": 32000
+                    "max_output_tokens": 128000
                 }},
                 "billing": {"tokenPrices": {
-                    "maxPromptTokens": 168000,
+                    "maxPromptTokens": 272000,
                     "longContext": {"maxPromptTokens": 1068000}
                 }}
             }]});
@@ -1434,8 +1434,8 @@ mod tests {
             .iter()
             .map(|window| (window.id.as_str(), window.token_limit))
             .collect();
-        let default = ("default", Some(200_000));
-        let long = ("long_context", Some(1_100_000));
+        let default = ("default", Some(272_000));
+        let long = ("long_context", Some(1_068_000));
         assert_eq!(windows, [default, long]);
         client.stop().await.unwrap();
         peer.collected().await;
@@ -1485,10 +1485,12 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(windows("single"), [("default", Some(272_000))]);
-        let partial = [("default", Some(200_000)), ("long_context", None)];
+        let partial = [("default", Some(168_000)), ("long_context", None)];
         assert_eq!(windows("partially-sized"), partial);
-        let unknown = [("default", None), ("long_context", None)];
-        assert_eq!(windows("missing-output"), unknown);
+        assert_eq!(
+            windows("missing-output"),
+            [("default", Some(168_000)), ("long_context", Some(1_068_000))]
+        );
         client.stop().await.unwrap();
         peer.collected().await;
     }

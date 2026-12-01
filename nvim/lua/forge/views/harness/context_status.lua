@@ -13,15 +13,22 @@ local function format_token_count(token_count)
 end
 
 ---@param context_usage? table
+---@param policy? {enabled: boolean, threshold_tokens: number}
 ---@return { text: string, group: string }[]?
-function M.segment(context_usage)
+function M.segment(context_usage, policy)
   if type(context_usage) ~= "table" then return nil end
   local remaining_percent = tonumber(context_usage.remaining_percent)
   local size = tonumber(context_usage.size)
   if not remaining_percent or not size or size <= 0 then return nil end
+  local threshold = policy and policy.enabled and policy.threshold_tokens
+  local compact = type(threshold) == "number" and threshold > 0 and threshold < size
+  if compact then
+    size = threshold
+    remaining_percent = math.floor(100 * math.max(0, size - context_usage.used) / size + 0.5)
+  end
   return {
     {
-      text = ("%d%% · %s"):format(remaining_percent, format_token_count(size)),
+      text = ("%d%% free · %s%s"):format(remaining_percent, format_token_count(size), compact and " (A)" or ""),
       group = "ForgeStatusHint",
     },
   }

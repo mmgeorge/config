@@ -2018,7 +2018,7 @@ impl HarnessBroker {
                 &follow_up,
                 mode,
                 None,
-                ProviderInput::new(prompt),
+                self.with_restart_steering(&interaction, ProviderInput::new(prompt))?,
                 Some(selected),
             )?;
             let clarification = Some(match pending_plan {
@@ -2057,6 +2057,29 @@ impl HarnessBroker {
 #[cfg(test)]
 mod owned_tests {
     use super::*;
+
+    /// Two interruptions carry both independent steers, not two copies per retry.
+    #[tokio::test]
+    async fn restart_carries_only_outstanding_user_steers_once_per_request() -> Result<()> {
+        let workspace = super::super::test::repository();
+        let data = tempfile::tempdir()?;
+        let broker =
+            super::super::test::planning_question_broker(workspace.path(), data.path(), false);
+        let mut exchange = crate::storage::test::running_exchange("original");
+        for (id, consumption) in [("first", "unconfirmed"), ("second", "unconfirmed"), ("read", "consumed")] {
+            exchange.node_list.push(serde_json::from_value(json!({
+                "kind":"exchange_input","prompt":{"id":id,"text":"same text","created_at_ms":1,
+                "intent":{"user":{"content":{"kind":"user_text","text":"same text"}}},
+                "submission_id":id,"consumption":consumption}
+            }))?);
+        }
+        for _ in 0..2 {
+            let input = broker.restarted_turn_input(&exchange, "Continue.".into())?;
+            assert_eq!(input.turn().restarted_steering_ids().collect::<Vec<_>>(), ["first", "second"]);
+            assert_eq!(forge_provider_api::forge::input_block(input.turn()).matches("<steering_message>").count(), 2);
+        }
+        Ok(())
+    }
 
     /// Apply workspace-advertised Antigravity thinking without opening a provider binding.
     #[tokio::test]

@@ -480,6 +480,30 @@ mod tests {
         )
     }
 
+    /// Publish root occupancy on the Harness thread, not Copilot's native session ID.
+    #[tokio::test]
+    async fn root_context_usage_reaches_harness() -> anyhow::Result<()> {
+        let (context, mut stream) = context("occupancy").await;
+        let mut context = context.lock().await;
+        let TurnContext { decoder, output, sink } = &mut *context;
+        decoder.decode(&event("usage", "session.usage_info", json!({
+            "currentTokens": 68000, "tokenLimit": 272000
+        })), output, sink).await?;
+        let usage = output.metrics.context_usage.as_ref().expect("root context usage");
+        assert_eq!((usage.used, usage.size), (68_000, 272_000));
+        while let Ok(envelope) = stream.try_recv() {
+            if let forge_provider_api::ProviderEvent::Thread {
+                thread_id,
+                event: forge_provider_api::ThreadEvent::ContextUsage(reported),
+            } = envelope.event {
+                assert_eq!(thread_id, sink.scope().thread_id().clone());
+                assert_eq!(&reported, usage);
+                return Ok(());
+            }
+        }
+        anyhow::bail!("missing root context usage event")
+    }
+
     /// Runtime discovery requires a successful original tool and deduplicates repeated load reports.
     #[tokio::test]
     async fn instruction_discovery_requires_native_provenance_and_success() -> anyhow::Result<()> {

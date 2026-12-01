@@ -200,6 +200,81 @@ T["editor_prompts_create_an_active_timeline_and_show_its_live_status"] = functio
 end
 
 -- requires-forge-host
+T["transcript_distinguishes_links_and_opens_their_destinations"] = function()
+  local workspace = temp.directory("harness-transcript-links")
+  local path = vim.fs.joinpath(workspace, "source.rs")
+  vim.fn.writefile({ "first", "second" }, path)
+  local client = host.start({ config = true }).client
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local diagnostics = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+  require("forge").setup({ harness = { provider = "mock" } })
+  stub(require("forge.harness.provider_preference"), "load", function() return "mock" end)
+  vim.fn.chdir(workspace)
+  require("forge.views.harness").open()
+  local state = require("forge.session").harness
+  wait_until(function() return state.ready and state.session and state.presentation and state.presentation.ready end,
+    "Harness did not start", { timeout_ms = 4000, errors = diagnostics })
+  local function request(method, params)
+    local done, failure
+    client.request({ session_id = state.session.id, method = method, params = params }, function(_, error)
+      done, failure = true, error
+    end)
+    wait_until(function() return done end, method .. " did not finish")
+    eq(failure, nil)
+  end
+  local url = "https://example.com/reference?q=rust#types"
+  request("session.provider.mock_response", { operation = "script", script = { steps = {
+    { kind = "message", content = "response",
+      text = "[Rust reference](" .. url .. ") and [`source`](source.rs#L2)." },
+  }, terminal = "completed" } })
+  request("session.prompt.submit", { text = "Show references" })
+  wait_until(function()
+    return buffer.find_row(state.transcript_buf, "Rust reference") and state.status.kind == "idle"
+  end, "Harness did not render the mock response")
+  local opened
+  stub(vim.ui, "open", function(destination) opened = destination end)
+  vim.api.nvim_set_current_win(state.transcript_win)
+  local function activate(label)
+    local row = assert(buffer.find_row(state.transcript_buf, label))
+    local line = assert(buffer.line(state.transcript_buf, row))
+    local column = assert(line:find(label, 1, true)) - 1
+    local location = require("forge.buffer").locate(state.presentation.transcript, row - 1, column)
+    MiniTest.expect.no_equality(location and location.target, nil)
+    vim.api.nvim_win_set_cursor(state.transcript_win, { row, column })
+    keymap.invoke(".")
+  end
+  activate("Rust reference")
+  wait_until(function() return opened end, "period did not open the HTTPS destination", { errors = diagnostics })
+  eq(opened, url)
+  eq(vim.api.nvim_get_current_buf(), state.transcript_buf)
+
+  local transcript = state.presentation.transcript
+  local row = assert(buffer.find_row(state.transcript_buf, "Rust reference"))
+  local line = assert(buffer.line(state.transcript_buf, row))
+  local marks = vim.api.nvim_buf_get_extmarks(state.transcript_buf, transcript.namespace,
+    { row - 1, 0 }, { row - 1, #line }, { details = true, hl_name = true })
+  local function marked_text(group)
+    local text = {}
+    for _, mark in ipairs(marks) do
+      if mark[4].hl_group == group then text[#text + 1] = line:sub(mark[3] + 1, mark[4].end_col) end
+    end
+    return text
+  end
+  eq(marked_text("ForgeHarnessLink"), { "Rust reference", "`source`" }, { fail_reason = function()
+    local node = transcript.sequence:locate(row - 1)
+    return vim.inspect({ line = line, marks = marks, decorations = node and node.entry.metadata.decoration })
+  end })
+  local style = vim.api.nvim_get_hl(0, { name = "ForgeHarnessLink", link = false })
+  eq({ style.fg, style.underline }, { tonumber(require("theme.palette").light_blue:sub(2), 16), true })
+
+  activate("source")
+  wait_until(function()
+    return vim.fs.normalize(vim.api.nvim_buf_get_name(0)) == vim.fs.normalize(path)
+  end, "period did not open the file destination")
+  eq(vim.api.nvim_win_get_cursor(0), { 2, 0 })
+end
+
+-- requires-forge-host
 T["tabclose_hides_harness_and_keeps_the_draft"] = function()
   local workspace = temp.directory("harness-tabclose")
   host.start({ config = true })
@@ -1472,6 +1547,7 @@ local status_thought_request = {}
 local configuration_request = {}
 local timeline_source = { "Native transcript" }
 local model_source = {}
+local exchange_speed
 local staged_response, staged_request
 local hold_staging, staging_reply, staging_count, fail_selection = false, nil, 0, false
 local submitted_callback, cancellation_callback
@@ -1550,6 +1626,7 @@ client.request = function(request_specification, callback)
   elseif params.operation == "sync" then
     sync_count = sync_count + 1
     local result = staged_response and { snapshot = staged_response } or { patch = {} }
+    result.exchange_speed = exchange_speed
     result.status = snapshot(params.document .. ":status", "Idle")
     staged_response = nil
     vim.schedule(function() callback(result) end)
@@ -1971,6 +2048,58 @@ do
   local planning_winbar = vim.wo[state.transcript_win].winbar
   assert(planning_winbar:find("2 artifacts", 1, true) > planning_winbar:find("%=", 1, true),
     "artifact count remained in the left-aligned status")
+  receive("provider_event", { kind = "context_usage", data = { used = 68000, size = 272000,
+    remaining_percent = 75 } }, "native-controller")
+  controller.refresh_winbar()
+  local context_winbar = vim.wo[state.transcript_win].winbar
+  assert(context_winbar:find("272K", 1, true) > context_winbar:find("%=", 1, true))
+  assert(vim.api.nvim_eval_statusline(context_winbar, { use_winbar = true, maxwidth = 200 }).str
+    :find("75% free · 272K", 1, true), "right winbar did not show free context and capacity")
+  state.show_token_usage, exchange_speed = false, "42 tps"
+  state.presentation.sync()
+  local function displayed_winbar()
+    return vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar,
+      { use_winbar = true, maxwidth = 300 }).str
+  end
+  wait_until(function() return displayed_winbar():find("42 tps · 75% free", 1, true) end,
+    "timeline usage toggle hid winbar speed")
+  exchange_speed = nil
+  state.presentation.sync()
+  wait_until(function() return not displayed_winbar():find("42 tps", 1, true) end, "stale exchange speed")
+  local previous_policy = state.session.auto_compaction
+  local previous_capability = state.capability
+  state.capability = vim.tbl_extend("force", state.capability or {}, { native_compact = true })
+  for _, case in ipairs({
+    { true, 100000, "32% free · 100K (A)" },
+    { true, 64000, "0% free · 64K (A)" },
+    { true, 272000, "75% free · 272K" },
+    { true, 500000, "75% free · 272K" },
+    { false, 136000, "75% free · 272K" },
+  }) do
+    state.session.auto_compaction = { enabled = case[1], threshold_tokens = case[2] }
+    controller.refresh_winbar()
+    local bar = vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar,
+      { use_winbar = true, maxwidth = 200 }).str
+    assert(bar:find(case[3], 1, true) and (bar:find("(A)", 1, true) ~= nil) == (case[1] and case[2] < 272000), bar)
+  end
+  state.session.auto_compaction = previous_policy
+  state.capability = previous_capability
+  do
+    local draft = buffer.text(state.composer_buf)
+    state.capability = vim.tbl_extend("force", previous_capability or {}, { native_compact = true })
+    for _, case in ipairs({ { "100", true }, { "clear", false } }) do
+      local count = #configuration_request
+      buffer.set(state.composer_buf, { "/autocompact " .. case[1] })
+      controller.submit()
+      assert(#configuration_request == count + 1, "autocompact did not configure the main session")
+      local request = configuration_request[#configuration_request]
+      eq(request.params.auto_compaction, { enabled = case[2], threshold_tokens = 100000 })
+      state.session.auto_compaction = vim.deepcopy(request.params.auto_compaction)
+      request.callback({})
+    end
+    state.session.auto_compaction, state.capability = previous_policy, previous_capability
+    buffer.set(state.composer_buf, vim.split(draft, "\n", { plain = true }))
+  end
   state.artifact, state.session.active_task = previous_artifact, nil
   controller.refresh_winbar()
   local original_window = state.transcript_win
@@ -2829,19 +2958,21 @@ local source = {
   { id = "newer", reasoning = { "low", "high" }, default_reasoning = "low" },
   { id = "third" },
 }
-local function open(current, is_current)
-  return model_picker.open({ host = { win = vim.api.nvim_get_current_win() }, model_list = source,
+local function load_pins(current, is_current, on_close)
+  model_picker.open({ host = { win = vim.api.nvim_get_current_win() }, model_list = source,
     provider = "fixture_alpha", current_model = current, is_current = is_current,
-    on_confirm = function(config) confirmed = config end })
+    on_confirm = function(config) confirmed = config end, on_close = on_close })
+  local read = request_list[#request_list]
+  eq({ read.spec.method, read.spec.params.provider }, { "provider.model.pin.list", "fixture_alpha" })
+  eq(picker._state_for_test().spec.page_list[1].option_list, {})
+  return read.callback
 end
 local function first()
   return picker._state_for_test().spec.page_list[1].option_list[1]
 end
 do
   require("forge").setup({ harness = { provider = "mock" } })
-  pins.refresh("fixture_alpha", function(_, pin_error) assert(not pin_error) end)
-  request_list[#request_list].callback({})
-  open("newer")
+  load_pins("newer")({})
   assert(selected().id == "newer" and first().id == "older")
   keymap.invoke("<Right>")
   assert(selected().value.picker_reasoning == "high")
@@ -2868,12 +2999,12 @@ do
   keymap.invoke("p")
   write = request_list[#request_list]
   picker.close()
-  open("third")
+  load_pins("third")({})
   write.callback({ "newer" })
   assert(first().id == "older" and selected().id == "third", "late response updated a replacement picker")
   picker.close()
   local current = true
-  open("third", function() return current end)
+  load_pins("third", function() return current end)({ "newer" })
   keymap.invoke("p")
   write = request_list[#request_list]
   current = false
@@ -2881,6 +3012,18 @@ do
   assert(first().id == "newer", "provider-stale response changed the picker")
   assert(pins.get("fixture_alpha").third, "successful stale write was not retained")
   picker.close()
+
+  local receive_pins = load_pins("third")
+  picker.open({ owner = "replacement", page_list = { { id = "replacement", option_list = {} } } })
+  receive_pins({ "third" })
+  eq(picker.is_open("replacement"), true)
+  picker.close()
+
+  local closed = false
+  load_pins("third", nil, function() closed = true end)(nil, "pin read failed")
+  eq(picker.is_open(), false)
+  eq(closed, true)
+  eq(errors[#errors].message, "Failed to load Harness model pins: pin read failed")
 
   pins.refresh("fixture_alpha", function(_, pin_error) assert(not pin_error) end)
   local read = request_list[#request_list]
@@ -3056,6 +3199,20 @@ do
 
   local second_tab = session.harness.timeline_tab
   local second_composer = session.harness.composer_win
+  local second = session.harness
+  local function marked_active(state)
+    return vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar,
+      { use_winbar = true, winid = state.transcript_win, maxwidth = 300 }).str:match("%f[%a]active%f[%A]") ~= nil
+  end
+  keymap.invoke("oa", { window = second.transcript_win })
+  eq(session.active_session_id(), "session-3")
+  eq({ marked_active(first), marked_active(second) }, { false, true })
+  keymap.invoke("oa", { window = second.transcript_win })
+  eq(session.active_session_id(), nil)
+  eq(marked_active(second), false)
+  keymap.invoke("oa", { window = first.transcript_win })
+  eq(marked_active(first), true)
+  vim.api.nvim_set_current_tabpage(second_tab)
   keymap.invoke("oa", { window = second_composer })
   eq(vim.api.nvim_get_current_win(), first.composer_win)
   vim.api.nvim_set_current_tabpage(second_tab)
@@ -3064,7 +3221,10 @@ do
   eq(session.active_session_id(), "session-2")
   assert(session.active_session_status())
   eq(vim.fn.tabpagenr("$"), baseline_tab_count, { fail_reason = "closing Harness timelines should restore the baseline" })
-  require("plugins.forge")[1].keys[1][2]()
+  local open_active = assert(vim.iter(require("plugins.forge")[1].keys):find(function(mapping)
+    return mapping[1] == "oa"
+  end))[2]
+  open_active()
   wait_until(function() return vim.api.nvim_get_current_win() == first.composer_win
     and not first.initial_snapshot_pending end, "oa did not reopen the active session")
   eq(first.session.id, "session-2")
@@ -3073,7 +3233,7 @@ do
   session.deactivate_session()
   keymap.invoke("oa", { window = first.composer_win })
   eq(vim.api.nvim_get_current_win(), first.transcript_win)
-  require("plugins.forge")[1].keys[1][2]()
+  open_active()
   eq(vim.api.nvim_get_current_win(), first.composer_win)
   close_panes()
 

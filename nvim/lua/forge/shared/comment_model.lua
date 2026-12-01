@@ -6,7 +6,6 @@ local display_text = require("forge.render.display_text")
 local keymaps = require("forge.shared.keymaps")
 local model_options = require("forge.views.harness.model_options")
 local model_picker = require("forge.views.harness.model_picker")
-local model_pins = require("forge.views.harness.model_pins")
 local model_status = require("forge.render.harness.model_status")
 local notifications = require("forge.infra.notifications")
 local picker = require("forge.views.picker")
@@ -273,24 +272,20 @@ function M.attach(options)
       picker.close()
       if current() then notifications.error(failure, "Ask model") end
     end
-    model_pins.refresh(provider, function(_, pin_failure)
+    catalog.models(false, function(models, failure)
       if not current() or not picker.is_open(loading) then return end
-      if pin_failure then failed(pin_failure) return end
-      catalog.models(false, function(models, failure)
-        if not current() or not picker.is_open(loading) then return end
-        if failure then failed(failure) return end
-        local selected = selection(models)
-        local model = model_options.find(models, selected.model)
-        if model then model.selected_reasoning = model_options.thinking(model, selected.effort) end
-        model_picker.open({ host = host, model_list = models, provider = provider, current_model = selected.model,
-          hide_context = true, is_current = current, on_confirm = function(value)
-            local tier = selection(models).service_tier or "default"
-            local speeds = model_options.speeds(model_options.find(models, value.model), state.capability)
-            select_values({ model = value.model, effort = value.effort,
-              service_tier = vim.tbl_contains(speeds, tier) and tier or "default" })
-          end })
-      end, state)
-    end)
+      if failure then failed(failure) return end
+      local selected = selection(models)
+      local model = model_options.find(models, selected.model)
+      if model then model.selected_reasoning = model_options.thinking(model, selected.effort) end
+      model_picker.open({ host = host, model_list = models, provider = provider, current_model = selected.model,
+        hide_context = true, is_current = current, on_confirm = function(value)
+          local tier = selection(models).service_tier or "default"
+          local speeds = model_options.speeds(model_options.find(models, value.model), state.capability)
+          select_values({ model = value.model, effort = value.effort,
+            service_tier = vim.tbl_contains(speeds, tier) and tier or "default" })
+        end })
+    end, state)
   end
 
   local slash = {}

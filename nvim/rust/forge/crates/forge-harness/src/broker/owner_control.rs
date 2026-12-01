@@ -164,7 +164,7 @@ impl HarnessBroker {
                 .latest_input(&self.session.id, input_message_id)?,
             None => None,
         };
-        Ok(match recorded {
+        let input = match recorded {
             Some(mut input) => {
                 input.push_notice(forge_provider_api::forge::Notice::TurnRestarted {
                     reason: continuation,
@@ -175,7 +175,33 @@ impl HarnessBroker {
                 "{continuation}\n\nOriginal request: {}",
                 exchange.prompt
             )),
-        })
+        };
+        self.with_restart_steering(exchange, input)
+    }
+
+    /// Carry outstanding steers in the next model request without readmitting user messages.
+    pub(super) fn with_restart_steering(&self, exchange: &Exchange, mut input: ProviderInput) -> Result<ProviderInput> {
+        let mut steering = Vec::new();
+        let mut attachments = input.attachments().to_vec();
+        for node in &exchange.node_list {
+            let ExchangeNode::ExchangeInput { prompt } = node else {
+                continue;
+            };
+            if prompt.submission_id.is_none()
+                || prompt.consumption.is_consumed()
+                || !matches!(&prompt.intent, crate::exchange::InputIntent::User {
+                    content: crate::input::UserInputContent::UserText { .. }
+                })
+            {
+                continue;
+            }
+            if let Some(original) = self.submission_store.latest_input(&self.session.id, &prompt.id)? {
+                attachments.extend_from_slice(original.attachments());
+            }
+            steering.push((prompt.id.clone(), prompt.text.clone()));
+        }
+        input.set_restarted_steering(steering);
+        Ok(input.with_attachments(attachments))
     }
 
     /// Capture current control scope after applying the accepted observation prefix.

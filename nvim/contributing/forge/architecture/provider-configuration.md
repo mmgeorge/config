@@ -57,7 +57,7 @@ Antigravity publishes the model catalog in a session response. A workspace query
 
 Complete configuration writes go through `thread_configure` after foreground collection. Its confirmed settings and capabilities publish together after the owner consumes the returned observation watermark. Codex resolves `default` through its catalog and sends the requested model explicitly on thread creation, resume, and turn start. Requested defaults and invocation overrides remain separate from the confirmed model retained on each turn. Only `Turn.ModelResolved(ResolvedModel { model_id, observed_at_ms })` supplies that confirmed identity. A turn begins without one, and providers that never positively confirm a model leave it absent.
 
-Copilot's `models.list` reports tier-specific prompt budgets under `billing.tokenPrices`. The adapter adds the model's output limit to each tier's prompt budget to get its total context size. If there is only one tier and its budget is unavailable, the adapter uses the advertised model-wide limit. For a model with two tiers, it leaves an unavailable size unknown rather than attributing the model-wide limit to either tier. The picker sends the native tier ID, not the displayed size.
+Copilot's `models.list` reports tier-specific prompt budgets under `billing.tokenPrices`. The adapter uses each tier's prompt budget as its displayed context limit, independently of the output budget. If there is only one tier and its budget is unavailable, the adapter uses the advertised model-wide limit. For a model with two tiers, it leaves an unavailable size unknown rather than attributing the model-wide limit to either tier. The picker sends the native tier ID, not the displayed size.
 
 The Main model settings use the same context-tier labels as the model picker.
 Changing Context window writes the provider's `context_window` selection, not the
@@ -65,5 +65,10 @@ compaction policy. A fixed reported capacity is display-only, and a model
 without a capacity or alternative tiers has no Context window row.
 
 Codex maps each model's `serviceTiers` `priority` ID to Forge's `fast` choice, and selectors offer only tiers the model advertises. `ModelPinStore` keeps pins per backend, changed through `provider.model.pin.set` outside the broker lock.
+
+The shared model picker loads saved pins for the supplied provider before
+displaying its catalog. Callers supply the catalog, initial selection, and
+confirmation action without reading pins themselves. If the read fails, the
+picker reports the error and closes rather than presenting the models as unpinned.
 
 Known unsupported controls reject before adapter allocation or native changes. Inheritance resolves unavailable access choices against capabilities; explicit changes reject unsupported choices. Copilot requires a discovered default-model entry for omitted model selection. Empty discovery cannot manufacture a model or authorize unverified session creation.

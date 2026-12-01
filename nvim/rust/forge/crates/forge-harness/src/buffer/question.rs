@@ -441,6 +441,7 @@ mod tests {
                         text: "Keep researching".into(),
                         created_at_ms: 1,
                         submission_id: None,
+                        restarted_submission: None,
                         consumption: crate::exchange::InputConsumption::Consumed,
                     },
                 });
