@@ -3164,22 +3164,19 @@ impl HarnessBroker {
             .then(|| crate::provider::ThreadOwner::root(&self.session.id))
     }
 
-    fn control_turn_context(&self, mode: PromptMode) -> Option<crate::tools::ControlTurnContext> {
+    fn control_turn_context(&self, mode: PromptMode) -> Result<crate::tools::ControlTurnContext> {
+        let permission_snapshot =
+            crate::tools::PermissionAuthoritySnapshot::load(&self.permission_store)?;
         if mode == PromptMode::Background {
             let mut context = crate::tools::ControlTurnContext::inactive(mode);
             context.task_controller = Some(self.task_controller.clone());
             context.permission_required = true;
-            context.permission_snapshot = self.permission_store.read().ok().map(|store| {
-                crate::tools::PermissionAuthoritySnapshot::capture(
-                    self.permission_store.clone(),
-                    &store,
-                )
-            });
+            context.permission_snapshot = Some(permission_snapshot);
             if let Ok((generation, task)) = self.task_controller.callback_snapshot() {
                 context.task_generation = Some(generation);
                 context.task_permit = task.map(|task| task.permit());
             }
-            return Some(context);
+            return Ok(context);
         }
         let plan = self
             .current_plan_id()
@@ -3193,13 +3190,7 @@ impl HarnessBroker {
                 .ok()
         });
         let callback_snapshot = self.task_controller.callback_snapshot().ok();
-        let permission_snapshot = self.permission_store.read().ok().map(|store| {
-            crate::tools::PermissionAuthoritySnapshot::capture(
-                self.permission_store.clone(),
-                &store,
-            )
-        });
-        Some(crate::tools::ControlTurnContext {
+        Ok(crate::tools::ControlTurnContext {
             provider_completion: Default::default(),
             questions: Some(self.questions.clone()),
             question_events: self.question_events.clone(),
@@ -3221,7 +3212,7 @@ impl HarnessBroker {
                 .as_ref()
                 .and_then(|(_, task)| task.as_ref().map(|task| task.permit())),
             task_generation: callback_snapshot.map(|(generation, _)| generation),
-            permission_snapshot,
+            permission_snapshot: Some(permission_snapshot),
             permission_required: true,
             file_permissions: None,
             submission_cancelled: Some(self.turn_cancellation.submission_flag()),
@@ -3280,7 +3271,7 @@ impl HarnessBroker {
                 })
                 .unwrap_or_default(),
             has_active_elicitation: plan.as_ref().is_some_and(|plan| plan.elicitation.is_some()),
-            has_active_execution: self.current_execution().ok()?.is_some_and(|execution| {
+            has_active_execution: self.current_execution()?.is_some_and(|execution| {
                 !matches!(
                     execution.state,
                     PlanExecutionState::Complete | PlanExecutionState::Cancelled
@@ -11130,7 +11121,7 @@ impl HarnessBroker {
             request.access.write_access = crate::session::WriteScope::Off;
             request.access.writable_directory.clear();
         }
-        request.control_context = self.control_turn_context(request.mode);
+        request.control_context = Some(self.control_turn_context(request.mode)?);
         if let Some(authoring) = request
             .control_context
             .as_ref()

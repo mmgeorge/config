@@ -10,6 +10,9 @@
       "command": "docs-mcp",
       "default_tools_approval_mode": "approve"
     },
+    "ast-grep": {
+      "command": "ast-grep-mcp-server"
+    },
     "google-dev-knowledge": {
       "targets": ["claudecode", "codexcli", "antigravity-cli", "copilotcli"],
       "type": "http",

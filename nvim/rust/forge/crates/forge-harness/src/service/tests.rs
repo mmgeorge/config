@@ -9,6 +9,7 @@ mod owner_dispatch;
 mod owner_fixture;
 mod owner_storage_failure;
 mod owner_transition;
+mod permission_refresh;
 mod plan_questions;
 mod plan_review_workflow;
 mod reconnect_overlap;

@@ -12,15 +12,19 @@ pub(crate) struct PermissionAuthoritySnapshot {
 }
 
 impl PermissionAuthoritySnapshot {
-    pub(crate) fn capture(
-        store: Arc<std::sync::RwLock<crate::permissions::store::PermissionStore>>,
-        current: &crate::permissions::store::PermissionStore,
-    ) -> Self {
-        Self {
-            store,
+    /// Read saved rules and capture their evaluator and revocation epoch together.
+    pub(crate) fn load(
+        store: &Arc<std::sync::RwLock<crate::permissions::store::PermissionStore>>,
+    ) -> Result<Self> {
+        let mut current = store
+            .write()
+            .map_err(|_| anyhow::anyhow!("permission store lock poisoned"))?;
+        current.refresh()?;
+        Ok(Self {
+            store: store.clone(),
             compiled: current.compiled(),
             epoch: current.revocation_epoch(),
-        }
+        })
     }
 
     /// Get the evaluator captured with the callback authority.
@@ -170,6 +174,19 @@ pub(crate) struct TaskAuthority {
 }
 
 impl TaskAuthority {
+    /// Bind a new provider approval to current rules while retaining its original task and seal.
+    pub(crate) fn for_permission_request(mut self) -> Result<Self> {
+        if let Some(snapshot) = &self.permission_snapshot {
+            self.permission_snapshot = Some(PermissionAuthoritySnapshot::load(&snapshot.store)?);
+        } else {
+            ensure!(
+                !self.permission_required,
+                "permission authority was not captured"
+            );
+        }
+        Ok(self)
+    }
+
     /// Admit new work only while this invocation has no terminal request.
     pub(crate) fn admit_mutation(&self) -> Result<()> {
         if let Some(admission) = &self.admission {
@@ -544,10 +561,7 @@ mod test {
                 root.path(),
             )?,
         ));
-        let captured = {
-            let current = permissions.read().unwrap();
-            PermissionAuthoritySnapshot::capture(permissions.clone(), &current)
-        };
+        let captured = PermissionAuthoritySnapshot::load(&permissions)?;
         let mut context = super::super::ControlTurnContext::inactive(
             crate::provider::PromptMode::GoalContinuation,
         );

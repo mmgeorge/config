@@ -35,6 +35,8 @@ def --env install-rust [] {
 
   let rust_dependency = [
     {name: 'docs-mcp', crate: 'docs-mcp'}
+    {name: 'ast-grep', crate: 'ast-grep'}
+    {name: 'ast-grep-mcp-server', crate: 'ast-grep-mcp'}
   ]
   let missing = ($rust_dependency | where {|dependency| (which $dependency.name | is-empty) })
   if ($missing | is-empty) {

@@ -585,6 +585,9 @@ source.
 | `:ForgeHarnessLog` | Optional logging level, `open`, or `clear` | Open the active session's log, select its recording threshold, or clear its files |
 | `:ForgePermissions` | None | Edit the Harness permissions document |
 
+Saved rules apply to the next turn and to new provider approval requests in the current turn.
+A restrictive edit can invalidate a pending approval or a host tool that captured the earlier rules.
+
 `/clear` replaces the session in the current Harness tab after creation succeeds.
 `/new` opens a fresh session in a new tab. Both leave the composer in Normal mode when you
 submit them; a mode you enter while the host creates the session is kept. The new tab's

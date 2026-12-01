@@ -453,6 +453,17 @@ impl ProviderPermissionContext {
             event_sink: event_sink.clone(),
             execution_kind,
         };
+        let task_authority = match task_authority
+            .map(crate::tools::TaskAuthority::for_permission_request)
+            .transpose()
+        {
+            Ok(authority) => authority,
+            Err(error) => {
+                return refuse(Denial::unavailable(format!(
+                    "Could not load permissions for this request: {error:#}"
+                )));
+            }
+        };
         let mutating = origin != PermissionOrigin::SessionStorage
             && (request.target_list.is_empty()
                 || request.target_list.iter().any(|target| {

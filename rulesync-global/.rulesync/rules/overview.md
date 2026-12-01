@@ -30,6 +30,9 @@ globs:
 # Research
 
 - Check local checkouts, source code, schemas, tests, and installed dependencies before fetching remote source.
+- Prefer the ast-grep MCP for structural code exploration, such as retrieving a function body by name or finding calls with specific arguments.
+- Use `rg` for literal and regex text searches and `rg --files` to find files.
+- For Forge checks, wait for `check_result`. Use `check_detail` only for a specific missing diagnostic, preferably by test ID. Never loop through check-log pages or fetch the same page twice. If a targeted lookup is inconclusive, report what remains unknown.
 - For remote repositories, issues, and pull requests, use the `github` MCP and prefer primary source code over secondary summaries.
 - Search the web when verifying external APIs, libraries, standards, or prior art, and cite the source for external claims.
 
