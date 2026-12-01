@@ -757,6 +757,7 @@ impl BrokerObserver {
             RuntimeMethod::SessionExchangeList => {
                 serde_json::to_value(self.list_exchange_review()?)?
             }
+            RuntimeMethod::SessionExchangeAnswerGet => self.exchange_answer(&params)?,
             RuntimeMethod::SessionPromptHistoryRecord => {
                 self.record_prompt_history(params, SystemClock.now_ms())?.0
             }
@@ -896,6 +897,59 @@ impl BrokerObserver {
             },
         };
         Ok((serde_json::to_value(preview)?, Vec::new()))
+    }
+
+    /// Read the answer and progress of the exchange opened by one queued input.
+    pub(super) fn exchange_answer(&self, params: &Value) -> Result<Value> {
+        use crate::turn::{MessageDelivery, MessageKind, MessageState};
+
+        let input_id = required_text(params, "input_id")?;
+        let store = crate::storage::HistoryReader::current(&self.data_root)?;
+        let Some(exchange) = store.load_input_exchange(&self.session_id, &input_id)? else {
+            return Ok(Value::Null);
+        };
+        let session = store
+            .load_session(&self.session_id)?
+            .context("observed session is missing")?;
+        let model = exchange
+            .turn
+            .iter()
+            .rev()
+            .find_map(|turn| turn.resolved_model())
+            .map_or(session.model.as_str(), |model| model.model_id.as_str());
+        let state = exchange.state();
+        let answer = (state == crate::exchange::ExchangeState::Complete).then(|| {
+            exchange
+                .turn
+                .iter()
+                .flat_map(|turn| turn.messages())
+                .filter(|message| {
+                    message.kind() == MessageKind::Assistant
+                        && message.delivery() == MessageDelivery::Final
+                        && message.state() == MessageState::Completed
+                        && !message.text().trim().is_empty()
+                })
+                .map(|message| message.text())
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        });
+        let failure = exchange.finalization_error.clone().or_else(|| {
+            exchange
+                .turn
+                .iter()
+                .rev()
+                .find_map(|turn| turn.errors().last())
+                .map(ToString::to_string)
+        });
+        Ok(json!({
+            "exchange_id": exchange.id, "state": state,
+            "model": model, "model_label": session.model_label.filter(|_| model == session.model),
+            "effort": session.effort, "service_tier": session.service_tier,
+            "reasoning_summary": self.status_thoughts.load(Ordering::Relaxed)
+                .then(|| exchange.latest_reasoning_summary()).flatten(),
+            "tool_summary": exchange.running_tool_label(),
+            "answer": answer, "failure": failure,
+        }))
     }
 
     /// List the session's exchanges with the reason, if any, that rolling back to each is refused.

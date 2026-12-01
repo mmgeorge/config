@@ -1,5 +1,5 @@
 {
-  "version": 48,
+  "version": 49,
   "node": {
     "kind": [
       "exchange",
@@ -911,6 +911,12 @@
       "recovery": "none"
     },
     "session.document": {
+      "session_context": "required",
+      "readiness": "runtime",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
+    "session.exchange.answer.get": {
       "session_context": "required",
       "readiness": "runtime",
       "admission": "ordinary",

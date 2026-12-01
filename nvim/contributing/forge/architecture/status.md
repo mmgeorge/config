@@ -23,6 +23,24 @@ Repository invalidation during content acquisition or cached-analysis validation
 
 Display grouping merges adjacent hunks whose scopes are equal or nested and whose padded windows are at most six lines apart. Each group keeps the union of its raw hunk identities, so actions on bridge context stage exactly those edits. Omitted ranges render an `...` row with no source coordinate or mutation target.
 
+## Diff questions
+
+Status opens the shared Plan Review comment composer on `A` and quotes a
+Visual selection before leaving Visual mode. The question captures the diff
+excerpt and the active session at invocation. It submits through the session’s
+ordinary input queue, using the session’s model and conversation. The card
+observes the exchange by input ID through `session.exchange.answer.get` and shows its model, progress, and response
+using the shared comment-box renderer. Harness retains the exchange in its
+timeline.
+
+Status owns the cards for the lifetime of the open document. Each document
+publication resolves their repository paths, source sides, coordinates, and line
+text against the current projection. File handles and body block IDs can change
+when a change moves between Git sections. A card uses the file heading while
+its body is folded or unavailable and returns to its source row when visible.
+If staged and unstaged rows share a path, Status can load the matching diff
+without opening either fold.
+
 ## Refresh
 
 Refresh returns `StatusDelta` with changed records, retired handles, and changed sections. A changed source increments the file generation and retires that body's targets, and Lua rejects late deliveries from an older generation. An inventory revision mismatch requests a full snapshot, and a body revision mismatch requests only that body. Read-only demand accepts an older inventory revision for a live handle, so unrelated updates cannot fail a visible read. Requests coalesce into one active and one pending refresh.

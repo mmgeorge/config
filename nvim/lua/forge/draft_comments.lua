@@ -1264,10 +1264,13 @@ function M.add_at_cursor(buf, start_insert, properties)
   return M.add(buf, annotation, start_insert)
 end
 
+---@class ForgeCommentComposerState
+---@field reposition_input? fun()
+
 ---@class ForgeCommentInputTarget
 ---@field window integer
 ---@field heading string
----@field state ForgeDraftCommentState
+---@field state ForgeCommentComposerState
 ---@field expand fun(): boolean Reveal the authored context before composing a reply.
 ---@field placement fun(): integer?, integer?, integer?, integer? Anchor row, column offset, interior width, and row offset.
 ---@field append fun(body: string, kind?: string, heading?: string): boolean

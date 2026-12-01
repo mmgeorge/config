@@ -399,7 +399,7 @@ T["plan_review_prompts"] = function()
     fixture.exec([[
       vim.api.nvim_win_set_cursor(0, { 1, 0 })
       local target = assert(require('forge.draft_comments').input_target(vim.api.nvim_get_current_buf()))
-      require('forge.views.plan_review.comment_input').open(target, ..., function() end, review_harness)
+      require('forge.shared.comment_input').open(target, ..., function() end, review_harness)
     ]], { question })
     fixture.type('i ')
     fixture.wait('I ')

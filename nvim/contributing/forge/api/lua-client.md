@@ -18,7 +18,7 @@ Additional specification fields, unknown methods, array parameters, and invalid 
 
 Lua allocates a correlation ID, reserves admission capacity, ensures the required service is ready, and sends the envelope. The wire contains `id`, `method`, `params`, and optional `session_id`. Lua functions never appear in the envelope. The pending record is removed before a terminal callback runs. Responses can complete in a different order from submission. Callback exceptions produce diagnostics without preventing another request's completion.
 
-Host readiness starts the process and negotiates wire version 29. Runtime readiness additionally opens shared storage and services through `session.initialize` with `services_only = true`. Shared initialization creates no session and selects no active session. A mismatched host fails startup and drains the connection. Build, launch, serialization, initialization, and admission failures reach the callback.
+Host readiness starts the process and negotiates the wire version declared in `lua/forge/protocol_contract.json`. Runtime readiness additionally opens shared storage and services through `session.initialize` with `services_only = true`. Shared initialization creates no session and selects no active session. A mismatched host fails startup and drains the connection. Build, launch, serialization, initialization, and admission failures reach the callback.
 
 The client admits at most 64 pending requests, with four slots reserved from ordinary requests for control traffic. This limits concurrent work, not valid content size. Admission failure reports `not_admitted`. Actual native admission can also reject a request.
 

@@ -139,6 +139,9 @@ pub enum RuntimeMethod {
     SessionGoalClear,
     #[serde(rename = "session.exchange.list")]
     SessionExchangeList,
+    /// Read the root exchange that a queued user input opened.
+    #[serde(rename = "session.exchange.answer.get")]
+    SessionExchangeAnswerGet,
     #[serde(rename = "session.exchange.comment.save")]
     SessionExchangeCommentSave,
     #[serde(rename = "session.exchange.rollback.prepare")]

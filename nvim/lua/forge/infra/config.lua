@@ -290,6 +290,7 @@ M.defaults = {
       unstage = "U",
       ignore = "I",
       discard = "j",
+      ask = "A",
       open = { "o", "<CR>", "." },
       commit = "cc",
       commit_amend = "ca",

@@ -3870,6 +3870,9 @@ impl HarnessBroker {
                 serde_json::to_value(self.observer.list_exchange_review()?)?,
                 Vec::new(),
             )),
+            RuntimeMethod::SessionExchangeAnswerGet => {
+                Ok((self.observer.exchange_answer(&params)?, Vec::new()))
+            }
             RuntimeMethod::SessionExchangeCommentSave => {
                 self.observer.save_exchange_comment(params)
             }

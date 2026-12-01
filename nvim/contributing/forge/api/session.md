@@ -388,6 +388,21 @@ The `operation` discriminator selects a [PresentationRequest](operation-schemas.
 
 Document rendering and input projection do not mutate repository source. Provider generation/terminal operations and local tool-output export have the effects described above. Request completion is separate from future transcript events or previously admitted provider work. Invalid operation fields, closed documents, stale identity/revision/sequence, unavailable source/analysis/provider capability, and I/O failures remain explicit. Buffer patches require matching document and base revision; retain the prior usable view when validation fails.
 
+## `session.exchange.answer.get`
+
+Read the current root exchange opened by an input submitted to this session.
+
+- **Context:** Explicit existing session.
+- **Input:** `input_id`, the nonempty ID of the queued input.
+- **Result:** JSON null until the input owns an exchange. An exchange reports
+  `exchange_id`, `state`, model settings, and any current tool or reasoning
+  summary. A completed exchange includes its completed assistant response text
+  in `answer`. A failed exchange can include a diagnostic in `failure`.
+- **Boundary:** Reads committed exchange metadata without holding the execution
+  permit or loading tool output. Rolled-back and superseded exchanges are excluded.
+
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+
 ## `session.exchange.comment.save`
 
 Persist an exchange review comment.

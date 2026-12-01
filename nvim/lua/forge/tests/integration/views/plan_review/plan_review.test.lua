@@ -886,7 +886,7 @@ T["card navigation and native visual selection exclude the frame"] = function()
   child.type_keys("k", "v")
   child.lua([[
     local target = assert(require("forge.draft_comments").input_target(vim.api.nvim_get_current_buf()))
-    require("forge.views.plan_review.comment_input").open(target, false, function() end)
+    require("forge.shared.comment_input").open(target, false, function() end)
   ]])
   MiniTest.expect.equality(child.api.nvim_buf_get_lines(0, 0, -1, true), { ">", "", "" })
   child.type_keys("<C-c>")
@@ -924,7 +924,7 @@ T["card navigation and native visual selection exclude the frame"] = function()
       session = { id = "review", provider = "mock", model = "mock-model", effort = "high", service_tier = "fast" },
       model_provider = "mock", model_list = { { id = "mock-model", label = "Review model" } }, capability = {},
     }
-    require("forge.views.plan_review.comment_input").open(target, true, function() end, harness)
+    require("forge.shared.comment_input").open(target, true, function() end, harness)
   ]])
   MiniTest.expect.equality(child.api.nvim_buf_get_lines(0, 0, -1, true), { "> café", "", "" })
   MiniTest.expect.equality(child.api.nvim_win_get_cursor(0), { 3, 0 })
@@ -1141,7 +1141,7 @@ T["expanded answer paints fenced Rust inside the card borders"] = function()
     local parent = vim.api.nvim_get_current_win()
     vim.api.nvim_win_set_cursor(parent, { 12, 0 })
     local target = assert(require("forge.draft_comments").input_target(vim.api.nvim_get_current_buf()))
-    require("forge.views.plan_review.comment_input").open(target, true, function() end)
+    require("forge.shared.comment_input").open(target, true, function() end)
     vim.cmd("redraw!")
     local code = vim.fn.screenpos(parent, 12, 1)
     return vim.api.nvim_win_get_position(0)[1] - code.row

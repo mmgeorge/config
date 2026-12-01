@@ -3,6 +3,7 @@ local configured=false
 local prompt_filetypes = {
   ForgeHarnessInput = true,
   ForgePlanCommentInput = true,
+  ForgeDiffQuestionInput = true,
 }
 
 ---@param buffer integer

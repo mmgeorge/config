@@ -11,14 +11,15 @@ local model_status = require("forge.render.harness.model_status")
 local notifications = require("forge.infra.notifications")
 local picker = require("forge.views.picker")
 
----@class ForgePlanCommentModelOptions
+---@class ForgeCommentModelOptions
 ---@field buffer integer
 ---@field window integer
 ---@field parent integer
 ---@field title string
 ---@field harness? ForgeHarnessPresentationState
+---@field session_model? boolean
 
----@class ForgePlanCommentModelCommands
+---@class ForgeCommentModelCommands
 ---@field slash table<string, fun()>
 ---@field when_configured fun(action: fun())
 ---@field refresh_header fun()
@@ -57,8 +58,46 @@ local function border_title(title, width, status)
   return chunks
 end
 
----@param options ForgePlanCommentModelOptions
----@return ForgePlanCommentModelCommands
+---@class ForgeCommentAnswerProgress
+---@field model? string
+---@field effort? string
+---@field model_label? string
+---@field service_tier? string
+---@field tool_summary? string
+---@field reasoning_summary? string
+
+---Render the model and live activity in a question card or composer.
+---@param state ForgeHarnessPresentationState?
+---@param progress ForgeCommentAnswerProgress?
+---@return {text: string, group: string}[]
+function M.status(state, progress)
+  local active = state and state.session
+  local models = active and state.model_provider == active.provider and state.model_list or nil
+  if not progress then
+    if not active then return { { text = "Resolving model…", group = "ForgeStatusHint" } } end
+    progress = ask_model.selection(state, models)
+  end
+  local model = model_options.find(models, progress.model)
+  local id = model and model.id or progress.model
+  local saved_label = type(progress.model_label) == "string" and progress.model_label
+    or active and active.model == id and type(active.model_label) == "string" and active.model_label or nil
+  local label = model_options.label(models, id, saved_label)
+  local effort = model_options.thinking(model, progress.effort ~= "" and progress.effort or nil)
+  local status = model_status.segments(label .. " " .. effort, progress.service_tier)
+  for _, summary in ipairs({
+    { progress.tool_summary, "ForgeStatusLabel" },
+    { progress.reasoning_summary, "ForgeHarnessCommentary" },
+  }) do
+    if type(summary[1]) == "string" and summary[1] ~= "" then
+      status[#status + 1] = keymaps.winbar_separator
+      status[#status + 1] = { text = summary[1]:gsub("[\r\n]", " "), group = summary[2] }
+    end
+  end
+  return status
+end
+
+---@param options ForgeCommentModelOptions
+---@return ForgeCommentModelCommands
 function M.attach(options)
   local state = options.harness
   local session = state and state.session
@@ -75,21 +114,17 @@ function M.attach(options)
   end
 
   local function selection(models)
+    if options.session_model then
+      local active = state.session
+      return { model = active.resolved_model or active.model, effort = active.effort, service_tier = active.service_tier }
+    end
     return pending or ask_model.selection(state, models)
   end
 
   local function render()
     if not vim.api.nvim_win_is_valid(window) then return end
-    local status
-    if current() then
-      local models = state.model_provider == provider and state.model_list or nil
-      local selected = selection(models)
-      local model = model_options.find(models, selected.model)
-      local saved_label = selected.model == state.session.model and state.session.model_label or nil
-      local label = model_options.label(models, selected.model, saved_label)
-      local effort = model_options.thinking(model, selected.effort)
-      status = model_status.segments(label .. " " .. effort, selected.service_tier)
-    end
+    local models = current() and state.model_provider == provider and state.model_list or nil
+    local status = current() and M.status(state, selection(models)) or nil
     local chunks = border_title(options.title, vim.api.nvim_win_get_width(window), status)
     if vim.deep_equal(header, chunks) then return end
     vim.api.nvim_win_set_config(window, { title = chunks, title_pos = "left" })
@@ -198,7 +233,7 @@ function M.attach(options)
   end
 
   local slash = {}
-  if provider then
+  if provider and not options.session_model then
     command_set.register(commands, "model", select_model)
     command_set.register(commands, "effort_down", function() change_effort(-1) end)
     command_set.register(commands, "effort_up", function() change_effort(1) end)

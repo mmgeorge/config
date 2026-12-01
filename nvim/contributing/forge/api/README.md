@@ -95,6 +95,7 @@ The [GitHub request and result schemas](github-schemas.md) define remote reads, 
 | `session.configure` | [session](session.md#sessionconfigure) | Required explicit session ID |
 | `session.delete` | [session](session.md#sessiondelete) | Required explicit session ID |
 | `session.document` | [session](session.md#sessiondocument) | Required explicit session ID |
+| `session.exchange.answer.get` | [session](session.md#sessionexchangeanswerget) | Required explicit session ID |
 | `session.exchange.comment.save` | [session](session.md#sessionexchangecommentsave) | Required explicit session ID |
 | `session.exchange.list` | [session](session.md#sessionexchangelist) | Required explicit session ID |
 | `session.exchange.recovery` | [session](session.md#sessionexchangerecovery) | Required explicit session ID |

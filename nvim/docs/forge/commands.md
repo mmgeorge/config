@@ -111,6 +111,12 @@ matches on disk before editing an unsaved buffer.
 `:ForgeStatus` opens in a new tab, preserving the invoking window and its buffer.
 If its buffer is already displayed, the command focuses that tab.
 
+Press `A` on a file heading, a diff line, or a Visual selection to ask the
+active Harness session about the change. Submit with `Ctrl-S` or Normal-mode
+`Enter`. The reply appears beneath the diff and in that session’s timeline.
+If the session is busy, the question queues for its own turn. The inline card
+follows the change when you stage, unstage, ignore, or unignore it.
+
 ForgeStatus file rows, file-specific comparison labels, and single-file discard
 confirmations show paths relative to the editor cwd in the window that opened the view.
 Git actions continue to use native file identities and repository paths.

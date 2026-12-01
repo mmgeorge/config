@@ -6,9 +6,7 @@ local comments = require("forge.draft_comments")
 local decorations = require("forge.decorations")
 local perf = require("forge.infra.perf")
 local node_projection = require("forge.node_projection")
-local model_options = require("forge.views.harness.model_options")
-local model_status = require("forge.render.harness.model_status")
-local winbar_separator = require("forge.shared.keymaps").winbar_separator
+local comment_model = require("forge.shared.comment_model")
 
 ---@type table<string, table<string, boolean>>
 local file_fold_choices = {}
@@ -32,14 +30,8 @@ local walkthrough_action = { walkthrough_next = true, walkthrough_previous = tru
 ---@field version integer
 ---@field checks {id: string, name: string, stage: string, enabled: boolean, available: boolean, reason?: string}[]
 
----@class ForgePlanAnswerProgress
+---@class ForgePlanAnswerProgress : ForgeCommentAnswerProgress
 ---@field question_id string
----@field model string
----@field effort string
----@field model_label? string
----@field service_tier? string
----@field tool_summary? string
----@field reasoning_summary? string
 
 ---@param options table
 ---@param callback fun(owner: table?, failure: string?)
@@ -51,29 +43,7 @@ function M.attach(options, callback)
     public_only = false, show_tests = false, show_imports = false }
   local diagrams
   local function answer_status(progress)
-    local state = options.harness
-    local active = state and state.session
-    local models = active and state.model_provider == active.provider and state.model_list or nil
-    if not progress then
-      if not active then return { { text = "Resolving model…", group = "ForgeStatusHint" } } end
-      progress = require("forge.views.harness.ask_model").selection(state, models)
-    end
-    local model = model_options.find(models, progress.model)
-    local id = model and model.id or progress.model
-    local saved_label = type(progress.model_label) == "string" and progress.model_label
-      or active and active.model == id and type(active.model_label) == "string" and active.model_label or nil
-    local label = model_options.label(models, id, saved_label)
-    local effort = model_options.thinking(model, progress.effort ~= "" and progress.effort or nil)
-    local status = model_status.segments(label .. " " .. effort, progress.service_tier)
-    if type(progress.tool_summary) == "string" and progress.tool_summary ~= "" then
-      status[#status + 1] = winbar_separator
-      status[#status + 1] = { text = progress.tool_summary, group = "ForgeStatusLabel" }
-    end
-    if type(progress.reasoning_summary) == "string" and progress.reasoning_summary ~= "" then
-      status[#status + 1] = winbar_separator
-      status[#status + 1] = { text = progress.reasoning_summary, group = "ForgeHarnessCommentary" }
-    end
-    return status
+    return comment_model.status(options.harness, progress)
   end
   local function update_view_state(result)
     for _, field in ipairs({ "public_only", "show_tests", "show_imports" }) do
@@ -933,7 +903,7 @@ function M.attach(options, callback)
     if action == "comment" or action == "question" then
       local target = comments.input_target(options.buffer)
       if not target then return false end
-      require("forge.views.plan_review.comment_input").open(target, action == "question", save, options.harness)
+      require("forge.shared.comment_input").open(target, action == "question", save, options.harness)
       receive({}, nil)
       return true
     end

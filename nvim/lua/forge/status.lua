@@ -70,6 +70,7 @@ local host_unavailable_message = "Forge host stopped or restarted; refresh or re
 ---@field refresh_callback? table<integer, fun(success: boolean, failure?: string)>
 ---@field unsubscribe_document? fun()
 ---@field applied_operation? table<integer, integer>
+---@field diff_questions? ForgeStatusDiffQuestions
 
 ---@param message string
 local function notice(message)
@@ -337,16 +338,21 @@ local function visible_demand(state)
   end
   for _, window in ipairs(vim.fn.win_findbuf(state.replica.buffer)) do
     local view = view_for(state, window)
+    local function file_demand(id)
+      view.sequence = view.sequence + 1
+      return history.input(state.replica, { document = state.document, revision = state.replica.revision,
+        view = view.id, sequence = view.sequence, action = "demand", location = { kind = "file", id = id } })
+    end
     for id, generation in pairs(state.pending_expansion or {}) do
       local model = state.replica.file[id]
       if not model or model.record.generation ~= generation then
         state.pending_expansion[id] = nil
       elseif not state.done[id] then
-        view.sequence = view.sequence + 1
-        return history.input(state.replica, { document = state.document, revision = state.replica.revision,
-          view = view.id, sequence = view.sequence, action = "demand", location = { kind = "file", id = id } })
+        return file_demand(id)
       end
     end
+    local question_file = state.diff_questions and state.diff_questions.demand(state.done)
+    if question_file then return file_demand(question_file) end
     local bounds = vim.api.nvim_win_call(window, function()
       return { vim.fn.line("w0") - 1, vim.fn.line("w$") - 1, vim.api.nvim_win_get_height(window) }
     end)
@@ -373,11 +379,7 @@ local function visible_demand(state)
       end
       if (folded < row + 1 or deferred_open) and semantic and (semantic.kind == "file" or semantic.kind == "body") then
         local file = semantic.kind == "file" and semantic.id or semantic.file
-        if not state.done[file] then
-          view.sequence = view.sequence + 1
-          return history.input(state.replica, { document = state.document, revision = state.replica.revision,
-            view = view.id, sequence = view.sequence, action = "demand", location = { kind = "file", id = file } })
-        end
+        if not state.done[file] then return file_demand(file) end
       end
       row = not state.fold_open and folded >= row + 1 and folded or row + 1
     end
@@ -954,6 +956,10 @@ function M.open(options)
     stage = function(visual) M.action(state, "stage", visual) end,
     unstage = function(visual) M.action(state, "unstage", visual) end,
     discard = function(visual) M.action(state, "discard", visual) end,
+    ask = function(visual)
+      state.diff_questions = state.diff_questions or require("forge.views.status.diff_questions").attach(state.replica)
+      state.diff_questions.open(visual)
+    end,
     ignore = function(visual) M.action(state, "ignore", visual) end,
     toggle_visibility = function() M.toggle_diff(state, "toggle_visibility") end,
     toggle_presentation = function() M.toggle_diff(state, "toggle_presentation") end,
@@ -1218,6 +1224,7 @@ function M.close(state, on_closed)
   state.refresh_callback = {}
   if state.commands then state.commands.close() end
   if state.context then state.context.close() end
+  if state.diff_questions then state.diff_questions.close() end
   for window, view in pairs(state.view) do close_view(state, window, view) end
   if state.group ~= 0 then vim.api.nvim_del_augroup_by_id(state.group) end
   for _, owner in pairs(state.replica.commit) do

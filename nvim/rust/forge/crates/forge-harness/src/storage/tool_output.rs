@@ -348,6 +348,25 @@ impl SqliteStore {
             .pop())
     }
 
+    /// Find a root exchange by its opening input without loading tool output or unrelated exchanges.
+    pub(crate) fn load_input_exchange(
+        &self,
+        session: &str,
+        input: &str,
+    ) -> Result<Option<Exchange>> {
+        self.load_payload(
+            "SELECT payload FROM exchange_record WHERE session_id=?1 AND agent_id=?2 \
+             AND json_extract(payload,'$.input_message_id')=?3 \
+             AND coalesce(json_extract(payload,'$.disposition'),'current')='current' \
+             ORDER BY ordinal DESC LIMIT 1",
+            params![
+                session,
+                crate::session::HarnessSession::primary_agent_id(session),
+                input
+            ],
+        )
+    }
+
     /// Seeks a character page through indexed chunk offsets on one committed snapshot.
     pub(crate) fn tool_output_page(
         &self,

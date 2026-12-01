@@ -22,6 +22,9 @@ The client sends `protocol_version` during initialization, and the host requires
 
 `HarnessMethod` enumerates every accepted Harness wire name. The router decodes the method before resolving a session, so an unknown name fails without touching Harness state.
 
+Wire version 49 adds `session.exchange.answer.get`, which reads committed
+progress and response text for the exchange opened by a queued input.
+
 ## Wire records
 
 `forge-protocol::message` owns `Request`, `Response`, `ProtocolError`, `SessionEvent`, and `Message`. A `Response` holds exactly one result or error, and a successful JSON null stays an explicit result. Deserialization rejects missing or duplicate IDs, unknown fields, and records that mix response and event fields.

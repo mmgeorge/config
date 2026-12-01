@@ -54,6 +54,131 @@ T["stage_from_subdirectory_with_literal_pathspecs"] = function()
   stage_from_subdirectory(true)
 end
 
+-- requires-forge-host
+T["diff_question_uses_active_timeline_and_follows_change"] = function()
+  local original_directory = vim.fn.getcwd()
+  MiniTest.finally(function() pcall(vim.fn.chdir, original_directory) end)
+  local client = host.start({ config = true }).client
+  local original = {}
+  for line = 1, 24 do original[line] = ("Original line %d"):format(line) end
+  local repository = git_repository.create({ files = { ["change.txt"] = original } })
+  local edited = vim.deepcopy(original)
+  edited[1], edited[24] = "new fixture content", "independent change"
+  vim.fn.writefile(edited, repository.path .. "/change.txt")
+  vim.fn.chdir(repository.path)
+  require("forge").setup({ harness = { provider = "mock" }, about_auto_generate = false })
+  local diagnostics = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+  local created
+  client.session_create({ provider = "mock" }, function(result, failure)
+    MiniTest.expect.equality(failure, nil)
+    created = result
+  end)
+  wait_until(function() return created end, "Mock session did not open", { errors = diagnostics })
+  local harness = require("forge.views.harness.session_navigation").retain(created)
+  require("forge.views.harness.controller").activate_for_editor(harness)
+  local function request(method, params)
+    local result, failure, finished
+    client.request({ session_id = harness.session.id, method = method, params = params }, function(value, error)
+      result, failure, finished = value, error, true
+    end)
+    wait_until(function() return finished end, method .. " did not finish", { errors = diagnostics })
+    MiniTest.expect.equality(failure, nil)
+    return result
+  end
+  local function mock(params) return request("session.provider.mock_response", params) end
+  mock({ operation = "script", script = { steps = {
+    { kind = "message", content = { reasoning = "summary" }, text = "Inspecting the selected change" },
+    { kind = "barrier", id = "diff-question" },
+    { kind = "message", content = "response", text = "The selected line changes the fixture content." },
+  }, terminal = "completed" } })
+
+  local status = require("forge.status")
+  local state = status.open()
+  MiniTest.finally(function() pcall(status.close, state) end)
+  wait_until(function() return state.ready end, "Status did not open", { errors = diagnostics })
+  local buf = state.replica.buffer
+  local window = vim.api.nvim_get_current_win()
+  local function file_row(section)
+    for id, model in pairs(state.replica.file) do
+      local block = "file:" .. tostring(id)
+      if model.record.path == "change.txt" and (not section or model.record.section == section)
+        and state.replica.sequence.node[block] then
+        return select(2, state.replica.sequence:position(block)) + 1
+      end
+    end
+  end
+  vim.api.nvim_win_set_cursor(window, { assert(file_row()), 0 })
+  keymap.feed("<Tab>")
+  local function change_row() return buffer.find_row(buf, "new fixture content") end
+  wait_until(change_row, "The diff did not expand", { errors = diagnostics })
+  vim.api.nvim_win_set_cursor(window, { change_row(), 0 })
+  keymap.feed("VA")
+  local composer = vim.api.nvim_get_current_buf()
+  MiniTest.expect.equality(vim.bo[composer].filetype, "ForgeDiffQuestionInput")
+  MiniTest.expect.equality(buffer.line(composer, 1):find("new fixture content", 1, true) ~= nil, true)
+  vim.cmd("stopinsert")
+  vim.api.nvim_buf_set_lines(composer, -1, -1, false, { "Why is this line needed?" })
+  keymap.invoke("<CR>", { buffer = composer })
+  MiniTest.expect.equality(vim.api.nvim_get_current_win(), window)
+  mock({ operation = "wait", id = "diff-question" })
+
+  local namespace = vim.api.nvim_get_namespaces()["forge.status.diff_questions"]
+  local function card()
+    local mark = vim.api.nvim_buf_get_extmarks(buf, namespace, 0, -1, { details = true })[1]
+    if not mark then return end
+    local text = {}
+    for _, line in ipairs(mark[4].virt_lines) do
+      for _, part in ipairs(line) do text[#text + 1] = part[1] end
+    end
+    return mark[2] + 1, table.concat(text)
+  end
+  local function has_card_text(text)
+    local _, body = card()
+    return body and body:find(text, 1, true)
+  end
+  wait_until(function() return has_card_text("Inspecting the selected change") end, "The card did not show live reasoning",
+    { errors = diagnostics, context = function() return select(2, card()) end })
+  MiniTest.expect.equality(has_card_text("mock-model") ~= nil, true)
+  local function move(key, source_row, section, git_write)
+    vim.api.nvim_win_set_cursor(window, { assert(source_row), 0 })
+    local settled
+    local unsubscribe = client.document_events_subscribe(state.document, function(event, update)
+      if event == "status.update" and update.phase == "settled" then settled = update.delta.next end
+    end)
+    MiniTest.finally(function() pcall(unsubscribe) end)
+    keymap.invoke(key, { buffer = buf })
+    wait_until(function()
+      if git_write and not (settled and state.replica.revision >= settled) then return false end
+      local row = file_row(section)
+      local card_row = card()
+      if not row or not card_row then return false end
+      if card_row == row then return true end
+      local located = require("forge.status_render").locate(state.replica, card_row - 1, 0)
+      local file = located and located.location and state.replica.file[located.location.file]
+      return file and file.record.section == section and card_row == change_row()
+    end, "The card did not follow the change to " .. section, { errors = diagnostics, context = function()
+      return ("%s\nCard row %s"):format(buffer.text(buf), tostring(card()))
+    end })
+    unsubscribe()
+  end
+  move("S", change_row(), "staged", true)
+  MiniTest.expect.equality(file_row("unstaged") ~= nil, true)
+  move("U", file_row("staged"), "unstaged", true)
+  move("I", file_row("unstaged"), "ignored")
+  move("U", file_row("ignored"), "unstaged")
+  mock({ operation = "release", id = "diff-question" })
+  local answer = "The selected line changes the fixture content."
+  wait_until(function() return has_card_text(answer) end, "The card did not display the answer", { errors = diagnostics })
+
+  require("forge.views.harness").open_active()
+  wait_until(function()
+    return harness.transcript_buf and buffer.find_row(harness.transcript_buf, answer)
+  end, "The same answer did not appear in the active timeline", { errors = diagnostics })
+  local exchanges = request("session.exchange.list", {})
+  MiniTest.expect.equality(#exchanges, 1)
+  MiniTest.expect.equality(exchanges[1].prompt:find("Why is this line needed?", 1, true) ~= nil, true)
+end
+
 T["commit"] = function()
   dofile("nvim/lua/forge/tests/support/provider_catalog.lua").install()
   local commit = require("forge.integrations.commit")

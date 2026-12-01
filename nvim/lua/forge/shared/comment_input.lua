@@ -3,25 +3,36 @@ local popup = require("forge.infra.popup_window")
 
 --- Open the composer directly below the selected card or source line. A buffer-relative
 --- anchor follows the parent viewport as Neovim scrolls it to reveal the insertion point.
+---@class ForgeCommentComposerOptions
+---@field heading? string
+---@field filetype? string
+---@field session_model? boolean Display the active session model without changing its settings.
+---@field replica? ForgeStatusReplica Include diff gutters in quotes selected with the gutter command.
+
 ---@param target ForgeCommentInputTarget
 ---@param question boolean
 ---@param save fun()
 ---@param harness? ForgeHarnessPresentationState
-function M.open(target, question, save, harness)
+---@param options? ForgeCommentComposerOptions
+function M.open(target, question, save, harness, options)
+  options = options or {}
   local parent = target.window
   local row, indent, width, offset = target.placement()
   if not row or not indent or not width then return end
   local quote
   if vim.api.nvim_get_mode().mode:match("^[vV\22]") then
     local commands = require("forge.document_commands")
-    quote = commands.quote_lines(commands.selection_lines())
+    quote = commands.quote_lines(commands.selection_lines(options.replica))
     vim.cmd("normal! " .. vim.keycode("<Esc>"))
   end
   if target.expand() then row, indent, width, offset = target.placement() end
-  local heading = question and "Plan question" or target.heading
+  local heading = options.heading or (question and "Plan question" or target.heading)
+  local function popup_height()
+    return math.max(1, math.min(4, vim.api.nvim_win_get_height(parent) - 4))
+  end
   local function reveal(footer, row_offset)
     local parent_height = vim.api.nvim_win_get_height(parent)
-    local height = math.max(1, math.min(4, parent_height - 4))
+    local height = popup_height()
     vim.api.nvim_win_set_cursor(parent, { footer + 1, 0 })
     vim.api.nvim_win_call(parent, function()
       vim.cmd("normal! zz")
@@ -31,16 +42,18 @@ function M.open(target, question, save, harness)
   end
   local height = reveal(row, offset or 1)
   local buf, win = popup.open({ parent_win = parent, bufpos = { row, 0 }, row = offset or 1, col = indent,
-    width = width, height = height, filetype = "ForgePlanCommentInput", wrap = true, linebreak = true })
-  local model = require("forge.views.plan_review.comment_model").attach({
+    width = width, height = height, filetype = options.filetype or "ForgePlanCommentInput", wrap = true, linebreak = true })
+  local model = require("forge.shared.comment_model").attach({
     buffer = buf, window = win, parent = parent, title = question and "Ask" or "Comment", harness = harness,
+    session_model = options.session_model,
   })
   local function reposition()
     if not vim.api.nvim_win_is_valid(win) then return end
     local footer, left, interior, below = target.placement()
     if footer and left and interior then
       vim.api.nvim_win_set_config(win, { relative = "win", win = parent, bufpos = { footer, 0 },
-        col = left, row = below or 1, width = interior, height = reveal(footer, below or 1) })
+        col = left, row = below or 1, width = interior,
+        height = options.session_model and popup_height() or reveal(footer, below or 1) })
       model.refresh_header()
     end
   end
@@ -79,12 +92,14 @@ function M.open(target, question, save, harness)
   end
   local function cancel() popup.close(win) end
   vim.bo[buf].buftype = "acwrite"
-  vim.api.nvim_buf_set_name(buf, "forge://plan-comment/" .. buf)
+  vim.api.nvim_buf_set_name(buf, (options.session_model and "forge://diff-question/" or "forge://plan-comment/") .. buf)
   vim.api.nvim_create_autocmd("BufWriteCmd", { buffer = buf, callback = function() finish(true) end })
   for _, key in ipairs(require("forge.shared.keymaps").view_keys_for("plan_review", "save")) do
-    vim.keymap.set({ "n", "i" }, key, function() finish(true) end, { buffer = buf, desc = "Save plan feedback" })
+    vim.keymap.set({ "n", "i" }, key, function() finish(true) end, { buffer = buf,
+      desc = options.session_model and "Send diff question" or "Save plan feedback" })
   end
-  vim.keymap.set("n", "<CR>", function() finish(false) end, { buffer = buf, desc = "Keep draft in plan review" })
+  vim.keymap.set("n", "<CR>", function() finish(options.session_model == true) end, { buffer = buf,
+    desc = options.session_model and "Send diff question" or "Keep draft in plan review" })
   if next(model.slash) then
     local prompt_command = "<Plug>(ForgeReviewPromptCommand)"
     vim.keymap.set("i", prompt_command, run_slash_command, { buffer = buf })

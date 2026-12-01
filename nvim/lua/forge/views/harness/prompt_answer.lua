@@ -1,0 +1,128 @@
+local M = {}
+local client = require("forge.client")
+local input_state = require("forge.views.harness.input_state")
+local activity = require("forge.views.harness.activity")
+
+local terminal = { complete = true, failed = true, cancelled = true, interrupted = true }
+
+---@class ForgePromptAnswerUpdate
+---@field model ForgeCommentAnswerProgress
+---@field label? string
+---@field text? string
+---@field failure? string
+
+---@param state ForgeHarnessPresentationState?
+---@return string?
+function M.unavailable(state)
+  if not state then return "Activate a Harness session before asking about the diff." end
+  return state.start_failure or state.host_error or activity.unavailable_reason(state)
+    or (not input_state.is_current(state) and "Reopen the active Harness session before sending a question." or nil)
+end
+
+---@param settings table
+---@return ForgeCommentAnswerProgress
+local function model(settings)
+  return { model = settings.resolved_model or settings.model, model_label = settings.model_label,
+    effort = settings.effort, service_tier = settings.service_tier }
+end
+
+---Submit through the normal session queue and observe only the exchange opened by this input.
+---An explicit queued input gets its own answer even when a different prompt is already running.
+---@param state ForgeHarnessPresentationState
+---@param text string
+---@param changed fun(update: ForgePromptAnswerUpdate)
+---@return fun() stop_observing
+function M.submit(state, text, changed)
+  local destination = assert(state.session).id
+  local selection = model(state.session)
+  local input_id, exchange_id, cancelled, unsubscribe
+  local stopped, reading, pending, scheduled = false, false, false, false
+  local observed_status, status_revision
+  local function close()
+    stopped = true
+    if unsubscribe then unsubscribe() unsubscribe = nil end
+  end
+  local function finish(answer, failure)
+    if stopped then return end
+    close()
+    changed({ model = selection, text = answer, failure = failure })
+  end
+  local refresh
+  local function schedule()
+    if stopped or scheduled then return end
+    scheduled = true
+    vim.schedule(function()
+      scheduled = false
+      if not stopped and input_id then refresh() end
+    end)
+  end
+  refresh = function()
+    if reading then pending = true return end
+    reading = true
+    client.request({ session_id = destination, method = "session.exchange.answer.get",
+      params = { input_id = input_id } }, function(exchange, failure)
+      reading = false
+      if stopped then return end
+      if failure then finish(nil, failure) return end
+      if exchange then
+        selection, exchange_id = model(exchange), exchange.exchange_id
+        if terminal[exchange.state] then
+          if exchange.state ~= "complete" then
+            finish(nil, exchange.failure or ("The exchange was %s."):format(exchange.state))
+          else
+            local answer = exchange.answer and exchange.answer ~= "" and exchange.answer or nil
+            finish(answer, not answer and "The exchange completed without a response." or nil)
+          end
+          return
+        end
+        selection.tool_summary, selection.reasoning_summary = exchange.tool_summary, exchange.reasoning_summary
+        local phase = observed_status and (not observed_status.exchange_id or observed_status.exchange_id == exchange_id)
+          and observed_status.kind or nil
+        local label = ({ awaiting_approval = "Waiting for approval", awaiting_input = "Waiting for input",
+          retrying_provider = "Retrying", paused = "Paused" })[phase]
+        changed({ model = selection, label = label })
+      elseif exchange_id then
+        finish(nil, "The exchange was removed from the session timeline.")
+        return
+      elseif cancelled then
+        finish(nil, "The question was removed from the session queue.")
+        return
+      end
+      if pending then pending = false schedule() end
+    end)
+  end
+  unsubscribe = client.session_events_subscribe(function(event, payload, session_id)
+    if stopped then return end
+    if event == "host_stopped" then finish(nil, payload.message) return end
+    if session_id ~= destination then return end
+    if event == "input_changed" and input_id then
+      for _, message in ipairs(payload.upsert or {}) do
+        if message.id == input_id and type(message.error) == "string" then finish(nil, message.error) return end
+      end
+      if vim.tbl_contains(payload.removed or {}, input_id) then
+        cancelled = payload.retracted == input_id or type(payload.operation_id) == "string"
+        schedule()
+      end
+    elseif event == "provider_event" and payload.kind == "turn_started" then
+      schedule()
+    elseif event == "document_changed" and type(payload.status) == "table" then
+      local status = payload.status
+      local revision = payload.status_revision or payload.revision or 0
+      if status_revision and revision <= status_revision then return end
+      status_revision = revision
+      if not observed_status or status.kind ~= observed_status.kind or status.activity == "handing_off"
+        or status.running_tool ~= observed_status.running_tool
+        or status.reasoning_summary ~= observed_status.reasoning_summary then schedule() end
+      observed_status = status
+    elseif event == "activity_changed" and payload.activity and payload.activity.phase ~= "working" then
+      schedule()
+    end
+  end)
+  changed({ model = selection, label = "Queued" })
+  input_id = input_state.submit(state, text, {}, "queue", nil, function(failure)
+    if failure then finish(nil, failure) else schedule() end
+  end)
+  return close
+end
+
+return M
