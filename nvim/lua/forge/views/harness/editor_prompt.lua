@@ -28,14 +28,15 @@ local command_options = {
 local opening_prompts
 
 ---@param buffer integer
----@param command vim.api.keyset.create_user_command.command_args
+---@param command? vim.api.keyset.create_user_command.command_args
 ---@return string location
 ---@return string[] lines
 local function excerpt(buffer, command)
-  local first_line, last_line = command.line1, command.line2
+  local first_line, last_line
   local mode = vim.fn.mode()
   local lines
-  if command.range > 0 then
+  if command and command.range > 0 then
+    first_line, last_line = command.line1, command.line2
     lines = vim.api.nvim_buf_get_lines(buffer, first_line - 1, last_line, true)
   elseif mode == "v" or mode == "V" or mode == "\22" then
     local anchor, cursor = vim.fn.getpos("v"), vim.fn.getpos(".")
@@ -50,6 +51,38 @@ local function excerpt(buffer, command)
   local location = first_line == last_line and ("line %d"):format(first_line)
     or ("lines %d–%d"):format(first_line, last_line)
   return location, lines
+end
+
+---Append the current buffer excerpt to the active session without submitting it.
+function M.prefill()
+  local buffer = vim.api.nvim_get_current_buf()
+  local filetype = vim.bo[buffer].filetype
+  if filetype == "ForgeHarnessInput" then vim.cmd("startinsert!") return end
+  if filetype == "ForgeHarness" then return end
+  local destination = session.active_session_id()
+  if not destination then
+    notifications.warn("Activate a Harness session before quoting editor text.", "ForgeHarness")
+    return
+  end
+  local name = vim.api.nvim_buf_get_name(buffer)
+  local label = name ~= "" and name or ("[Unnamed buffer %d]"):format(buffer)
+  local location, lines = excerpt(buffer)
+  local source = {
+    (vim.bo[buffer].buftype == "" and name ~= "" and "File: " or "Buffer: ") .. label,
+    "Location: " .. location,
+  }
+  if vim.bo[buffer].modified then source[#source + 1] = "The editor excerpt includes unsaved changes." end
+  source[#source + 1] = ""
+  if vim.fn.mode():match("^[vV\22]") then vim.cmd("normal! " .. vim.keycode("<Esc>")) end
+  require("forge.views.harness").open_active(function(state)
+    local composer, window = state.composer_buf, state.composer_win
+    if not (state.session and state.session.id == destination and composer and window
+      and vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == composer) then
+      notifications.warn("The active session's composer is unavailable.", "ForgeHarness")
+      return
+    end
+    require("forge.views.harness.composer_draft").append_quote(composer, window, lines, source)
+  end)
 end
 
 ---@param session_id string

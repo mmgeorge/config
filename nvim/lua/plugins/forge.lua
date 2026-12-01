@@ -4,6 +4,8 @@ return {
     dir = vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(debug.getinfo(1, "S").source:sub(2)))),
     dependencies = { "folke/snacks.nvim" },
     keys = {
+      { "A", function() require("forge.views.harness.editor_prompt").prefill() end,
+        mode = { "n", "x" }, desc = "Quote editor text in the active Harness prompt" },
       { "oa", function()
         local harness = require("forge.views.harness")
         if not harness.open_active() then harness.open() end

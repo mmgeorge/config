@@ -328,6 +328,11 @@ Lua binds that session to retained buffers without opening a tab. Both commands
 enter the same automatic user input path as the composer, so the owner controls
 steering, queuing, and transcript publication.
 
+The global `A` launcher captures the editor excerpt before navigating to the
+active session. It shares the timeline's draft append path, which adds a quote
+after the existing composer text without submitting or replacing attachment
+marks. Buffer-local view mappings take precedence.
+
 Harness file completion leaves candidate filtering and insertion with Blink.
 `completion/file_rank.lua` creates a query-scoped comparator for `@` searches in
 the composer, ranking full workspace-relative paths before Blink's generic score.

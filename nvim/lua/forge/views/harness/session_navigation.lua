@@ -220,6 +220,7 @@ end
 ---  composer that ends focused returns to Insert mode.
 ---@field on_settled? fun() Runs once the chosen session is on screen or the activation has ended
 ---  without it, so the picker that chose it stays over the source until the target replaces it.
+---@field on_open? fun(state: ForgeHarnessPresentationState) Receives the destination after its panes are bound.
 
 ---Abandon a session switch still being prepared: its hidden window closes and the target keeps its
 ---buffers without a view, as a session that was switched away from does.
@@ -554,6 +555,7 @@ function M.activate(result, options)
   controller().attach_transcript(state.transcript_buf)
   controller().refresh_winbar()
   if options.focus == false then session.activate_harness(selected_state) else focus_state(state, options.insert) end
+  if options.on_open then options.on_open(state) end
   if rebuild then
     rebuild.presentation = state.presentation
     if not state.presentation then complete_rebuild(state, rebuild)
@@ -683,6 +685,7 @@ end
 ---@param options? ForgeHarnessSessionActivation
 function M.resume(session_id, options)
   local source_state = session.harness
+  local source_window = vim.api.nvim_get_current_win()
   local existing = state_by_session_id[session_id] or session.harness_by_id[session_id]
   -- An unavailable session's owner failed for good, so choosing it asks the host to reopen the
   -- session from storage instead of focusing the view that can no longer run anything.
@@ -695,7 +698,10 @@ function M.resume(session_id, options)
   end
   if existing and not reopen and (existing == source_state or not options or options.open_mode ~= "current") then
     if settled then settled() end
-    if focus_state(existing, options and options.insert) then return end
+    if focus_state(existing, options and options.insert) then
+      if options and options.on_open then options.on_open(existing) end
+      return
+    end
   end
   client.request({ session_id = session_id, method = "session.resume", params = { session_id = session_id } }, function(result, request_error)
     if request_error then
@@ -711,7 +717,10 @@ function M.resume(session_id, options)
     if activation.open_mode == "current" and valid_view(source_state) and existing == source_state then
       activation.state = source_state
     end
-    if session.selected_harness() ~= source_state then activation.focus = false end
+    if session.selected_harness() ~= source_state
+      or activation.on_open and vim.api.nvim_get_current_win() ~= source_window then
+      activation.focus = false
+    end
     M.activate(result, activation)
   end)
 end

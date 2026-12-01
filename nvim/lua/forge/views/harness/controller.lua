@@ -3312,20 +3312,7 @@ local function ask_about_selection()
   vim.cmd("normal! " .. vim.keycode("<Esc>"))
   vim.api.nvim_set_current_win(window)
 
-  local count = vim.api.nvim_buf_line_count(buffer)
-  local tail = vim.api.nvim_buf_get_lines(buffer, math.max(0, count - 2), count, true)
-  local start = count
-  local quote = {}
-  if tail[#tail] ~= "" then
-    quote[1] = ""
-  elseif #tail == 1 or tail[1] == "" then
-    start = count - 1
-  end
-  vim.list_extend(quote, require("forge.document_commands").quote_lines(lines))
-  vim.api.nvim_buf_set_lines(buffer, start, count, true, quote)
-  vim.api.nvim_win_set_cursor(window, { start + #quote, 0 })
-  layout.resize_composer(buffer, window)
-  vim.cmd("startinsert")
+  require("forge.views.harness.composer_draft").append_quote(buffer, window, lines)
 end
 
 ---@return ForgeViewCommandSet

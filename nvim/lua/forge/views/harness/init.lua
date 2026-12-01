@@ -164,16 +164,18 @@ function M.open(target_session_id)
 end
 
 ---Focus or reopen the explicitly activated session, if one is bound.
+---@param on_open? fun(state: ForgeHarnessPresentationState)
 ---@return boolean
-function M.open_active()
+function M.open_active(on_open)
   local session_id = session.active_session_id()
   if not session_id then return false end
   local target = session.harness_by_id[session_id]
   if target and target.session and target.session.id == session_id then
     session.select_harness(target)
     M.open(session_id)
+    if on_open then on_open(target) end
   else
-    session_navigation.resume(session_id)
+    session_navigation.resume(session_id, on_open and { on_open = on_open } or nil)
   end
   return true
 end

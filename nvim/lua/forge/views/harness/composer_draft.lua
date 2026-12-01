@@ -1,6 +1,29 @@
 local M = {}
 local attachment = require("forge.views.harness.attachment")
 
+---Append a quoted excerpt without replacing draft text or attachment marks.
+---@param buffer integer
+---@param window integer
+---@param lines string[]
+---@param source? string[]
+function M.append_quote(buffer, window, lines, source)
+  local count = vim.api.nvim_buf_line_count(buffer)
+  local tail = vim.api.nvim_buf_get_lines(buffer, math.max(0, count - 2), count, true)
+  local start = count
+  local quote = {}
+  if tail[#tail] ~= "" then
+    quote[1] = ""
+  elseif #tail == 1 or tail[1] == "" then
+    start = count - 1
+  end
+  vim.list_extend(quote, source or {})
+  vim.list_extend(quote, require("forge.document_commands").quote_lines(lines))
+  vim.api.nvim_buf_set_lines(buffer, start, count, true, quote)
+  vim.api.nvim_win_set_cursor(window, { start + #quote, 0 })
+  require("forge.views.harness.layout").resize_composer(buffer, window)
+  if vim.api.nvim_get_current_win() == window then vim.cmd("startinsert") end
+end
+
 ---Return whether the composer still holds no work newer than this moment.
 ---
 ---Text that arrives asynchronously, such as a rejected draft or a rolled-back prompt, may replace

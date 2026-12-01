@@ -14,6 +14,57 @@ local check_tool_path = vim.fs.normalize(vim.fn.fnamemodify("nvim/lua/forge/test
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["editor_ask_key_appends_to_the_active_draft_without_submitting"] = function()
+  local session = require("forge.session")
+  local layout = require("forge.views.harness.layout")
+  local client = require("forge.client")
+  local function displayed_session(id, draft)
+    local state = session.new_harness_state()
+    state.session = { id = id }
+    state.transcript_buf, state.transcript_win, state.composer_buf, state.composer_win, state.timeline_tab = layout.open(id)
+    session.register_harness(id, state)
+    buffer.set(state.composer_buf, draft)
+    return state
+  end
+  local source_window = vim.api.nvim_get_current_win()
+  local source_path = temp.file(".ts", { "const name = 'example'", "console.log(name)" })
+  vim.cmd.edit(vim.fn.fnameescape(source_path))
+  local source = vim.api.nvim_get_current_buf()
+  local active = displayed_session("editor-ask-active", "Draft already in progress")
+  local other = displayed_session("editor-ask-other", "Leave this draft alone")
+  session.select_harness(other)
+  session.activate_session(active.session.id)
+  client.request = function() error("quoting editor text must not submit or amend server state") end
+  local binding = assert(vim.iter(require("plugins.forge")[1].keys):find(function(mapping) return mapping[1] == "A" end))
+  vim.keymap.set(binding.mode, binding[1], binding[2])
+
+  vim.api.nvim_set_current_win(source_window)
+  vim.api.nvim_win_set_cursor(source_window, { 1, 6 })
+  keymap.feed("v3lA<Esc>")
+  eq(vim.api.nvim_get_current_win(), active.composer_win)
+  eq(buffer.lines(active.composer_buf), {
+    "Draft already in progress", "", "File: " .. source_path, "Location: line 1", "", "> name", "", "",
+  })
+
+  vim.api.nvim_set_current_win(source_window)
+  vim.api.nvim_win_set_cursor(source_window, { 2, 0 })
+  keymap.feed("A<Esc>")
+  eq(vim.api.nvim_get_current_win(), active.composer_win)
+  eq(buffer.lines(active.composer_buf), {
+    "Draft already in progress", "", "File: " .. source_path, "Location: line 1", "", "> name", "",
+    "File: " .. source_path, "Location: line 2, byte column 1", "", "> console.log(name)", "", "",
+  })
+  eq(buffer.text(other.composer_buf), "Leave this draft alone")
+  eq(buffer.lines(source), { "const name = 'example'", "console.log(name)" })
+
+  local invoked = false
+  vim.keymap.set("n", "A", function() invoked = true end, { buffer = source })
+  vim.api.nvim_set_current_win(source_window)
+  keymap.feed("A")
+  eq(invoked, true)
+  eq(vim.api.nvim_get_current_win(), source_window)
+end
+
 T["editor_prompt_captures_visual_text_and_active_session_before_input"] = function()
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   local session = require("forge.session")

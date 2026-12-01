@@ -83,6 +83,12 @@ replaying an uncertain prompt.
 
 ## Editor prompts
 
+Press `A` in a regular buffer to open the active session and append the current
+line or exact Visual selection to its composer. Forge adds the file or buffer
+name and source line numbers, keeps any existing draft, and leaves the prompt
+unsent. Buffer-local ForgeStatus, timeline, and Plan Review bindings keep their
+own behavior. Activate a session first if none is active.
+
 Run `:ForgeInline [request]` to ask the agent to edit the file, or
 `:ForgeAsk [question]` to ask about the code. Omit the argument to type it into
 an input prompt. With a cursor, Forge sends the file path, line, byte column,
