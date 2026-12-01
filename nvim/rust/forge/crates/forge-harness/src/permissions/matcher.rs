@@ -1,4 +1,6 @@
-use super::command::{CommandInvocation, CommandNormalization, command_token_list};
+use super::command::{
+    CommandInvocation, CommandNormalization, EXACT_COMMAND_PREFIX, command_token_list,
+};
 use super::document::{
     CATEGORY_BASH, CATEGORY_EDIT, CATEGORY_ELEVATE, CATEGORY_MCP, CATEGORY_READ, CATEGORY_TOOL,
     CATEGORY_WEBFETCH, PermissionDecision, PermissionDocument,
@@ -83,6 +85,11 @@ pub(crate) fn path_starts_with(path: &Path, root: &Path) -> bool {
 }
 
 fn command_pattern_score(pattern: &str, invocation: &CommandInvocation) -> Option<usize> {
+    if let Some(exact) = pattern.strip_prefix(EXACT_COMMAND_PREFIX) {
+        let tokens = command_token_list(exact).ok()?;
+        return (!tokens.is_empty() && tokens == invocation.token_list)
+            .then_some(tokens.len() * 2 + 1);
+    }
     let pattern_token_list = command_token_list(pattern).ok()?;
     super::command_adapter::pattern_score(&pattern_token_list, invocation)
 }
@@ -169,7 +176,11 @@ impl CompiledPermissionDocument {
                 }?;
                 Some((*decision, pattern.clone(), score))
             })
-            .max_by_key(|(_, _, score)| *score)
+            .max_by_key(|(decision, pattern, score)| {
+                let explicit_deny = invocation.is_some() && *decision == PermissionDecision::Deny;
+                let exact = invocation.is_some() && pattern.starts_with(EXACT_COMMAND_PREFIX);
+                (*score, explicit_deny, exact)
+            })
             .map_or((PermissionDecision::Ask, None), |(decision, pattern, _)| {
                 (decision, Some(format!("{category}:{pattern}")))
             })
@@ -322,6 +333,37 @@ mod test {
 
     fn compiled(source: &str) -> CompiledPermissionDocument {
         CompiledPermissionDocument::compile(parse_permission_document(source).unwrap(), "D:/repo")
+    }
+
+    /// Constrain exact approvals without changing the meaning of older prefix rules.
+    #[test]
+    fn exact_shell_rules_match_only_the_full_invocation() {
+        let policy = compiled(
+            r#"{"permission":{"bash":{"= copilot --version":"allow","copilot --version":"ask","= copilot '*'":"deny","git ls-files":"allow","= git branch --list":"allow"}}}"#,
+        );
+        for (command, expected) in [
+            ("copilot --version", PermissionDecision::Allow),
+            ("copilot --version extra", PermissionDecision::Ask),
+            ("copilot --help", PermissionDecision::Ask),
+            ("copilot '*'", PermissionDecision::Deny),
+            ("copilot '*' extra", PermissionDecision::Ask),
+            ("git ls-files --cached", PermissionDecision::Allow),
+            ("git -C repo branch --list", PermissionDecision::Ask),
+        ] {
+            let result = policy
+                .evaluate_command(command, Some(CommandShell::Zsh), false)
+                .unwrap();
+            assert_eq!(result.len(), 1, "{command}");
+            assert_eq!(result[0].decision, expected, "{command}");
+        }
+
+        let policy = compiled(
+            r#"{"permission":{"bash":{"= copilot --version":"allow","copilot --version":"deny"}}}"#,
+        );
+        let result = policy
+            .evaluate_command("copilot --version", Some(CommandShell::Zsh), false)
+            .unwrap();
+        assert_eq!(result[0].decision, PermissionDecision::Deny);
     }
 
     /// Match Git operations through supported prefixes in every shell without changing source.

@@ -6,6 +6,9 @@ pub use forge_shell::command::{
 };
 use forge_shell::shell::CommandShell;
 
+/// Marks a saved shell rule that matches all parsed tokens, not a command prefix.
+pub(crate) const EXACT_COMMAND_PREFIX: &str = "= ";
+
 /// Identify a direct tui-test invocation, including executable paths and PowerShell's .exe form.
 pub(crate) fn invokes_tui_test(invocation: &CommandInvocation) -> bool {
     let name = invocation
@@ -38,26 +41,28 @@ pub fn broad_command_pattern(invocation: &CommandInvocation) -> Option<String> {
     (!invocation.command_name.is_empty()).then(|| format!("{} *", invocation.command_name))
 }
 
-pub fn exact_command_pattern(invocation: &CommandInvocation) -> Option<String> {
-    (!invocation.token_list.is_empty()).then(|| {
-        invocation
-            .token_list
-            .iter()
-            .map(|token| {
-                if token.is_empty()
-                    || token.chars().any(|character| {
-                        character.is_whitespace()
-                            || matches!(character, ';' | '|' | '&' | '\'' | '"')
-                    })
-                {
-                    format!("\"{}\"", token.replace('\\', "\\\\").replace('"', "\\\""))
-                } else {
-                    token.clone()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
-    })
+/// Encode the full invocation as a literal rule, including any literal `*` argument.
+pub(crate) fn exact_command_pattern(invocation: &CommandInvocation) -> Option<String> {
+    if invocation.token_list.is_empty() {
+        return None;
+    }
+    let tokens = invocation
+        .token_list
+        .iter()
+        .map(|token| {
+            if token.is_empty()
+                || token.chars().any(|character| {
+                    character.is_whitespace() || matches!(character, ';' | '|' | '&' | '\'' | '"')
+                })
+            {
+                format!("\"{}\"", token.replace('\\', "\\\\").replace('"', "\\\""))
+            } else {
+                token.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(format!("{EXACT_COMMAND_PREFIX}{tokens}"))
 }
 
 #[cfg(test)]
@@ -100,7 +105,7 @@ mod test {
         assert_eq!(original.invocation_list.len(), 1);
         let pattern = exact_command_pattern(&original.invocation_list[0]).unwrap();
         assert_eq!(
-            command_token_list(&pattern).unwrap(),
+            command_token_list(pattern.strip_prefix(EXACT_COMMAND_PREFIX).unwrap()).unwrap(),
             original.invocation_list[0].token_list
         );
     }

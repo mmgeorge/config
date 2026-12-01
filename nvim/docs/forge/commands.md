@@ -477,6 +477,12 @@ Antigravity retains its native task, question, messaging, and subagent tools. It
 Forge profile excludes the CLI scheduler. Codex's separate `send_message_to_user_async`
 tool may still appear when its model catalog enables it.
 
+Choose **Always allow exact: shell copilot --version** to save permission for
+that executable and argument list, not for other Copilot commands or added
+arguments. **Allow once** runs the current request without saving a rule.
+Exact allow and deny choices save `= ` rules in `permission.bash`; existing
+unmarked rules keep their prefix behavior.
+
 For a command such as `git merge-tree main feature`, the approval picker offers
 `git merge-tree *` as a persistent allow or deny rule alongside `git *`. Choose
 the subcommand rule to cover other revisions without granting every Git command.

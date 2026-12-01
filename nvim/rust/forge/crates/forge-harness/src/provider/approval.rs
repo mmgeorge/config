@@ -1,6 +1,7 @@
 use super::approval_timeout::ApprovalTimeoutFeedback;
 use crate::permissions::command::{
-    broad_command_pattern, exact_command_pattern, invokes_tui_test, normalize_command_in,
+    EXACT_COMMAND_PREFIX, broad_command_pattern, exact_command_pattern, invokes_tui_test,
+    normalize_command_in,
 };
 use crate::permissions::directory::{DirectoryOperation, DirectoryPolicy};
 use crate::permissions::document::{
@@ -1848,10 +1849,15 @@ fn display_rule_list(rule_list: &[(String, String)]) -> String {
     rule_list
         .iter()
         .map(|(category, pattern)| {
-            let label = if category == CATEGORY_BASH {
-                "shell"
+            let (label, pattern) = if category == CATEGORY_BASH {
+                (
+                    "shell",
+                    pattern
+                        .strip_prefix(EXACT_COMMAND_PREFIX)
+                        .unwrap_or(pattern),
+                )
             } else {
-                category.as_str()
+                (category.as_str(), pattern.as_str())
             };
             format!("{label} {pattern}")
         })
@@ -3034,6 +3040,33 @@ mod test {
 
     use super::*;
     use crate::permissions::store::PermissionStore;
+
+    /// Offer the displayed command as a full-invocation rule rather than a prefix.
+    #[test]
+    fn command_approval_offers_exact_invocation_scope() {
+        let item = approval_item(
+            &PermissionTarget::Command {
+                command: "copilot --version".into(),
+                shell: Some(forge_shell::shell::CommandShell::Zsh),
+            },
+            0,
+        );
+        for action in ["allow", "deny"] {
+            let choice = item
+                .choice_list
+                .iter()
+                .find(|choice| choice.id == format!("{action}_exact"))
+                .unwrap();
+            assert_eq!(
+                choice.label,
+                format!("Always {action} exact: shell copilot --version")
+            );
+            assert_eq!(
+                choice.rule_list,
+                [(CATEGORY_BASH.into(), "= copilot --version".into())]
+            );
+        }
+    }
 
     /// Offer a persistent merge-tree rule without granting every Git subcommand.
     #[test]

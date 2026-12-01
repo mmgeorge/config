@@ -1434,8 +1434,9 @@ mod tests {
             .iter()
             .map(|window| (window.id.as_str(), window.token_limit))
             .collect();
-        let expected = [("default", Some(200_000)), ("long_context", Some(1_100_000))];
-        assert_eq!(windows, expected);
+        let default = ("default", Some(200_000));
+        let long = ("long_context", Some(1_100_000));
+        assert_eq!(windows, [default, long]);
         client.stop().await.unwrap();
         peer.collected().await;
     }

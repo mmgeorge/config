@@ -74,7 +74,9 @@ The approval and the tool row hide a launcher such as `bash -lc '...'` only when
 
 ## CLI adapters for command rules
 
-`permissions/command_adapter.rs` owns command-rule matching. It first applies the existing literal token-prefix matcher, then asks a known CLI adapter for an additional match. Both paths retain the original rule's specificity score, so explicit rules still outrank broader rules. Tools without an adapter and invocations with unsupported global options keep literal matching.
+The approval picker shows the concrete invocation for an exact allow or deny. Harness saves that rule under `permission.bash` with an `= ` marker. The matcher compares the complete parsed token list, with no wildcard or CLI adapter expansion. Unmarked rules keep their prefix semantics. A matching deny wins at equal specificity; otherwise exact rules win ties against prefix rules.
+
+For unmarked rules, `permissions/command_adapter.rs` first applies the literal token-prefix matcher, then asks a known CLI adapter for an additional match. Both paths retain the original rule's specificity score, so explicit rules still outrank broader rules. Tools without an adapter and invocations with unsupported global options keep literal matching.
 
 The initial adapter lives in `permissions/command_adapter/git.rs`. It parses only the exact global options `-C <directory>` and `--no-pager`, before the first subcommand. For example, a `git ls-files` rule also matches `git -C D:\config --no-pager ls-files`. It preserves every token from the subcommand onward: a rule for `git branch --list` does not cover `git branch --delete`. Other global options, including `-c`, `--config-env`, `--git-dir`, `--work-tree`, `--exec-path`, `--paginate`, and attached `-Cpath`, disable the adapter match; explicit literal rules can still match them.
 

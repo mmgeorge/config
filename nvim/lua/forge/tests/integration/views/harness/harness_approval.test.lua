@@ -46,8 +46,8 @@ if vim.g.forge_approval_grid then
 
   ---@type ForgeApprovalRequest
   local request = { request_id = "approval", execution_kind = "managed", targets = {} }
-  local complete_command = "rustc --version; cargo --version; rustup show active-toolchain"
-  for index, command in ipairs({ "rustc --version", "cargo --version", "rustup show active-toolchain" }) do
+  local complete_command = "copilot --version; cargo --version; rustup show active-toolchain"
+  for index, command in ipairs({ "copilot --version", "cargo --version", "rustup show active-toolchain" }) do
     request.targets[index] = {
       target_id = tostring(index), title = "Run command", detail = command,
       commands = { context(complete_command, command) },
@@ -82,10 +82,11 @@ if vim.g.forge_approval_grid then
     local instance = picker._state_for_test()
     assert(#instance.spec.page_list == 3, "each unapproved command needs its own page")
     local text = buffer.text(instance.buf)
-    assert(text:find("rustc --version", 1, true))
+    assert(text:find("Always allow exact: shell copilot --version", 1, true),
+      "the persistent choice must show the exact command it saves")
     assert(text:find("cargo --version", 1, true) and text:find("rustup show active-toolchain", 1, true), "the original command context must remain visible")
     assert(not text:find("Run command", 1, true), "command permissions need no redundant label")
-    assert(marked_text(instance, "ForgePermissionTarget") == "rustc --version")
+    assert(marked_text(instance, "ForgePermissionTarget") == "copilot --version")
     local target_style = vim.api.nvim_get_hl(0, { name = "ForgePermissionTarget", link = false })
     assert(target_style.underline and not target_style.fg, "the approval marker must retain syntax foreground colors")
     local highlighted = 0

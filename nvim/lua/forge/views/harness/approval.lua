@@ -98,17 +98,6 @@ local function detail_content(item)
   return { { text = item.detail, group = "ForgePickerText", preformatted = true } }
 end
 
----@param item ForgeApprovalItem
----@param choice ForgeApprovalChoice
----@return string
-local function choice_label(item, choice)
-  if item.title == "Run command" then
-    if choice.choice_id == "allow_exact" then return "Always allow highlighted command" end
-    if choice.choice_id == "deny_exact" then return "Always deny highlighted command" end
-  end
-  return choice.label
-end
-
 ---@param instance ForgeApprovalSession
 ---@param cancel boolean
 local function submit(instance, cancel)
@@ -160,7 +149,7 @@ local function build_spec(instance)
       for index, choice in ipairs(item.choices) do
         option_list[#option_list + 1] = {
           key = config.options.picker.choice_keys[index], value = choice.choice_id,
-          label = choice_label(item, choice), wrap_label = true,
+          label = choice.label, wrap_label = true,
         }
         if instance.selection[item.target_id] == choice then selected_index = index end
       end

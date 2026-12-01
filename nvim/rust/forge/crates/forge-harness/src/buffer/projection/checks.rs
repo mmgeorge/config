@@ -13,6 +13,7 @@ enum LeafResult<'run> {
     NotFound(&'run TestItemId),
 }
 
+#[derive(Clone)]
 struct CheckLeaf<'run> {
     check: &'run CommandCheck,
     result: LeafResult<'run>,
@@ -127,18 +128,13 @@ fn check_leaves(run: &CheckRun, category: CheckCategory) -> Vec<CheckLeaf<'_>> {
                     name: Some(id.as_str().to_owned()),
                 });
             }
-            if tests.error.is_some()
-                || tests.protocol_error.is_some()
-                || tests.unsupported
-                || tests.cancelled
-                || tests.cases.is_empty() && tests.not_found.is_empty()
-            {
+            if tests.cases.is_empty() && tests.not_found.is_empty() {
                 result.push(CheckLeaf {
                     check,
                     result: LeafResult::Command,
                     group: format!("{}:checks", run.id),
                     scope: check_scope(check).0,
-                    name: Some("Runner result".into()),
+                    name: None,
                 });
             }
         } else {
@@ -185,7 +181,7 @@ pub(super) fn check_summary(run: &CheckRun) -> String {
         .planned_tests
         .as_ref()
         .and_then(|planned| planned.resolution_findings().into_iter().next());
-    if let Some(summary) = summarize_checks(run.commands.iter()) {
+    if let Some(summary) = summarize_checks(run.commands.iter(), SummaryLabels::Latest) {
         // The gate failure leads, so a run whose commands all passed never opens with "N/N passed".
         return match unresolved {
             Some(cause) if run.state == CheckState::Failed => {
@@ -214,11 +210,17 @@ pub(super) fn check_summary(run: &CheckRun) -> String {
 /// Reads better than a vacuous `0/0 passed` for a run that executed no command.
 const NO_AUTOMATIC_CHECKS: &str = "No automatic checks ran";
 
+enum SummaryLabels {
+    Compact,
+    Latest,
+}
+
 /// Count each definition and test identity once while retaining every command execution.
 ///
 /// Returns nothing when every command was pending or skipped.
 fn summarize_checks<'check>(
     commands: impl Iterator<Item = &'check CommandCheck>,
+    labels: SummaryLabels,
 ) -> Option<String> {
     let mut latest = BTreeMap::new();
     let mut tests = BTreeMap::new();
@@ -241,13 +243,9 @@ fn summarize_checks<'check>(
             .and_then(crate::checks::adapter::AdapterResult::tests)
         {
             for case in &result.cases {
-                tests.insert(
-                    (definition, case.id.as_str()),
-                    case.status == Some(CaseStatus::Passed),
-                );
-            }
-            for id in &result.not_found {
-                tests.insert((definition, id.as_str()), false);
+                if let Some(status) = case.status {
+                    tests.insert((definition, case.id.as_str()), status == CaseStatus::Passed);
+                }
             }
         }
     }
@@ -259,10 +257,17 @@ fn summarize_checks<'check>(
         .values()
         .filter(|state| **state == CheckState::Passed)
         .count();
-    let mut summary = format!("{passed}/{} passed", latest.len());
+    let qualifier = match labels {
+        SummaryLabels::Compact => "passed",
+        SummaryLabels::Latest => "checks passed (latest)",
+    };
+    let mut summary = format!("{passed}/{} {qualifier}", latest.len());
     if !tests.is_empty() {
         let passed = tests.values().filter(|passed| **passed).count();
-        summary.push_str(&format!(" · {passed}/{} tests passed", tests.len()));
+        summary.push_str(&format!(
+            " · {passed}/{} cases passed (latest)",
+            tests.len()
+        ));
     }
     Some(format!(
         "{summary} · {runs} {}",
@@ -377,13 +382,20 @@ impl TimelineRenderer<'_> {
                 &format!(
                     "{} · {} · {}",
                     category_label(category),
-                    summarize_checks(run.commands.iter().filter(|command| {
-                        command
-                            .context
-                            .as_ref()
-                            .map_or(CheckCategory::TypeCheck, |context| context.category)
-                            == category
-                    }))
+                    summarize_checks(
+                        run.commands.iter().filter(|command| {
+                            command
+                                .context
+                                .as_ref()
+                                .map_or(CheckCategory::TypeCheck, |context| context.category)
+                                == category
+                        }),
+                        if category == CheckCategory::Test {
+                            SummaryLabels::Latest
+                        } else {
+                            SummaryLabels::Compact
+                        },
+                    )
                     // Only selected checks that never started reach this fallback.
                     .unwrap_or_else(|| "not started".into()),
                     duration_label(duration)
@@ -391,6 +403,16 @@ impl TimelineRenderer<'_> {
                 None,
             )?;
             let section = self.begin_section(2);
+            if category == CheckCategory::Build {
+                self.build_runs(&leaves, &category_id)?;
+                self.finish_section(section, &category_id, true);
+                continue;
+            }
+            if category == CheckCategory::Test {
+                self.test_runs(&leaves, &category_id)?;
+                self.finish_section(section, &category_id, true);
+                continue;
+            }
             for command in &run.commands {
                 if command
                     .context
@@ -408,38 +430,11 @@ impl TimelineRenderer<'_> {
                     }
                 }
             }
-            let (passed, other): (Vec<_>, Vec<_>) = leaves.into_iter().partition(|leaf| {
-                matches!(leaf.result, LeafResult::Case(_))
-                    && matches!(leaf.state(), CheckState::Passed | CheckState::Skipped)
-            });
-            for (leaves, group_id, collapsed) in [
-                (other, category_id.clone(), false),
-                (passed, format!("{category_id}:passed"), true),
-            ] {
-                if leaves.is_empty() {
-                    continue;
-                }
-                let passed_section = if collapsed {
-                    self.literal(
-                        &group_id,
-                        &format!("Passed and skipped · {} cases", leaves.len()),
-                        None,
-                    )?;
-                    Some(self.begin_section(2))
-                } else {
-                    None
-                };
+            {
+                let group_id = &category_id;
                 let mut scopes = BTreeMap::<String, Vec<CheckLeaf<'_>>>::new();
-                let mut test_commands = BTreeMap::<&str, Vec<CheckLeaf<'_>>>::new();
                 for leaf in leaves {
-                    if matches!(leaf.result, LeafResult::Case(_) | LeafResult::NotFound(_)) {
-                        test_commands.entry(&leaf.check.id).or_default().push(leaf);
-                    } else {
-                        scopes.entry(leaf.scope.clone()).or_default().push(leaf);
-                    }
-                }
-                for leaves in test_commands.values() {
-                    self.check_test_tree(leaves, &group_id)?;
+                    scopes.entry(leaf.scope.clone()).or_default().push(leaf);
                 }
                 for (scope, leaves) in scopes {
                     let scope_id = format!("{group_id}:{}", crate::plan::digest(scope.as_bytes()));
@@ -499,13 +494,188 @@ impl TimelineRenderer<'_> {
                     }
                     self.finish_section(scope_section, &scope_id, false);
                 }
-                if let Some(section) = passed_section {
-                    self.finish_section(section, &group_id, true);
-                }
             }
             self.finish_section(section, &category_id, true);
         }
         self.finish_section(checks, &format!("{}:checks", run.id), true);
+        Ok(())
+    }
+
+    /// Keep a build's log and parsed results under the execution that produced them.
+    fn build_runs(&mut self, leaves: &[CheckLeaf<'_>], category_id: &str) -> Result<()> {
+        use crate::checks::adapter::{AdapterResult, events::Severity};
+
+        let show_scope = leaves.windows(2).any(|pair| {
+            pair[0].scope != pair[1].scope
+                || pair[0]
+                    .check
+                    .context
+                    .as_ref()
+                    .map(|context| &context.definition_id)
+                    != pair[1]
+                        .check
+                        .context
+                        .as_ref()
+                        .map(|context| &context.definition_id)
+        });
+        for (index, leaf) in leaves.iter().enumerate() {
+            let check = leaf.check;
+            let id = format!(
+                "{category_id}:run:{}",
+                crate::plan::digest(check.id.as_bytes())
+            );
+            let mut title = format!("Run {}", index + 1);
+            if show_scope {
+                let name = check
+                    .context
+                    .as_ref()
+                    .map_or(&check.command, |context| &context.name);
+                title.push_str(&format!(" · {}", name.replace(['\r', '\n'], " ")));
+                if leaf.scope != *name {
+                    title.push_str(&format!(" · {}", leaf.scope.replace(['\r', '\n'], " ")));
+                }
+            }
+            title.push_str(&format!(" · {}", leaf.status_label()));
+            if let Some(elapsed) = leaf.elapsed_ms(self.now_ms) {
+                title.push_str(&format!(" · {}", duration_label(elapsed)));
+            }
+            let diagnostics = match &check.result {
+                Some(AdapterResult::Diagnostics(result)) => Some(result),
+                _ => None,
+            };
+            if let Some(result) = diagnostics {
+                for (severity, label) in
+                    [(Severity::Error, "error"), (Severity::Warning, "warning")]
+                {
+                    let count = result
+                        .diagnostics
+                        .iter()
+                        .filter(|item| item.severity == severity)
+                        .count()
+                        + result.truncated.get(&severity).copied().unwrap_or_default();
+                    if count > 0 {
+                        let plural = if count == 1 { "" } else { "s" };
+                        title.push_str(&format!(" · {count} {label}{plural}"));
+                    }
+                }
+            }
+            self.literal(&id, &title, None)?;
+            let section = self.begin_section(2);
+            self.check_leaf(leaf, "Log")?;
+            if let Some(result) = diagnostics {
+                self.check_diagnostics(check, result, &id)?;
+            }
+            self.finish_section(section, &id, true);
+        }
+        Ok(())
+    }
+
+    fn test_runs(&mut self, leaves: &[CheckLeaf<'_>], category_id: &str) -> Result<()> {
+        let mut run_number = 0;
+        for attempts in leaves.chunk_by(|left, right| left.check.id == right.check.id) {
+            let check = attempts[0].check;
+            let id = format!(
+                "{category_id}:run:{}",
+                crate::plan::digest(check.id.as_bytes())
+            );
+            let name = check
+                .context
+                .as_ref()
+                .map_or(&check.command, |context| &context.name);
+            let log = CheckLeaf {
+                check,
+                result: LeafResult::Command,
+                group: attempts[0].group.clone(),
+                scope: attempts[0].scope.clone(),
+                name: None,
+            };
+            let mut title = if check.state == CheckState::Skipped {
+                "Not started".into()
+            } else {
+                run_number += 1;
+                format!("Run {run_number}")
+            };
+            title.push_str(&format!(
+                " · {} · {}",
+                name.replace(['\r', '\n'], " "),
+                log.status_label()
+            ));
+            if let Some(elapsed) = log.elapsed_ms(self.now_ms) {
+                title.push_str(&format!(" · {}", duration_label(elapsed)));
+            }
+            let mut counts = [0; 5];
+            let (passed, failed): (Vec<_>, Vec<_>) = attempts
+                .iter()
+                .filter_map(|leaf| {
+                    let bucket = match leaf.result {
+                        LeafResult::Command => return None,
+                        LeafResult::Case(case) => match case.status {
+                            Some(CaseStatus::Passed) => 0,
+                            Some(
+                                CaseStatus::Failed | CaseStatus::TimedOut | CaseStatus::Errored,
+                            ) => 1,
+                            Some(CaseStatus::Skipped) => 2,
+                            None => 3,
+                        },
+                        LeafResult::NotFound(_) => 4,
+                    };
+                    counts[bucket] += 1;
+                    Some(leaf.clone())
+                })
+                .partition(|leaf| matches!(leaf.state(), CheckState::Passed | CheckState::Skipped));
+            if counts[..3].iter().sum::<usize>() == 0 {
+                title.push_str(" · no cases reported");
+            }
+            for (count, label) in
+                counts
+                    .into_iter()
+                    .zip(["passed", "failed", "skipped", "not run", "not found"])
+            {
+                if count > 0 {
+                    title.push_str(&format!(" · {count} {label}"));
+                }
+            }
+            self.literal(&id, &title, None)?;
+            let section = self.begin_section(2);
+            let runner_failure = check
+                .result
+                .as_ref()
+                .and_then(crate::checks::adapter::AdapterResult::tests)
+                .and_then(|result| result.protocol_error.as_deref().or(result.error.as_deref()))
+                .or(check.error.as_deref());
+            if let Some(failure) = runner_failure
+                && !failed.iter().any(|leaf| {
+                    matches!(leaf.result, LeafResult::Case(case)
+                        if case.failures.iter().any(|item| item.message == failure))
+                })
+            {
+                let label = if check.state == CheckState::Skipped {
+                    "Reason"
+                } else {
+                    "Runner failure"
+                };
+                self.literal(
+                    &format!("{id}:error"),
+                    &format!("{label} · {failure}"),
+                    None,
+                )?;
+            }
+            for (cases, suffix, label, closed) in [
+                (failed, "failed", "Failed and incomplete", false),
+                (passed, "passed", "Passed and skipped", true),
+            ] {
+                if !cases.is_empty() {
+                    let group = format!("{id}:{suffix}");
+                    let noun = if cases.len() == 1 { "case" } else { "cases" };
+                    self.literal(&group, &format!("{label} · {} {noun}", cases.len()), None)?;
+                    let cases_section = self.begin_section(2);
+                    self.check_test_tree(&cases, &group)?;
+                    self.finish_section(cases_section, &group, closed);
+                }
+            }
+            self.check_leaf(&log, "Log")?;
+            self.finish_section(section, &id, true);
+        }
         Ok(())
     }
 
@@ -804,10 +974,18 @@ impl TimelineRenderer<'_> {
                         visits.extend(items.iter().rev().map(|item| Visit::Group(item)));
                     }
                 }
-                Visit::Group(item) => {
+                Visit::Group(mut item) => {
+                    let mut label = item.label.clone();
+                    while !cases.contains_key(&Some(&item.id))
+                        && let Some([child]) = children.get(&Some(&item.id)).map(Vec::as_slice)
+                    {
+                        item = child;
+                        label.push('/');
+                        label.push_str(&item.label);
+                    }
                     let identity = serde_json::to_vec(&(&first.check.id, &item.id))?;
                     let id = format!("{group}:item:{}", crate::plan::digest(&identity));
-                    self.literal(&id, &item.label, None)?;
+                    self.literal(&id, &label, None)?;
                     let section = self.begin_section(2);
                     visits.push(Visit::End(section, id));
                     visits.push(Visit::Children(Some(&item.id)));
@@ -840,11 +1018,16 @@ impl TimelineRenderer<'_> {
                 | CheckState::ConfigurationError
                 | CheckState::ExecutionError
         );
-        let title = format!(
-            "{} · {}",
-            label.replace(['\r', '\n'], " "),
-            leaf.status_label(),
-        );
+        let command_log = matches!(leaf.result, LeafResult::Command)
+            && check.context.as_ref().is_some_and(|context| {
+                matches!(context.category, CheckCategory::Build | CheckCategory::Test)
+            });
+        let label = label.replace(['\r', '\n'], " ");
+        let title = if command_log {
+            label
+        } else {
+            format!("{label} · {}", leaf.status_label())
+        };
         let heading = crate::turn::ToolCall::projection(
             call_id.to_string(),
             "check".into(),
@@ -904,7 +1087,7 @@ impl TimelineRenderer<'_> {
             crate::buffer::transcript::ToolHeading {
                 shell: None,
                 kind: "check",
-                elapsed_ms: elapsed,
+                elapsed_ms: if command_log { None } else { elapsed },
                 state: heading.state(),
                 title: &title,
                 expanded,
@@ -959,6 +1142,10 @@ impl TimelineRenderer<'_> {
             }
         }
         if matches!(leaf.result, LeafResult::Command)
+            && !check
+                .context
+                .as_ref()
+                .is_some_and(|context| context.category == CheckCategory::Test)
             && let Some(error) = &check.error
         {
             self.literal(&format!("{call_id}:error"), error, None)?;
@@ -1032,7 +1219,7 @@ mod tests {
         }))?;
         assert_eq!(
             check_summary(&run),
-            "5/5 passed · 3/3 tests passed · 7 runs"
+            "5/5 checks passed (latest) · 3/3 cases passed (latest) · 7 runs"
         );
         let projected = project(
             &TimelineEntry::Checks {
@@ -1055,11 +1242,15 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            text.contains("Checks · 5/5 passed · 3/3 tests passed · 7 runs"),
+            text.contains(
+                "Checks · 5/5 checks passed (latest) · 3/3 cases passed (latest) · 7 runs"
+            ),
             "{text}"
         );
         assert!(
-            text.contains("Tests · 1/1 passed · 3/3 tests passed · 2 runs"),
+            text.contains(
+                "Tests · 1/1 checks passed (latest) · 3/3 cases passed (latest) · 2 runs"
+            ),
             "{text}"
         );
         assert!(text.contains("Builds · 1/1 passed · 2 runs"), "{text}");
@@ -1072,7 +1263,7 @@ mod tests {
         }
         assert_eq!(
             check_summary(&run),
-            "4/5 passed · 2/3 tests passed · 7 runs"
+            "4/5 checks passed (latest) · 2/3 cases passed (latest) · 7 runs"
         );
         Ok(())
     }
@@ -1278,14 +1469,17 @@ mod tests {
             summary.starts_with("failed · planned test modified_case"),
             "{summary}"
         );
-        assert!(summary.ends_with("1/1 passed · 1 run"), "{summary}");
+        assert!(
+            summary.ends_with("1/1 checks passed (latest) · 1 run"),
+            "{summary}"
+        );
         Ok(())
     }
 
     /// Render restored diagnostics with precise source links, severity groups, and artifacts.
     #[test]
     fn diagnostics_keep_source_actions_and_severity_after_restore() -> Result<()> {
-        let run: CheckRun = serde_json::from_value(json!({
+        let mut fixture = json!({
             "id":"diagnostic-run","owner":{"kind":"session","session_id":"session"},"revision":0,
             "shell":"system","executable":null,"workspace":".","environment_digest":"test",
             "started_at_ms":1,"completed_at_ms":11,"state":"failed",
@@ -1301,7 +1495,18 @@ mod tests {
                         {"severity":"info","message":"additional context"}],
                     "truncated":{"error":2},"truncated_bytes":9,"artifacts":[["target/program","binary"]],
                     "error":null,"protocol_error":null,"exit":0,"cancelled":false,"unsupported":false}}]
-        }))?;
+        });
+        let mut retry = fixture["commands"][0].clone();
+        retry["id"] = json!("compiler-retry");
+        retry["state"] = json!("passed");
+        retry["started_at_ms"] = json!(11);
+        retry["completed_at_ms"] = json!(21);
+        retry["result"]["diagnostics"] = json!([{"severity":"warning","message":"retry warning"}]);
+        retry["result"]["truncated"] = json!({});
+        retry["result"]["targets"] = json!([]);
+        retry["result"]["artifacts"] = json!([]);
+        fixture["commands"].as_array_mut().unwrap().push(retry);
+        let run: CheckRun = serde_json::from_value(fixture)?;
         let projected = project(
             &TimelineEntry::Checks {
                 id: run.id.clone(),
@@ -1323,6 +1528,9 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         for expected in [
+            "Builds · 1/1 passed · 2 runs",
+            "Run 1 · Failed · 10ms · 3 errors · 1 warning",
+            "Run 2 · Passed · 10ms · 1 warning",
             "Errors · 3",
             "Warnings · 1",
             "7:3: wrong type [E0001]",
@@ -1332,6 +1540,40 @@ mod tests {
             "9 bytes of diagnostic text omitted",
         ] {
             assert!(text.contains(expected), "{text}");
+        }
+        let blocks = &projected.entry.block;
+        let index = |needle: &str| {
+            blocks
+                .iter()
+                .position(|block| {
+                    block
+                        .text
+                        .wire_rows()
+                        .iter()
+                        .any(|row| row.contains(needle))
+                })
+                .unwrap_or_else(|| panic!("missing {needle} in {text}"))
+        };
+        let build = index("Builds ·");
+        let first = index("Run 1 ·");
+        let second = index("Run 2 ·");
+        assert_eq!(first, build + 1, "{text}");
+        for (start, detail) in [(first, "wrong type"), (second, "retry warning")] {
+            assert!(blocks[start + 1].text.wire_rows()[0].contains("Log"));
+            assert_eq!(
+                blocks[start + 1].metadata.node.as_ref().unwrap().kind,
+                NodeKind::Tool
+            );
+            let fold = &blocks[start].metadata.fold[0];
+            assert!(fold.closed);
+            let end = blocks
+                .iter()
+                .position(|block| block.id == fold.end.block)
+                .unwrap();
+            assert!((start + 2..=end).contains(&index(detail)), "{text}");
+            if start == first {
+                assert!(end < second, "{text}");
+            }
         }
         assert!(text.find("wrong type") < text.find("unused value"));
         assert!(projected.action.values().any(|action| matches!(action, TranscriptAction::File { path, line:7, column:Some(3) } if path == "src/main.rs")));
@@ -1491,9 +1733,24 @@ mod tests {
             .flat_map(|block| block.text.wire_rows())
             .collect::<Vec<_>>()
             .join("\n");
+        let run_heading = projected
+            .entry
+            .block
+            .iter()
+            .find(|block| block.text.wire_rows()[0].starts_with("Run 1 · Tests"))
+            .unwrap();
+        assert_eq!(
+            run_heading
+                .text
+                .wire_rows()
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+            "Run 1 · Tests · Failed · 10ms · 1 passed · 2 failed · 1 not run · 1 not found"
+        );
         for expected in [
-            "Suite",
-            "spec.lua",
+            "Suite/spec.lua",
             "breaks · Failed",
             "unfinished · Not run",
             "missing# · Not found",
@@ -1549,7 +1806,7 @@ mod tests {
                 .text
                 .wire_rows()
                 .iter()
-                .any(|row| row.trim() == "spec.lua")
+                .any(|row| row.trim() == "Suite/spec.lua")
         );
         let root_id = parent
             .metadata
@@ -1569,7 +1826,7 @@ mod tests {
             root.text
                 .wire_rows()
                 .iter()
-                .any(|row| row.trim() == "Suite")
+                .any(|row| row.trim() == "Failed and incomplete · 4 cases")
         );
         let other = projected
             .entry
@@ -1641,6 +1898,39 @@ mod tests {
                     .iter()
                     .any(|row| row.contains("Case output unavailable"))))
         );
+        let mut retry = run.commands[0].clone();
+        retry.id = "runner-only".into();
+        retry.result = None;
+        retry.error = Some("runner could not start".into());
+        run.commands.push(retry);
+        assert!(check_summary(&run).contains("1/3 cases passed (latest) · 2 runs"));
+        let retried = render(&run, &mut registry)?;
+        let blocks = &retried.entry.block;
+        let position = |needle: &str| {
+            blocks
+                .iter()
+                .position(|block| {
+                    block
+                        .text
+                        .wire_rows()
+                        .iter()
+                        .any(|row| row.contains(needle))
+                })
+                .unwrap_or_else(|| panic!("missing {needle}"))
+        };
+        let first = position("Run 1 · Tests");
+        let second = position("Run 2 · Tests · Failed · 10ms · no cases reported");
+        let first_end = &blocks[first].metadata.fold[0].end.block;
+        let first_end = blocks
+            .iter()
+            .position(|block| &block.id == first_end)
+            .unwrap();
+        assert!(first < position("breaks · Failed") && first_end < second);
+        assert_eq!(
+            position("Runner failure · runner could not start"),
+            second + 1
+        );
+        assert!(blocks[second + 2].text.wire_rows()[0].contains("Log"));
         Ok(())
     }
 
@@ -1690,7 +1980,10 @@ mod tests {
             .flat_map(|block| block.text.wire_rows())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("3/4 passed · 5 runs"), "{text}");
+        assert!(
+            text.contains("3/4 checks passed (latest) · 5 runs"),
+            "{text}"
+        );
         for category in ["Formatting", "Lint", "Tests", "Builds"] {
             assert!(text.contains(category));
         }
@@ -1706,7 +1999,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("Tests · 1/1 passed · 1 run · 300ms"),
+            text.contains("Tests · 1/1 checks passed (latest) · 1 run · 300ms"),
             "{text}"
         );
         assert!(!text.contains("format check"), "{text}");
@@ -1752,15 +2045,24 @@ mod tests {
         independent.id = "independent".into();
         independent.context.as_mut().unwrap().definition_id = "other-format".into();
         retried.commands.push(independent);
-        assert_eq!(check_summary(&retried), "5/5 passed · 9 runs");
+        assert_eq!(
+            check_summary(&retried),
+            "5/5 checks passed (latest) · 9 runs"
+        );
         let mut regression = run.commands[1].clone();
         regression.id = "regression".into();
         retried.commands.push(regression.clone());
-        assert_eq!(check_summary(&retried), "4/5 passed · 10 runs");
+        assert_eq!(
+            check_summary(&retried),
+            "4/5 checks passed (latest) · 10 runs"
+        );
         regression.id = "excluded".into();
         regression.state = CheckState::Skipped;
         retried.commands.push(regression);
-        assert_eq!(check_summary(&retried), "4/5 passed · 10 runs");
+        assert_eq!(
+            check_summary(&retried),
+            "4/5 checks passed (latest) · 10 runs"
+        );
 
         let mut failed_run = run;
         failed_run.commands[0].state = CheckState::Failed;

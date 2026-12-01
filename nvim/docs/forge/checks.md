@@ -515,8 +515,16 @@ repeated on every case or diagnostic page. `counts` reports whole-result totals;
 `counts.retained_diagnostics` counts the available diagnostic entries.
 Free-form text previews share a 64 KiB budget per response;
 `preview_omitted_bytes` distinguishes preview shortening from retained-result
-truncation. Identifiers and source paths remain intact. The timeline groups diagnostics by
-severity and file; located entries navigate to their source line. Format results
+truncation. Identifiers and source paths remain intact. Under **Builds**, each
+execution has its own collapsed Run row with the outcome, duration, and any
+error and warning counts. Expand a run to see its **Log**, parsed diagnostics,
+and artifacts. **Tests** also lists executions directly. Expand a run to see its
+failed or incomplete cases first, its collapsed passed and skipped cases, and
+its own log. If a runner reports no case outcomes, the run says so. The
+**Checks** and **Tests** headings label their pass ratios as latest: a retry
+updates the check and the cases it reports without changing earlier runs.
+The timeline groups diagnostics by severity and file; located
+entries navigate to their source line. Format results
 retain per-file status, messages, and proposed diffs, including completed file
 outcomes from interrupted runs. Read-only format streams reject `changed` results.
 The **Load diagnostics into quickfix** row loads that command's retained,
