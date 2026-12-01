@@ -239,6 +239,26 @@ mod tests {
         let captured = settings.get("workspace", "session", "mock")?;
         let captured_settings =
             serde_json::to_value((&captured.desired, &captured.provider, captured.revision))?;
+        // Inspect persistent rows between clears without recreating the disposable database.
+        let persistent_layers = || -> Result<_> {
+            let database = super::super::preferences::open(root.path())?;
+            let revision =
+                database.query_row("SELECT revision FROM setting_revision", [], |row| {
+                    row.get::<_, i64>(0)
+                })?;
+            let layers = database
+                .prepare("SELECT scope, identity, payload FROM persistent_setting_layer ORDER BY scope, identity")?
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((revision, layers))
+        };
+        let saved_layers = persistent_layers()?;
         use crate::permissions::document::{
             PermissionDecision, default_permission_document, parse_permission_document,
             serialize_permission_document, set_permission_rule,
@@ -272,12 +292,7 @@ mod tests {
                 )?,
                 Some(crate::trace::LogLevel::Warn)
             );
-            let reopened = crate::settings::SettingsStore::open(root.path())?;
-            let after = reopened.get("workspace", "session", "mock")?;
-            assert_eq!(
-                serde_json::to_value((&after.desired, &after.provider, after.revision))?,
-                captured_settings
-            );
+            assert_eq!(persistent_layers()?, saved_layers);
             assert_eq!(
                 parse_permission_document(&fs::read_to_string(
                     root.path().join("permissions.json")
@@ -316,6 +331,12 @@ mod tests {
         assert_persistent_settings()?;
         let fresh = SqliteStore::open(root.path())?;
         assert!(fresh.load_session("session")?.is_none());
+        let reopened = crate::settings::SettingsStore::read_only(root.path())?;
+        let after = reopened.get("workspace", "session", "mock")?;
+        assert_eq!(
+            serde_json::to_value((&after.desired, &after.provider, after.revision))?,
+            captured_settings
+        );
         assert_eq!(pins.load("mock")?, vec!["chosen-model"]);
         assert_eq!(
             serde_json::to_value(fresh.load_preference("workspace", "mock")?.unwrap())?,
