@@ -1330,10 +1330,10 @@ function M.present_plan_question(force)
       state.plan_question_open = false
       prompt_history.record(params.text)
       local pending_draft = { owner_id = owner_id, question_set_id = elicitation.question_set.id,
-        question_id = params.question_id, text = params.text }
+        question_id = params.question_id, option_label = params.option_label, text = params.text }
       state.question_draft = pending_draft
       state.question_clarification = pending_draft
-      input_state.submit(state, params.text, {}, "auto", nil, function(failure)
+      input_state.submit(state, question_presentation.clarification_text(params.text, params.option_label), {}, "auto", nil, function(failure)
         if not failure and state.question_draft == pending_draft then state.question_draft = nil end
         question_presentation.reset(state)
         -- The clarification suppresses plan-question popups only until this read settles, whether

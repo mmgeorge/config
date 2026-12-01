@@ -2162,11 +2162,38 @@ end
 -- arrive in one burst that is already queued when the popup closes, as a terminal delivers them.
 T["answering_a_held_question_returns_to_insert_mode_in_the_composer"] = function()
   local child = held_question_in_composer_child()
-  child.api.nvim_input("o<CR>")
+  child.api.nvim_input("<Down><CR>")
   wait_until(function() return child.bo.filetype == "ForgePickerInput" end, "Other… did not open the answer input")
   child.api.nvim_input("One point")
   child.api.nvim_input("<C-s>xy")
   eq(composer_after_keys(child), { picker_open = false, in_composer = true, mode = "i", lines = { "xy" } })
+end
+
+T["asking_colors_the_selected_answer_and_input_prompt_green"] = function()
+  local child = held_question_in_composer_child()
+  child.api.nvim_input("A")
+  wait_until(function() return child.bo.filetype == "ForgePickerInput" end, "A did not focus the question input")
+  local colors = child.lua([[
+    local instance = require("forge.views.picker")._state_for_test()
+    vim.cmd("redraw!")
+    local range = instance.frame.primary_range[instance.frame.selected_index]
+    local line = vim.api.nvim_buf_get_lines(instance.buf, range.first - 1, range.first, false)[1]
+    local column = assert(line:find("Tabs", 1, true)) - 1
+    local marks = vim.api.nvim_buf_get_extmarks(instance.buf, vim.api.nvim_create_namespace("ForgePicker"),
+      { range.first - 1, column }, { range.first - 1, column }, { details = true, overlap = true })
+    local prompt = vim.api.nvim_eval_statusline(vim.wo[instance.input_win].statuscolumn,
+      { winid = instance.input_win, use_statuscol_lnum = 1, highlights = true })
+    return {
+      selected = vim.iter(marks):any(function(mark) return mark[4].hl_group == "ForgePickerChosen" end),
+      prompt = prompt.str, group = prompt.highlights[1].group,
+      color = vim.api.nvim_get_hl(0, { name = "ForgePickerChosen", link = false }).fg,
+      expected = tonumber(require("theme.palette").green:sub(2), 16),
+    }
+  ]])
+  eq(colors.prompt, "❯ ")
+  eq(colors.group, "ForgePickerChosen")
+  eq(colors.color, colors.expected)
+  eq(colors.selected, true)
 end
 
 T["closing_a_held_question_returns_to_insert_mode_in_the_composer"] = function()
@@ -2957,11 +2984,7 @@ T["child_view_winbar_names_the_child_provider_and_model"] = function()
   assert(not header:find("Haiku 5.5", 1, true), header)
 end
 
--- The interrupt key closes a question popup on any of its pages, including the review page of a
--- plan review's execution question. The question stays pending with its answers, so `oe` must
--- open it again, and the status hint that advertises `oe` must not lie. The session also holds a
--- model question answered earlier, which the questions history keeps but which awaits nothing.
-T["interrupt_on_a_question_review_page_leaves_the_question_reopenable"] = function()
+T["closing_a_question_review_page_leaves_the_question_reopenable"] = function()
   local state = require("forge.session").harness
   local controller = require("forge.views.harness.controller")
   local picker = require("forge.views.picker")
@@ -2996,12 +3019,13 @@ T["interrupt_on_a_question_review_page_leaves_the_question_reopenable"] = functi
     response = { kind = "selected", option = "allow" } } }) })
   assert(vim.iter(picker._state_for_test().spec.page_list):any(function(page) return page.id == "review" end),
     "answering the only question did not show the review page")
-  keymap.invoke("<C-c>", { buffer = picker._state_for_test().buf })
-  assert(not picker.is_open(), "the interrupt key left the question popup open")
+  eq(keymap.find("<C-c>", { buffer = picker._state_for_test().buf }), nil)
+  keymap.invoke("<Esc>", { buffer = picker._state_for_test().buf })
+  assert(not picker.is_open(), "Esc left the question popup open")
   for _, request in ipairs(requests) do
-    if request.spec.method == "session.turn.cancel" and request.callback then request.callback({}) end
+    assert(request.spec.method ~= "session.turn.cancel", "closing the picker interrupted the turn")
   end
-  assert(state.active_elicitation and state.active_elicitation.elicitation, "the interrupt discarded the pending question")
+  assert(state.active_elicitation and state.active_elicitation.elicitation, "closing the picker discarded the pending question")
   vim.api.nvim_set_current_win(state.composer_win)
   controller.reopen_question()
   assert(picker.is_open("plan_question"), "oe did not reopen the pending question")

@@ -139,6 +139,9 @@
 ---@field next ForgeKeymap
 ---@field select ForgeKeymap
 ---@field feedback ForgeKeymap
+---@field comment_answer ForgeKeymap
+---@field ask_option ForgeKeymap
+---@field return_to_options ForgeKeymap
 ---@field page_previous ForgeKeymap
 ---@field page_next ForgeKeymap
 ---@field scroll_previous ForgeKeymap
@@ -392,6 +395,9 @@ M.defaults = {
       next = { "<Down>", "t" },
       select = "<CR>",
       feedback = "<Tab>",
+      comment_answer = "C",
+      ask_option = "A",
+      return_to_options = "<Esc>",
       page_previous = { "<Left>", "[" },
       page_next = { "<Right>", "]" },
       scroll_previous = "<PageUp>",

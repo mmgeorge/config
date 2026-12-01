@@ -324,6 +324,10 @@ file list but have no excerpts, including license files with Markdown or text ex
 
 ## Harness and permissions
 
+If another editor controls the session you open with `oa`, choose **Select other
+session** to browse sessions for the current workspace and provider. Cancelling
+the selection returns to **Session in Use**.
+
 **Transcript guides** under `/config` → **System** → **Display** is on by default.
 Guides run beside continuation lines and visible section content. The last gutter
 symbol in an exchange curves if it is a guide. A final fold arrow stays as-is. Prompt
@@ -1297,11 +1301,22 @@ with `/plan cancel` ends its questions with it and adds no such row. Open questi
 `oe` or `/questions`; Tab and Shift-Tab switch questions, including answered drafts.
 The picker title shows the current question and whether it is required or
 optional. The right edge shows its position, such as `2/3`.
+Each answer has its description directly below it. A recommended answer appears
+first, with ***Recommended*** before its name. You still choose whether to accept it.
 Use Up and Down to select an answer. Enter records a draft and advances to the
 next unanswered question. Confirming the last pending question submits all
 answers together. Ignoring an optional question counts toward completing that
 set. Earlier answers remain editable until submission.
-**Ask…** requests clarification immediately without answering. Closing the picker or
+Press `C` on an answer to add instructions, then `Ctrl-S` to confirm that answer
+with your text. Press `A` instead to ask about the highlighted option. The option
+and input prompt turn green, and `Ctrl-S` sends the question without choosing an
+answer. On **Other…**, Enter or `C` opens a freeform answer and `A` opens a
+freeform question. Neither adds a suggested prompt to your text. From Normal
+mode in the prompt, `Esc` returns to the options. If the prompt is blank, it
+closes and the picker returns to answer selection without sending anything.
+Otherwise your text and mode follow the highlighted option. Press `C` or `A`
+to switch modes without losing text. `Esc` on the options closes the picker.
+Closing the picker or
 switching sessions retains each session's pending answers and text drafts. Pending questions branch beneath the
 status text, with previews capped at two display lines and the answer hotkey beside
 interrupt. The picker retains the full text. Optional questions remain answerable

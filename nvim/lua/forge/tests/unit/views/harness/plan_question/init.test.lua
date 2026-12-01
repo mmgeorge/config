@@ -56,4 +56,45 @@ T["late_answer_leaves_other_pickers"] = function()
   eq(picker._state_for_test().spec.page_list[1].id, "decision")
 end
 
+T["ask_about_a_choice_without_answering_then_confirm_with_instructions"] = function()
+  local plan_question = require("forge.views.harness.plan_question")
+  local picker = require("forge.views.picker")
+  local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
+  local buffer = dofile("nvim/lua/forge/tests/support/buffer.lua")
+  dofile("nvim/lua/forge/tests/support/stub.lua")(picker, "focus_taking_settle_ms", nil)
+  local asked, answered
+  local options = host({
+    ask = function(request) asked = request end,
+    answer = function(request) answered = request end,
+  })
+  local offered = elicitation(false)
+  offered.question_set.questions[1].options = { { label = "Large" }, { label = "Small", description = "Limit the scope.", recommended = true } }
+  plan_question.open(offered, options)
+  local instance = picker._state_for_test()
+  local choices = instance.spec.page_list[1].option_list
+  eq({ choices[1].columns[1], choices[2].label, choices[3].label }, { "Recommended Small", "Large", "Other…" })
+  local first = instance.frame.primary_range[1].first
+  eq(vim.trim(instance.frame.lines[first]), "Recommended Small")
+  eq(vim.trim(instance.frame.lines[first + 1]), "Limit the scope.")
+  eq(vim.trim(instance.frame.lines[first + 2]), "Large")
+  eq(vim.trim(instance.frame.lines[first + 3]), "Other…")
+  eq(answered, nil)
+  keymap.invoke("A", { buffer = instance.buf })
+  eq(instance.input_kind, "ask")
+  buffer.set(instance.input_buf, "How small?")
+  keymap.invoke("<C-s>", { buffer = instance.input_buf })
+  eq(asked, { question_id = "scope", option_label = "Small", text = "How small?" })
+  eq(answered, nil)
+  options.clarification_draft = asked
+  plan_question.open(offered, options)
+  instance = picker._state_for_test()
+  eq(buffer.text(instance.input_buf), "How small?")
+  keymap.invoke("C", { buffer = instance.buf })
+  eq(instance.input_kind, "feedback")
+  eq(buffer.text(instance.input_buf), "How small?")
+  buffer.set(instance.input_buf, "Only change the picker.")
+  keymap.invoke("<C-s>", { buffer = instance.input_buf })
+  eq(answered.response, { kind = "selected", option = "Small", feedback = "Only change the picker." })
+end
+
 return T

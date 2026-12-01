@@ -164,6 +164,10 @@ question's name and requirement in the title and reserves its right edge for the
 page position. The body starts with the question itself.
 
 Each confirmation saves one answer. The shared picker retains page identity,
-freeform input focus, cursor, and independent clarification/answer drafts across
-updates. `Ask…` appends a clarification; `H` includes resolved history. Plan
+freeform input focus, cursor, and question text drafts across
+updates. `C` edits instructions for the highlighted answer. `A` opens a green
+clarification editor for that option without staging an answer. Esc in Normal
+mode returns focus to the list. Leaving a blank prompt clears the input mode.
+A nonempty prompt follows the selected option in the mode the user last chose.
+`H` includes resolved history. Plan
 acceptance retains its separate submission behavior.

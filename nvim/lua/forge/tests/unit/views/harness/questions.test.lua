@@ -30,6 +30,9 @@ T["questions"] = function()
     } }, resolution = { kind = "pending" }, discussion = {} }
   end
   local state = { session = { id = "question-session" }, questions = { revision = 1, questions = { question("first", "required"), question("second", "optional") } } }
+  local choices = state.questions.questions[1].content.options
+  choices[1].recommended = true
+  choices[1], choices[2] = choices[2], choices[1]
   local host = { window_list = { vim.api.nvim_get_current_win() }, control_win = vim.api.nvim_get_current_win() }
   questions.open(state, host)
   local instance = picker._state_for_test()
@@ -57,6 +60,21 @@ T["questions"] = function()
   eq(instance.spec.page_list[1].title, "first · Required")
   eq(instance.spec.page_list[1].column_headers, nil)
   eq(instance.spec.page_list[1].option_list[1].detail, "Compact")
+  local badge = instance.frame.primary_range[1].spans[1]
+  local line = instance.frame.lines[instance.frame.primary_range[1].first]
+  eq(vim.trim(line), "Recommended Tabs")
+  local first = instance.frame.primary_range[1].first
+  eq(vim.trim(instance.frame.lines[first + 1]), "Compact")
+  eq(instance.frame.primary_range[2].first, first + 2)
+  eq(vim.trim(instance.frame.lines[first + 2]), "Sidebar")
+  eq(vim.trim(instance.frame.lines[first + 3]), "Wide")
+  eq(line:sub(badge.first + 1, badge.last), "Recommended")
+  eq(badge.group, "ForgePickerRecommended")
+  local style = vim.api.nvim_get_hl(0, { name = badge.group, link = false })
+  eq({ style.bold, style.italic }, { true, true })
+  eq(choices[1].id, "sidebar")
+  eq(next(state.question_answer_state.answers), nil)
+  eq(#instance.spec.page_list[1].option_list, 3)
   for _, option in ipairs(instance.spec.page_list[1].option_list) do eq(option.key, nil) end
   for _, key in ipairs({ "n", "e", "o", "a" }) do eq(keymap.find(key, { buffer = instance.buf }), nil) end
   eq(instance.spec.page_list[1].content_list, { { text = "Which layout?", group = "ForgePickerText" } })
@@ -77,7 +95,7 @@ T["questions"] = function()
   keymap.invoke("<Tab>", { buffer = picker._state_for_test().buf })
   assert(picker._state_for_test().state.page_index == 2, "Tab did not select the next question")
   check_header("Question · second · Optional", "2/2")
-  eq(vim.trim(vim.api.nvim_win_get_config(instance.win).footer[1][1]), "? help")
+  eq(vim.trim(vim.api.nvim_win_get_config(instance.win).footer[1][1]), "<Esc> close  ? help")
   local help_key = require("forge.shared.keymaps").view_keys_for("picker", "help", instance.spec.keymaps)[1]
   keymap.invoke(help_key, { buffer = picker._state_for_test().buf })
   assert(buffer.text(0):find("Ignore optional question", 1, true),
@@ -91,6 +109,17 @@ T["questions"] = function()
   keymap.invoke("<S-Tab>", { buffer = picker._state_for_test().buf })
   assert(picker._state_for_test().state.page_index == 2, "Shift-Tab did not select the previous question")
   keymap.invoke("<S-Tab>", { buffer = picker._state_for_test().buf })
+  for _, exit in ipairs({ { "go", "" }, { "<Esc>", " \t" } }) do
+    keymap.invoke("A", { buffer = instance.buf })
+    eq(instance.frame.asking, true)
+    buffer.set(instance.input_buf, exit[2])
+    keymap.invoke(exit[1], { buffer = instance.input_buf })
+    eq(vim.api.nvim_get_current_win(), instance.win)
+    eq(instance.input_buf, nil)
+    eq(instance.frame.asking, false)
+    eq(#submitted, 0)
+    eq(next(state.question_answer_state.answers), nil)
+  end
   keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
   eq(#sent, 0)
   eq(state.question_answer_state.answers.first.action.answer.option_id, "tabs")
@@ -105,9 +134,8 @@ T["questions"] = function()
   check_header("Question · second · Optional", "1/1")
   eq(questions.count(state), 1)
   -- Arrival preserves the selected question and an open clarification editor.
-  instance.state.selected_index_by_page.second = 4
-  picker.update(instance.spec)
-  keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
+  select_answer("sidebar")
+  keymap.invoke("A", { buffer = picker._state_for_test().buf })
   instance = picker._state_for_test()
   assert(instance.input_buf and vim.api.nvim_buf_is_valid(instance.input_buf))
   buffer.set(instance.input_buf, { "Does this change existing sessions?" })
@@ -274,18 +302,23 @@ T["questions"] = function()
   assert(not vim.api.nvim_win_is_valid(editing_window), "confirmed answer retained its obsolete editor")
   eq(picker._state_for_test().spec.page_list[picker._state_for_test().state.page_index].id, "arrived")
   picker.close(false)
-  -- Choosing a structured answer must not resubmit the retained clarification draft.
+  -- The draft follows the highlighted option. Only an explicit mode switch turns it into an answer.
   state.questions = { revision = 16, questions = { question("clarify-then-answer", "required") } }
   state.question_picker_resume = nil
   questions.open(state, host)
-  select_answer("ask")
-  keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
+  select_answer("sidebar")
+  keymap.invoke("A", { buffer = picker._state_for_test().buf })
   instance = picker._state_for_test()
+  eq(vim.api.nvim_get_current_win(), instance.input_win)
+  eq(instance.frame.asking, true)
+  eq(vim.wo[instance.input_win].statuscolumn:find("%#ForgePickerChosen#", 1, true) ~= nil, true)
   local clarification = "Show one example before I choose."
   buffer.set(instance.input_buf, { clarification })
   keymap.invoke("<C-s>", { buffer = picker._state_for_test().input_buf })
   local clarification_request = submitted[#submitted]
-  assert(clarification_request.text == clarification and clarification_request.intent == "auto")
+  eq(clarification_request.text, "Option: Sidebar\n\n" .. clarification)
+  eq(clarification_request.intent, "auto")
+  eq(state.question_answer_state.answers["clarify-then-answer"], nil)
   assert(clarification_request.target.owner == "question"
     and clarification_request.target.question_id == "clarify-then-answer"
     and clarification_request.target.revision == 1)
@@ -299,17 +332,38 @@ T["questions"] = function()
     "clarification response discarded the retained Ask editor")
   eq(buffer.line(instance.input_buf, 1), clarification)
   local before_answer = #sent
-  keymap.invoke("<C-f>", { buffer = picker._state_for_test().input_buf })
+  local editor = instance.input_buf
+  local input_hints = (instance.frame.footer_line and instance.frame.lines[instance.frame.footer_line])
+    or vim.api.nvim_win_get_config(instance.win).footer[1][1]
+  eq(input_hints:find("<Esc> options", 1, true) ~= nil, true)
+  for _, key in ipairs({ "<C-c>", "<C-f>" }) do
+    eq(keymap.find(key, { buffer = editor }), nil)
+    eq(keymap.find(key, { buffer = instance.buf }), nil)
+  end
+  keymap.invoke("<Esc>", { buffer = editor })
+  eq(vim.api.nvim_get_current_win(), instance.win)
+  eq(instance.input_buf, editor)
   select_answer("tabs")
+  eq(instance.input_kind, "ask")
   keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
+  eq(submitted[#submitted].text, "Option: Tabs\n\n" .. clarification)
+  eq(#sent, before_answer)
+  submitted[#submitted].callback(nil)
+  keymap.invoke("C", { buffer = instance.buf })
+  eq(instance.input_buf, editor)
+  eq(buffer.text(editor), clarification)
+  eq(instance.frame.asking, false)
+  eq(vim.wo[instance.input_win].statuscolumn:find("%#ForgeHarnessPrompt#", 1, true) ~= nil, true)
+  local instructions = "Use tabs only in this picker."
+  buffer.set(editor, instructions)
+  keymap.invoke("<Esc>", { buffer = editor })
+  keymap.invoke("<CR>", { buffer = instance.buf })
   local selected_answer = sent[#sent]
   local selected_action = selected_answer.spec.params.answers[1].action
   assert(#sent == before_answer + 1 and selected_action.kind == "answer",
     "confirming a selected answer resubmitted the Ask draft")
   assert(selected_action.answer.kind == "selected" and selected_action.answer.option_id == "tabs")
-  assert(selected_action.answer.feedback == nil, "Ask text leaked into answer feedback")
-  assert(state.question_drafts["clarify-then-answer"].ask == clarification,
-    "selecting an answer lost the independent clarification draft")
+  eq(selected_action.answer.feedback, instructions)
   local resolved = vim.deepcopy(state.questions)
   resolved.revision = 18
   resolved.questions[1].resolution = { kind = "answered" }
@@ -320,12 +374,27 @@ T["questions"] = function()
   state.questions = { revision = 19, questions = { question("answer-with-feedback", "required") } }
   state.question_picker_resume = nil
   questions.open(state, host)
-  keymap.invoke("<C-f>", { buffer = picker._state_for_test().buf })
+  keymap.invoke("C", { buffer = picker._state_for_test().buf })
   instance = picker._state_for_test()
   assert(instance.input_kind == "feedback", "answer feedback used a clarification editor")
+  eq(vim.api.nvim_get_current_win(), instance.input_win)
+  eq(instance.frame.asking, false)
   buffer.set(instance.input_buf, { "Keep the compact layout." })
-  keymap.invoke("<C-f>", { buffer = picker._state_for_test().input_buf })
-  keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
+  keymap.invoke("<Esc>", { buffer = picker._state_for_test().input_buf })
+  select_answer("other")
+  keymap.invoke("A", { buffer = instance.buf })
+  eq(buffer.text(instance.input_buf), "Keep the compact layout.")
+  buffer.set(instance.input_buf, { "Could you suggest different options?" })
+  keymap.invoke("<C-s>", { buffer = instance.input_buf })
+  eq(submitted[#submitted].text, "Could you suggest different options?")
+  eq(state.question_answer_state.answers["answer-with-feedback"], nil)
+  submitted[#submitted].callback(nil)
+  keymap.invoke("<Esc>", { buffer = instance.input_buf })
+  select_answer("tabs")
+  keymap.invoke("C", { buffer = instance.buf })
+  eq(buffer.text(instance.input_buf), "Could you suggest different options?")
+  buffer.set(instance.input_buf, "Keep the compact layout.")
+  keymap.invoke("<C-s>", { buffer = instance.input_buf })
   local feedback_answer = sent[#sent].spec.params.answers[1].action
   assert(feedback_answer.kind == "answer" and feedback_answer.answer.option_id == "tabs")
   assert(feedback_answer.answer.feedback == "Keep the compact layout.",
@@ -485,7 +554,7 @@ T["typed_other_answer_shows_as_its_draft"] = function()
     } },
   } } } }
   -- Text typed after choosing "Other…" and left unsubmitted is the question's draft answer.
-  state.question_drafts = { layout = { other = "A collapsible drawer" } }
+  state.question_drafts = { layout = { kind = "other", option_id = "other", prompt = "A collapsible drawer" } }
   local window = vim.api.nvim_get_current_win()
   questions.open(state, { window_list = { window }, control_win = window })
   local content = vim.tbl_map(function(item) return item.text end, picker._state_for_test().spec.page_list[1].content_list)

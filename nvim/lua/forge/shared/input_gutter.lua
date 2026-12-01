@@ -5,8 +5,10 @@ local presentation = {
   relativenumber = false,
   signcolumn = "no",
   foldcolumn = "2",
-  statuscolumn = "%#ForgeHarnessPrompt#%{v:lnum == 1 && v:virtnum == 0 ? '❯ ' : '  '}%*",
 }
+local function statuscolumn(group_name)
+  return "%#" .. group_name .. "#%{v:lnum == 1 && v:virtnum == 0 ? '❯ ' : '  '}%*"
+end
 local input_state = {}
 local group
 
@@ -14,7 +16,8 @@ local function release(state, window)
   local previous = state.window[window]
   if previous and vim.api.nvim_win_is_valid(window) then
     for option, value in pairs(previous) do
-      if vim.wo[window][option] == presentation[option] then vim.wo[window][option] = value end
+      local applied = option == "statuscolumn" and state.statuscolumn or presentation[option]
+      if vim.wo[window][option] == applied then vim.wo[window][option] = value end
     end
   end
   state.window[window] = nil
@@ -29,18 +32,30 @@ local function attach(state, window)
     if current == value and state.baseline then previous[option] = state.baseline[option] end
     vim.wo[window][option] = value
   end
+  local current = vim.wo[window].statuscolumn
+  previous.statuscolumn = current == state.statuscolumn and state.baseline and state.baseline.statuscolumn or current
+  vim.wo[window].statuscolumn = state.statuscolumn
   state.baseline = state.baseline or previous
   state.window[window] = previous
 end
 
 ---@param window integer
-function M.apply(window)
+---@param highlight? string Highlight for the prompt glyph. Defaults to the Harness prompt.
+function M.apply(window, highlight)
   if window == 0 then window = vim.api.nvim_get_current_win() end
   local buffer = vim.api.nvim_win_get_buf(window)
+  local column = statuscolumn(highlight or "ForgeHarnessPrompt")
   local state = input_state[buffer]
   if not state then
-    state = { window = {} }
+    state = { window = {}, statuscolumn = column }
     input_state[buffer] = state
+  elseif state.statuscolumn ~= column then
+    state.statuscolumn = column
+    for displayed in pairs(state.window) do
+      if vim.api.nvim_win_is_valid(displayed) and vim.api.nvim_win_get_buf(displayed) == buffer then
+        vim.wo[displayed].statuscolumn = column
+      end
+    end
   end
   if not group then
     group = vim.api.nvim_create_augroup("ForgeInputGutter", { clear = true })

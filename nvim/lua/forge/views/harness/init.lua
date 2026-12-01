@@ -46,10 +46,11 @@ end
 function M.lease_conflict_options(conflict)
   local option_list = {
     { key = "n", value = "new", label = "Start new session" },
+    { key = "s", value = "select", label = "Select other session" },
     { key = "r", value = "retry", label = "Retry session" },
   }
   if conflict.native_fork == true then
-    table.insert(option_list, 1, { key = "f", value = "fork", label = "Fork session" })
+    table.insert(option_list, 3, { key = "f", value = "fork", label = "Fork session" })
   end
   return option_list
 end
@@ -79,6 +80,23 @@ local function finish_start(state, result, start_error, error_detail, callback)
       on_confirm = function(result)
         confirmed = true
         local action = result.option.value
+        if action == "select" then
+          picker.close(false, "user")
+          require("forge.views.harness.session_picker").open({
+            window_list = { state.transcript_win, state.composer_win }, control_win = state.composer_win,
+            transcript_win = state.transcript_win,
+          }, {
+            provider = config.options.harness.provider,
+            workspace = vim.fn.getcwd(),
+            on_select = function(entry)
+              client.session_resolve_lease_conflict("retry", { session_id = entry.id }, function(next_result, failure, detail)
+                finish_start(state, next_result, failure, detail, callback)
+              end)
+            end,
+            on_cancel = function() finish_start(state, nil, start_error, error_detail, callback) end,
+          })
+          return false
+        end
         client.session_resolve_lease_conflict(action, conflict, function(next_result, next_error, next_detail)
           finish_start(state, next_result, next_error, next_detail, callback)
         end)

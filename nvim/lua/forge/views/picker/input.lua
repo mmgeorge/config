@@ -3,6 +3,12 @@ local PickerInput = {}
 local popup_window = require("forge.infra.popup_window")
 local input_gutter = require("forge.shared.input_gutter")
 
+---@param window integer
+---@param asking boolean
+function PickerInput.set_asking(window, asking)
+  input_gutter.apply(window, asking and "ForgePickerChosen" or "ForgeHarnessPrompt")
+end
+
 ---@param frame table
 ---@return integer
 local function input_height(frame)
@@ -32,7 +38,7 @@ function PickerInput.open(parent_win, frame, text, origin)
     origin = origin,
   })
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(text or "", "\n", { plain = true }))
-  input_gutter.apply(win)
+  PickerInput.set_asking(win, frame.asking == true)
   return buf, win
 end
 

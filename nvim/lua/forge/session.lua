@@ -125,7 +125,7 @@ M.empty_diff_rows = {}
 ---@field pending_steer table[]
 ---@field pending_handoff table[] Shown follow-ups the owner claimed for a turn the transcript does not hold yet.
 ---@field pending_submit table[] Unclaimed prompts that have not demonstrably waited, which no view stages.
----@field question_draft? {owner_id?:string, question_set_id:string, question_id:string, text:string} Rejected clarification retained for retry.
+---@field question_draft? {owner_id?:string, question_set_id:string, question_id:string, option_label?:string, text:string} Rejected clarification retained for retry.
 ---@field transcript_buf integer?
 ---@field transcript_win integer?
 ---@field composer_buf integer?

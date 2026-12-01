@@ -12,6 +12,7 @@ local active = nil
 
 ---@class ForgeHarnessSessionPickerOptions
 ---@field provider? string
+---@field workspace? string Workspace for session selection before a session is attached.
 ---@field on_select? fun(entry: table)
 ---@field on_cancel? fun()
 
@@ -91,7 +92,7 @@ end
 ---@param entry table
 local function resume_session(instance, entry)
   local current_session = session.harness.session or {}
-  if not same_workspace(entry.workspace, current_session.workspace) then
+  if not same_workspace(entry.workspace, instance.workspace) then
     notifications.warn("Cross-worktree sessions are history-only. Open Harness from that worktree to resume.", "ForgeSessions")
     return
   end
@@ -295,7 +296,7 @@ function SessionPicker.open(host, options)
     list_generation = 0,
     preview_generation = 0,
     provider = options.provider,
-    workspace = session.harness.session and session.harness.session.workspace,
+    workspace = options.workspace or (session.harness.session and session.harness.session.workspace) or vim.fn.getcwd(),
     on_select = options.on_select,
     on_cancel = options.on_cancel,
     -- The picker returns focus to the composer in this mode, and a chosen session's composer

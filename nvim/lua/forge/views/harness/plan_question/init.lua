@@ -34,48 +34,56 @@ local function project_answer(elicitation, intent)
   end
 end
 
-local function option_list(question, elicitation, allow_ask)
-  local entries = model.entries(question, allow_ask)
+local function option_list(question, elicitation)
+  local entries = model.entries(question)
   local answer = model.answer_for(elicitation, question.id)
   local selected_index = model.selected_entry_index(entries, answer)
   local result = {}
   for _, entry in ipairs(entries) do
     result[#result + 1] = {
+      id = entry.option and ("choice:" .. entry.option) or "other",
       label = entry.label,
       detail = entry.description,
       value = entry.option,
       entry_kind = entry.kind,
-      input_kind = entry.kind == "ask" and "ask" or entry.kind == "other" and "other" or nil,
+      input_kind = entry.kind == "other" and "other" or nil,
+      answer_draft = model.input_text(entry, answer),
+      recommended = entry.recommended,
     }
   end
-  return result, selected_index, entries
+  local selected = answer and result[selected_index]
+  result = require("forge.views.harness.question_presentation").ordered_options(result)
+  for index, option in ipairs(result) do
+    if option == selected then return result, index end
+  end
+  return result, 1
 end
 
 local function question_page_list(elicitation, host)
   local question_set = elicitation.question_set or {}
   local page_list = {}
   for index, question in ipairs(question_set.questions or {}) do
-    local options, selected_index, entries = option_list(question, elicitation, host.allow_ask)
+    local options, selected_index = option_list(question, elicitation)
     local draft = host.clarification_draft
     if draft and draft.question_id == question.id then
-      for entry_index, entry in ipairs(entries) do
-        if entry.kind == "ask" then selected_index = entry_index break end
+      for entry_index, option in ipairs(options) do
+        if option.value == draft.option_label then
+          selected_index = entry_index
+          option.ask_draft = draft.text
+          break
+        end
       end
     end
-    local answer = model.answer_for(elicitation, question.id)
-    local selected_entry = entries[selected_index]
     local operation = active_submission and active_submission.by_question[question.id]
     local failure = active_submission and operation and active_submission.failed[operation]
     page_list[#page_list + 1] = {
       id = question.id,
       title = question.header or question.question or "Answer Question",
       subtitle = question.question ~= question.header and question.question or question.detail,
-      flexible_column = 2,
-      wrap_column = 2,
+      wrap_column = 1,
       option_list = options,
       selected_index = selected_index,
-      initial_draft = draft and draft.question_id == question.id and draft.text
-        or selected_entry and model.input_text(selected_entry, answer) or "",
+      question_input = { allow_ask = host.allow_ask ~= false and host.ask ~= nil },
       allow_input = true,
       input_height = config.options.picker.input_height,
       content_list = failure and { { text = "Answer not saved: " .. failure, group = "DiagnosticError" } } or nil,
@@ -122,11 +130,12 @@ local function build_spec(elicitation, host)
     owner = "plan_question",
     deadline = elicitation.deadline,
     input_settle_ms = picker.focus_taking_settle_ms,
-    host = host.picker_host or {
+    host = host.picker_host and vim.tbl_extend("force", host.picker_host, { action_list = {} }) or {
       window_list = host.window_list or { host.transcript_win },
       control_win = host.control_win or host.transcript_win,
     },
     page_list = pages,
+    show_close_hint = true, keymaps = { feedback = false, clear_input = false, close = { "<Esc>", "q" } },
     initial_page = initial_page,
     initial_input_kind = host.clarification_draft and "ask" or nil,
     on_confirm = function(result)
@@ -155,7 +164,7 @@ local function build_spec(elicitation, host)
       local entry_kind = result.option.entry_kind
       if result.input_kind == "ask" then
         picker.close(false, "user")
-        host.ask({ question_id = question_id, text = result.text })
+        host.ask({ question_id = question_id, option_label = result.option.value, text = result.text })
         return false
       end
       local response = entry_kind == "other"

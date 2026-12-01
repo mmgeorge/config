@@ -80,6 +80,16 @@ T["provider_switch"] = function()
   assert(initialize_options.new_session_name == '' and initialize_options.session_id == nil)
   pending_start(nil, 'leased', { code = 'session_lease_conflict', data = { session_id = 'leased-chat' } })
   assert(state.switching_provider and saved == nil)
+  eq(vim.tbl_map(function(row) return row.label end, harness.lease_conflict_options({ native_fork = true })),
+    { 'Start new session', 'Select other session', 'Fork session', 'Retry session' })
+  local choices = lease_picker.page_list[1].option_list
+  eq(vim.tbl_map(function(row) return row.value end, choices), { 'new', 'select', 'retry' })
+  local selector
+  dofile('nvim/lua/forge/tests/support/stub.lua')(require('forge.views.harness.session_picker'), 'open',
+    function(_, options) selector = options end)
+  lease_picker.on_confirm({ option = choices[2] })
+  eq(selector.provider, 'fixture_beta')
+  selector.on_cancel()
   state.initial_snapshot_pending = true
   lease_picker.on_close()
   assert(not state.initial_snapshot_pending, 'dismissed session selection retained the pending presentation')

@@ -274,11 +274,14 @@ local function input_footer(instance)
   end
   for _, command in ipairs({
     { id = "submit_input", label = "submit" },
+    { id = "return_to_options", label = "options" },
     { id = "feedback", label = "options" },
     { id = "clear_input", label = "clear" },
   }) do
     local key = picker_keys(instance, command.id)[1]
-    if key and not overridden[key] then segment_list[#segment_list + 1] = key .. " " .. command.label end
+    if key and not overridden[key] and (command.id ~= "return_to_options" or picker_state.page(instance.state, instance.spec).question_input) then
+      segment_list[#segment_list + 1] = key .. " " .. command.label
+    end
   end
   for _, action in ipairs(input_actions) do
     local key = action.command and picker_keys(instance, action.command)[1] or action.key
@@ -311,16 +314,23 @@ local function preserve_mapping(instance, buf, key)
   }
 end
 
+local function save_input_draft(instance, page, text)
+  instance.state.draft_by_page[page.id] = text
+  if instance.spec.save_input_draft then
+    local option = picker_state.selected_option(instance.state, instance.spec)
+    instance.spec.save_input_draft(page.id, instance.input_kind or "feedback", text, option)
+  end
+end
+
 local function close_input(instance)
   if instance.input_buf and vim.api.nvim_buf_is_valid(instance.input_buf) then
-    local page = picker_state.page(instance.state, instance.spec)
-    instance.state.draft_by_page[page.id] = input.text(instance.input_buf)
-    if instance.spec.save_input_draft then instance.spec.save_input_draft(page.id, instance.input_kind or "feedback", input.text(instance.input_buf)) end
+    save_input_draft(instance, picker_state.page(instance.state, instance.spec), input.text(instance.input_buf))
   end
   popup_window.close(instance.input_win, false)
   instance.input_buf = nil
   instance.input_win = nil
   instance.input_kind = nil
+  instance.options_focused = nil
   instance.input_visible = false
 end
 
@@ -372,6 +382,10 @@ function Picker._navigation_keys(instance)
   if page.search then reserved["/"] = true end
   local command_list = { "previous", "next", "select", "scroll_previous", "scroll_next", "focus_input", "close", "help" }
   if not page.field_navigation then command_list[#command_list + 1] = "feedback" end
+  if page.question_input then
+    command_list[#command_list + 1] = "comment_answer"
+    if page.question_input.allow_ask then command_list[#command_list + 1] = "ask_option" end
+  end
   if page.field_navigation then
     vim.list_extend(command_list, { "next_field", "previous_field", "previous_value", "next_value", "toggle_field" })
   end
@@ -440,6 +454,10 @@ render_view = function(instance)
   local input_visible = instance.input_visible == true
   local help_keys = picker_keys(instance, "help")
   local footer = #help_keys > 0 and (table.concat(help_keys, "/") .. " help") or ""
+  if instance.spec.show_close_hint then
+    local close_key = picker_keys(instance, "close")[1]
+    if close_key then footer = vim.trim(close_key .. " close  " .. footer) end
+  end
   local available_height = window_height(instance.spec, math.huge, bounds.height)
   local geometry = page_navigation.measure(instance.spec.page_list, instance.spec.page_navigation, width, available_height)
   local wrap_footer = instance.spec.page_navigation
@@ -448,7 +466,7 @@ render_view = function(instance)
     input_visible = input_visible,
     search_visible = (not page.search or not page.search.start_in_normal
       or instance.search_visible or valid_window(instance.search_win)) == true,
-    footer = input_visible and input_footer(instance) or footer,
+    footer = input_visible and not instance.options_focused and input_footer(instance) or footer,
     wrap_footer = wrap_footer,
     field_by_option = instance.state.field_by_page[page.id] or {},
     field_message = instance.field_editor and (instance.field_editor.error
@@ -482,6 +500,7 @@ render_view = function(instance)
     option_offset, instance.spec.size_ratio ~= nil)
   frame = page_navigation.compose(frame, geometry, instance.spec.page_list, instance.state.page_index)
   frame.page_id = page.id
+  frame.asking = instance.input_kind == "ask"
   instance.content_offset = nil
   instance.option_offset = nil
   instance.frame = frame
@@ -538,13 +557,14 @@ local function submit_input(instance)
   local page = picker_state.page(instance.state, instance.spec)
   local option = picker_state.selected_option(instance.state, instance.spec)
   local text = input.text(instance.input_buf)
-  if (instance.input_kind == "other" or instance.input_kind == "ask") and text == "" then
+  local kind = instance.input_kind
+  if page.question_input and kind ~= "ask" then kind = option.input_kind or "feedback" end
+  if (kind == "other" or kind == "ask") and text == "" then
     notifications.warn("Enter a value before submitting this option.", "Picker")
     return
   end
-  instance.state.draft_by_page[page.id] = text
-  if instance.spec.save_input_draft then instance.spec.save_input_draft(page.id, instance.input_kind or "feedback", text) end
-  finish(instance, { page = page, option = option, text = text, input_kind = instance.input_kind })
+  save_input_draft(instance, page, text)
+  finish(instance, { page = page, option = option, text = text, input_kind = kind })
 end
 
 local function set_picker_cursor_hidden(instance, hidden)
@@ -598,24 +618,48 @@ end
 local function open_input(instance, kind)
   local page = picker_state.page(instance.state, instance.spec)
   if not page.allow_input then return end
+  local option = picker_state.selected_option(instance.state, instance.spec)
+  if page.question_input and not option then return end
+  instance.options_focused = false
   if valid_window(instance.input_win) then
-    if instance.input_kind ~= kind and instance.spec.read_input_draft then
-      if instance.spec.save_input_draft then instance.spec.save_input_draft(page.id, instance.input_kind or "feedback", input.text(instance.input_buf)) end
-      vim.api.nvim_buf_set_lines(instance.input_buf, 0, -1, false, vim.split(instance.spec.read_input_draft(page.id, kind or "feedback") or "", "\n", { plain = true }))
-    end
     instance.input_kind = kind
+    render_view(instance)
+    input.set_asking(instance.input_win, kind == "ask")
     focus_input(instance, true)
     return
   end
   instance.input_kind = kind
   instance.input_visible = true
   render_view(instance)
-  instance.input_buf, instance.input_win = input.open(
-    instance.win,
-    instance.frame,
-    instance.spec.read_input_draft and instance.spec.read_input_draft(page.id, kind or "feedback") or instance.state.draft_by_page[page.id] or "",
-    instance.origin
-  )
+  local draft
+  if instance.spec.read_input_draft then draft = instance.spec.read_input_draft(page.id, kind or "feedback")
+  elseif page.question_input then
+    draft = instance.state.draft_by_page[page.id] or (kind == "ask" and option.ask_draft or option.answer_draft)
+  else draft = instance.state.draft_by_page[page.id] end
+  instance.input_buf, instance.input_win = input.open(instance.win, instance.frame, draft or "", instance.origin)
+  local function return_to_options()
+    if page.question_input and input.text(instance.input_buf) == "" then close_input(instance) end
+    focus_picker(instance)
+    if page.question_input then
+      instance.options_focused = true
+      render_view(instance)
+    end
+  end
+  if page.question_input then
+    for _, key in ipairs(picker_keys(instance, "return_to_options")) do
+      vim.keymap.set("n", key, return_to_options,
+        { buffer = instance.input_buf, silent = true, nowait = true, desc = "Return to options" })
+    end
+    for _, command in ipairs({ "comment_answer", "ask_option" }) do
+      if command ~= "ask_option" or page.question_input.allow_ask then
+        for _, key in ipairs(picker_keys(instance, command)) do
+          vim.keymap.set("n", key, function()
+            open_input(instance, command == "ask_option" and "ask" or "feedback")
+          end, { buffer = instance.input_buf, silent = true, nowait = true, desc = command == "ask_option" and "Ask about option" or "Answer with instructions" })
+        end
+      end
+    end
+  end
   for _, key in ipairs(picker_keys(instance, "submit_input")) do
     vim.keymap.set({ "n", "i" }, key, function() submit_input(instance) end, {
       buffer = instance.input_buf,
@@ -625,7 +669,7 @@ local function open_input(instance, kind)
     })
   end
   for _, key in ipairs(picker_keys(instance, "focus_input")) do
-    vim.keymap.set("n", key, function() focus_picker(instance) end, {
+    vim.keymap.set("n", key, return_to_options, {
       buffer = instance.input_buf,
       silent = true,
       nowait = true,
@@ -634,7 +678,7 @@ local function open_input(instance, kind)
   end
   for _, key in ipairs(picker_keys(instance, "feedback")) do
     vim.keymap.set({ "n", "i" }, key, function()
-      after_input_mapping(instance, function() focus_picker(instance) end)
+      after_input_mapping(instance, return_to_options)
     end, {
       buffer = instance.input_buf,
       silent = true,
@@ -730,6 +774,9 @@ local function confirm(instance, with_feedback)
   if page.selection_mode == "multiple" and option.action ~= "submit" then
     picker_state.toggle_selected(instance.state, instance.spec)
     render_view(instance)
+  elseif page.question_input and instance.input_kind and not with_feedback then
+    if valid_window(instance.input_win) then submit_input(instance)
+    else open_input(instance, instance.input_kind) end
   elseif option.input_kind then
     open_input(instance, option.input_kind)
   elseif with_feedback then
@@ -865,6 +912,15 @@ install_keymaps = function(instance)
   end)
   command_set.register(set, "select", function() confirm(instance, false) end)
   command_set.register(set, "feedback", function() confirm(instance, true) end)
+  local question_input = picker_state.page(instance.state, instance.spec).question_input
+  if question_input then
+    command_set.register(set, "comment_answer", function() confirm(instance, true) end)
+    if question_input.allow_ask then
+      command_set.register(set, "ask_option", function()
+        if picker_state.selected_option(instance.state, instance.spec) then open_input(instance, "ask") end
+      end)
+    end
+  end
   command_set.register(set, "page_previous", function() move_page(instance, -1) end)
   command_set.register(set, "page_next", function() move_page(instance, 1) end)
   command_set.register(set, "scroll_previous", function() Picker.scroll_content(-1) end)
@@ -1213,7 +1269,7 @@ function Picker.capture_state()
   local page = picker_state.page(active.state, active.spec)
   if valid_window(active.input_win) then
     snapshot.draft_by_page[page.id] = input.text(active.input_buf)
-    if active.spec.save_input_draft then active.spec.save_input_draft(page.id, active.input_kind or "feedback", input.text(active.input_buf)) end
+    save_input_draft(active, page, snapshot.draft_by_page[page.id])
   end
   if valid_window(active.search_win) then snapshot.query_by_page[page.id] = search_input.text(active.search_buf) end
   return snapshot

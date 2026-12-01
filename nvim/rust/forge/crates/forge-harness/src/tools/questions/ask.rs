@@ -14,7 +14,9 @@ pub(super) fn definition() -> ControlToolDefinition {
                 returns Harness-generated question_ids immediately without ending the turn; keep working while \
                 answers arrive asynchronously as new user messages. Set wait:true only for important decisions \
                 that block progress: the tool stays pending and returns the resolved answers instead of sending \
-                them separately. While drafting or revising a plan, every question waits this way. Never invent IDs or treat recommended choices or assumptions as user answers. \
+                them separately. While drafting or revising a plan, every question waits this way. When one option is a clear fit, \
+                mark it recommended:true and explain why in its description. Omit the recommendation when there is no clear preference. \
+                Never invent IDs or treat recommended choices or assumptions as user answers. \
                 New questions have revision 1. Use the returned question IDs with question_reply, \
                 question_revise, or question_withdraw.",
         input_schema: plan_question_input_schema(),
@@ -52,7 +54,7 @@ pub fn plan_question_input_schema() -> Value {
                                 "type": "object",
                                 "properties": {
                                     "label": { "type": "string" },
-                                    "recommended": { "type": "boolean" },
+                                    "recommended": { "type": "boolean", "default": false, "description": "Mark the option you recommend, if any. Keep the label free of recommendation markers." },
                                     "description": { "type": "string" }
                                 },
                                 "required": ["label", "description"],

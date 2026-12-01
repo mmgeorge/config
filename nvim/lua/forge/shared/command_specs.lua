@@ -207,6 +207,8 @@ M.view_specs = {
     { id = "next", label = "next", desc = "Highlight the next option", modes = "n", pinned = false },
     { id = "select", label = "select", desc = "Select the highlighted option", modes = "n", pinned = false },
     { id = "feedback", label = "feedback", desc = "Select with additional feedback", modes = "n", pinned = false },
+    { id = "comment_answer", label = "comment", desc = "Answer with additional instructions", modes = "n", pinned = false },
+    { id = "ask_option", label = "ask", desc = "Ask about the highlighted option without answering", modes = "n", pinned = false },
     { id = "page_previous", label = "previous page", desc = "Show the previous picker page", modes = "n", pinned = false },
     { id = "page_next", label = "next page", desc = "Show the next picker page", modes = "n", pinned = false },
     { id = "scroll_previous", label = "scroll up", desc = "Scroll picker content up", modes = { "n", "i" }, pinned = false },

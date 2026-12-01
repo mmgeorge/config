@@ -163,10 +163,10 @@ local function page(state, question)
   local options = {}
   if pending then
     for _, option in ipairs(content.options or {}) do
-      options[#options + 1] = { id = option.id, label = option.label, detail = option.description, value = option.id }
+      options[#options + 1] = { id = option.id, label = option.label, detail = option.description, value = option.id,
+        recommended = option.recommended }
     end
-    options[#options + 1] = { id = "other", label = "Other…", detail = "Enter a custom answer.", input_kind = "other" }
-    options[#options + 1] = { id = "ask", label = "Ask…", detail = "Ask for clarification without answering.", input_kind = "ask" }
+    options[#options + 1] = { id = "other", label = "Other…", detail = "Write in your own words.", input_kind = "other" }
   elseif question.resolution.kind == "answered" then
     options[#options + 1] = { id = "correct", label = "Correct answer…", detail = "Send a correction; preserve the earlier answer.", input_kind = "other" }
   end
@@ -186,8 +186,9 @@ local function page(state, question)
     details[#details + 1] = { text = "Draft answer: " .. label, group = "ForgePickerHint" }
   elseif pending then
     -- Text typed into "Other…" and not yet confirmed is still this question's answer in progress.
-    local typed = vim.trim(((state.question_drafts or {})[question.id] or {}).other or "")
-    if typed ~= "" then
+    local input = (state.question_drafts or {})[question.id] or {}
+    local typed = vim.trim(input.prompt or "")
+    if input.option_id == "other" and input.kind ~= "ask" and typed ~= "" then
       details[#details + 1] = { text = "Draft answer: Other… — " .. typed, group = "ForgePickerHint" }
     end
   end
@@ -198,8 +199,8 @@ local function page(state, question)
   return { id = question.id, title = content.header .. requirement,
     header_title = "Question · " .. content.header, header_title_suffix = requirement,
     confirm_description = pending and "Save draft and advance; submit all when every question is answered or ignored" or nil,
-    content_list = details, option_list = options,
-    flexible_column = 2, wrap_column = 2, allow_input = true,
+    content_list = details, option_list = require("forge.views.harness.question_presentation").ordered_options(options),
+    wrap_column = 1, allow_input = true, question_input = pending and { allow_ask = true } or nil,
     input_height = config.options.picker.input_height,
     action_list = pending and not required and {
       { id = "dismiss", key = "d", label = "ignore", desc = "Ignore optional question",
@@ -218,16 +219,16 @@ build_spec = function(state, host)
   end
   local has_questions = #pages > 0
   if not has_questions then pages = { { id = "empty", title = "Questions", content_list = { { text = "No questions need answers.", group = "ForgePickerHint" } }, option_list = {} } } end
-  return { owner = "questions", title = "Questions", host = host, page_list = pages,
-    page_navigation = "tabs", show_page_counter = has_questions, wrap_pages = true, preserve_input = true,
+  return { owner = "questions", title = "Questions", host = vim.tbl_extend("force", host, { action_list = {} }), page_list = pages,
+    page_navigation = "tabs", show_page_counter = has_questions, show_close_hint = true, wrap_pages = true, preserve_input = true,
     input_settle_ms = picker.focus_taking_settle_ms,
-    keymaps = { page_next = { "<Tab>", "<Right>", "]" }, page_previous = { "<S-Tab>", "<Left>", "[" }, feedback = "<C-f>" },
+    keymaps = { page_next = { "<Tab>", "<Right>", "]" }, page_previous = { "<S-Tab>", "<Left>", "[" },
+      close = { "<Esc>", "q" }, feedback = false, clear_input = false },
     resume_state = state.question_picker_resume,
-    read_input_draft = function(id, kind) return ((state.question_drafts or {})[id] or {})[kind] or "" end,
-    save_input_draft = function(id, kind, text)
+    read_input_draft = function(id) return ((state.question_drafts or {})[id] or {}).prompt or "" end,
+    save_input_draft = function(id, kind, text, option)
       state.question_drafts = state.question_drafts or {}
-      state.question_drafts[id] = state.question_drafts[id] or {}
-      state.question_drafts[id][kind] = text
+      state.question_drafts[id] = { prompt = text, kind = kind, option_id = option and option.id }
     end,
     action_list = { { id = "history", key = "H", desc = "Toggle question history", callback = function()
       state.question_show_history = not state.question_show_history
@@ -239,7 +240,9 @@ build_spec = function(state, host)
       result.text = result.text or ""
       local action
       if result.option.id == "correct" then action = { kind = "correct", text = result.text }
-      elseif result.input_kind == "ask" then action = { kind = "clarify", text = result.text }
+      elseif result.input_kind == "ask" then
+        local label = result.option.value and result.option.label or nil
+        action = { kind = "clarify", text = require("forge.views.harness.question_presentation").clarification_text(result.text, label) }
       elseif result.option.id == "other" then action = { kind = "answer", answer = { kind = "other", text = result.text } }
       else action = { kind = "answer", answer = { kind = "selected", option_id = result.option.value, feedback = result.text ~= "" and result.text or nil } } end
       if action.kind == "answer" then stage_answer(state, question, action)

@@ -9,6 +9,7 @@ local picker_filter = require("forge.views.picker.filter")
 ---@field page_list ForgePickerPage[] Pages in display order.
 ---@field page_navigation? "tabs" Optional horizontal category navigation.
 ---@field show_page_counter? boolean Reserve the right edge of the title for the current page and total.
+---@field show_close_hint? boolean Include the primary close binding in the list footer.
 ---@field wrap_pages? boolean Wrap category navigation at the first and last pages.
 ---@field size_ratio? number Fixed fraction of host width and height, including borders; centers the popup.
 ---@field width_ratio? number Override the fraction of host width, including borders.
@@ -31,6 +32,7 @@ local picker_filter = require("forge.views.picker.filter")
 ---@field field_description_height? integer Reserve this many rows for focused-field help, clipping overflow with an ellipsis.
 ---@field toggle_on_confirm? boolean Also toggle boolean fields with the confirm command.
 ---@field confirm_description? string Explain the page's confirmation behavior in shared key help.
+---@field question_input? {allow_ask: boolean} Offer answer instructions and optional clarification for the highlighted row.
 ---@field show_item_counter? boolean Show the current item and total in the picker title.
 ---@field [string] any Existing field, search, and input options.
 

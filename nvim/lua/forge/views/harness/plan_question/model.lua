@@ -1,10 +1,11 @@
 local M = {}
 
 ---@class ForgePlanQuestionEntry
----@field kind "choice"|"other"|"ask"
+---@field kind "choice"|"other"
 ---@field label string
 ---@field description string
 ---@field option string?
+---@field recommended? boolean
 
 ---@class ForgePlanQuestionReviewItem
 ---@field question string
@@ -12,9 +13,8 @@ local M = {}
 ---@field additional_input string?
 
 ---@param question table
----@param allow_ask boolean?
 ---@return ForgePlanQuestionEntry[]
-function M.entries(question, allow_ask)
+function M.entries(question)
   local entry_list = {}
   for _, option in ipairs(question.options or {}) do
     entry_list[#entry_list + 1] = {
@@ -22,20 +22,14 @@ function M.entries(question, allow_ask)
       label = option.label or "[unnamed option]",
       description = option.description or "",
       option = option.label,
+      recommended = option.recommended,
     }
   end
   if question.allow_freeform ~= false then
     entry_list[#entry_list + 1] = {
       kind = "other",
       label = "Other…",
-      description = "Enter a custom answer.",
-    }
-  end
-  if allow_ask ~= false then
-    entry_list[#entry_list + 1] = {
-      kind = "ask",
-      label = "Ask…",
-      description = "Ask a question before deciding.",
+      description = "Write in your own words.",
     }
   end
   return entry_list

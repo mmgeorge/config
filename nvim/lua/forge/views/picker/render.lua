@@ -38,7 +38,8 @@ function PickerRender.apply(buf, frame)
     })
   end
   for index, range in pairs(frame.primary_range or frame.option_range) do
-    local group = index == frame.selected_index and frame.highlight_selected_text ~= false and "ForgePickerSelected"
+    local group = index == frame.selected_index and frame.highlight_selected_text ~= false
+      and (frame.asking and "ForgePickerChosen" or "ForgePickerSelected")
       or frame.chosen_index_set and frame.chosen_index_set[index] and "ForgePickerChosen"
       or "ForgePickerOption"
     for line = range.first, range.last do
