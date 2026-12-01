@@ -850,6 +850,12 @@
       "admission": "ordinary",
       "recovery": "none"
     },
+    "session.tui_test.toggle": {
+      "session_context": "required",
+      "readiness": "runtime",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
     "session.check.list": {
       "session_context": "required",
       "readiness": "runtime",

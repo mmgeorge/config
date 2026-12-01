@@ -10,6 +10,7 @@ use crate::exchange::command::{
 #[derive(Clone, Copy)]
 enum ConfigurationRoute {
     CheckEditing,
+    TuiTest,
     CheckPreferences,
     CheckOverrides,
     InputTimeouts,
@@ -21,6 +22,7 @@ impl ConfigurationRoute {
         match request.method.as_str() {
             "session.check.override" => Some(Self::CheckOverrides),
             "session.check.editing.set" => Some(Self::CheckEditing),
+            "session.tui_test.toggle" => Some(Self::TuiTest),
             "session.input.timeout.configure" => Some(Self::InputTimeouts),
             "session.configure"
                 if request.params.as_object().is_some_and(|fields| {
@@ -73,6 +75,10 @@ pub(super) async fn apply(
             }
             let Selection { enabled } = serde_json::from_value(Value::Object(fields))?;
             ConfigurationChange::Permission(PermissionChange::SetCheckEditing { enabled })
+        }
+        ConfigurationRoute::TuiTest => {
+            ensure!(fields.is_empty(), "tui-test toggle takes no arguments");
+            ConfigurationChange::Permission(PermissionChange::ToggleTuiTest)
         }
         ConfigurationRoute::CheckPreferences => {
             let patch: CheckPreferencesUpdate = serde_json::from_value(Value::Object(fields))?;

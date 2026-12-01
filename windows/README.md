@@ -36,7 +36,8 @@ and startup shortcuts are left as they are. The option also works with `-DryRun`
 ```
 
 Setup collects missing main applications and installs them in one WinGet call.
-Shared CLI dependencies use a separate batch. Rust, PowerToys, and Kanata retain
+Shared CLI dependencies use a separate batch. Setup installs `tui-test` with
+the upstream PowerShell installer when the command is missing. Rust, PowerToys, and Kanata retain
 their own setup steps. Installers run silently and accept package agreements. Windows can still request
 administrator approval for packages that require it. Setup does not request an
 automatic reboot. Unless `--desktop` is specified, Kanata setup runs on every setup invocation and preserves an

@@ -282,6 +282,9 @@ pub struct BrokerSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_token_usage: Option<bool>,
     pub check_editing: bool,
+    /// Indicates whether reported tui-test commands are automatically approved.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tui_test: bool,
     pub runtime_epoch: String,
     pub snapshot_revision: u64,
     pub checks_running: bool,
@@ -3749,6 +3752,9 @@ impl HarnessBroker {
         match method {
             RuntimeMethod::SessionCheckEditingSet => {
                 anyhow::bail!("check editing policy requires the session exchange owner")
+            }
+            RuntimeMethod::SessionTuiTestToggle => {
+                anyhow::bail!("tui-test policy requires the session exchange owner")
             }
             RuntimeMethod::SessionTaskGet => Ok((
                 serde_json::to_value(self.task_controller.current()?)?,

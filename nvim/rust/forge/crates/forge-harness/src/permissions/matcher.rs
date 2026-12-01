@@ -179,6 +179,7 @@ impl CompiledPermissionDocument {
         &self,
         command: &str,
         shell: Option<CommandShell>,
+        allow_tui_test: bool,
     ) -> Result<Vec<TargetEvaluation>, CommandAnalysisError> {
         let CommandNormalization {
             invocation_list,
@@ -205,7 +206,11 @@ impl CompiledPermissionDocument {
                         let (decision, pattern) =
                             self.best_rule(CATEGORY_BASH, command, Some(invocation));
                         (
-                            if invocation.structural && decision != PermissionDecision::Deny {
+                            if decision != PermissionDecision::Deny
+                                && (invocation.structural
+                                    || allow_tui_test
+                                        && super::command::invokes_tui_test(invocation))
+                            {
                                 PermissionDecision::Allow
                             } else {
                                 decision
@@ -239,13 +244,22 @@ impl CompiledPermissionDocument {
         &self,
         request: &PermissionRequest,
     ) -> Result<PermissionEvaluation, CommandAnalysisError> {
+        self.evaluate_with_tui_test(request, false)
+    }
+
+    /// Apply the session's tui-test grant to each parsed command independently of other targets.
+    pub(crate) fn evaluate_with_tui_test(
+        &self,
+        request: &PermissionRequest,
+        allow_tui_test: bool,
+    ) -> Result<PermissionEvaluation, CommandAnalysisError> {
         let mut result_list = Vec::new();
         for target in &request.target_list {
             let (decision, matched_pattern) = match target {
                 PermissionTarget::Unknown => (PermissionDecision::Deny, None),
                 PermissionTarget::UnknownFile { .. } => (PermissionDecision::Ask, None),
                 PermissionTarget::Command { command, shell } => {
-                    result_list.extend(self.evaluate_command(command, *shell)?);
+                    result_list.extend(self.evaluate_command(command, *shell, allow_tui_test)?);
                     continue;
                 }
                 PermissionTarget::Read { path } => self.best_rule(CATEGORY_READ, path, None),

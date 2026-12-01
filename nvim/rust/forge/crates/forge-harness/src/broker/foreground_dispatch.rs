@@ -1842,6 +1842,12 @@ impl HarnessBroker {
             matches!(&admission.purpose, crate::input::InputPurpose::User),
             "unsupported prompt purpose"
         );
+        if text.split_whitespace().next() == Some("/tui") {
+            return Err(super::PromptRefused(
+                "Submit /tui directly in the composer to toggle tui-test.".into(),
+            )
+            .into());
+        }
         if matches!(
             text.split_whitespace().next(),
             Some(

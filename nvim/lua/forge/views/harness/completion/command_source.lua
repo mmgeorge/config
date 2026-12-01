@@ -64,6 +64,7 @@ local command_list = {
   { label = "/read full", detail = "Toggle workspace/full read scope" },
   { label = "/write", detail = "Toggle filesystem writing" },
   { label = "/write full", detail = "Toggle workspace/full write scope" },
+  { label = "/tui", detail = "Toggle tui-test permission for this session" },
   { label = "/ask", detail = "Ask for tool requests requiring approval" },
   { label = "/deny", detail = "Reject tool requests requiring approval" },
   { label = "/allow", detail = "Approve tool requests once, preserving saved denies" },

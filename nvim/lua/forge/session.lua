@@ -111,6 +111,8 @@ M.empty_diff_rows = {}
 ---@field lsp_tools? boolean
 ---@field session_tools? boolean
 ---@field check_editing? boolean
+---@field tui_test? boolean
+---@field tui_test_pending? boolean
 ---@field check_timing? 'after_queue'|'between_work'
 ---@field automatic_checks? boolean
 ---@field check_settings_request? integer

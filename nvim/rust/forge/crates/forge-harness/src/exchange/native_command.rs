@@ -108,7 +108,9 @@ impl NativeCommandRun {
                 (NativeWork::Compaction(ContextCompactionRun::new()), true)
             }
             Command::ConfigureSession(
-                ConfigurationChange::Permission(PermissionChange::SetCheckEditing { .. })
+                ConfigurationChange::Permission(
+                    PermissionChange::SetCheckEditing { .. } | PermissionChange::ToggleTuiTest,
+                )
                 | ConfigurationChange::CheckPreferences(_)
                 | ConfigurationChange::InputTimeouts(_),
             )
@@ -458,7 +460,8 @@ impl NativeCommandRun {
                             }
                             Command::ConfigureSession(
                                 ConfigurationChange::Permission(
-                                    PermissionChange::SetCheckEditing { .. },
+                                    PermissionChange::SetCheckEditing { .. }
+                                    | PermissionChange::ToggleTuiTest,
                                 )
                                 | ConfigurationChange::CheckPreferences(_)
                                 | ConfigurationChange::InputTimeouts(_),

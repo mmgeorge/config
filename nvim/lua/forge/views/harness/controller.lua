@@ -376,6 +376,7 @@ local function status_text()
   local abbreviation = state.access_abbreviation or "rxw"
   local policy_label = abbreviation .. (({ deny = "dx", allow = "ax" })[approval] or "")
     .. (state.check_editing and "ce" or "")
+    .. (state.tui_test and "t" or "")
     .. (current_task and (current_task.kind == "plan" or current_task.kind == "execute")
       and current_task.auto_accept_plan and "pa" or "")
   local yolo = abbreviation == "rxwx" and approval == "allow"
@@ -2516,7 +2517,16 @@ function M.submit()
     M.task_transition({ action = "permission", change = permission_change[text] })
     return
   end
+  if text == "/tui" then
+    set_composer_text(state.composer_buf, "")
+    M.toggle_tui_test(state)
+    return
+  end
   local command = text:match("^(/%S+)")
+  if command == "/tui" then
+    report_configuration_error("Use /tui to toggle tui-test")
+    return
+  end
   if vim.tbl_contains({ "/read", "/write", "/mode", "/ask", "/deny", "/allow", "/yolo" }, command) then
     report_configuration_error("Use /read full, /write, /write full, /ask, /deny, /allow, or /yolo")
     return
@@ -3185,6 +3195,26 @@ end
 ---@param completed? fun(applied: boolean)
 function M.configure(next_config, completed)
   configure_now(next_config, completed)
+end
+
+---Toggle the session's tui-test permission through its command owner.
+---@param state ForgeHarnessPresentationState
+---@param completed? fun()
+function M.toggle_tui_test(state, completed)
+  if not state.session or state.tui_test_pending then return end
+  local session_id = state.session.id
+  state.tui_test_pending = true
+  client.request({ session_id = session_id, method = "session.tui_test.toggle" }, function(result, failure)
+    state.tui_test_pending = nil
+    if not state.session or state.session.id ~= session_id then return end
+    if failure then
+      notifications.error(failure, "tui-test")
+    else
+      state.tui_test = result.tui_test == true
+      if harness_state() == state then M.refresh_winbar() end
+    end
+    if completed then completed() end
+  end)
 end
 
 local function close()

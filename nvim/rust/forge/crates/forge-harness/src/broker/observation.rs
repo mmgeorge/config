@@ -379,6 +379,31 @@ impl BrokerObserver {
         Ok(json!({"check_editing": enabled}))
     }
 
+    /// Reverse the persisted tui-test setting using the session owner's current selection.
+    pub(crate) fn toggle_tui_test(&self) -> Result<bool> {
+        let session = crate::storage::HistoryReader::current(&self.data_root)?
+            .load_session(&self.session_id)?
+            .context("observed session is missing")?;
+        let mut settings = crate::settings::SettingsStore::open(&self.data_root)?;
+        let enabled = !settings
+            .get(&session.workspace, &session.id, &session.provider)?
+            .desired
+            .tui_test
+            .unwrap_or(false);
+        settings.patch(
+            crate::settings::SettingTarget {
+                scope: crate::settings::SettingScope::Session,
+                workspace: &session.workspace,
+                session: &session.id,
+            },
+            &crate::settings::PortableSettings {
+                tui_test: Some(enabled),
+                ..Default::default()
+            },
+        )?;
+        Ok(enabled)
+    }
+
     /// Reads current durable state together with the last published runtime metadata.
     pub(crate) fn snapshot(&self) -> Result<BrokerSnapshot> {
         let revision = self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
@@ -676,6 +701,7 @@ impl BrokerObserver {
             status_thoughts,
             show_token_usage: settings.show_token_usage,
             check_editing: self.check_editing.load(Ordering::Acquire),
+            tui_test: settings.tui_test.unwrap_or(false),
             runtime_epoch: self.runtime_epoch.clone(),
             snapshot_revision: revision,
             checks_running,

@@ -6,6 +6,16 @@ pub use forge_shell::command::{
 };
 use forge_shell::shell::CommandShell;
 
+/// Identify a direct tui-test invocation, including executable paths and PowerShell's .exe form.
+pub(crate) fn invokes_tui_test(invocation: &CommandInvocation) -> bool {
+    let name = invocation
+        .command_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default();
+    name.eq_ignore_ascii_case("tui-test") || name.eq_ignore_ascii_case("tui-test.exe")
+}
+
 /// PowerShell cmdlets that write file contents, which agents must replace with their file-editing tool.
 const SHELL_FILE_WRITER_LIST: [&str; 3] = ["Set-Content", "Add-Content", "Out-File"];
 

@@ -19,9 +19,9 @@ Read the relevant reference file in `references/` before modifying complex subsy
 
 ## Editor Process Ownership
 
-`nvim --remote-ui --server <socket>` controls the existing editor at that socket. It does not start an isolated editor. A new Terminal MCP session does not isolate that Neovim process. The target may be running the Harness agent making the tool call, so quitting it also terminates the agent's session.
+`nvim --remote-ui --server <socket>` controls the existing editor at that socket. If that editor hosts the agent, quitting the editor also terminates the agent's session.
 
-For interactive reproduction, start a separate Neovim process with a unique `--listen` address and isolated session storage. Record its process ID and socket, then verify `vim.fn.getpid()`, `vim.v.servername`, and `vim.fn.getcwd()` over RPC before attaching or sending input. Only terminate the process created for that test. If ownership is uncertain, use read-only RPC inspection until the target is identified.
+For interactive reproduction, use the **`tui-test`** skill. Start Neovim in a dedicated `tui-test` session with a unique `--listen` address and isolated session storage. Record its process ID and socket, then verify `vim.fn.getpid()`, `vim.v.servername`, and `vim.fn.getcwd()` over RPC before sending input. Only terminate the process created for that test. If ownership is uncertain, use read-only RPC inspection until the target is identified.
 
 Never assume default Vim keybindings. Inspect the current mode and effective mappings in the target buffer before sending keys. Use explicit RPC window selection for navigation. When observing an existing editor, finish with `:detach` on the observing UI. Do not use quit commands, close the attached terminal as cleanup, or kill the existing editor.
 
@@ -80,4 +80,4 @@ nvim --server "$NVIM" --remote-expr 'execute("MyCommand")'
 | **`references/common-bugs.md`** | Defect catalog covering fold collapse, cursor jump regressions, modal cursor leakage, and partial buffer rendering. |
 | **`references/live-nvim-rpc.md`** | `$NVIM` socket communication, RPC expressions, state queries, and safety rules. |
 
-Use the **`terminal-tui-debugging`** skill when validating cursor positions or terminal cell grids.
+Use the **`tui-test`** skill when driving terminal interactions or validating cursor positions, screen text, or cell styles.

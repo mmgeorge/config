@@ -4,12 +4,12 @@ This reference establishes procedures for querying live editor state, inspecting
 
 ## Identify the Target Before Input
 
-A remote UI shares the target editor's process, buffers, mappings, and active tasks. Attaching Terminal MCP to the editor hosting the agent gives that agent control over its own host. Treat a discovered socket as an existing user editor unless the current test created its process.
+A remote UI shares the target editor's process, buffers, mappings, and active tasks. Treat a discovered socket as an existing user editor unless the current test created its process.
 
-1. Start a separate Neovim process with a unique `--listen` address and isolated session storage for interactive reproduction.
+1. Use the `tui-test` skill to start a separate Neovim process with `tui-test --session <name> run`, a unique Neovim `--listen` address, and isolated session storage.
 2. Record the launched process ID and query `vim.fn.getpid()`, `vim.v.servername`, and `vim.fn.getcwd()` through that socket to verify the target.
-3. Attach Terminal MCP only after confirming the process identity. Inspect mode and buffer-local mappings before sending input.
-4. Capture terminal output and the test process's exit status. Terminate only that test process during cleanup.
+3. Inspect mode and buffer-local mappings over RPC, then send input with `tui-test`.
+4. Capture screen evidence and the test process's exit status, then close the named `tui-test` session.
 
 For inspection of an existing user editor, prefer read-only RPC. If a remote UI is needed to observe rendering, detach that UI with `:detach` when finished. Do not send quit commands or close its terminal as a substitute for detaching. If process identity cannot be established, do not send input that changes editor state.
 
@@ -76,7 +76,7 @@ nvim --server $env:NVIM --remote-expr 'execute("LspRestart")'
 
 Before sending keys, query `vim.api.nvim_get_mode()` and `vim.fn.maparg(key, mode, false, true)` in the target buffer through `nvim --headless --server <socket> --remote-expr`. Inspect callback mappings at their source. Recheck after changing buffers or modes. In this configuration, Normal-mode Ctrl+W invokes `:qa!`, and `i` and `k` do not have their default Vim meanings. Never send Ctrl+W for window navigation.
 
-Select windows with `vim.api.nvim_list_wins()` and `vim.api.nvim_set_current_win(window_id)` over RPC, then inspect the rendered result through Terminal MCP. Enter prompt text only after `:startinsert` and a confirmed Insert mode. Inspect the target buffer's submission mapping before using it.
+Select windows with `vim.api.nvim_list_wins()` and `vim.api.nvim_set_current_win(window_id)` over RPC, then inspect the rendered result with `tui-test state`. Enter prompt text with `tui-test type` after `:startinsert` and a confirmed Insert mode. Inspect the target buffer's submission mapping before using it.
 
 `nvim --remote-ui --server <socket>` attaches to the existing process. A separate terminal does not make that editor disposable. Finish observation with `:detach` to detach only the observing UI. Quit only test editors created for the current verification, never the user's editor or the editor hosting the agent.
 

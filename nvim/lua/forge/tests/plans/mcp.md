@@ -81,7 +81,6 @@ Servers:
 github
 openaiDeveloperDocs
 chrome-devtools
-terminal-mcp
 sem
 ```
 
@@ -95,16 +94,14 @@ Personal
 ├─ google-dev-knowledge
 ├─ chrome-devtools
 ├─ github
-├─ openaiDeveloperDocs
-└─ terminal-mcp
+└─ openaiDeveloperDocs
 
 Work
 ├─ microsoft-learn
 ├─ docs-mcp
 ├─ sem
 ├─ chrome-devtools
-├─ github-enterprise
-└─ terminal-mcp
+└─ github-enterprise
 ```
 
 These memberships need confirmation before implementation. The catalog remains authoritative for commands,
@@ -513,8 +510,8 @@ can change which executables launch on the next turn.
 - Add an unexpected native or plugin server and prove Harness stops before the next prompt reaches the model.
 - Run Copilot over ACP with two temporary profiles and inspect the exact session setup payloads.
 - Exercise the no-load ACP confirmation path and verify provider context resets only after approval.
-- Drive `/mcp`, the picker, the winbar, a queued switch, and session resume through a real Neovim instance using
-  Terminal MCP.
+- Use `tui-test` to drive `/mcp`, the picker, the winbar, a queued switch, and session resume through a real
+  Neovim instance.
 - Run the Rulesync global dry run because the catalog remains a Rulesync source file.
 
 Mocks alone are insufficient. Exact MCP isolation depends on process startup, configuration layering, transport

@@ -57,6 +57,13 @@ fn commit_configuration(
                 .map_err(ConfigurationCommitError::Settings)?;
             Ok(ConfigurationOutcome::CheckEditing { enabled: *enabled })
         }
+        ConfigurationChange::Permission(PermissionChange::ToggleTuiTest) => {
+            let enabled = services
+                .observer
+                .toggle_tui_test()
+                .map_err(ConfigurationCommitError::Settings)?;
+            Ok(ConfigurationOutcome::TuiTest { enabled })
+        }
         ConfigurationChange::Settings(_)
         | ConfigurationChange::Permission(PermissionChange::ExecutionPolicy { .. }) => {
             unreachable!("execution policy uses the staged native configuration path")

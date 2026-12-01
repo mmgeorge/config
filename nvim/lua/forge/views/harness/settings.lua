@@ -19,6 +19,7 @@ local configuration_category_list = {
 }
 
 local configuration_field_description = {
+  ["tui-test"] = "Automatically approve tui-test commands, subject to saved denies.",
   ["main-provider"] = "Provider for this chat. Switching starts a new chat or resumes one from that provider.",
   ["main-model"] = "Used for chat, planning, and execution.",
   ["main-thinking"] = "How much reasoning the main model uses.",
@@ -614,6 +615,13 @@ function M.open(state, host, resume_state, defaults)
         if vim.fn.executable("nu") == 1 then values[#values + 1] = "nushell" end
         local position = active.shell == "nushell" and #values or 1
         configure({ shell = values[(position - 1 + (direction or 1)) % #values + 1] })
+      elseif id == "tui-test" then
+        if state.tui_test_pending then return end
+        pending = true
+        require("forge.views.harness.controller").toggle_tui_test(state, function()
+          pending = false
+          if current() and picker.is_open("harness-config") then picker.update(build_spec()) end
+        end)
       elseif id == "check-editing" then
         if defaults then configure({ check_editing = not state.check_editing }) return end
         pending = true
@@ -849,6 +857,9 @@ function M.open(state, host, resume_state, defaults)
             }),
             row("permissions", "tool-mode", "Tools", "Mode", {
               field("approval-mode", "choice", ({ ask = "Ask", deny = "Deny", allow = "Approve" })[active.approval_mode] or "Ask", nil),
+            }),
+            row("permissions", "tui-test", "Tools", "tui-test", defaults and {} or {
+              field("tui-test", "toggle", state.tui_test == true, nil),
             }),
             row("permissions", "approval-timeout", "Tools", "Approval timeout", {
               field("approval_timeout", "input", duration.render(active.approval_timeout), nil),

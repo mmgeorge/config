@@ -1,6 +1,6 @@
 use super::approval_timeout::ApprovalTimeoutFeedback;
 use crate::permissions::command::{
-    broad_command_pattern, exact_command_pattern, normalize_command_in,
+    broad_command_pattern, exact_command_pattern, invokes_tui_test, normalize_command_in,
 };
 use crate::permissions::directory::{DirectoryOperation, DirectoryPolicy};
 use crate::permissions::document::{
@@ -32,6 +32,7 @@ struct ApprovalExecution<'scope> {
     address: Option<crate::provider::TurnAddress>,
     event_sink: Option<&'scope HarnessEventSink>,
     directory_policy: Option<Arc<DirectoryPolicy>>,
+    requires_tui_test: bool,
     authority: Option<Arc<ApprovalAuthority>>,
     kind: ApprovalExecutionKind,
     /// The policy that first left this tool request to the user. Proposal reviews have no epoch.
@@ -47,9 +48,30 @@ struct PendingApproval {
     response: oneshot::Sender<ApprovalResolution>,
     resolution_sink: Option<HarnessEventSink>,
     directory_policy: Option<Arc<DirectoryPolicy>>,
+    requires_tui_test: bool,
     authority: Option<Arc<ApprovalAuthority>>,
     /// Takes the same expiry branch as the deadline timer; see `expire_pending_for_owner`.
     expiry_trigger: Arc<tokio::sync::Notify>,
+}
+
+/// Explain a denial inherited from the user's local tui-test toggle.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "tui-test is off for this Harness session. The user can enable it with /tui or under Permissions in /config."
+)]
+pub(crate) struct TuiTestDisabled;
+
+/// Enforce the session capability independently of saved command rules and approval mode.
+fn require_tui_test(required: bool, policy: Option<&DirectoryPolicy>) -> Result<()> {
+    if required
+        && !policy
+            .map(DirectoryPolicy::tui_test_enabled)
+            .transpose()?
+            .unwrap_or(false)
+    {
+        return Err(TuiTestDisabled.into());
+    }
+    Ok(())
 }
 
 /// Capture immutable directory and selected-skill authority for independently retained native children.
@@ -334,7 +356,14 @@ impl PermissionCoordinator {
                 let resolution = if resolution == ApprovalResolution::AllowOnce
                     && let Some(policy_epoch) = &pending.policy_epoch
                     && store.write().map_or(true, |mut store| {
-                        store.commit_approval(policy_epoch, &[], || Ok(())).is_err()
+                        store
+                            .commit_approval(policy_epoch, &[], || {
+                                require_tui_test(
+                                    pending.requires_tui_test,
+                                    pending.directory_policy.as_deref(),
+                                )
+                            })
+                            .is_err()
                     }) {
                     ApprovalResolution::DenyPolicy
                 } else {
@@ -677,6 +706,16 @@ impl PermissionCoordinator {
             })
             .transpose()?
             .flatten();
+        let requires_tui_test = request.target_list.iter().any(|target| {
+            let PermissionTarget::Command { command, shell } = target else {
+                return false;
+            };
+            normalize_command_in(command, shell.unwrap_or_default())
+                .invocation_list
+                .iter()
+                .any(invokes_tui_test)
+        });
+        require_tui_test(requires_tui_test, directory_policy.as_deref())?;
         let (mut evaluation, precheck_notice, policy_epoch) = (async {
             let (workspace, evaluation, policy_epoch) = {
                 let mut store = self
@@ -686,7 +725,11 @@ impl PermissionCoordinator {
                 store.refresh()?;
                 let workspace = store.compiled().workspace().to_path_buf();
                 let evaluation = if let Some(policy) = &directory_policy {
-                    let mut evaluation = policy.evaluate(&store.compiled(), &mut request)?;
+                    let mut evaluation = policy.evaluate_with_tui_test(
+                        &store.compiled(),
+                        &mut request,
+                        requires_tui_test,
+                    )?;
                     if protected_target(&request, &store) {
                         evaluation.decision = PermissionDecision::Deny;
                     }
@@ -719,6 +762,7 @@ impl PermissionCoordinator {
             Ok::<_, anyhow::Error>((evaluation, precheck_notice, policy_epoch))
         })
         .await?;
+        require_tui_test(requires_tui_test, directory_policy.as_deref())?;
         if evaluation.decision != PermissionDecision::Deny {
             let scopes = self
                 .skill_by_owner
@@ -944,6 +988,7 @@ impl PermissionCoordinator {
                 address,
                 event_sink,
                 directory_policy,
+                requires_tui_test,
                 authority,
                 kind: execution_kind,
                 policy_epoch: Some(policy_epoch),
@@ -1009,6 +1054,7 @@ impl PermissionCoordinator {
                 address: None,
                 event_sink: Some(event_sink),
                 directory_policy: None,
+                requires_tui_test: false,
                 authority: None,
                 kind: ApprovalExecutionKind::Managed,
                 policy_epoch: None,
@@ -1029,6 +1075,7 @@ impl PermissionCoordinator {
             address,
             event_sink,
             directory_policy,
+            requires_tui_test,
             authority,
             kind: execution_kind,
             policy_epoch,
@@ -1100,6 +1147,7 @@ impl PermissionCoordinator {
                     response: sender,
                     resolution_sink: event_sink.cloned(),
                     directory_policy,
+                    requires_tui_test,
                     authority: authority.clone(),
                     expiry_trigger: Arc::clone(&expiry_trigger),
                 },
@@ -1305,6 +1353,12 @@ impl PermissionCoordinator {
                         .write()
                         .map_err(|_| anyhow::anyhow!("permission store lock poisoned"))?
                         .commit_approval(policy_epoch, &rule_list, || {
+                            if resolution == ApprovalResolution::AllowOnce {
+                                require_tui_test(
+                                    pending.requires_tui_test,
+                                    pending.directory_policy.as_deref(),
+                                )?;
+                            }
                             if !directory_list.is_empty() {
                                 pending
                                     .directory_policy
@@ -2235,6 +2289,115 @@ mod test {
             exchange_id: "exchange".into(),
             invocation_id: "invocation".into(),
         }
+    }
+
+    /// Gate every reported tui-test invocation before saved rules and automatic approval.
+    #[tokio::test]
+    async fn tui_test_gate_is_scoped_and_preserves_saved_rules() -> anyhow::Result<()> {
+        use super::*;
+        use crate::settings::{PortableSettings, SettingScope, SettingTarget, SettingsStore};
+        use forge_shell::shell::CommandShell;
+
+        let root = tempfile::tempdir()?;
+        let workspace = dunce::canonicalize(root.path())?;
+        let settings_root = workspace.join("settings");
+        let coordinator =
+            PermissionCoordinator::load(workspace.join("permissions.json"), &workspace)?;
+        coordinator.store().write().unwrap().set_rule_list(&[
+            (
+                CATEGORY_BASH.into(),
+                "tui-test state".into(),
+                PermissionDecision::Allow,
+            ),
+            (
+                CATEGORY_BASH.into(),
+                "tui-test run".into(),
+                PermissionDecision::Ask,
+            ),
+            (
+                CATEGORY_BASH.into(),
+                "tui-test open".into(),
+                PermissionDecision::Deny,
+            ),
+        ])?;
+        let scope = scope();
+        coordinator.directory_by_scope.lock().unwrap().insert(
+            scope.clone(),
+            Arc::new(DirectoryPolicy {
+                access: Default::default(),
+                workspace: workspace.clone(),
+                session_id: "approval".into(),
+                settings_root: Some(settings_root.clone()),
+            }),
+        );
+        let mut settings = SettingsStore::open(&settings_root)?;
+        let request = |command: &str, mode| {
+            coordinator.authorize_scoped(
+                mode,
+                PermissionRequest {
+                    id: String::new(),
+                    provider: forge_provider_api::ProviderId::new("mock").unwrap(),
+                    subject: PermissionSubject::Unattached,
+                    reason: None,
+                    target_list: vec![PermissionTarget::Command {
+                        command: command.into(),
+                        shell: Some(CommandShell::PowerShell),
+                    }],
+                },
+                Some(TurnAddress {
+                    scope: scope.clone(),
+                    thread_id: forge_provider_api::ThreadId::new("native").unwrap(),
+                    turn_id: forge_provider_api::TurnId::new("turn").unwrap(),
+                }),
+                None,
+                None,
+                ApprovalExecutionKind::NativeObserved,
+            )
+        };
+        for command in [
+            "tui-test --session forge-smoke run --cols 140 nvim -i NONE",
+            "tui-test state",
+            r#"Write-Output ready; & "C:/tools/TUI-TEST.exe" --session forge-smoke state"#,
+        ] {
+            assert!(
+                request(command, ApprovalMode::Allow)
+                    .await
+                    .unwrap_err()
+                    .is::<TuiTestDisabled>()
+            );
+        }
+        settings.patch(
+            SettingTarget {
+                scope: SettingScope::Session,
+                workspace: &workspace.to_string_lossy(),
+                session: "approval",
+            },
+            &PortableSettings {
+                tui_test: Some(true),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(
+            request(
+                "tui-test --session forge-smoke run --cols 140 nvim -i NONE",
+                ApprovalMode::Deny
+            )
+            .await?,
+            ApprovalResolution::AllowOnce
+        );
+        assert_eq!(
+            request("tui-test run nu -c 'print example'", ApprovalMode::Deny).await?,
+            ApprovalResolution::AllowOnce
+        );
+        assert_eq!(
+            request("tui-test state; Write-Output ready", ApprovalMode::Deny).await?,
+            ApprovalResolution::DenyMode
+        );
+        assert_eq!(
+            request("tui-test open", ApprovalMode::Allow).await?,
+            ApprovalResolution::DenyPolicy
+        );
+        Ok(())
     }
 
     /// A discovery process that cannot answer leaves the command to the user instead of denying

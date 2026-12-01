@@ -92,7 +92,9 @@ impl ActiveCommand {
                 | ConfigurationChange::Permission(PermissionChange::ExecutionPolicy { .. }),
             ) => Self::NativeCommand(Box::new(NativeCommandRun::start(command, services))),
             Command::ConfigureSession(
-                ConfigurationChange::Permission(PermissionChange::SetCheckEditing { .. })
+                ConfigurationChange::Permission(
+                    PermissionChange::SetCheckEditing { .. } | PermissionChange::ToggleTuiTest,
+                )
                 | ConfigurationChange::CheckPreferences(_)
                 | ConfigurationChange::InputTimeouts(_),
             ) => Self::Configuration(command),

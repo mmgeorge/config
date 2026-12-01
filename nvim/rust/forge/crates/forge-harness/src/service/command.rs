@@ -72,6 +72,9 @@ impl SessionController {
             CommandOutcome::Configured(ConfigurationOutcome::CheckEditing { enabled }) => {
                 json!({"check_editing":enabled})
             }
+            CommandOutcome::Configured(ConfigurationOutcome::TuiTest { enabled }) => {
+                json!({"tui_test":enabled})
+            }
             CommandOutcome::Configured(ConfigurationOutcome::CheckPreferences {
                 check_timing,
                 automatic_checks,

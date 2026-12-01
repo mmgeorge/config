@@ -346,6 +346,7 @@ The suffix `x` means full filesystem scope for the preceding operation.
 | `/read full` | Toggle workspace/full reads, preserving writes and approval. |
 | `/write` or Shift-Tab | Toggle writes between off and workspace, preserving reads and approval. |
 | `/write full` | Toggle workspace/full writes, enabling full writes from off. |
+| `/tui` | Toggle automatic approval for `tui-test` in this session. |
 | `/ask` | Apply saved rules and ask for remaining tool requests. |
 | `/deny` | Apply saved rules and reject requests that still need approval. |
 | `/allow` | Apply saved rules and approve remaining tool requests once. |
@@ -355,6 +356,12 @@ The suffix `x` means full filesystem scope for the preceding operation.
 restart the response. A request already waiting for approval is decided as a new one would
 be: `/allow` approves it once, `/deny` rejects it with the reject-all reason, and `/ask`
 leaves it waiting. Access changes still restart the turn.
+
+`/tui` also takes effect during a turn. The same toggle appears under Permissions
+in `/config`. The permission bar shows `t` while it is enabled. Forge refuses
+`tui-test` when the toggle is off, its default. While it is on, Forge approves any
+parsed `tui-test` invocation except ones rejected by a saved deny rule. Each
+other command in the shell request still receives its own permission decision.
 
 Disabling full writes discards that full selection. The next `/write` enables
 workspace writes. Approval commands do not enable writes or change scope. Enabling

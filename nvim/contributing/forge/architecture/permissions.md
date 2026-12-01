@@ -16,6 +16,14 @@ Filesystem planning adds an invocation-only `effective_write_roots` restriction 
 
 `PermissionChange` resolves the permission commands through the task transition coordinator. `/yolo` selects full reads and writes, Allow, and sandbox off together, and repeating it switches back to Ask and re-enables the sandbox where the provider supports it.
 
+`/tui` and the Permissions picker enqueue the same local configuration command.
+The session owner toggles the setting in its session layer and publishes the result
+without interrupting provider work. Scope lookup binds a reported command to the
+owning session's setting. When enabled, the shell matcher approves each parsed
+`tui-test` invocation unless a saved rule denies it. When disabled, the coordinator
+refuses it before ordinary approval. The coordinator also checks the setting before
+releasing a compound request that waited for another command's approval.
+
 ## Evaluation order
 
 Each operation passes through these stages in order:

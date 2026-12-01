@@ -442,7 +442,7 @@ The integration fixture should also verify:
 - The winbar changes only after the backend acknowledges the effective mode.
 - Security audit events distinguish requests, decisions, hard denials, and observations under YOLO.
 
-Terminal MCP should drive the real Neovim flow for each supported backend. Verification must inspect the mode picker,
+Use `tui-test` to drive the real Neovim flow for each supported backend. Verification must inspect the mode picker,
 winbar acknowledgement, approval float, permission-file mutation, provider restart, session resumption, and timeline
 audit events. Headless mocks cannot prove those interaction boundaries or operating-system enforcement.
 

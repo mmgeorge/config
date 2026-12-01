@@ -1003,7 +1003,22 @@ require("forge").setup({ diff_logging = false, harness_logging = false, harness 
 require("forge.views.harness").open()
 wait_until(function() return state.presentation and state.presentation.ready end, "Harness did not open", wait_options)
 assert(not state.capability.os_sandbox and not state.session.access.sandbox)
+local function permission_bar()
+  return vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar,
+    { use_winbar = true, maxwidth = 200 }).str
+end
+eq(state.tui_test, false)
+buffer.set(state.composer_buf, { "/tui" })
+require("forge.views.harness.controller").submit()
+wait_until(function() return state.tui_test == true and permission_bar():find("rxwt", 1, true) end,
+  "/tui did not enable tui-test or update the permission bar", wait_options)
 open_settings()
+eq(field("tui-test").value.value, true)
+change("tui-test", "<CR>")
+wait_until(function()
+  return state.tui_test == false and field("tui-test").value.value == false
+    and not permission_bar():find("rxwt", 1, true)
+end, "Permissions did not toggle tui-test off", wait_options)
 assert(field("sandbox").value.muted and not field("sandbox").value.disabled_reason)
 change("sandbox", "<CR>")
 wait_until(function() return state.access_preference.sandbox and field("sandbox").value.value end,

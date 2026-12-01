@@ -86,6 +86,9 @@ pub struct PortableSettings {
     pub automatic_checks: Option<bool>,
     /// Allows the root agent to edit project checks in this conversation.
     pub check_editing: Option<bool>,
+    /// Automatically allows reported tui-test commands unless a saved rule denies them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tui_test: Option<bool>,
     /// Selects compaction before accepted plan execution.
     pub plan_compact: Option<bool>,
     /// Overrides the duration of future approval requests.
@@ -141,6 +144,9 @@ impl PortableSettings {
         }
         if overriding.check_editing.is_some() {
             self.check_editing = overriding.check_editing;
+        }
+        if overriding.tui_test.is_some() {
+            self.tui_test = overriding.tui_test;
         }
         if overriding.plan_compact.is_some() {
             self.plan_compact = overriding.plan_compact;

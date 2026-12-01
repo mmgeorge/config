@@ -7,6 +7,7 @@ local routes = {
     settings = "session.configure", permission = "session.permission.set",
     check_preferences = "session.check.override", input_timeouts = "session.input.timeout.configure",
     check_editing = "session.check.editing.set",
+    tui_test = "session.tui_test.toggle",
   },
   compact_context = { default = "session.compact" },
   task = {

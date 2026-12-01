@@ -23,6 +23,8 @@ pub(crate) enum ConfigurationChange {
 pub(crate) enum PermissionChange {
     /// Authorize or forbid editing project check definitions in this session.
     SetCheckEditing { enabled: bool },
+    /// Reverse the session's permission to invoke tui-test.
+    ToggleTuiTest,
     /// Change root invocation access/approval policy, collecting affected work before replacement.
     ExecutionPolicy {
         change: crate::task::PermissionChange,
@@ -263,6 +265,8 @@ pub(crate) enum ConfigurationOutcome {
     },
     /// Effective session permission after applying the explicit selection.
     CheckEditing { enabled: bool },
+    /// Effective tui-test permission after toggling.
+    TuiTest { enabled: bool },
     /// Root execution policy committed and any required replacement was retained by the owner.
     ExecutionPolicy { disposition: InvocationDisposition },
     /// Effective automatic-check admission policy; existing run evidence remains unchanged.

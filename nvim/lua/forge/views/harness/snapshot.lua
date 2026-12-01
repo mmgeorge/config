@@ -103,6 +103,7 @@ function HarnessSnapshot.apply(state, result)
   state.show_token_usage = result.show_token_usage ~= false
   state.ask_model = result.ask_model or {}
   state.check_editing = result.check_editing == true
+  state.tui_test = result.tui_test == true
   state.checks_running = result.checks_running == true
   state.check_timing = result.check_timing or "after_queue"
   state.automatic_checks = result.automatic_checks == true

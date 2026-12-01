@@ -25,6 +25,8 @@ pub enum RuntimeMethod {
     SessionCheckDelete,
     #[serde(rename = "session.check.editing.set")]
     SessionCheckEditingSet,
+    #[serde(rename = "session.tui_test.toggle")]
+    SessionTuiTestToggle,
     #[serde(rename = "session.check.override")]
     SessionCheckOverride,
     #[serde(rename = "session.check.complete")]

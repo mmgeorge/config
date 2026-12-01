@@ -676,6 +676,11 @@ impl ProviderPermissionContext {
                 RequestDecision::Respond(PermissionResponse::Cancelled)
             }
             Err(error) => {
+                if let Some(disabled) =
+                    error.downcast_ref::<crate::provider::approval::TuiTestDisabled>()
+                {
+                    return refuse(Denial::policy(disabled.to_string()));
+                }
                 match error.downcast_ref::<crate::permissions::matcher::CommandAnalysisError>() {
                     // Analysis refused the command before any approval opened, so nothing has recorded
                     // the refusal on the tool row yet.

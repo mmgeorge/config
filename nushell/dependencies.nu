@@ -18,6 +18,11 @@ export const required = [
 ]
 
 export def install-required [--preview] {
+  install-package-dependencies --preview=$preview
+  install-tui-test --preview=$preview
+}
+
+def install-package-dependencies [--preview] {
   let missing = ($required | where {|dependency| (which $dependency.name | is-empty) })
   for dependency in ($required | where {|dependency| (which $dependency.name | is-not-empty) }) {
     print ($dependency.name + ': installed (skip)')
@@ -51,6 +56,28 @@ export def install-required [--preview] {
   }
   if $env.LAST_EXIT_CODE != 0 {
     error make {msg: 'Dependency batch installation failed. Check the package manager output and rerun to install remaining dependencies.'}
+  }
+}
+
+def install-tui-test [--preview] {
+  if (which tui-test | is-not-empty) {
+    print 'tui-test: installed (skip)'
+    return
+  }
+  print 'tui-test: missing (install)'
+  if $preview { return }
+
+  if $nu.os-info.name == 'windows' {
+    ^pwsh -NoProfile -NonInteractive -Command 'Invoke-RestMethod -Uri https://tui-test.dev/install.ps1 -ErrorAction Stop | Invoke-Expression -ErrorAction Stop'
+  } else {
+    ^brew tap microsoft/tui-test https://github.com/microsoft/tui-test
+    if $env.LAST_EXIT_CODE != 0 {
+      error make {msg: 'Could not add the microsoft/tui-test Homebrew tap.'}
+    }
+    ^brew install tui-test
+  }
+  if $env.LAST_EXIT_CODE != 0 {
+    error make {msg: 'tui-test installation failed. Check the installer output and rerun setup.'}
   }
 }
 

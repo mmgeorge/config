@@ -18,10 +18,32 @@ pub(crate) struct DirectoryPolicy {
 }
 
 impl DirectoryPolicy {
+    /// Resolve the live shell capability for the session that owns this invocation.
+    pub(crate) fn tui_test_enabled(&self) -> Result<bool> {
+        let Some(root) = &self.settings_root else {
+            return Ok(false);
+        };
+        Ok(SettingsStore::read_only(root)?
+            .get(&self.workspace.to_string_lossy(), &self.session_id, "")?
+            .desired
+            .tui_test
+            .unwrap_or(false))
+    }
+
     pub(crate) fn evaluate(
         &self,
         compiled: &CompiledPermissionDocument,
         request: &mut PermissionRequest,
+    ) -> Result<PermissionEvaluation> {
+        self.evaluate_with_tui_test(compiled, request, false)
+    }
+
+    /// Apply the scoped tui-test grant alongside ordinary filesystem authorization.
+    pub(crate) fn evaluate_with_tui_test(
+        &self,
+        compiled: &CompiledPermissionDocument,
+        request: &mut PermissionRequest,
+        allow_tui_test: bool,
     ) -> Result<PermissionEvaluation> {
         let compiled =
             CompiledPermissionDocument::compile(compiled.document.clone(), &self.workspace);
@@ -34,7 +56,7 @@ impl DirectoryPolicy {
             }
         }
         let access = self.effective_access()?;
-        let mut evaluation = compiled.evaluate(request)?;
+        let mut evaluation = compiled.evaluate_with_tui_test(request, allow_tui_test)?;
         let mut denied = evaluation.decision == PermissionDecision::Deny;
         for (target, original) in request.target_list.iter().zip(original_target_list) {
             if let Some(roots) = &access.effective_write_roots {

@@ -49,6 +49,7 @@ impl PreparationOrder {
                     | RuntimeMethod::SessionPermissionSet
                     | RuntimeMethod::SessionCompact
                     | RuntimeMethod::SessionCheckEditingSet
+                    | RuntimeMethod::SessionTuiTestToggle
                     | RuntimeMethod::SessionCheckOverride
                     | RuntimeMethod::SessionExchangeRollbackPrepare
                     | RuntimeMethod::SessionExchangeRecovery
