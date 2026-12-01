@@ -501,6 +501,7 @@ expansion choice survives incoming activity. Tools and file writes accumulate in
 even when they alternate. **Edits** counts operations and preserves their order,
 individual patches, pending status, and failure diagnostics. Repeated writes to one file
 remain separate operations. A new assistant thought or question branch starts a new section.
+When Copilot saves a truncated edit diff to disk, Forge shows the full patch if it can recover it.
 Steering stays inside the current commentary and divides its activity into ordered groups.
 Subsequent tools and edits remain under that commentary until the assistant starts another
 one. Question answers and clarifications still start separate branches.
@@ -851,6 +852,7 @@ Explicit steering sends the current composer text to the active response while
 preserving queued follow-ups. If the active turn ends before dispatch, the message
 keeps its priority for the next eligible interaction. Harness never automatically
 resends a message whose delivery is uncertain.
+`Ctrl-S` submits the prompt and returns the focused composer to Normal mode.
 Consecutive messages sent to an active steering queue are handed off in order
 without waiting for earlier acknowledgments. Each keeps its own delivery status;
 explicitly queued follow-ups still wait for the active work to finish.

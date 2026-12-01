@@ -575,9 +575,8 @@ pub(crate) fn visibility<'source>(
     if let Some(visibility) = cached.get() {
         return Ok(&visibility[filter.index()]);
     }
-    let modes =
-        forge_diff::syntax::DeclarationVisibility::analyze_modes(path, &presentation.plain)
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    let modes = forge_diff::syntax::DeclarationVisibility::analyze_modes(path, &presentation.plain)
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
     let modes = modes.map(|visibility| forge_diff::syntax::DeclarationVisibility {
         rows: presentation
             .plain_row

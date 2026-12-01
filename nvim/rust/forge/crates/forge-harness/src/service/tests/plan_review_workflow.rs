@@ -2065,25 +2065,48 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
         );
         let test_heading = format!("plan:design:file:{}", crate::plan::digest(path.as_bytes()));
         let snapshot = review.snapshot();
-        assert_eq!(snapshot.block.iter().any(|block| block.id.0 == test_heading), filter.show_tests);
-        assert_eq!(snapshot.block.iter().any(|block| block.id.0 == "plan:section:tests"), filter.show_tests);
+        assert_eq!(
+            snapshot
+                .block
+                .iter()
+                .any(|block| block.id.0 == test_heading),
+            filter.show_tests
+        );
+        assert_eq!(
+            snapshot
+                .block
+                .iter()
+                .any(|block| block.id.0 == "plan:section:tests"),
+            filter.show_tests
+        );
         let store = &fixture.controller.plan_review;
         store.insert(review, store.admit(document.clone())?)?;
-        let mixed = fixture.service.document(
-            Some(fixture.session_id.clone()),
-            PresentationRequest::PlanBody {
-                document: document.clone(),
-                saved_source_digest: saved_source_digest.clone(),
-                file: format!("plan:design:file:{}", crate::plan::digest(b"mixed.rs")),
-            },
-            &fixture.sink,
-        ).await?;
+        let mixed = fixture
+            .service
+            .document(
+                Some(fixture.session_id.clone()),
+                PresentationRequest::PlanBody {
+                    document: document.clone(),
+                    saved_source_digest: saved_source_digest.clone(),
+                    file: format!("plan:design:file:{}", crate::plan::digest(b"mixed.rs")),
+                },
+                &fixture.sink,
+            )
+            .await?;
         let mixed: BufferPatch = serde_json::from_value(mixed["patch"].clone())?;
-        let mixed = mixed.text_edit.iter().flat_map(|edit| edit.text.wire_rows()).collect::<Vec<_>>().join("\n");
+        let mixed = mixed
+            .text_edit
+            .iter()
+            .flat_map(|edit| edit.text.wire_rows())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(mixed.contains("pub fn production"));
         assert_eq!(mixed.contains("fn private_helper"), !public_only);
         assert_eq!(mixed.contains("use std::path::Path;"), filter.show_imports);
-        assert_eq!(mixed.contains("fn inline_case"), filter.show_tests && !public_only);
+        assert_eq!(
+            mixed.contains("fn inline_case"),
+            filter.show_tests && !public_only
+        );
         if filter.show_imports {
             let result = fixture
                 .service
@@ -2404,10 +2427,7 @@ async fn behavior_bodies_open_in_full_and_fold_at_their_signatures() -> Result<(
     }));
     for (row, start) in [
         (separator, 4),
-        (
-            visible("      ... # existing request handling").unwrap(),
-            6,
-        ),
+        (visible("      ... # existing request handling").unwrap(), 6),
     ] {
         assert!(row.metadata.visible_decoration.iter().any(|span| {
             span.capture == "Comment"

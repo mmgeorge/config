@@ -124,6 +124,7 @@ pub async fn run(
     };
     let decoder =
         CopilotEventDecoder::new(sink.invocation_scope()?.clone(), options.workspace.clone())
+            .with_spill_directory(owned_session.generation.spill_directory())
             .with_callbacks(native_callbacks)
             .with_instructions(owned_session.instructions.clone())
             .with_reported_event_types(options.reported_event_types.clone())

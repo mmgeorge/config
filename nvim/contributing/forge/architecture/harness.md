@@ -373,6 +373,8 @@ Lua owns the unsent draft, and typing sends nothing to Rust. Ctrl-S captures the
 
 Pasted file paths import through `session.attachment.import` into the object store. The composer keeps attachments separate from the text, so text never carries a hidden attachment URL.
 
+The submit binding waits for preceding paste events before reading the draft. It leaves Insert mode when an ordinary prompt passes the composer checks, and only if the submitting composer is still focused. A blocked or stale submission does not change the editor mode.
+
 ### Steering consumption
 
 A provider acknowledges steering when it owns the message, which can precede the model call that reads it by the remainder of the current call. A row drawn at acknowledgement therefore claimed the model was steered before output it produced without the message. `ExchangeInput::consumption` records what Harness actually holds: `Consumed` (the provider reported the input inside its turn, or the input never needed a report, such as plan feedback and question answers), `AwaitingConsumption { invocation }` (the provider acknowledged receipt under that invocation), or `Unconfirmed` (the exchange settled, or recovery closed the invocation, without a report). Consumption means positive provider evidence that the input joined processing; neither acceptance nor a turn's covered inputs establishes it, because adapters build coverage from accepted attempts and a terminal result can describe interruption or failure.

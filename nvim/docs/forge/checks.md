@@ -88,6 +88,8 @@ command log.
 
 A Rust workspace that prepares SDKs before running tests can set `rust_nextest.nextest_command` to a command prefix such as `["cargo", "tasks", "test"]`. Forge forwards Nextest’s version, listing, and execution arguments to that command. Static test discovery reads Cargo metadata and Rust source directly.
 
+The built-in `rust_format` adapter checks or applies Rust formatting. It uses nightly rustfmt for changed or explicitly selected files and never follows child modules in that mode. Request `all: true` for a workspace-wide `cargo fmt --all` run. Set `rust_format.edition` when scoped files use an edition other than `2024`.
+
 Test checks configured with an adapter report individual cases. Their live status
 shows the finished and planned case counts, failed cases, and the current phase.
 Completed cases are grouped by the parent labels supplied by the adapter; Harness

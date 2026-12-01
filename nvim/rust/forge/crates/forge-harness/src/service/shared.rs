@@ -273,21 +273,25 @@ async fn settings(
                 resource
                     .iter()
                     .map(|resource| match resource {
-                        crate::settings::ImportedResource::Skill { .. } => CapabilityId::SkillMutation,
+                        crate::settings::ImportedResource::Skill { .. } => {
+                            CapabilityId::SkillMutation
+                        }
                         crate::settings::ImportedResource::Mcp { .. } => CapabilityId::McpMutation,
                     })
                     .collect(),
-                || settings.import_operation(
-                    revision,
-                    crate::settings::SettingTarget {
-                        scope,
-                        workspace: &workspace,
-                        session: session_key,
-                    },
-                    &resource,
-                    &operation_id,
-                    &receipt,
-                ),
+                || {
+                    settings.import_operation(
+                        revision,
+                        crate::settings::SettingTarget {
+                            scope,
+                            workspace: &workspace,
+                            session: session_key,
+                        },
+                        &resource,
+                        &operation_id,
+                        &receipt,
+                    )
+                },
             )
             .await?
         } else {
@@ -344,17 +348,19 @@ async fn settings(
                 .into_iter()
                 .flatten()
                 .collect(),
-                || settings.update_operation(
-                    revision,
-                    crate::settings::SettingTarget {
-                        scope,
-                        workspace: &workspace,
-                        session: session_key,
-                    },
-                    &desired,
-                    &operation_id,
-                    &receipt,
-                ),
+                || {
+                    settings.update_operation(
+                        revision,
+                        crate::settings::SettingTarget {
+                            scope,
+                            workspace: &workspace,
+                            session: session_key,
+                        },
+                        &desired,
+                        &operation_id,
+                        &receipt,
+                    )
+                },
             )
             .await?
         }
@@ -383,7 +389,10 @@ async fn commit_resource_settings<T>(
 ) -> Result<T> {
     if let Some(controller) = controller.filter(|_| !changes.is_empty()) {
         let request = controller.catalog_request.read().await.clone();
-        return controller.provider_handle().commit_resource_settings(request, &changes, commit).await;
+        return controller
+            .provider_handle()
+            .commit_resource_settings(request, &changes, commit)
+            .await;
     }
     commit()
 }

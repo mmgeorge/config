@@ -640,7 +640,10 @@ mod tests {
             Some("antigravity")
         );
         assert!(!root.path().join(RETIRED_SETTINGS_DIRECTORY).exists());
-        assert_eq!(take_reset_notice(root.path())?.as_deref(), Some(RESET_NOTICE));
+        assert_eq!(
+            take_reset_notice(root.path())?.as_deref(),
+            Some(RESET_NOTICE)
+        );
         Ok(())
     }
 

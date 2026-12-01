@@ -562,7 +562,7 @@ mod tests {
         (
             SessionIntake::new(
                 SessionEventStream::fixture(receiver, producer),
-                ClientGeneration::new(client),
+                ClientGeneration::new(client, None),
             ),
             sender,
         )

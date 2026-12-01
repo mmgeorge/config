@@ -4,6 +4,7 @@ pub mod events;
 mod interface;
 mod process;
 mod result;
+mod rust_format;
 mod rust_nextest;
 mod script;
 
@@ -20,5 +21,6 @@ pub use interface::{
 };
 pub use process::{AdapterProcess, AdapterProcesses, ProcessSpec};
 pub use result::{AdapterProgress, AdapterResult};
+pub use rust_format::{RustFormatAdapter, RustFormatOptions};
 pub use rust_nextest::{RustNextestAdapter, RustNextestOptions};
 pub use script::{ScriptAdapter, ScriptAdapterConfig};

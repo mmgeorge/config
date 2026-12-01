@@ -588,7 +588,11 @@ impl std::fmt::Display for ProviderError {
             Self::Delivery(error) => std::fmt::Display::fmt(error, formatter),
             Self::Explained { cause, explanation } => match cause.as_ref() {
                 Self::Failure(failure) if failure.kind() == ProviderFailureKind::Authentication => {
-                    write!(formatter, "provider {:?} failed: {explanation}", failure.operation())
+                    write!(
+                        formatter,
+                        "provider {:?} failed: {explanation}",
+                        failure.operation()
+                    )
                 }
                 _ => write!(formatter, "{cause}: {explanation}"),
             },

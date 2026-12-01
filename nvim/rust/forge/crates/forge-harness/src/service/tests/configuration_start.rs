@@ -14,17 +14,20 @@ use std::time::Duration;
 #[tokio::test]
 async fn model_catalog_failure_does_not_fence_session_configuration() -> Result<()> {
     use crate::exchange::command::{CommandFailure, ConfigurationRejection, ExecuteCommandError};
-    use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
+    use forge_provider_api::{
+        ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+    };
 
     let root = tempfile::tempdir()?;
     crate::checks::configure_fixture(root.path());
-    let provider_id = forge_providers::registry::nonselectable_id().context("no fixture provider")?;
+    let provider_id =
+        forge_providers::registry::nonselectable_id().context("no fixture provider")?;
     let descriptor = forge_providers::registry::descriptor(&provider_id)?;
     let fail_catalog = Arc::new(AtomicBool::new(true));
-    let native = crate::provider::test_support::EventFixtureProvider::new(
-        descriptor,
-        |_, _, _, _| async { panic!("model configuration must not dispatch a native prompt") },
-    );
+    let native =
+        crate::provider::test_support::EventFixtureProvider::new(descriptor, |_, _, _, _| async {
+            panic!("model configuration must not dispatch a native prompt")
+        });
     native.with_models(vec![serde_json::from_value(json!({
         "id":"fixture-model", "reasoning":["low","high"],
         "context_window":[], "vision":false, "is_default":true,
@@ -63,17 +66,25 @@ async fn model_catalog_failure_does_not_fence_session_configuration() -> Result<
         params: json!({"model":"fixture-model","effort":"high","session_policy":true}),
     };
     let result = controller
-        .execute_command(super::super::native_settings::decode_command(&request)?, &sink)
+        .execute_command(
+            super::super::native_settings::decode_command(&request)?,
+            &sink,
+        )
         .await;
     ensure!(matches!(
         result,
-        Err(ExecuteCommandError::Failed(CommandFailure::ConfigurationRejected(
-            ConfigurationRejection::Provider(ProviderFailureKind::Timeout)
-        )))
+        Err(ExecuteCommandError::Failed(
+            CommandFailure::ConfigurationRejected(ConfigurationRejection::Provider(
+                ProviderFailureKind::Timeout
+            ))
+        ))
     ));
     fail_catalog.store(false, Ordering::Release);
     controller
-        .execute_command(super::super::native_settings::decode_command(&request)?, &sink)
+        .execute_command(
+            super::super::native_settings::decode_command(&request)?,
+            &sink,
+        )
         .await?;
     ensure!(controller.broker.lock().await.snapshot()?.session.effort == "high");
     controller.input_stopping.store(true, Ordering::Release);

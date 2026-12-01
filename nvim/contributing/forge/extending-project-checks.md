@@ -1,6 +1,6 @@
 # Extending project checks
 
-Check adapters own package mapping, test selection, discovery, and translation of tool output. Harness owns process lifetime, protocol validation, coverage, and presentation. Read the compiled adapter catalog before adding a runner: use an applicable built-in adapter when one is available, or implement the script protocol for the category.
+Check adapters own package mapping, test selection, discovery, and translation of tool output. Harness owns process lifetime, protocol validation, coverage, and presentation. Use a direct command when its exit status is sufficient. If the check needs an adapter, prefer a built-in from the compiled catalog, then reuse an existing compatible script adapter. Write a new script only when those options cannot meet the check's requirements.
 
 [Project checks](../../docs/forge/checks.md) in the user docs defines agent-facing selection and inspection. [Project checks](architecture/project-checks.md) in the architecture docs covers selection and the completion gate. The adapter types under `checks/adapter/` define the implemented protocol.
 
@@ -18,6 +18,16 @@ Enable check editing before publishing through `check_definition_edit`. Publishi
 6. Publish the complete definition map and any managed `.forge/checks/` helpers through `check_definition_edit`, preserving unrelated configuration. Run the saved check through Harness after publication.
 
 Categories set default priority, not dependencies: typecheck, test, format, lint, build, then custom. Every action declares its category; `check` has been renamed to `typecheck`. Declare `after` only when a check needs a successful prerequisite, such as a built host executable. Existing plain commands in contract categories must migrate through the revision-checked configuration workflow; loading configuration never rewrites them. Custom commands receive closed stdin. The removed callback mode, `input: true`, fails with a named migration error; use named argv inputs or an adapter.
+
+Run documented local setup directly, subject to normal permissions. Generate fixtures and prepare other inputs before the first operation that consumes them, including discovery if it needs those inputs. Do not add a check, prerequisite, or launcher wrapper solely to perform local setup; run validation through the saved check.
+
+When a saved check only needs to run an existing command and report its exit status, use a `custom` action with literal argv and the appropriate `directory`. For example, use `"command": ["cargo", "tasks", "build", "parquet"]` directly if success means the bundle builds and installs. Use a typed adapter if the check needs structured diagnostics, artifact reporting, or selection; do not write a script just to relay command output and status.
+
+## Selection requirements
+
+Implement every selection the adapter accepts. For path-based checks, exercise one file, multiple files, changed-file selection, and explicit full context through Harness. For tests, exercise the advertised item and affected-path selections. Reject invalid or unresolved selections rather than treating them as full context. Read-only checks may expand to their tool's natural unit, such as the Cargo package that owns a file, but must report why coverage widened.
+
+A scoped apply must not modify files outside its selection. If the underlying tool cannot write within that scope, reject the request before starting it. Verify this with a fixture that puts an unselected file needing the same fix next to a selected file; assert that apply leaves the unselected file byte-for-byte unchanged.
 
 ## Rust nextest
 
@@ -44,11 +54,17 @@ Static discovery reads offline Cargo metadata and follows Rust module declaratio
 
 Selections accept discovered package, binary, module, or case IDs. Affected files select their owning package and its reverse dependencies; workspace control files and files without a package owner widen to the whole workspace with a reason. Large explicit selections are resolved through bounded list requests. A selection covering every eligible runtime case in a binary compresses to that binary; a partial selection whose final filter exceeds 8 KiB fails without widening. Parent selections reuse their complete list inventory, while case and module selections need a second inventory pass. The adapter retains native output in the command log and translates reported case output, failures, durations, and panic locations. When different target kinds produce identical native event names, separate binary executions preserve their distinct case IDs.
 
-Set `nextest_command` to a literal executable and argument prefix when the workspace prepares its own test environment, for example `["cargo", "tasks", "test"]`. The default is `["cargo", "nextest"]`. Forge appends the version probe, list, or run arguments and reads Nextest output from stdout. A wrapper must preserve arguments, stdout and the exit status. Send setup diagnostics to stderr. Static discovery always uses Cargo metadata directly.
+The default launcher is `["cargo", "nextest"]`. Use `nextest_command` when the project requires a different launcher, for example `["cargo", "tasks", "test"]`. Forge appends the version probe, list, or run arguments and reads Nextest output from stdout. The launcher must preserve arguments, stdout, and the exit status. Send setup diagnostics to stderr. Static discovery always uses Cargo metadata directly.
 
 Options also accept `features`, `all_features`, and `cargo_args`. Extra build arguments are restricted to target selectors (`--lib`, `--bins`, `--bin`, `--tests`, `--test`, `--examples`, `--example`, `--benches`, `--bench`, `--all-targets`), `--no-default-features`, `--offline`, `--frozen`, `--target`, `--target-dir`, and `--build-jobs` (also accepted as `--jobs`/`-j`). Target names support Cargo's Unix globs; invalid patterns are rejected when saving the definition. Flags that select packages, replace the filter, set profiles, enable retries, or change the output protocol are rejected. Cargo and nextest must already be installed. Offline metadata failure is reported without an online retry.
 
 Exact discovery and execution require cargo-nextest **0.9.151** or later and verify the installed version before listing tests. The adapter pins `libtest-json-plus` format **0.1**; newer versions must still provide that protocol. Static discovery requires Cargo but does not launch nextest. Compilation and version-policy failures report the native exit code and up to 16 KiB of raw stderr, decoded safely with an explicit omitted-byte count; full output remains in the command log. Successful cases retain only the per-case output supplied by nextest's reporter.
+
+## Rust formatting
+
+Use `"adapter": { "rust_format": { "edition": "2024" } }` with category `format`. Set the trigger to the Rust source files the check owns; Harness then passes only changed files from that set for task-scoped runs. The edition option controls file-scoped rustfmt, defaults to `2024`, and accepts `2015`, `2018`, `2021`, or `2024`.
+
+File-scoped runs require nightly rustfmt for `--skip-children`. The adapter rejects invalid or non-Rust selections instead of widening them. Use `all: true` to run `cargo fmt --all` in the check directory; Cargo selects each crate's edition in that mode.
 
 ## Source map
 

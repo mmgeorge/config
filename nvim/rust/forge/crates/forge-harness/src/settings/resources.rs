@@ -228,12 +228,8 @@ mod test {
             approval_mode: ApprovalMode::Ask,
             provider_session_id: None,
         };
-        let resources = SessionResources::load(
-            root.path(),
-            &request,
-            "antigravity",
-            "antigravity-cli",
-        )?;
+        let resources =
+            SessionResources::load(root.path(), &request, "antigravity", "antigravity-cli")?;
         let legacy = resources
             .mcp
             .iter()
@@ -241,10 +237,12 @@ mod test {
             .expect("incompatible server remains visible");
         assert!(legacy.enabled);
         assert_eq!(legacy.status, McpStatus::Unavailable);
-        assert!(legacy
-            .status_detail
-            .as_ref()
-            .is_some_and(|reason| reason.as_str().contains("legacy SSE")));
+        assert!(
+            legacy
+                .status_detail
+                .as_ref()
+                .is_some_and(|reason| reason.as_str().contains("legacy SSE"))
+        );
         assert_eq!(resources.launch.len(), 1);
         assert_eq!(resources.launch[0].name, "supported");
         Ok(())

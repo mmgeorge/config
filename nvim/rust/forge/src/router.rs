@@ -1032,7 +1032,8 @@ impl HostRouter {
                     )?;
                 }
                 let remote = std::sync::Arc::clone(&self.host.github_remote);
-                let comparison_changed = self.host
+                let comparison_changed = self
+                    .host
                     .review
                     .header(&params.document, params.directory, remote)
                     .await?;

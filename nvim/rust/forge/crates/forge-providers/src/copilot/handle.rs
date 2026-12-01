@@ -51,9 +51,15 @@ pub(super) enum Withdrawal {
 
 impl CopilotClient {
     /// Bind a native transport to its single shared health generation.
-    pub(crate) fn new(inner: github_copilot_sdk::Client) -> Self {
+    pub(super) fn new(
+        inner: github_copilot_sdk::Client,
+        spill_directory: Option<super::file_change::SpillDirectory>,
+    ) -> Self {
         Self {
-            generation: super::client_generation::ClientGeneration::new(inner.clone()),
+            generation: super::client_generation::ClientGeneration::new(
+                inner.clone(),
+                spill_directory,
+            ),
             inner,
         }
     }
@@ -1412,7 +1418,7 @@ mod tests {
                 }}),
             ]
         });
-        let client = CopilotClient::new(client);
+        let client = CopilotClient::new(client, None);
         let error = client
             .models()
             .with_subscriber(subscriber)

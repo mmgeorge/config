@@ -5939,6 +5939,46 @@ mod retained_recovery_tests {
             .unwrap();
     }
 
+    /// A preview cut inside a hunk still publishes the complete native file change.
+    #[tokio::test(start_paused = true)]
+    async fn truncated_edit_reports_complete_file_change() {
+        let (provider, opened, _root, _peer) = opened_helper_fixture(
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
+            AbortAcknowledgement::Success,
+            None,
+            HelperBehavior::CreatedFileWithSpill,
+        )
+        .await;
+        let binding = opened.binding.id;
+        let mut events = opened.events;
+        let published = completed_turn_events(&provider, &binding, &mut events, "created").await;
+        let changes = published.iter().find_map(|event| match event {
+            ProviderEvent::Item {
+                event:
+                    forge_provider_api::ItemEvent::Tool {
+                        event: forge_provider_api::ToolItemEvent::Changes(changes),
+                    },
+                ..
+            } => Some(changes.file.as_slice()),
+            _ => None,
+        });
+        let [change] = changes.expect("publish the spill file's complete diff") else {
+            panic!("expected exactly one file change");
+        };
+        assert_eq!(change.path, "notes/wave.txt");
+        assert_eq!(
+            change.kind,
+            forge_provider_api::change::ProviderChangeKind::Add
+        );
+        assert_eq!(change.diff, "@@ -1,0 +1,1 @@\n+wave\n");
+        provider
+            .thread_close(context("spill-close"), &binding)
+            .await
+            .unwrap();
+        provider.shutdown(context("spill-shutdown")).await.unwrap();
+    }
+
     /// Each turn builds its own decoder, so the reported-type memory belongs to the binding.
     #[tokio::test(start_paused = true)]
     async fn unapplied_notification_type_warns_once_per_binding() {
@@ -6083,6 +6123,8 @@ mod retained_recovery_tests {
         /// Create `notes/wave.txt` in the binding's workspace and report a notification type the
         /// adapter does not apply, then complete.
         CreatedFile,
+        /// Report the same edit through a truncated preview and a saved full diff.
+        CreatedFileWithSpill,
         /// Accept the sent message without starting its turn; the test publishes the start once
         /// it sets the flag. An abort before the start leaves the message queued, so the peer
         /// reports the abort and then runs the turn anyway, as Copilot does; an abort after the
@@ -6218,7 +6260,7 @@ mod retained_recovery_tests {
                 "lifecycle-fixture",
             ))
             .await
-            .attach_streams(reader, writer, root.path().to_owned())
+            .attach_streams(reader, writer, root.path().to_owned(), None)
             .await
             .unwrap();
         let reopened = provider
@@ -6517,6 +6559,13 @@ mod retained_recovery_tests {
             .replace('\\', "/");
         let mut send_count = 0_usize;
         let mut compaction_count = 0_usize;
+        let spill_directory = matches!(helper_behavior, HelperBehavior::CreatedFileWithSpill)
+            .then(|| super::super::file_change::SpillDirectory::new().unwrap());
+        let spill_path = spill_directory.as_ref().map(|directory| {
+            directory
+                .path()
+                .join("1796081576645-copilot-tool-output-1495a57056aa48fdb64052c7fd79f082.txt")
+        });
         let (reader, writer, peer) = super::super::test_peer::streams(move |request| {
             let result = match request["method"].as_str().unwrap() {
                 "status.get" => json!({"version":"1.0.103"}),
@@ -6550,7 +6599,12 @@ mod retained_recovery_tests {
                 "session.send" if matches!(helper_behavior, HelperBehavior::DeferredStart(_)) => {
                     json!({"messageId":"accepted-input"})
                 }
-                "session.send" if matches!(helper_behavior, HelperBehavior::CreatedFile) => {
+                "session.send"
+                    if matches!(
+                        helper_behavior,
+                        HelperBehavior::CreatedFile | HelperBehavior::CreatedFileWithSpill
+                    ) =>
+                {
                     send_count += 1;
                     let id = |name: &str| format!("{name}-{send_count}");
                     let notification = |name: &str, parent: Value, kind: &str, data: Value| {
@@ -6563,6 +6617,16 @@ mod retained_recovery_tests {
                     let diff = format!(
                         "\ndiff --git a/{created_file} b/{created_file}\ncreate file mode 100644\nindex 0000000..0000000\n--- a/dev/null\n+++ b/{created_file}\n@@ -1,0 +1,2 @@\n+wave\n+\n\n"
                     );
+                    let diff = if let Some(filename) = &spill_path {
+                        std::fs::write(filename, &diff).unwrap();
+                        let (preview, _) = diff.split_once("+wave").unwrap();
+                        format!(
+                            "{preview}+wa\n\n[Truncated — full output (0.3 KB) temporarily saved to {}]",
+                            filename.display()
+                        )
+                    } else {
+                        diff
+                    };
                     return vec![
                         super::super::test_peer::response(
                             request,
@@ -6803,7 +6867,7 @@ mod retained_recovery_tests {
                 "lifecycle-fixture",
             ))
             .await
-            .attach_streams(reader, writer, root.path().to_owned())
+            .attach_streams(reader, writer, root.path().to_owned(), spill_directory)
             .await
             .unwrap();
         let access = forge_provider_api::access::AccessPolicy {
@@ -6869,7 +6933,7 @@ mod retained_recovery_tests {
             let thread_id = forge_provider_api::testing::root_thread(name);
             let runtime = provider.binding_runtime(&thread_id).await;
             runtime
-                .attach_streams(reader, writer, root.path().to_owned())
+                .attach_streams(reader, writer, root.path().to_owned(), None)
                 .await
                 .unwrap();
             let binding = provider
@@ -6944,7 +7008,7 @@ mod retained_recovery_tests {
                 });
                 let root = tempfile::tempdir().unwrap();
                 let provider = CopilotProvider::new(Vec::new(), root.path().to_owned()).unwrap();
-                provider.runtime.attach_streams(reader, writer, root.path().to_owned()).await.unwrap();
+                provider.runtime.attach_streams(reader, writer, root.path().to_owned(), None).await.unwrap();
                 let submission = forge_provider_api::SubmissionId::try_from("submission").unwrap();
                 let attempt = forge_provider_api::DeliveryAttemptId::new("attempt").unwrap();
                 let token = super::super::prompt::sending_recovery_token(

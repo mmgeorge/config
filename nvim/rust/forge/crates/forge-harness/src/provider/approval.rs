@@ -2766,6 +2766,30 @@ mod test {
         Ok(())
     }
 
+    /// Honor another host's grant without prompting again or retiring this turn.
+    #[tokio::test]
+    async fn shared_grant_is_visible_before_requesting_approval() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("permissions.json");
+        let coordinator = PermissionCoordinator::load(&path, directory.path())?;
+        let original = coordinator.store().read().unwrap().revocation_epoch();
+        let mut other = PermissionStore::load(&path, directory.path())?;
+        other.set_rule_list(&[(CATEGORY_BASH.into(), "probe".into(), PermissionDecision::Allow)])?;
+        let request = normalized_permission(
+            "shared-grant",
+            vec![PermissionTarget::Command {
+                command: "probe".into(),
+                shell: None,
+            }],
+        );
+        assert_eq!(
+            coordinator.authorize(ApprovalMode::Deny, request, None, None).await?,
+            ApprovalResolution::AllowOnce
+        );
+        assert_eq!(coordinator.store().read().unwrap().revocation_epoch(), original);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn shell_parse_errors_never_open_approval_or_change_permission_rules() {
         let directory = tempfile::tempdir().unwrap();

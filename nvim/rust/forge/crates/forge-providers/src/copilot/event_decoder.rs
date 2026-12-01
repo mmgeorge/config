@@ -85,6 +85,7 @@ impl ReportedEventTypes {
 pub struct CopilotEventDecoder {
     scope: InvocationScope,
     workspace: String,
+    spill_directory: Option<std::sync::Arc<super::file_change::SpillDirectory>>,
     root_thread: Option<String>,
     turn: HashMap<String, NativeTurn>,
     message: CopilotMessageStore,
@@ -124,6 +125,7 @@ impl CopilotEventDecoder {
         Self {
             scope,
             workspace,
+            spill_directory: None,
             root_thread: None,
             turn: HashMap::new(),
             message: Default::default(),
@@ -149,6 +151,15 @@ impl CopilotEventDecoder {
             reported_event_types: Default::default(),
             instructions: Default::default(),
         }
+    }
+
+    /// Restrict spill recovery to the SDK client that owns these native events.
+    pub(super) fn with_spill_directory(
+        mut self,
+        directory: Option<std::sync::Arc<super::file_change::SpillDirectory>>,
+    ) -> Self {
+        self.spill_directory = directory;
+        self
     }
 
     /// Share startup discovery and per-turn read deduplication across this binding's decoders.
@@ -1658,10 +1669,13 @@ impl CopilotEventDecoder {
             && !tool.has_changes
             && tool.invocation.kind == NativeToolKind::FileChange
         {
-            match super::file_change::from_output(
+            match super::file_change::from_result(
                 text.as_deref().unwrap_or_default(),
                 &self.workspace,
-            ) {
+                self.spill_directory.as_deref(),
+            )
+            .await
+            {
                 Ok(reported) => changes = reported,
                 Err(_) => {
                     sink.send_wait(AdapterActivity::Warning(

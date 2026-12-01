@@ -190,7 +190,9 @@ impl From<&SteeringRequest> for SteeringRequestIdentity {
         Self {
             scope: scope.clone(),
             delivery,
-            dispatch: dispatch.as_ref().map(crate::submission::DispatchReporter::identity),
+            dispatch: dispatch
+                .as_ref()
+                .map(crate::submission::DispatchReporter::identity),
             input: input.clone(),
             attachments: attachments.clone(),
         }

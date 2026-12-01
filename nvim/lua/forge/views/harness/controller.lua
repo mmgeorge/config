@@ -2701,6 +2701,7 @@ function M.submit()
     return
   end
   if not admit_execution(state) then return end
+  if vim.api.nvim_get_current_win() == state.composer_win then vim.cmd.stopinsert() end
   if state.selected_agent_run_id then
     prompt_history.record(text)
     M.agent_action("followup", state.selected_agent_run_id, text)

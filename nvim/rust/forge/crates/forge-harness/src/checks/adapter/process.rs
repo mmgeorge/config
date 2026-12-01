@@ -58,12 +58,7 @@ impl AdapterProcesses {
 
     /// Start an owned process with concurrent stdin delivery and stdout/stderr drainage.
     pub async fn spawn(&self, spec: ProcessSpec<'_>) -> Result<AdapterProcess, AdapterError> {
-        if *self.cancelled.borrow() {
-            return Err(AdapterError::Cancelled);
-        }
-        if Instant::now() >= self.deadline {
-            return Err(AdapterError::Timeout);
-        }
+        self.active()?;
         let mut log = tokio::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -94,12 +89,7 @@ impl AdapterProcesses {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         // Opening logs may consume the remaining budget; never launch after that boundary.
-        if *self.cancelled.borrow() {
-            return Err(AdapterError::Cancelled);
-        }
-        if Instant::now() >= self.deadline {
-            return Err(AdapterError::Timeout);
-        }
+        self.active()?;
         let owner = self.owner.clone();
         let mut child = match &owner {
             Some(owner) => owner.spawn(command),
@@ -208,6 +198,17 @@ impl AdapterProcesses {
             pending: Vec::new(),
         })
     }
+
+    /// Reject new work after the owner's cancellation or deadline.
+    pub(super) fn active(&self) -> Result<(), AdapterError> {
+        if *self.cancelled.borrow() {
+            return Err(AdapterError::Cancelled);
+        }
+        if Instant::now() >= self.deadline {
+            return Err(AdapterError::Timeout);
+        }
+        Ok(())
+    }
 }
 
 /// Supply fixed argv and protocol input for an owned adapter invocation.
@@ -229,6 +230,15 @@ pub struct AdapterProcess {
 }
 
 impl AdapterProcess {
+    /// Collect stdout byte for byte before waiting for a formatter's exit status.
+    pub(super) async fn stdout_bytes(&mut self) -> Vec<u8> {
+        let mut bytes = std::mem::take(&mut self.pending);
+        while let Some(chunk) = self.stdout.recv().await {
+            bytes.extend(chunk);
+        }
+        bytes
+    }
+
     /// Read one UTF-8 stdout line, bounded independently of command log retention.
     pub async fn next_line(&mut self) -> Result<Option<String>, AdapterError> {
         loop {

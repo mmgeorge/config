@@ -27,7 +27,13 @@ pub(super) fn decode_arguments(raw: &Value) -> Cow<'_, Value> {
 pub(super) fn is_command_name(name: &str) -> bool {
     matches!(
         tool_name(name).as_str(),
-        "bash" | "powershell" | "pwsh" | "shell" | "exec_command" | "run_command" | "run_shell_command"
+        "bash"
+            | "powershell"
+            | "pwsh"
+            | "shell"
+            | "exec_command"
+            | "run_command"
+            | "run_shell_command"
     )
 }
 
@@ -77,7 +83,10 @@ pub(super) fn command_arguments<'input>(
 }
 
 /// Derive the initial item category and current descriptor from a merged ACP snapshot.
-pub(super) fn normalize_descriptor(snapshot: &Value, workspace: &str) -> (ToolKind, ToolDescriptor) {
+pub(super) fn normalize_descriptor(
+    snapshot: &Value,
+    workspace: &str,
+) -> (ToolKind, ToolDescriptor) {
     let native_kind = snapshot["kind"].as_str();
     let title = snapshot["title"].as_str().unwrap_or("Tool");
     let name = snapshot["name"].as_str().unwrap_or(title);

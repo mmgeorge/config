@@ -340,6 +340,7 @@ mod tests {
         let mut first_host = PermissionStore::load(&path, directory.path())?;
         let mut second_host = PermissionStore::load(&path, directory.path())?;
 
+        let pending_epoch = second_host.revocation_epoch();
         first_host.commit_approval(
             &first_host.revocation_epoch(),
             &[rule(CATEGORY_TOOL, "first", PermissionDecision::Allow)],
@@ -363,6 +364,7 @@ mod tests {
             second_host.compiled().document.permission[CATEGORY_TOOL].get("first"),
             Some(&PermissionDecision::Allow)
         );
+        second_host.commit_approval(&pending_epoch, &[], || Ok(()))?;
         Ok(())
     }
 

@@ -149,7 +149,9 @@ async fn unsupported_live_resource_edits_preserve_settings() -> Result<()> {
         r#"{"mcpServers":{"fixture-server":{"type":"http","url":"http://localhost/mcp"}}}"#,
     )?;
     let service = service();
-    let opened = service.open_session(1, initialize(&fixture, "mock")).await?;
+    let opened = service
+        .open_session(1, initialize(&fixture, "mock"))
+        .await?;
     let session_id = opened.result().context("session result missing")?["session"]["id"]
         .as_str()
         .context("session id missing")?
@@ -165,20 +167,25 @@ async fn unsupported_live_resource_edits_preserve_settings() -> Result<()> {
         |_request, _sink, _start, _cancelled| async {
             Err(crate::provider::ProviderError::Cancelled)
         },
-    ).with_session_open({
+    )
+    .with_session_open({
         let opening = opening.clone();
         let finish_open = finish_open.clone();
         move |request| {
             let opening = opening.clone();
             let finish_open = finish_open.clone();
             async move {
-                assert_eq!(request.configuration.resources.mcp[0].name, "fixture-server");
+                assert_eq!(
+                    request.configuration.resources.mcp[0].name,
+                    "fixture-server"
+                );
                 opening.add_permits(1);
                 finish_open.acquire().await.unwrap().forget();
                 Ok(())
             }
         }
-    }).with_session_configure(|_, configuration| async move {
+    })
+    .with_session_configure(|_, configuration| async move {
         assert_eq!(configuration.resources.mcp[0].name, "fixture-server");
         Ok(())
     });
@@ -210,7 +217,10 @@ async fn unsupported_live_resource_edits_preserve_settings() -> Result<()> {
     response_for(&mut output, 2).await?;
     let opened_settings = settings.get(&workspace, &session_id, "mock")?;
     assert_eq!(opened_settings.revision, revision + 1);
-    assert_eq!(opened_settings.desired.skill.get("fixture-skill"), Some(&false));
+    assert_eq!(
+        opened_settings.desired.skill.get("fixture-skill"),
+        Some(&false)
+    );
 
     let request = controller.broker.lock().await.provider_request(
         crate::provider::ProviderInput::from_user_text(""),
@@ -231,10 +241,16 @@ async fn unsupported_live_resource_edits_preserve_settings() -> Result<()> {
         &sink,
     ));
     assert!(futures_util::poll!(concurrent_edit.as_mut()).is_pending());
-    assert_eq!(settings.get(&workspace, &session_id, "mock")?.revision, opened_settings.revision);
+    assert_eq!(
+        settings.get(&workspace, &session_id, "mock")?.revision,
+        opened_settings.revision
+    );
     // Stopping a prepared prompt drops this waiter while the adapter's exact open remains owned.
     drop(open);
-    assert_eq!(concurrent_edit.await.unwrap_err().to_string(), "unsupported provider capability: ResourceSelection");
+    assert_eq!(
+        concurrent_edit.await.unwrap_err().to_string(),
+        "unsupported provider capability: ResourceSelection"
+    );
 
     for (id, method, params) in [
         (
@@ -281,10 +297,16 @@ async fn unsupported_live_resource_edits_preserve_settings() -> Result<()> {
             &sink,
         )
         .await?;
-    assert_eq!(response_for(&mut output, 5).await?["result"]["state"], "saved");
+    assert_eq!(
+        response_for(&mut output, 5).await?["result"]["state"],
+        "saved"
+    );
     let saved = settings.get(&workspace, &session_id, "mock")?;
     assert_eq!(saved.revision, opened_settings.revision + 1);
-    assert_eq!(saved.desired.mcp.values().copied().collect::<Vec<_>>(), [false]);
+    assert_eq!(
+        saved.desired.mcp.values().copied().collect::<Vec<_>>(),
+        [false]
+    );
     finish_open.add_permits(1);
     assert!(provider.thread_open(request.clone()).await?.is_some());
     let live_edit = service
@@ -299,8 +321,14 @@ async fn unsupported_live_resource_edits_preserve_settings() -> Result<()> {
         )
         .await
         .expect_err("the live binding accepted a resource edit");
-    assert_eq!(live_edit.to_string(), "unsupported provider capability: ResourceSelection");
-    assert_eq!(settings.get(&workspace, &session_id, "mock")?.revision, saved.revision);
+    assert_eq!(
+        live_edit.to_string(),
+        "unsupported provider capability: ResourceSelection"
+    );
+    assert_eq!(
+        settings.get(&workspace, &session_id, "mock")?.revision,
+        saved.revision
+    );
     service
         .dispatch(
             Some(session_id.clone()),
@@ -315,7 +343,9 @@ async fn unsupported_live_resource_edits_preserve_settings() -> Result<()> {
     let catalog = response_for(&mut output, 6).await?;
     assert_eq!(catalog["result"][0]["name"], "fixture-server");
     assert_eq!(catalog["result"][0]["enabled"], true);
-    provider.thread_configure(request, &saved.desired, None).await?;
+    provider
+        .thread_configure(request, &saved.desired, None)
+        .await?;
     let catalog_request = controller.catalog_request.read().await.clone();
     let crate::provider::ConfigurationResources::Immutable(resources) =
         provider.configuration_resources(&catalog_request).await?

@@ -410,6 +410,11 @@ mod tests {
                 serde_json::json!({"rust_nextest":{}}),
                 "rust_nextest requires the test category",
             ),
+            (
+                "build",
+                serde_json::json!({"rust_format":{}}),
+                "rust_format requires the format category",
+            ),
         ] {
             let value =
                 serde_json::json!({"unit":{"action":{"category":category,"adapter":options}}});

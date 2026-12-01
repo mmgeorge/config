@@ -89,9 +89,9 @@ impl McpDiscovery {
                 self.completed_at = Some(Instant::now());
                 return Ok(self.servers.clone());
             }
-            self.pending = Some(tokio::spawn(
-                async move { provider.mcp_list(McpQuery::Observed(context)).await },
-            ));
+            self.pending = Some(tokio::spawn(async move {
+                provider.mcp_list(McpQuery::Observed(context)).await
+            }));
         }
         Ok(self.servers.clone())
     }
@@ -173,10 +173,8 @@ fn merge_configured(
                 None => {
                     row.status = McpStatus::Unavailable;
                     row.status_detail = Some(
-                        SanitizedMessage::new(
-                            "Provider did not report this configured MCP server",
-                        )
-                        .expect("static diagnostic is nonempty"),
+                        SanitizedMessage::new("Provider did not report this configured MCP server")
+                            .expect("static diagnostic is nonempty"),
                     );
                 }
             }

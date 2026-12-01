@@ -1,7 +1,7 @@
 use super::{
     AdapterContext, AdapterError, BuildAdapter, FormatAdapter, LintAdapter, PathSelection, RunExit,
-    RustNextestAdapter, RustNextestOptions, ScriptAdapter, ScriptAdapterConfig, TestAdapter,
-    TypeCheckAdapter,
+    RustFormatAdapter, RustFormatOptions, RustNextestAdapter, RustNextestOptions, ScriptAdapter,
+    ScriptAdapterConfig, TestAdapter, TypeCheckAdapter,
     events::{DiagnosticCategory, DiagnosticSink},
 };
 use crate::checks::CheckCategory;
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 pub enum AdapterConfig {
     Script(ScriptAdapterConfig),
     RustNextest(RustNextestOptions),
+    RustFormat(RustFormatOptions),
 }
 
 impl AdapterConfig {
@@ -34,6 +35,16 @@ impl AdapterConfig {
                 Ok(CategoryAdapter::Test(Box::new(RustNextestAdapter::new(
                     options.clone(),
                 )?)))
+            }
+            Self::RustFormat(options) => {
+                if category != CheckCategory::Format {
+                    return Err(AdapterError::Protocol(
+                        "rust_format requires the format category".into(),
+                    ));
+                }
+                Ok(CategoryAdapter::Format(Box::new(RustFormatAdapter::new(
+                    *options,
+                ))))
             }
             Self::Script(options) => {
                 let adapter = ScriptAdapter::new(options.clone())?;
@@ -65,6 +76,7 @@ impl AdapterConfig {
                 None => return "cargo nextest".into(),
             },
             Self::Script(options) => &options.command,
+            Self::RustFormat(_) => return "rustfmt (cargo fmt --all for full workspace)".into(),
         };
         crate::checks::invocation::display(&command[0], &command[1..])
     }
@@ -135,6 +147,13 @@ pub struct AdapterCatalogEntry {
 pub fn catalog() -> Vec<AdapterCatalogEntry> {
     vec![
         AdapterCatalogEntry {
+            kind: "rust_format",
+            categories: &[CheckCategory::Format],
+            summary: "Checks and applies Rust formatting for selected files or the Cargo workspace.",
+            use_when: "Rustfmt is installed; file-scoped runs require nightly rustfmt for --skip-children.",
+            options: schemars::schema_for!(RustFormatOptions),
+        },
+        AdapterCatalogEntry {
             kind: "rust_nextest",
             categories: &[CheckCategory::Test],
             summary: "Discovers and runs Rust tests with Cargo and nextest.",
@@ -181,7 +200,15 @@ mod tests {
             command: vec!["nu".into(), "--stdin".into(), "adapter.nu".into()],
         });
         let entries = catalog();
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 3);
+        let supports = |kind, category| {
+            entries
+                .iter()
+                .find(|entry| entry.kind == kind)
+                .unwrap()
+                .categories
+                .contains(&category)
+        };
         for category in [
             CheckCategory::TypeCheck,
             CheckCategory::Test,
@@ -192,13 +219,19 @@ mod tests {
         ] {
             assert_eq!(
                 config.build(category).is_ok(),
-                entries[1].categories.contains(&category)
+                supports("script", category)
             );
             assert_eq!(
                 AdapterConfig::RustNextest(RustNextestOptions::default())
                     .build(category)
                     .is_ok(),
-                entries[0].categories.contains(&category)
+                supports("rust_nextest", category)
+            );
+            assert_eq!(
+                AdapterConfig::RustFormat(RustFormatOptions::default())
+                    .build(category)
+                    .is_ok(),
+                supports("rust_format", category)
             );
         }
     }

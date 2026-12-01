@@ -1272,6 +1272,7 @@ dependencies = [
  "github-copilot-sdk",
  "hex",
  "junction",
+ "libc",
  "process-wrap",
  "semver",
  "serde",

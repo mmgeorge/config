@@ -2087,7 +2087,11 @@ mod owned_tests {
         assert_eq!(candidate.configured.effort, "high");
 
         let preparation = broker.prepare_configuration(json!({"effort": "xhigh"}))?;
-        assert!(broker.build_configuration_candidate(preparation, &models).is_err());
+        assert!(
+            broker
+                .build_configuration_candidate(preparation, &models)
+                .is_err()
+        );
 
         broker.capability.effort_selection = false;
         broker.session.effort = "high".into();

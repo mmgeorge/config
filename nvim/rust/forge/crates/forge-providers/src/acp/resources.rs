@@ -40,12 +40,21 @@ pub(super) fn mcp_launches(
 /// Describe the first launch option an Antigravity session cannot honor.
 pub(crate) fn mcp_launch_incompatibility(launch: &McpLaunch) -> Option<&'static str> {
     if matches!(launch.transport, McpTransport::Sse { .. }) {
-        Some("Antigravity requires stdio or Streamable HTTP. Replace legacy SSE in the MCP definition")
+        Some(
+            "Antigravity requires stdio or Streamable HTTP. Replace legacy SSE in the MCP definition",
+        )
     } else if launch.timeout.is_some() {
-        Some("Antigravity does not support a per-server timeout. Remove the timeout from the MCP definition")
+        Some(
+            "Antigravity does not support a per-server timeout. Remove the timeout from the MCP definition",
+        )
     } else if launch.working_directory.is_some() {
-        Some("Antigravity uses the workspace for stdio servers. Remove the working directory from the MCP definition")
-    } else if matches!(launch.tools, Some(forge_provider_api::session::McpToolSelection::Only(_))) {
+        Some(
+            "Antigravity uses the workspace for stdio servers. Remove the working directory from the MCP definition",
+        )
+    } else if matches!(
+        launch.tools,
+        Some(forge_provider_api::session::McpToolSelection::Only(_))
+    ) {
         Some("Antigravity cannot restrict a server to selected tools")
     } else {
         None

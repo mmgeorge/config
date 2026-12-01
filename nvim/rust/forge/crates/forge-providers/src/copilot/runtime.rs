@@ -7,6 +7,7 @@ use std::{path::PathBuf, process::Stdio};
 use tokio::sync::Mutex;
 use tracing::{Instrument, instrument::WithSubscriber};
 
+use super::file_change::SpillDirectory;
 use super::handle::CopilotClient;
 
 enum Shutdown {
@@ -79,6 +80,7 @@ impl CopilotRuntime {
         reader: R,
         writer: W,
         workspace: PathBuf,
+        spill_directory: Option<SpillDirectory>,
     ) -> Result<(), ProviderError>
     where
         R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -99,6 +101,7 @@ impl CopilotRuntime {
                     forge_provider_api::error::ProviderFailureKind::Transport,
                 )
             })?,
+            spill_directory,
         )));
         Ok(())
     }
@@ -138,7 +141,7 @@ impl CopilotRuntime {
                     started = self.start(workspace, owner) => started,
                 };
                 let started = match native {
-                    Ok(client) => CopilotClient::new(client),
+                    Ok(client) => client,
                     Err(error) => {
                         self.stop_process().await?;
                         return Err(error);
@@ -193,7 +196,14 @@ impl CopilotRuntime {
         &self,
         workspace: &str,
         owner: Option<&dyn ProcessOwner>,
-    ) -> Result<Client, ProviderError> {
+    ) -> Result<CopilotClient, ProviderError> {
+        let spill_directory = SpillDirectory::new().map_or_else(
+            |error| {
+                tracing::warn!(kind = ?error.kind(), "Copilot spill directory unavailable");
+                None
+            },
+            Some,
+        );
         let explicit = self.command.first().map(PathBuf::from);
         let configured = explicit.clone().or_else(|| {
             std::env::var_os("COPILOT_CLI_PATH")
@@ -209,6 +219,9 @@ impl CopilotRuntime {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
+            if let Some(directory) = &spill_directory {
+                command.envs(directory.environment());
+            }
             let mut process = owner.spawn(command).map_err(process_error)?;
             let writer = process
                 .stdin()
@@ -226,12 +239,15 @@ impl CopilotRuntime {
                 .trace_request("sdk.verifyProtocolVersion")
                 .await
                 .map_err(start_error)?;
-            return Ok(client);
+            return Ok(CopilotClient::new(client, spill_directory));
         }
         if let Some(owner) = owner {
             owner.register_external().map_err(process_error)?;
         }
         let mut options = ClientOptions::new().with_cwd(workspace);
+        if let Some(directory) = &spill_directory {
+            options = options.with_env(directory.environment());
+        }
         if let Some(program) = explicit {
             options = options.with_program(CliProgram::Path(program));
             if self.command.len() > 1 {
@@ -245,7 +261,7 @@ impl CopilotRuntime {
         if let (Some(owner), Some(process_id)) = (owner, client.pid()) {
             owner.adopt_external(process_id).map_err(process_error)?;
         }
-        Ok(client)
+        Ok(CopilotClient::new(client, spill_directory))
     }
 
     async fn stop_process(&self) -> Result<(), ProviderError> {

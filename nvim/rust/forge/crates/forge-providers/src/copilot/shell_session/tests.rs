@@ -185,7 +185,7 @@ impl Fixture {
             };
             vec![test_peer::response(request, result)]
         });
-        let client = CopilotClient::new(native);
+        let client = CopilotClient::new(native, None);
         let callbacks = Arc::new(Callbacks {
             cancelled: AtomicBool::new(false),
             decision,

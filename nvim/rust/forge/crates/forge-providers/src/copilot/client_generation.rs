@@ -1,5 +1,6 @@
 //! Scope native health and recovery proofs to one shared SDK client.
 
+use super::file_change::SpillDirectory;
 use super::request::SdkRequest;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -81,6 +82,7 @@ pub(crate) struct ClientGeneration(Arc<GenerationState>);
 
 struct GenerationState {
     client: Client,
+    spill_directory: Option<Arc<SpillDirectory>>,
     first_failure: OnceLock<ObservationFailure>,
     stopped: AtomicBool,
     failure: watch::Sender<Option<ObservationFailure>>,
@@ -89,15 +91,21 @@ struct GenerationState {
 
 impl ClientGeneration {
     /// Bind fresh health to exactly one SDK client allocation.
-    pub(crate) fn new(client: Client) -> Self {
+    pub(super) fn new(client: Client, spill_directory: Option<SpillDirectory>) -> Self {
         let (failure, _) = watch::channel(None);
         Self(Arc::new(GenerationState {
             client,
+            spill_directory: spill_directory.map(Arc::new),
             first_failure: OnceLock::new(),
             stopped: AtomicBool::new(false),
             failure,
             collection: Mutex::new(Collection::Idle),
         }))
+    }
+
+    /// Get the spill directory owned by this exact SDK client, if configured.
+    pub(super) fn spill_directory(&self) -> Option<Arc<SpillDirectory>> {
+        self.0.spill_directory.clone()
     }
 
     /// Get whether this generation is fenced by failure or its SDK stop has completed.

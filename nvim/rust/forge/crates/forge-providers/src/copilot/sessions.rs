@@ -1479,6 +1479,7 @@ mod tests {
                                 std::env::temp_dir(),
                             )
                             .unwrap(),
+                            None,
                         );
                         let peer = tokio::spawn(async move {
                             let discovery = read_frame(&mut peer_read).await;

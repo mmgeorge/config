@@ -51,6 +51,7 @@ impl<'run> PreparedCheck<'run> {
             // Script argv does not identify tools launched from inside the script.
             super::CheckRunner::Adapter(
                 super::adapter::AdapterConfig::Script(_)
+                | super::adapter::AdapterConfig::RustFormat(_)
                 | super::adapter::AdapterConfig::RustNextest(_),
             ) => false,
         }

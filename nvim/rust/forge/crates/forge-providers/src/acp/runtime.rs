@@ -114,7 +114,10 @@ mod tests {
         let program = directory.path().join("agy.exe");
         std::fs::write(&program, [])?;
         let command = vec![
-            program.to_str().expect("temporary paths are Unicode").into(),
+            program
+                .to_str()
+                .expect("temporary paths are Unicode")
+                .into(),
             "acp".into(),
         ];
         let runtime = AcpRuntime::new(ProviderKind::Antigravity, command.clone());
@@ -128,7 +131,12 @@ mod tests {
     fn missing_absolute_override_reports_configuration() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let program = directory.path().join("agy.exe");
-        let command = vec![program.to_str().expect("temporary paths are Unicode").into()];
+        let command = vec![
+            program
+                .to_str()
+                .expect("temporary paths are Unicode")
+                .into(),
+        ];
         let runtime = AcpRuntime::new(ProviderKind::Antigravity, command);
 
         assert!(matches!(runtime.resolve(), Err(error)
