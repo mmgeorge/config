@@ -786,14 +786,33 @@ mod tests {
     #[test]
     fn sentence_preview_preserves_punctuation_and_stops_before_later_thoughts() {
         for (summary, first) in [
-            ("Checking version 2.4. Running tests next.", "Checking version 2.4."),
+            (
+                "Checking version 2.4. Running tests next.",
+                "Checking version 2.4.",
+            ),
             ("Is the fixture ready? Checking logs.", "Is the fixture ready?"),
-            ("**Wrapping up tests and docs** **Configuring test fixtures**", "Wrapping up tests and docs"),
-            ("Wrapping up tests and docs\n\nConfiguring test fixtures", "Wrapping up tests and docs"),
-            ("Wrapping up tests and docs\nConfiguring test fixtures", "Wrapping up tests and docs"),
-            ("Checking the\nremaining fixtures. Then rebuilding.", "Checking the remaining fixtures."),
+            (
+                "**Wrapping up tests and docs** **Configuring test fixtures**",
+                "Wrapping up tests and docs",
+            ),
+            (
+                "Wrapping up tests and docs\n\nConfiguring test fixtures",
+                "Wrapping up tests and docs",
+            ),
+            (
+                "Wrapping up tests and docs\nConfiguring test fixtures",
+                "Wrapping up tests and docs",
+            ),
+            (
+                "Checking the\nremaining fixtures. Then rebuilding.",
+                "Checking the remaining fixtures.",
+            ),
         ] {
-            assert_eq!(MarkdownRenderer::sentence_preview(summary).as_deref(), Some(first), "{summary:?}");
+            assert_eq!(
+                MarkdownRenderer::sentence_preview(summary).as_deref(),
+                Some(first),
+                "{summary:?}"
+            );
         }
         assert_eq!(MarkdownRenderer::sentence_preview(" \n\t "), None);
     }

@@ -1156,6 +1156,7 @@ fn prefix(source: &BufferBlock, budget: &PageQuota) -> Result<BufferBlock> {
         id: source.id.clone(),
         text: BufferText::from_rows(&rows)?,
         metadata: BlockMetadata {
+            prompt_input_id: metadata.prompt_input_id.clone(),
             diff_question_anchor: metadata.diff_question_anchor.clone(),
             diff_question_file: metadata.diff_question_file.clone(),
             source_anchor: metadata.source_anchor.clone(),

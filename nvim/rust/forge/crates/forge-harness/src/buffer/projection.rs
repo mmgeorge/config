@@ -1577,8 +1577,9 @@ impl TimelineRenderer<'_> {
             } else {
                 let text = content.label();
                 if !text.is_empty() {
-                    let prompt = TranscriptRenderer::new(&self.content_width())?
+                    let mut prompt = TranscriptRenderer::new(&self.content_width())?
                         .prompt(BlockId(id), &text)?;
+                    prompt.metadata.prompt_input_id = interaction.input_message_id.clone();
                     self.prompt.push(prompt.id.clone());
                     self.push(prompt)?;
                 }

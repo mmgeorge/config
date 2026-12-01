@@ -890,10 +890,12 @@ local function on_event(event, payload)
     if adopt_status and payload.status then
       state.status_revision = status_revision
       state.status = payload.status
-      require("forge.views.harness.input_state").status_changed(state)
     end
     if adopt_status and type(payload.checks_running) == "boolean" then
       state.checks_running = payload.checks_running
+    end
+    if adopt_status and (payload.status or type(payload.checks_running) == "boolean") then
+      require("forge.views.harness.input_state").status_changed(state)
     end
     if adopt_status and payload.active_check_run ~= nil then
       if payload.active_check_run == vim.NIL then state.active_check_run = nil

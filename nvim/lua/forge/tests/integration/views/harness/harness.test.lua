@@ -1993,11 +1993,19 @@ do
   assert(not state.presentation.closed and state.presentation.views[secondary])
   local sync_before_submission = sync_count
   activity_fixture.set_busy(state, false)
+  state.status = { kind = "idle" }
   vim.api.nvim_set_current_win(state.composer_win)
   completion_visible = true
   controller.submit()
   assert(not completion_visible, "native submission retained completion for the consumed draft")
   assert(submitted and submitted.action.kind == "submit" and submitted.action.message.text == "native draft")
+  local function preview()
+    local namespace = vim.api.nvim_create_namespace("forge.harness.submitted_prompt")
+    local marks = vim.api.nvim_buf_get_extmarks(state.transcript_buf, namespace, 0, -1, { details = true })
+    return marks[1] and marks[1][4].virt_lines
+  end
+  assert(preview() and vim.inspect(preview()):find("native draft", 1, true),
+    "idle submission missing from transcript before the host reply")
   assert(#state.queue == 0 and #state.pending_steer == 0 and #state.pending_submit == 1,
     "idle Ctrl-S entered a queue instead of submitting directly")
   assert(not require("forge.views.harness").provider_switch_available(),
@@ -2011,6 +2019,7 @@ do
   submitted_callback({ operation_id = submitted.id, revision = state.input.revision + 1,
     suspended = false, upsert = {}, removed = {}, error = "simulated admission failure" })
   assert(#state.input.drafts == 1, "failed input draft was not retained")
+  assert(not preview(), "rejected prompt remained in the transcript")
   assert(buffer.line(state.composer_buf, 1) == "newer unsent draft")
   local input_state = require("forge.views.harness.input_state")
   local failed_id = state.input.drafts[1].id
@@ -4766,7 +4775,19 @@ T["submitted_prompts_stage_without_a_flash_or_a_gap"] = function()
   local first = mock_provider.hold(state.session.id)
   buffer.set(state.composer_buf, { "Start the task" })
   controller.submit()
+  local namespace = vim.api.nvim_create_namespace("forge.harness.submitted_prompt")
+  local function preview_count()
+    return #vim.api.nvim_buf_get_extmarks(state.transcript_buf, namespace, 0, -1, {})
+  end
+  eq(preview_count(), 1)
+  local message_id = state.pending_submit[1].id
   eq(first:wait().prompt, "Start the task")
+  wait_until(function()
+    for _, block in pairs(state.presentation.transcript.block) do
+      if block.metadata.prompt_input_id == message_id then return preview_count() == 0 end
+    end
+    return false
+  end, "the admitted prompt did not replace its local preview")
   wait_until(function() return #state.pending_submit == 0 end, "the started prompt never left the input projection")
   for _, sample in ipairs(samples) do
     eq({ sample.queue, sample.handoff }, { {}, {} })

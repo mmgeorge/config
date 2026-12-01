@@ -186,6 +186,9 @@ pub enum StatusHint {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockMetadata {
+    /// Submitted message whose local timeline preview this prompt replaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_input_id: Option<String>,
     /// Identity of a changed diff row, independent of display and index placement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_question_anchor: Option<String>,
@@ -240,9 +243,11 @@ impl BlockMetadata {
     /// Charge retained vector storage and nested strings without serializing metadata.
     fn allocated_bytes(&self) -> usize {
         use std::mem::size_of;
-        self.content_node
-            .as_ref()
-            .map_or(0, |node| node.0.capacity())
+        self.prompt_input_id.as_ref().map_or(0, String::capacity)
+            + self
+                .content_node
+                .as_ref()
+                .map_or(0, |node| node.0.capacity())
             + self
                 .source_anchor
                 .as_ref()

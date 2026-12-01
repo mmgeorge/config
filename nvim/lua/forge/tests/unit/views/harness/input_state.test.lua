@@ -429,7 +429,7 @@ T["unclaimed_steer_waits_under_steering_after_the_notice_delay"] = function()
   eq(timers.fire(input.submission_notice_delay_ms), 1)
   eq(#state.queue, 0)
   eq(vim.tbl_map(function(staged) return staged.text end, staging(state, nil, state.pending_steer)),
-    { "[waiting] Reply with alpha" })
+    { "Reply with alpha" })
   local identity = state.pending_steer[1]
   fixture.deliver(steer, "delivering", "steering")
   eq(state.pending_steer, { identity })
@@ -597,7 +597,7 @@ end
 -- the notice delay, it was in neither the composer nor the status split for half a second. A running
 -- turn takes the message as steering, so the steering section lists it from the start. Progress
 -- labels still wait for the delay, so a submission that settles promptly never shows one for a frame.
-T["steer_is_listed_at_once_and_labelled_after_the_notice_delay"] = function()
+T["steer_text_stays_unchanged_after_the_notice_delay"] = function()
   local deferred = dofile("nvim/lua/forge/tests/support/deferred.lua")
   local fixture = placement_fixture("early-steer", "working")
   local state, input = fixture.state, fixture.input
@@ -612,9 +612,9 @@ T["steer_is_listed_at_once_and_labelled_after_the_notice_delay"] = function()
   eq(#state.pending_submit, 0)
   local steer = fixture.commit()
   eq(texts(state.pending_steer), { "Also mention cache locality." })
-  -- Still unclaimed when the delay passes, the steer says that it waits.
+  -- The heading already explains that delivery is pending.
   eq(timers.fire(input.submission_notice_delay_ms), 1)
-  eq(texts(state.pending_steer), { "[waiting] Also mention cache locality." })
+  eq(texts(state.pending_steer), { "Also mention cache locality." })
   fixture.deliver(steer, "delivering", "steering")
   eq(texts(state.pending_steer), { "Also mention cache locality." })
   for _, render in ipairs(fixture.renders) do eq(render.queue + render.handoff, 0) end

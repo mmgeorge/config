@@ -336,7 +336,7 @@ end
 
 ---Mark the reserved entry in the status split without changing queued payloads.
 ---
----`[submitting]` and `[waiting]` report a submission that is slow to settle. An entry that
+---`[submitting]` reports a queued submission that is slow to settle. An entry that
 ---`input_state` marks `settling` was submitted within the notice delay and is drawn without them,
 ---so a submission the host confirms and claims promptly never shows a label for one frame.
 ---@param state table
@@ -350,9 +350,7 @@ function M.staging(state, draft, entries)
     local failure_notice
     if edit and entry == edit.entry then text = "[editing] " .. (draft or edit.drafts[entry] or queued_text(entry))
     elseif entry.local_only and entry.draft_state == "pending" then
-      if not entry.settling then text = "[submitting] " .. text end
-    elseif entry.awaiting_steer and not entry.settling then
-      text = "[waiting] " .. text
+      if entries ~= state.pending_steer and not entry.settling then text = "[submitting] " .. text end
     elseif entry.resend_of and entry.delivery == "queued" then
       text = "[delivery unknown · queued for resend] " .. text
     elseif entry.error then

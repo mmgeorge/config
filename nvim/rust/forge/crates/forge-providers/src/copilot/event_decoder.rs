@@ -2074,6 +2074,7 @@ fn unmapped_disposition(event_type: &str) -> UnmappedDisposition {
         | "session.snapshot_rewind"
         | "pending_messages.modified" => UnmappedDisposition::OwnedElsewhere,
         "session.start"
+        | "system.notification"
         | "session.resume"
         | "session.info"
         | "session.title_changed"
@@ -2157,6 +2158,14 @@ fn unmapped_disposition(event_type: &str) -> UnmappedDisposition {
 #[cfg(test)]
 mod disposition_tests {
     use super::*;
+
+    #[test]
+    fn system_notification_is_informational() {
+        assert_eq!(
+            unmapped_disposition("system.notification"),
+            UnmappedDisposition::NoNormalizedMeaning
+        );
+    }
 
     /// Prompt-cache telemetry raises no warning, while interaction-bearing notices still do.
     #[test]

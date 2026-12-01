@@ -1048,17 +1048,18 @@ typed answer while a question needs its own reply, stays in the queue marked fai
 the reason. No turn runs or fails and the provider is not restarted; edit, retry, or
 remove the entry there.
 Pending steering appears above queued follow-ups in the status split, under
-"Steering active turn", from the moment it is sent. A steer the provider cannot take
-yet, because it is still starting the turn, is marked `[waiting]` once it has waited half
-a second, until the provider takes it.
+"Steering active turn", from the moment it is sent. Its text stays unchanged while the
+provider takes it; the heading identifies the pending delivery.
 A steered message stays there after the provider accepts it, until the provider reports that the message joined the running turn; it then moves
 into the transcript at that point, before the output that used it. If the exchange ends
 without that report, for example after an interruption, the message appears in the
 transcript as `Steering (not confirmed read)`. Harness never resends such a message,
 because the provider did accept it. Once the exchange settles and its heading folds,
 a steered message stays visible directly below that heading. An unsent message still waiting to steer moves to the paused queue. Explicitly
-queued messages remain visible while execution is paused or idle. Direct submissions
-enter exchange history. The lower prompt buffer contains only the draft being edited.
+queued messages remain visible while execution is paused or idle. When the main timeline
+is idle and nothing is queued, sending a prompt shows its text immediately. The
+recorded prompt replaces that preview without adding a second row. The preview
+does not mean the provider has started. The lower prompt buffer contains only the draft being edited.
 The prompt grows with visual wrapped rows up to its configured maximum height.
 Longer drafts scroll through wrapped rows without inserting newlines into the text.
 Queued prompts remain visible until accepted. A submitted prompt that the session
