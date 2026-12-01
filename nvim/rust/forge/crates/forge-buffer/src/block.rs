@@ -189,6 +189,9 @@ pub struct BlockMetadata {
     /// Submitted message whose local timeline preview this prompt replaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_input_id: Option<String>,
+    /// Top-level exchange whose transcript contains this block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_exchange: Option<String>,
     /// Identity of a changed diff row, independent of display and index placement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_question_anchor: Option<String>,
@@ -244,6 +247,7 @@ impl BlockMetadata {
     fn allocated_bytes(&self) -> usize {
         use std::mem::size_of;
         self.prompt_input_id.as_ref().map_or(0, String::capacity)
+            + self.transcript_exchange.as_ref().map_or(0, String::capacity)
             + self
                 .content_node
                 .as_ref()

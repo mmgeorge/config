@@ -281,6 +281,8 @@ pub struct BrokerSnapshot {
     /// Explicit visibility of the exchange token-usage section, enabled when absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_token_usage: Option<bool>,
+    /// Effective visibility of top-level transcript gutter guides.
+    pub show_transcript_guides: bool,
     pub check_editing: bool,
     /// Indicates whether reported tui-test commands are automatically approved.
     #[serde(skip_serializing_if = "std::ops::Not::not")]

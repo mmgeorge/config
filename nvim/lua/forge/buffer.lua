@@ -88,6 +88,8 @@ local function validate_metadata(entry, read_row, region_seen)
     validate_range(target.range)
   end
   local source_anchor = entry.metadata.source_anchor
+  local exchange = entry.metadata.transcript_exchange
+  if exchange and exchange ~= vim.NIL then identity(exchange) end
   if source_anchor and source_anchor ~= vim.NIL then
     identity(source_anchor.owner)
     local located = false

@@ -101,6 +101,13 @@ function HarnessSnapshot.apply(state, result)
   state.session_tools = result.session_tools ~= false
   state.status_thoughts = result.status_thoughts == true
   state.show_token_usage = result.show_token_usage ~= false
+  state.show_transcript_guides = result.show_transcript_guides ~= false
+  local buffer = state.transcript_buf
+  if buffer and vim.api.nvim_buf_is_valid(buffer)
+    and (vim.b[buffer].forge_transcript_guides ~= false) ~= state.show_transcript_guides then
+    vim.b[buffer].forge_transcript_guides = state.show_transcript_guides
+    vim.api.nvim__redraw({ buf = buffer, valid = false, flush = false })
+  end
   state.ask_model = result.ask_model or {}
   state.check_editing = result.check_editing == true
   state.tui_test = result.tui_test == true

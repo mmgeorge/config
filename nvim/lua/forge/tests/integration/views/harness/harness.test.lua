@@ -2443,6 +2443,137 @@ T["ask_about_timeline_selection"] = function()
   eq(child.api.nvim_buf_get_lines(0, 0, -1, true), { "> las", "", "> last suffix", "", "" })
 end
 
+T["transcript_message_guides"] = function()
+  local child = MiniTest.new_child_neovim()
+  child.start({ "-u", "NONE", "-i", "NONE", "--noplugin" })
+  MiniTest.finally(function() pcall(child.stop) end)
+  child.api.nvim_ui_attach(36, 28, { rgb = true })
+  child.lua([[vim.api.nvim__inspect_cell(1, 0, 0)]])
+  local observed = child.lua([[
+    vim.opt.rtp:prepend(...)
+    vim.o.laststatus, vim.o.showtabline = 0, 0
+    require("forge.infra.highlights").setup()
+    local replica = require("forge.buffer")
+    local transcript = replica.open("message-guides", { filetype = "ForgeHarness", source_projected = true })
+    local window = vim.api.nvim_get_current_win()
+    vim.api.nvim_win_set_buf(window, transcript.buffer)
+    local function block(id, rows, marker, capture, indent, preview)
+      return { id = id, text = rows, metadata = {
+        target = {}, decoration = {}, editable_region = {},
+        layout = { indent = indent or 2, marker = { text = marker, capture = capture } },
+        node = preview and {
+          id = id, kind = "message", lifecycle = "settled", display = "preview", default_display = "preview",
+          generation = 1, content_revision = 1, loaded_rows = #rows, loaded_bytes = #table.concat(rows, "\n"),
+          order = 0, more = true,
+        } or nil,
+      } }
+    end
+    local function section(id, heading, body, capture, kind)
+      local parent = block(id, { heading }, "▸", capture)
+      local child = block(id .. "-body", { body }, "▸", "Normal", 4)
+      parent.metadata.node = {
+        id = id, kind = kind, lifecycle = "settled", display = "full", default_display = "full",
+        generation = 1, content_revision = 1, loaded_rows = 1, loaded_bytes = #heading, order = 0, more = false,
+      }
+      parent.metadata.fold = {
+        { id = id, start = { row = 0, column = 0 },
+          ["end"] = { block = child.id, position = { row = 1, column = 0 } }, closed = false },
+      }
+      child.metadata.content_node = id
+      return { parent, child }
+    end
+    local blocks = {
+      block("prompt", { "First prompt", "", "End of prompt" }, "●", "ForgeHarnessPrompt"),
+      block("steer", { "Short prompt" }, "●", "ForgeHarnessPrompt"),
+      block("response", { "First response", "This last line wraps onto a second screen row." }, "▸", "ForgeHarnessResponse"),
+      block("nested", { "Nested response", "No top-level gutter" }, "●", "ForgeHarnessResponse", 4),
+      block("prompt-preview", { "Prompt preview", "", "End of visible prompt" }, "▸", "ForgeHarnessPrompt", 2, true),
+      block("response-preview", { "Response preview", "This last line wraps onto a second screen row." },
+        "▸", "ForgeHarnessResponse", 2, true),
+    }
+    for index = 1, 4 do blocks[index].metadata.transcript_exchange = "expanded" end
+    for index = 5, 6 do blocks[index].metadata.transcript_exchange = "preview" end
+    local thought = section("thought", "Thinking", "Tools", "ForgeHarnessThinking", "exchange")
+    thought[1].metadata.node.lifecycle = "live"
+    for _, part in ipairs(thought) do part.metadata.transcript_exchange = "live" end
+    vim.list_extend(blocks, thought)
+    vim.list_extend(blocks, section("edits", "Edits", "Modified file", "Normal", "group"))
+    vim.list_extend(blocks, section("checks", "Checks", "Tests", "Normal", "group"))
+    for index = 9, 12 do blocks[index].metadata.transcript_exchange = "checked" end
+    blocks[#blocks + 1] = {
+      id = "separator", text = { " " }, metadata = { target = {}, decoration = {}, editable_region = {} },
+    }
+    assert(replica.apply_snapshot(transcript, { document = transcript.document, revision = 0, block = blocks }).kind == "Applied")
+    local settings = require("forge.views.harness.layout")
+    require("forge.input").open(transcript, window, {
+      columns = { signcolumn = "yes:1" }, fold_markers = true,
+      wrapping = settings.transcript_wrapping,
+    })
+    vim.cmd("redraw!")
+    local first = vim.fn.screenpos(window, 1, 1).row
+    local visible_rows = vim.api.nvim_buf_line_count(transcript.buffer)
+    local last = vim.api.nvim_buf_get_lines(transcript.buffer, visible_rows - 1, visible_rows, false)[1]
+    local finish = vim.fn.screenpos(window, visible_rows, #last).row
+    local guide, styles = {}, {}
+    for row = first, finish do
+      local cell = vim.api.nvim__inspect_cell(1, row - 1, 0)
+      guide[#guide + 1] = cell[1]
+      styles[#guide] = cell[2]
+    end
+    local state = { session = { id = "message-guides" }, transcript_buf = transcript.buffer }
+    local snapshot = require("forge.views.harness.snapshot")
+    local function set_guides(enabled)
+      assert(snapshot.apply(state, { session = state.session, show_transcript_guides = enabled }))
+      vim.cmd("redraw!")
+    end
+    local tools = vim.fn.screenpos(window, 15, 1).row - 1
+    set_guides(false)
+    local hidden = vim.api.nvim__inspect_cell(1, tools, 0)[1]
+    local heading = vim.api.nvim__inspect_cell(1, tools - 1, 0)[1]
+    set_guides(true)
+    local restored = vim.api.nvim__inspect_cell(1, tools, 0)[1]
+    thought[2].text = { "Tools", "New tool output" }
+    thought[1].metadata.fold[1]["end"].position.row = 2
+    local update = replica.apply_snapshot(transcript, { document = transcript.document, revision = 1, block = blocks })
+    assert(update.kind == "Applied", vim.inspect(update))
+    vim.cmd("redraw!")
+    local continued = vim.api.nvim__inspect_cell(1, tools, 0)[1]
+    local new_end = vim.api.nvim__inspect_cell(1, tools + 1, 0)[1]
+    local folded_checks = block("folded-checks", { "Checks (collapsed)" }, "▸", "Normal")
+    folded_checks.metadata.transcript_exchange = "live"
+    folded_checks.metadata.node = {
+      id = "folded-checks", kind = "group", lifecycle = "settled", display = "heading", default_display = "heading",
+      generation = 1, content_revision = 1, loaded_rows = 1, loaded_bytes = 18, order = 0, more = false,
+    }
+    table.insert(blocks, 9, folded_checks)
+    local folded = replica.apply_snapshot(transcript, { document = transcript.document, revision = 2, block = blocks })
+    assert(folded.kind == "Applied", vim.inspect(folded))
+    vim.cmd("redraw!")
+    local before_heading = vim.api.nvim__inspect_cell(1, tools + 1, 0)[1]
+    local last_marker = vim.api.nvim__inspect_cell(1, tools + 2, 0)[1]
+    return {
+      guide = guide, styles = styles,
+      toggled = { hidden, heading, restored, continued, new_end, before_heading, last_marker },
+      prompt_color = vim.api.nvim_get_hl(0, { name = "ForgeHarnessPrompt", link = false }).fg,
+      response_guide_color = vim.api.nvim_get_hl(0, { name = "ForgeHarnessMessageGuide", link = false }).fg,
+      rows = vim.api.nvim_buf_get_lines(transcript.buffer, 0, -1, false),
+    }
+  ]], { vim.fs.normalize(vim.fn.fnamemodify("nvim", ":p")) })
+  eq(observed.guide, { "●", "│", "│", "●", "▾", "│", "╰", " ", " ",
+    "▸", "│", "│", "▸", "│", "╰", "▾", "╰", "▾", "│", "▾", "╰", " " })
+  eq(observed.toggled, { " ", "▾", "╰", "│", "╰", "│", "▸" })
+  for _, row in ipairs({ 1, 2, 3, 10, 11, 12 }) do
+    eq(observed.styles[row].foreground, observed.prompt_color, { fail_reason = "prompt gutter row " .. row })
+  end
+  for _, row in ipairs({ 6, 7, 14, 15, 17, 19, 21 }) do
+    eq(observed.styles[row].foreground, observed.response_guide_color, { fail_reason = "neutral gutter row " .. row })
+  end
+  eq(observed.rows, { "First prompt", "", "End of prompt", "Short prompt",
+    "First response", "This last line wraps onto a second screen row.", "Nested response", "No top-level gutter",
+    "Prompt preview", "", "End of visible prompt", "Response preview", "This last line wraps onto a second screen row.",
+    "Thinking", "Tools", "New tool output", "Checks (collapsed)", "Edits", "Modified file", "Checks", "Tests", " " })
+end
+
 T["gutter_selection"] = function()
 local runtime = vim.fs.normalize(vim.fn.fnamemodify("nvim", ":p"))
 local child = MiniTest.new_child_neovim()

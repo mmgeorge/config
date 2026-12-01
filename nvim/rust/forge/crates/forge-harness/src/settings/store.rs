@@ -109,6 +109,9 @@ pub struct PortableSettings {
     /// Shows token counts and throughput in Thinking and Thought headings, enabled by default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_token_usage: Option<bool>,
+    /// Shows top-level transcript gutter guides, enabled by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_transcript_guides: Option<bool>,
     #[serde(default)]
     /// Records selection by source identity, independent of provider display names.
     pub skill: BTreeMap<String, bool>,
@@ -168,6 +171,9 @@ impl PortableSettings {
         }
         if overriding.show_token_usage.is_some() {
             self.show_token_usage = overriding.show_token_usage;
+        }
+        if overriding.show_transcript_guides.is_some() {
+            self.show_transcript_guides = overriding.show_transcript_guides;
         }
         if overriding.approval_timeout.is_some() {
             self.approval_timeout = overriding.approval_timeout;

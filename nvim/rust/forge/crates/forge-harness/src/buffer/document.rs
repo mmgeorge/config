@@ -398,6 +398,16 @@ impl TranscriptDocument {
             "transcript requires a new canonical snapshot"
         );
         self.mark_block_dirty(&block.id);
+        self.replace_block(block)
+    }
+
+    fn replace_block(&mut self, mut block: BufferBlock) -> Result<Option<BufferPatch>> {
+        if let Some(previous) = self.document.block(&block.id) {
+            block
+                .metadata
+                .transcript_exchange
+                .clone_from(&previous.metadata.transcript_exchange);
+        }
         Ok(self.document.replace_block(block)?)
     }
 
@@ -431,7 +441,7 @@ impl TranscriptDocument {
                 owner,
                 anchor,
                 removed,
-                block,
+                mut block,
                 ..
             } => {
                 let index = *self
@@ -447,12 +457,21 @@ impl TranscriptDocument {
                     start >= entry.start && start + removed <= entry.end,
                     "tool body exceeds its owner"
                 );
+                let exchange = &self
+                    .document
+                    .block(&self.entry[index].first)
+                    .context("tool body entry lost its first block")?
+                    .metadata
+                    .transcript_exchange;
+                for block in &mut block {
+                    block.metadata.transcript_exchange.clone_from(exchange);
+                }
                 let inserted = block.len();
                 let patch = self.document.splice(start..start + removed, block)?;
                 self.entry[index].blocks = self.entry[index].blocks - removed + inserted;
                 Ok(patch)
             }
-            TranscriptChange::Block { block } => Ok(self.document.replace_block(*block)?),
+            TranscriptChange::Block { block } => self.replace_block(*block),
             TranscriptChange::Insert { index, entry } => {
                 validate_entry(&entry)?;
                 ensure!(

@@ -1334,6 +1334,7 @@ impl HarnessBroker {
             || candidate.params.get("access").is_some()
             || candidate.params.get("approval_timeout").is_some()
             || candidate.params.get("tool_timeout").is_some()
+            || candidate.params.get("show_transcript_guides").is_some()
             || candidate.subagent_limit.is_some()
         {
             crate::settings::SettingScope::Session
@@ -1397,6 +1398,10 @@ impl HarnessBroker {
             }
             if let Some(enabled) = candidate.params["show_token_usage"].as_bool() {
                 portable.show_token_usage = Some(enabled);
+                changed = true;
+            }
+            if let Some(enabled) = candidate.params["show_transcript_guides"].as_bool() {
+                portable.show_transcript_guides = Some(enabled);
                 changed = true;
             }
         }

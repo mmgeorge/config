@@ -1011,6 +1011,8 @@ fn render(
                         ""
                     }])?,
                     metadata: BlockMetadata {
+                        transcript_exchange: source_block.metadata.transcript_exchange.clone(),
+                        content_node: Some(original.id.clone()),
                         section: if boundary {
                             vec![DeferredSection {
                                 id: original.id.clone(),
@@ -1157,6 +1159,7 @@ fn prefix(source: &BufferBlock, budget: &PageQuota) -> Result<BufferBlock> {
         text: BufferText::from_rows(&rows)?,
         metadata: BlockMetadata {
             prompt_input_id: metadata.prompt_input_id.clone(),
+            transcript_exchange: metadata.transcript_exchange.clone(),
             diff_question_anchor: metadata.diff_question_anchor.clone(),
             diff_question_file: metadata.diff_question_file.clone(),
             source_anchor: metadata.source_anchor.clone(),

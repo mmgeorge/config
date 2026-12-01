@@ -94,7 +94,9 @@ pub(super) fn settle(block: &mut BufferBlock) {
     }
 }
 
-/// Keeps full source in the transcript while projecting a message or event preview.
+/// Project a message or event preview without changing the full source.
+///
+/// Response previews omit trailing blank rows but keep at least one row for the fold marker.
 pub(super) fn project(
     source: &BufferBlock,
     node: &forge_buffer::node::NodeState,
@@ -114,7 +116,7 @@ pub(super) fn project(
         }
         return Ok(block);
     }
-    let end = fold.start;
+    let mut end = fold.start;
     let mut rows = source.text.slice(0..end.row)?;
     if end.column > 0 {
         rows.push(
@@ -124,6 +126,21 @@ pub(super) fn project(
                 .and_then(|row| row.get(..end.column))
                 .context("message preview boundary is outside its source")?,
         );
+    }
+    if source
+        .metadata
+        .layout
+        .as_ref()
+        .and_then(|layout| layout.marker.as_ref())
+        .is_some_and(|marker| marker.capture == "ForgeHarnessResponse")
+    {
+        while rows.len() > 1 && rows.last().is_some_and(|row| row.trim().is_empty()) {
+            rows.pop();
+            end = TextPosition {
+                row: rows.len(),
+                column: 0,
+            };
+        }
     }
     block.text = BufferText::from_rows(rows)?;
     let clip = |range: &mut TextRange| {
@@ -162,4 +179,62 @@ pub(super) fn project(
     node.more = true;
     block.metadata.node = Some(node);
     Ok(block)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::buffer::transcript::TranscriptRenderer;
+    use forge_buffer::identity::{BlockId, FoldId};
+    use forge_buffer::node::NodeState;
+
+    /// Omit trailing blank preview rows without changing the expanded response.
+    #[test]
+    fn response_preview_ends_on_nonblank_text() -> Result<()> {
+        let width = WidthProfile::default();
+        let renderer = TranscriptRenderer::new(&width)?;
+        for (text, expected) in [
+            ("First\nSecond\n\nFourth", &["First", "Second"][..]),
+            ("First\n\n   \nFourth", &["First"][..]),
+            ("First\n\nThird\nFourth", &["First", "", "Third"][..]),
+            ("First\nSecond\nThird\nFourth", &["First", "Second", "Third"][..]),
+            ("\n\n\nFourth", &[""][..]),
+        ] {
+            let mut source = renderer.response(BlockId("response".into()), text)?.block;
+            let mut node = NodeState::new(
+                FoldId("response".into()),
+                NodeKind::Message,
+                NodeDisplay::Full,
+            );
+            node.lifecycle = NodeLifecycle::Live;
+            source.metadata.node = Some(node.clone());
+            prepare(&mut source, &width)?;
+            let preview = project(&source, &node, Some(false))?;
+            preview.validate()?;
+            assert_eq!(preview.text.wire_rows(), expected, "{text:?}");
+            let preview_node = preview.metadata.node.context("preview node is missing")?;
+            assert_eq!(preview_node.loaded_rows, expected.len());
+            assert!(preview_node.more);
+            let expanded = project(&source, &node, Some(true))?;
+            assert_eq!(expanded.text, source.text);
+        }
+        Ok(())
+    }
+
+    /// Keep the existing preview boundary for user prompts.
+    #[test]
+    fn prompt_preview_retains_its_blank_third_line() -> Result<()> {
+        let width = WidthProfile::default();
+        let mut source = TranscriptRenderer::new(&width)?
+            .prompt(BlockId("prompt".into()), "First\nSecond\n\nFourth")?;
+        prepare(&mut source, &width)?;
+        let node = source
+            .metadata
+            .node
+            .as_ref()
+            .context("prompt node is missing")?;
+        let preview = project(&source, node, None)?;
+        assert_eq!(preview.text.wire_rows(), ["● First", "Second", ""]);
+        Ok(())
+    }
 }

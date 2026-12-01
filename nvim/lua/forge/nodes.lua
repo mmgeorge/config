@@ -160,30 +160,76 @@ function M.display(entry)
   return full_display
 end
 
+local function guide_capture(session, entry)
+  local layout = entry.metadata.layout
+  local marker = layout and layout.marker
+  if layout and layout.indent == 2 and marker and marker ~= vim.NIL then
+    local capture = marker.capture
+    if capture == "ForgeHarnessPrompt" or capture == "ForgeHarnessUnconfirmedPrompt" then return capture end
+    return "ForgeHarnessMessageGuide"
+  end
+
+  local node = entry.metadata.node
+  local ancestor = node and node ~= vim.NIL and node.parent or entry.metadata.content_node
+  while type(ancestor) == "string" do
+    local owner = session.node_owner[ancestor]
+    local parent = owner and session.sequence.node[owner]
+    if not parent then return nil end
+    local parent_layout = parent.entry.metadata.layout
+    local parent_marker = parent_layout and parent_layout.marker
+    if parent_layout and parent_layout.indent == 2 and parent_marker and parent_marker ~= vim.NIL then
+      return "ForgeHarnessMessageGuide"
+    end
+    ancestor = session.node_parent[ancestor]
+  end
+end
+
+local function guide_ends_exchange(session, window, block, position, screen_row)
+  local exchange = block.entry.metadata.transcript_exchange
+  if type(exchange) ~= "string" or position.row ~= block.entry.row_count - 1 then return false end
+  local row = vim.v.lnum - 1
+  local height = vim.api.nvim_win_text_height(window, { start_row = row, end_row = row })
+  if screen_row ~= height.all - height.fill - 1 then return false end
+
+  local index = session.sequence:position(block.id)
+  for next_index = index + 1, session.sequence:count() - 1 do
+    local entry = session.sequence:at(next_index).entry
+    if entry.metadata.transcript_exchange ~= exchange then break end
+    if entry.row_count > 0 and guide_capture(session, entry) then return false end
+  end
+  return true
+end
+
 function M.sign()
   local window = tonumber(vim.g.statusline_winid) or vim.api.nvim_get_current_win()
-  local session = sessions[vim.api.nvim_win_get_buf(window)]
+  local buffer = vim.api.nvim_win_get_buf(window)
+  local session = sessions[buffer]
   if not session or session.status ~= "Applied" or session.applying then return "  " end
   local selection = session.gutter_selection
   local selected = selection and selection.window == window
     and vim.v.lnum >= selection.first and vim.v.lnum <= selection.last
   local blank = selected and "%#Visual#  %*" or "  "
-  if vim.v.virtnum ~= 0 then return blank end
+  local screen_row = vim.v.virtnum
+  if screen_row < 0 then return blank end
   local location = require("forge.buffer").locate(session, vim.v.lnum - 1, 0)
   local node = location and session.sequence.node[location.block]
   if not location or not node then return blank end
   local status = node and node.entry.metadata.status
-  if status and status ~= vim.NIL and location.position.row == status.row then
+  if screen_row == 0 and status and status ~= vim.NIL and location.position.row == status.row then
     if not selected then return "%s" end
     local sign = vim.api.nvim_eval_statusline("%s", { winid = window, use_statuscol_lnum = vim.v.lnum }).str
     return "%#Visual#" .. sign:gsub("%%", "%%%%") .. "%*"
   end
-  if location.position.row ~= 0 then return blank end
-  ---@type ForgeContentLayout?
   local layout = node.entry.metadata.layout
-  local marker = layout and require("forge.content_layout").marker(node.entry)
-  if not layout or not marker or marker == vim.NIL or layout.indent ~= 2 then return blank end
-  return "%#" .. (selected and "Visual" or marker.capture) .. "#" .. marker.text .. " %*"
+  if location.position.row == 0 and screen_row == 0 and layout and layout.indent == 2 then
+    local marker = require("forge.content_layout").marker(node.entry)
+    if marker then return "%#" .. (selected and "Visual" or marker.capture) .. "#" .. marker.text .. " %*" end
+  end
+  if vim.bo[buffer].filetype ~= "ForgeHarness" or vim.b[buffer].forge_transcript_guides == false then return blank end
+  local capture = guide_capture(session, node.entry)
+  if not capture then return blank end
+  local glyph = guide_ends_exchange(session, window, node, location.position, screen_row) and "╰" or "│"
+  return "%#" .. (selected and "Visual" or capture) .. "#" .. glyph .. " %*"
 end
 
 

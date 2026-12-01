@@ -324,6 +324,13 @@ file list but have no excerpts, including license files with Markdown or text ex
 
 ## Harness and permissions
 
+**Transcript guides** under `/config` → **System** → **Display** is on by default.
+Guides run beside continuation lines and visible section content. The last gutter
+symbol in an exchange curves if it is a guide. A final fold arrow stays as-is. Prompt
+guides match the prompt's salmon color. Turning the setting off leaves fold
+markers and transcript text unchanged. Inside a session, this changes that
+session. Open `/config` from the editor to change the default for new sessions.
+
 Markdown links in the transcript appear in light blue and underlined. Move the
 cursor onto a link and press `.` or `Enter`. HTTP and HTTPS links open in your
 default browser. File links open in the current window at the linked line.
@@ -557,9 +564,11 @@ popup, the popup returns once that picker closes.
 Rust code fences in the Harness transcript display four-space indentation levels
 as two spaces. Copying the code preserves its source indentation.
 
-Long prompts and responses fold to a three-line preview. Prompts fold when sent, and the
-two latest prior responses stay open during the current exchange. Submitting another prompt folds
-the third-to-last response. Thinking and tool sections keep their usual folding behavior.
+Long prompts and responses fold to a preview of up to three display lines.
+Response previews omit trailing blank lines and keep blank lines between text.
+Prompts fold when sent, and the two latest prior responses stay open during the
+current exchange. Submitting another prompt folds the third-to-last response.
+Thinking and tool sections keep their usual folding behavior.
 Use the normal expansion command on
 the caret or message body to show or hide the complete text.
 Submitting another prompt preserves Markdown formatting in earlier responses while the new

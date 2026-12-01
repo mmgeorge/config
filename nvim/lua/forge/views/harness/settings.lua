@@ -59,6 +59,7 @@ local configuration_field_description = {
   ["session-tools"] = "Allow the assistant to search and read session history.",
   ["status-thoughts"] = "Show model thoughts in the status display.",
   ["token-usage"] = "Show input, cached input, output, and speed in Thinking and Thought headings.",
+  ["transcript-guides"] = "Show gutter guides beside top-level transcript entries.",
   ["logging"] = "Select None, Error, Warn, Info, or Trace. Info records major operations without verbose instrumentation.",
 }
 
@@ -429,6 +430,7 @@ function M.open(state, host, resume_state, defaults)
     active.access = state.access_preference or active.access
     active.status_thoughts = state.status_thoughts == true
     active.show_token_usage = state.show_token_usage ~= false
+    active.show_transcript_guides = state.show_transcript_guides ~= false
     active.check_timing = state.check_timing or "after_queue"
     active.automatic_checks = state.automatic_checks == true
     local configuration_revision = 0
@@ -478,6 +480,7 @@ function M.open(state, host, resume_state, defaults)
         active.access = state.access_preference or active.access
         active.status_thoughts = state.status_thoughts == true
         active.show_token_usage = state.show_token_usage ~= false
+        active.show_transcript_guides = state.show_transcript_guides ~= false
         active.check_timing = state.check_timing or "after_queue"
         active.automatic_checks = state.automatic_checks == true
         -- The response can precede the session publication, so state.session may still hold an
@@ -650,6 +653,8 @@ function M.open(state, host, resume_state, defaults)
         configure({ status_thoughts = active.status_thoughts ~= true })
       elseif id == "token-usage" then
         configure({ show_token_usage = not active.show_token_usage })
+      elseif id == "transcript-guides" then
+        configure({ show_transcript_guides = not active.show_transcript_guides })
       elseif id == "check-timing" then
         configure({ check_timing = active.check_timing == "between_work" and "after_queue" or "between_work" })
       elseif id == "automatic-checks" then
@@ -918,6 +923,9 @@ function M.open(state, host, resume_state, defaults)
             }),
             row("system", "token-usage", "Display", "Token usage", {
               field("token-usage", "toggle", active.show_token_usage ~= false, "Enabled"),
+            }),
+            row("system", "transcript-guides", "Display", "Transcript guides", {
+              field("transcript-guides", "toggle", active.show_transcript_guides ~= false, "Enabled"),
             }),
             row("system", "logging", "Debug", "Logging", {
               field("logging", "action", status.level, "Level"),

@@ -62,6 +62,8 @@ pub struct BrokerSnapshot {
     pub lsp_tools: bool,
     pub session_tools: bool,
     pub status_thoughts: bool,
+    /// Effective visibility of top-level transcript gutter guides.
+    pub show_transcript_guides: bool,
     pub check_editing: bool,
     pub runtime_epoch: String,
     pub snapshot_revision: u64,

@@ -44,7 +44,8 @@ async fn global_defaults_do_not_create_or_modify_sessions() -> Result<()> {
                         "approval_mode": "deny",
                         "status_thoughts": false,
                         "subagent_limit": 12,
-                        "show_token_usage": false
+                        "show_token_usage": false,
+                        "show_transcript_guides": false
                     }
                 }),
             },
@@ -82,6 +83,7 @@ async fn global_defaults_do_not_create_or_modify_sessions() -> Result<()> {
     let opened = opened.result().context("session result missing")?;
     assert_eq!(opened["subagent_limit"], 12);
     assert_eq!(opened["show_token_usage"], false);
+    assert_eq!(opened["show_transcript_guides"], false);
     let session_id = opened["session"]["id"]
         .as_str()
         .context("session id missing")?
@@ -691,6 +693,35 @@ async fn subagent_limit_edit_applies_to_the_current_session() -> Result<()> {
         assert_eq!(serde_json::to_value(saved.desired.subagent_limit)?, 24);
         let other = settings.get(&current.session.workspace, "other-session", "mock")?;
         assert!(other.desired.subagent_limit.is_none());
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    let teardown = super::approval_deadline::stop_controller(controller, provider, reader).await;
+    scenario?;
+    teardown
+}
+
+/// Publish the saved session display override without changing other sessions' default.
+#[tokio::test]
+async fn transcript_guides_default_on_and_accept_a_session_override() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (controller, provider, sink, reader) = permissions_fixture(&root).await?;
+    let scenario = async {
+        assert!(controller.observer.snapshot()?.show_transcript_guides);
+        execute(
+            &controller,
+            &sink,
+            "session.configure",
+            json!({"show_transcript_guides": false}),
+        )
+        .await?;
+        let current = controller.observer.snapshot()?;
+        assert!(!current.show_transcript_guides);
+        let settings = crate::settings::SettingsStore::read_only(&controller.data_root)?;
+        let saved = settings.get(&current.session.workspace, &current.session.id, "mock")?;
+        assert_eq!(saved.desired.show_transcript_guides, Some(false));
+        let other = settings.get(&current.session.workspace, "other-session", "mock")?;
+        assert_eq!(other.desired.show_transcript_guides, None);
         Ok::<(), anyhow::Error>(())
     }
     .await;

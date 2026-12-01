@@ -230,6 +230,25 @@ impl ProjectionSource<'_> {
             Self::Exchange(exchange) => exchange.id.clone(),
         }
     }
+
+    /// Identify the exchange that owns the whole projected entry, including its activity.
+    fn exchange_id(self) -> Option<String> {
+        let mut entry = match self {
+            Self::Entry(entry) => entry,
+            Self::Exchange(exchange) => return Some(exchange.id.clone()),
+        };
+        loop {
+            match entry {
+                TimelineEntry::Inherited { entry: inherited, .. } => entry = inherited,
+                TimelineEntry::Exchange { exchange, .. } => return Some(exchange.id.clone()),
+                TimelineEntry::AgentLifecycle { .. }
+                | TimelineEntry::ObservedAgent { .. }
+                | TimelineEntry::SessionEvent { .. }
+                | TimelineEntry::Checks { .. }
+                | TimelineEntry::Status { .. } => return None,
+            }
+        }
+    }
 }
 
 /// Places projection-test time after every fixture timestamp, as the system clock does.
@@ -778,7 +797,9 @@ pub(super) fn project_with_options(
         })
         .collect();
     super::nodes::link(&mut blocks);
+    let exchange = entry.exchange_id();
     for block in &mut blocks {
+        block.metadata.transcript_exchange.clone_from(&exchange);
         TranscriptRenderer::resolve_marker(block)?;
         super::layout::materialize(block)?;
         super::message::prepare(block, width)?;

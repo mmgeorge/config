@@ -27,6 +27,7 @@ local M = {}
 
 ---@class ForgeLayoutMetadata
 ---@field layout? ForgeContentLayout
+---@field transcript_exchange? string
 ---@field gutter? table[]
 ---@field source_overlay? table[]
 ---@field decoration? table[]

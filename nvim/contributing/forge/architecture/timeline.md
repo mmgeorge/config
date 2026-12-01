@@ -219,6 +219,16 @@ Harness Markdown handlers clip decorations to the current message ranges before 
 
 Transcript windows soft-wrap raw Markdown rather than hard-wrapping it in Rust. `views/harness/layout.lua` owns the shared `transcript_wrapping` options, whose `breakindentopt` `list:-1` indents each continuation by the width of the buffer's `formatlistpat` match, so a wrapped bullet or numbered item hangs under its text at every nesting level. `forge.decorations` applies the same match when it extends full-width backgrounds across continuation rows. `render-markdown` replaces each wrapped table row with virtual lines anchored above the next visible row, and a table that ends the buffer has no such row; the window cannot scroll to lines anchored past the final line, so a window following the response end loses the table's body rows and bottom border. `render/harness/markdown.lua` therefore re-anchors those groups below the last visible row. Within a selected Markdown message, a rendered table includes all its rows rather than only rows intersecting the previous viewport. This keeps column widths and replacement height independent of tail positioning; newly streamed rows can still change both.
 
+The status column draws a guide on continuation rows of top-level
+entries, including soft wraps and collapsed previews. It follows the projected
+node ancestry through a section's visible children, so their own indented
+markers stay in place. The host identifies the exchange that owns each block.
+The editor uses those boundaries and the window's wrap height to curve a guide
+only when it is the exchange's last gutter symbol. A later fold marker prevents
+the curve, even when it occupies a single row. Prompt
+guides reuse the prompt marker's color. The saved visibility setting defaults
+to on and redraws the gutter without reprojecting the transcript.
+
 A tab label stores no session name. `views/harness/tabline.lua` resolves each tab at render time to the Harness view whose transcript window lies in that tab and shows that view's transcript buffer, then prints that view's session name, truncated to 30 characters. `/sessions` can move a view's windows to another tab, a background view can receive a rename, and a session can be deleted. A copied label went stale after each of these events, so the derived label changes at the next redraw instead. `controller.refresh_winbar`, session deletion, and history clearing call `tabline.refresh`. A tab without a Harness transcript falls back to its buffer name. The user's tabline returns once no tab displays a Harness view.
 
 Only the transcript window owns the winbar. A trailing `*` marks a model, thinking, or speed change waiting for current work to stop. Configured defaults and requested overrides remain separate from a turn's confirmed model. The turn starts with no confirmed identity and updates it only on `Turn.ModelResolved`; absent native confirmation stays unavailable. The host translates that original turn's metadata into editor notifications without exposing native provider events to Lua.

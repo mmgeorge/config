@@ -1153,6 +1153,9 @@ pub struct PortableSettings {
     pub session_tools: Option<bool>,
     /// Shows the latest thought beneath live status without changing timeline messages.
     pub status_thoughts: Option<bool>,
+    /// Shows top-level transcript gutter guides, enabled by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_transcript_guides: Option<bool>,
     #[serde(default)]
     /// Records selection by source identity, independent of provider display names.
     pub skill: BTreeMap<String, bool>,
