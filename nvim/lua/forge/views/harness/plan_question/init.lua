@@ -35,13 +35,12 @@ local function project_answer(elicitation, intent)
 end
 
 local function option_list(question, elicitation, allow_ask)
-  local entries = model.entries(question, config.options.picker.choice_keys, allow_ask)
+  local entries = model.entries(question, allow_ask)
   local answer = model.answer_for(elicitation, question.id)
   local selected_index = model.selected_entry_index(entries, answer)
   local result = {}
   for _, entry in ipairs(entries) do
     result[#result + 1] = {
-      key = entry.key,
       label = entry.label,
       detail = entry.description,
       value = entry.option,
@@ -71,7 +70,6 @@ local function question_page_list(elicitation, host)
       id = question.id,
       title = question.header or question.question or "Answer Question",
       subtitle = question.question ~= question.header and question.question or question.detail,
-      column_headers = { "Answer", "Description" },
       flexible_column = 2,
       wrap_column = 2,
       option_list = options,

@@ -161,12 +161,33 @@ local function window_height(spec, content_height, host_height)
   return math.min(content_height, spec.fit_content and available or config.options.picker.max_height, available)
 end
 
+local function clip_title(text, width)
+  if width <= 0 then return "" end
+  if vim.fn.strdisplaywidth(text) <= width then return text end
+  local count = vim.fn.strchars(text)
+  repeat count = count - 1 until count == 0 or vim.fn.strdisplaywidth(vim.fn.strcharpart(text, 0, count)) < width
+  return vim.fn.strcharpart(text, 0, count) .. "…"
+end
+
 local function title_chunks(instance, width)
   local page = picker_state.page(instance.state, instance.spec)
-  local title = instance.spec.page_navigation and instance.spec.title or page.title or instance.spec.title or "Select"
-  local counter = not instance.spec.page_navigation and #instance.spec.page_list > 1
+  local title = page.header_title
+    or (instance.spec.page_navigation and instance.spec.title) or page.title or instance.spec.title or "Select"
+  local page_counter = instance.spec.show_page_counter and ("%d/%d"):format(instance.state.page_index, #instance.spec.page_list)
+  local counter = not page_counter and not instance.spec.page_navigation and #instance.spec.page_list > 1
       and (" %d/%d "):format(instance.state.page_index, #instance.spec.page_list)
     or ""
+  local suffix = page.header_title_suffix or ""
+  if page_counter then
+    local counter_width = vim.fn.strdisplaywidth(page_counter)
+    if width <= counter_width + 5 then return { { page_counter, "ForgePickerHint" } } end
+    local available = width - counter_width - 6
+    local suffix_width = vim.fn.strdisplaywidth(suffix)
+    title = suffix_width < available and clip_title(title, available - suffix_width) .. suffix
+      or clip_title(title .. suffix, available)
+  else
+    title = title .. suffix
+  end
   local chunks = {
     { "  " .. title .. " ", "ForgePickerSection" },
     { counter, "ForgePickerHint" },
@@ -200,14 +221,15 @@ local function title_chunks(instance, width)
   if instance.settling then
     right = "Waiting for typing to stop" .. (right and right ~= "" and " · " .. right or "")
   end
-  if right and right ~= "" then
+  if page_counter or right and right ~= "" then
     local left_width = vim.fn.strdisplaywidth("  " .. title .. " " .. counter)
     local available = math.max(0, width - left_width - 3)
     if available > 0 then
-      if vim.fn.strdisplaywidth(right) > available then
-        local count = vim.fn.strchars(right)
-        repeat count = count - 1 until count == 0 or vim.fn.strdisplaywidth(vim.fn.strcharpart(right, 0, count)) <= available - 1
-        right = vim.fn.strcharpart(right, 0, count) .. "…"
+      if page_counter then
+        local extra = available - vim.fn.strdisplaywidth(page_counter .. " · ")
+        right = right and extra > 0 and clip_title(right, extra) .. " · " .. page_counter or page_counter
+      else
+        right = clip_title(right, available)
       end
       chunks[#chunks + 1] = { string.rep("─", math.max(1, width - left_width - vim.fn.strdisplaywidth(right) - 2)), "FloatBorder" }
       chunks[#chunks + 1] = { " " .. right .. " ", "ForgePickerHint" }

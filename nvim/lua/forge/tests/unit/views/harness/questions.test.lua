@@ -33,17 +33,50 @@ T["questions"] = function()
   local host = { window_list = { vim.api.nvim_get_current_win() }, control_win = vim.api.nvim_get_current_win() }
   questions.open(state, host)
   local instance = picker._state_for_test()
+  local function select_answer(id)
+    local current = picker._state_for_test()
+    local state = require("forge.views.picker.state")
+    local page = state.page(current.state, current.spec)
+    local target
+    for index, option in ipairs(page.option_list) do
+      if option.id == id then target = index break end
+    end
+    local distance = assert(target, "missing answer: " .. id) - state.selected_index(current.state, current.spec)
+    for _ = 1, math.abs(distance) do
+      keymap.invoke(distance > 0 and "<Down>" or "<Up>", { buffer = current.buf })
+    end
+  end
+  local function check_header(left, right)
+    local window = vim.api.nvim_win_get_config(instance.win)
+    local chunks = window.title
+    if left then eq(vim.trim(chunks[1][1]), left) end
+    eq(vim.trim(chunks[#chunks][1]), right)
+    local text = table.concat(vim.tbl_map(function(chunk) return chunk[1] end, chunks))
+    eq(vim.fn.strdisplaywidth(text), window.width)
+  end
   eq(instance.spec.page_list[1].title, "first · Required")
-  assert(instance.spec.page_list[1].content_list[1].text:find("Required", 1, true))
-  assert(instance.spec.page_list[1].content_list[2].text:find("Work is paused", 1, true))
+  eq(instance.spec.page_list[1].column_headers, nil)
+  eq(instance.spec.page_list[1].option_list[1].detail, "Compact")
+  for _, option in ipairs(instance.spec.page_list[1].option_list) do eq(option.key, nil) end
+  for _, key in ipairs({ "n", "e", "o", "a" }) do eq(keymap.find(key, { buffer = instance.buf }), nil) end
+  eq(instance.spec.page_list[1].content_list, { { text = "Which layout?", group = "ForgePickerText" } })
   eq(instance.spec.page_list[2].title, "second · Optional")
-  eq(instance.spec.page_list[2].content_list[1].text, "second · Optional")
+  eq(instance.spec.page_list[2].content_list, { { text = "Which layout?", group = "ForgePickerText" } })
+  check_header("Question · first · Required", "1/2")
+  local short_title = instance.spec.page_list[1].header_title
+  instance.spec.page_list[1].header_title = "Question · " .. string.rep("長", 120)
+  picker.update(instance.spec)
+  check_header(nil, "1/2")
+  assert(vim.trim(vim.api.nvim_win_get_config(instance.win).title[1][1]):match("… · Required$"))
+  instance.spec.page_list[1].header_title = short_title
+  picker.update(instance.spec)
   eq(questions.count(state), 2)
   assert(#instance.spec.page_list[1].action_list == 0, "required question can be dismissed")
   assert(not vim.inspect(vim.api.nvim_win_get_config(instance.win).footer):find("d ignore", 1, true),
     "required question showed an ignore shortcut")
   keymap.invoke("<Tab>", { buffer = picker._state_for_test().buf })
   assert(picker._state_for_test().state.page_index == 2, "Tab did not select the next question")
+  check_header("Question · second · Optional", "2/2")
   eq(vim.trim(vim.api.nvim_win_get_config(instance.win).footer[1][1]), "? help")
   local help_key = require("forge.shared.keymaps").view_keys_for("picker", "help", instance.spec.keymaps)[1]
   keymap.invoke(help_key, { buffer = picker._state_for_test().buf })
@@ -69,6 +102,7 @@ T["questions"] = function()
   instance = picker._state_for_test()
   assert(#instance.spec.page_list == 1 and instance.spec.page_list[1].id == "second")
   assert(instance.spec.page_list[1].title == "second · Optional", "optional question lost its label")
+  check_header("Question · second · Optional", "1/1")
   eq(questions.count(state), 1)
   -- Arrival preserves the selected question and an open clarification editor.
   instance.state.selected_index_by_page.second = 4
@@ -181,7 +215,7 @@ T["questions"] = function()
   -- Repeated session snapshots leave a live Other editor untouched, even in Insert mode.
   state.questions = { revision = 12, questions = { question("editing", "optional") } }
   questions.open(state, host)
-  keymap.invoke("o", { buffer = picker._state_for_test().buf })
+  select_answer("other")
   keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
   instance = picker._state_for_test()
   local editing_buffer, editing_window = instance.input_buf, instance.input_win
@@ -244,7 +278,7 @@ T["questions"] = function()
   state.questions = { revision = 16, questions = { question("clarify-then-answer", "required") } }
   state.question_picker_resume = nil
   questions.open(state, host)
-  keymap.invoke("a", { buffer = picker._state_for_test().buf })
+  select_answer("ask")
   keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
   instance = picker._state_for_test()
   local clarification = "Show one example before I choose."
@@ -266,8 +300,7 @@ T["questions"] = function()
   eq(buffer.line(instance.input_buf, 1), clarification)
   local before_answer = #sent
   keymap.invoke("<C-f>", { buffer = picker._state_for_test().input_buf })
-  local first_choice_key = require("forge.infra.config").options.picker.choice_keys[1]
-  keymap.invoke(first_choice_key, { buffer = picker._state_for_test().buf })
+  select_answer("tabs")
   keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
   local selected_answer = sent[#sent]
   local selected_action = selected_answer.spec.params.answers[1].action

@@ -4,7 +4,6 @@ local M = {}
 ---@field kind "choice"|"other"|"ask"
 ---@field label string
 ---@field description string
----@field key string?
 ---@field option string?
 
 ---@class ForgePlanQuestionReviewItem
@@ -13,17 +12,15 @@ local M = {}
 ---@field additional_input string?
 
 ---@param question table
----@param choice_keys string[]
 ---@param allow_ask boolean?
 ---@return ForgePlanQuestionEntry[]
-function M.entries(question, choice_keys, allow_ask)
+function M.entries(question, allow_ask)
   local entry_list = {}
-  for index, option in ipairs(question.options or {}) do
+  for _, option in ipairs(question.options or {}) do
     entry_list[#entry_list + 1] = {
       kind = "choice",
       label = option.label or "[unnamed option]",
       description = option.description or "",
-      key = choice_keys[index],
       option = option.label,
     }
   end
@@ -32,7 +29,6 @@ function M.entries(question, choice_keys, allow_ask)
       kind = "other",
       label = "Other…",
       description = "Enter a custom answer.",
-      key = "o",
     }
   end
   if allow_ask ~= false then
@@ -40,7 +36,6 @@ function M.entries(question, choice_keys, allow_ask)
       kind = "ask",
       label = "Ask…",
       description = "Ask a question before deciding.",
-      key = "a",
     }
   end
   return entry_list

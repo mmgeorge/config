@@ -45,6 +45,8 @@ T["late_answer_leaves_other_pickers"] = function()
   local window = vim.api.nvim_get_current_win()
   plan_question.open(elicitation(false), host({ answer = function(_, callback) answered = callback end }))
   local spec = picker._state_for_test().spec
+  eq(spec.page_list[1].column_headers, nil)
+  for _, option in ipairs(spec.page_list[1].option_list) do eq(option.key, nil) end
   spec.on_confirm({ page = { id = "scope" }, option = { value = "Small", entry_kind = "choice" } })
   assert(answered, "the answer was not sent")
   picker.open({ owner = "approval", host = { window_list = { window }, control_win = window },

@@ -159,8 +159,9 @@ before returning, so an old child response cannot replace a newer view.
 The question picker consumes the session-owned question snapshot rather than the
 single plan-acceptance elicitation. Optional arrivals update the count without
 opening a window. Required arrivals may open it once in the focused transcript;
-closing the picker does not remove the required gate. Both headings and tabs show
-`Required`, and the body explains why work is waiting.
+closing the picker does not remove the required gate. The picker puts the
+question's name and requirement in the title and reserves its right edge for the
+page position. The body starts with the question itself.
 
 Each confirmation saves one answer. The shared picker retains page identity,
 freeform input focus, cursor, and independent clarification/answer drafts across

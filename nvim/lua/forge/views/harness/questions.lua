@@ -159,32 +159,21 @@ local function page(state, question)
   local content = question.content
   local drafts = answer_state(state)
   local draft = drafts.answers[question.id]
-  local title = content.header .. " · " .. (required and "Required" or "Optional")
+  local requirement = " · " .. (required and "Required" or "Optional")
   local options = {}
   if pending then
-    for index, option in ipairs(content.options or {}) do
-      options[#options + 1] = { id = option.id, key = config.options.picker.choice_keys[index],
-        label = option.label, detail = option.description, value = option.id }
+    for _, option in ipairs(content.options or {}) do
+      options[#options + 1] = { id = option.id, label = option.label, detail = option.description, value = option.id }
     end
-    options[#options + 1] = { id = "other", key = "o", label = "Other…", detail = "Enter a custom answer.", input_kind = "other" }
-    options[#options + 1] = { id = "ask", key = "a", label = "Ask…", detail = "Ask for clarification without answering.", input_kind = "ask" }
+    options[#options + 1] = { id = "other", label = "Other…", detail = "Enter a custom answer.", input_kind = "other" }
+    options[#options + 1] = { id = "ask", label = "Ask…", detail = "Ask for clarification without answering.", input_kind = "ask" }
   elseif question.resolution.kind == "answered" then
-    options[#options + 1] = { id = "correct", key = "c", label = "Correct answer…", detail = "Send a correction; preserve the earlier answer.", input_kind = "other" }
+    options[#options + 1] = { id = "correct", label = "Correct answer…", detail = "Send a correction; preserve the earlier answer.", input_kind = "other" }
   end
-  local details = { { text = title, group = "ForgePickerQuestion" } }
-  if required and pending then
-    local _, required_count = M.count(state)
-    details[#details + 1] = { text = required_count > 1
-      and "Work is paused until all required questions are answered or withdrawn."
-      or "Work is paused until this question is answered or withdrawn.", group = "ForgePickerHint" }
-  end
-  details[#details + 1] = { text = content.question, group = "ForgePickerText" }
+  local details = { { text = content.question, group = "ForgePickerText" } }
   for _, message in ipairs(question.discussion or {}) do
     local label = ({ clarification = "You asked", reply = "Explanation", answer = "You answered", correction = "You corrected" })[message.kind]
     details[#details + 1] = { text = (label or message.kind) .. ": " .. message.text, group = "ForgePickerText" }
-  end
-  if pending then
-    details[#details + 1] = { text = "Answers stay editable until every pending question is answered or ignored.", group = "ForgePickerHint" }
   end
   if draft then
     local label = "Ignored"
@@ -206,9 +195,10 @@ local function page(state, question)
   if drafts.saving then details[#details + 1] = { text = "Saving answers…", group = "ForgePickerHint" } end
   if state.question_failure then details[#details + 1] = { text = "Not saved: " .. state.question_failure, group = "ForgeHarnessToolFailure" } end
   if (state.question_saving or {})[question.id] then details[#details + 1] = { text = "Saving…", group = "ForgePickerHint" } end
-  return { id = question.id, title = title,
+  return { id = question.id, title = content.header .. requirement,
+    header_title = "Question · " .. content.header, header_title_suffix = requirement,
     confirm_description = pending and "Save draft and advance; submit all when every question is answered or ignored" or nil,
-    content_list = details, option_list = options, column_headers = { "Answer", "Description" },
+    content_list = details, option_list = options,
     flexible_column = 2, wrap_column = 2, allow_input = true,
     input_height = config.options.picker.input_height,
     action_list = pending and not required and {
@@ -226,9 +216,10 @@ build_spec = function(state, host)
       by_id[question.id] = question
     end
   end
-  if #pages == 0 then pages = { { id = "empty", title = "Questions", content_list = { { text = "No questions need answers.", group = "ForgePickerHint" } }, option_list = {} } } end
+  local has_questions = #pages > 0
+  if not has_questions then pages = { { id = "empty", title = "Questions", content_list = { { text = "No questions need answers.", group = "ForgePickerHint" } }, option_list = {} } } end
   return { owner = "questions", title = "Questions", host = host, page_list = pages,
-    page_navigation = "tabs", wrap_pages = true, preserve_input = true,
+    page_navigation = "tabs", show_page_counter = has_questions, wrap_pages = true, preserve_input = true,
     input_settle_ms = picker.focus_taking_settle_ms,
     keymaps = { page_next = { "<Tab>", "<Right>", "]" }, page_previous = { "<S-Tab>", "<Left>", "[" }, feedback = "<C-f>" },
     resume_state = state.question_picker_resume,

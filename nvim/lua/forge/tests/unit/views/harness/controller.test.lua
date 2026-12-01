@@ -2965,7 +2965,6 @@ T["interrupt_on_a_question_review_page_leaves_the_question_reopenable"] = functi
   local state = require("forge.session").harness
   local controller = require("forge.views.harness.controller")
   local picker = require("forge.views.picker")
-  local choice_keys = require("forge.infra.config").options.picker.choice_keys
   quiet_state_read(controller)
   dofile("nvim/lua/forge/tests/support/activity.lua").set_busy(state, false)
   local notices = notify.capture({ min_level = vim.log.levels.WARN, notifications = true })
@@ -2989,7 +2988,7 @@ T["interrupt_on_a_question_review_page_leaves_the_question_reopenable"] = functi
   controller.present_plan_question(true)
   assert(picker.is_open("plan_question"), "the question did not open")
   local picker_buf = picker._state_for_test().buf
-  keymap.invoke(choice_keys[2], { buffer = picker_buf })
+  keymap.invoke("<Down>", { buffer = picker_buf })
   keymap.invoke("<CR>", { buffer = picker_buf })
   local answer = requests[#requests]
   eq(answer.spec.method, "session.question.answer")

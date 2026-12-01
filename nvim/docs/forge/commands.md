@@ -1295,9 +1295,12 @@ with it: the transcript reads `Question lost: <header>`, the plan is paused, and
 continue by typing the answer as a prompt and running `/task resume`. Cancelling the plan
 with `/plan cancel` ends its questions with it and adds no such row. Open questions with
 `oe` or `/questions`; Tab and Shift-Tab switch questions, including answered drafts.
-Enter records a draft and advances to the next unanswered question. Confirming the
-last pending question submits all answers together; ignoring an optional question
-counts toward completing that set. Earlier answers remain editable until submission.
+The picker title shows the current question and whether it is required or
+optional. The right edge shows its position, such as `2/3`.
+Use Up and Down to select an answer. Enter records a draft and advances to the
+next unanswered question. Confirming the last pending question submits all
+answers together. Ignoring an optional question counts toward completing that
+set. Earlier answers remain editable until submission.
 **Ask…** requests clarification immediately without answering. Closing the picker or
 switching sessions retains each session's pending answers and text drafts. Pending questions branch beneath the
 status text, with previews capped at two display lines and the answer hotkey beside

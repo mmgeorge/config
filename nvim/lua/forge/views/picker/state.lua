@@ -8,6 +8,7 @@ local picker_filter = require("forge.views.picker.filter")
 ---@field owner? string Identity used to isolate resumed state.
 ---@field page_list ForgePickerPage[] Pages in display order.
 ---@field page_navigation? "tabs" Optional horizontal category navigation.
+---@field show_page_counter? boolean Reserve the right edge of the title for the current page and total.
 ---@field wrap_pages? boolean Wrap category navigation at the first and last pages.
 ---@field size_ratio? number Fixed fraction of host width and height, including borders; centers the popup.
 ---@field width_ratio? number Override the fraction of host width, including borders.
@@ -23,6 +24,8 @@ local picker_filter = require("forge.views.picker.filter")
 ---@class ForgePickerPage
 ---@field id? string Stable page identity, defaulted when omitted.
 ---@field title? string Category label.
+---@field header_title? string Window title for this page, independent of its tab label.
+---@field header_title_suffix? string Preserve this suffix when fitting a page title beside its counter.
 ---@field option_list? table[] Page option rows.
 ---@field field_descriptions? boolean Show focused-field help beneath the list. Defaults to true.
 ---@field field_description_height? integer Reserve this many rows for focused-field help, clipping overflow with an ellipsis.

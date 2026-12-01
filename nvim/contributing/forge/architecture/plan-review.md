@@ -129,6 +129,6 @@ After submission, a prompt for the selected waiting Plan task becomes a plan dis
 
 ## Question picker
 
-A question-only turn saves `PlanElicitation` under an `AwaitingInput` plan and opens the shared picker across the bottom of the Harness surface. Provider choices default to the keys in `picker.choice_keys`. After the final answer, a review page lists every answer before the provider resumes.
+A question-only turn saves `PlanElicitation` under an `AwaitingInput` plan and opens the shared picker across the bottom of the Harness surface. Question pages show each choice and its description without column headings or per-answer shortcuts. After the final answer, a review page lists every answer before the provider resumes.
 
 Ordinary questions use the session question controller. Each confirmed answer commits independently and enters the input journal. Clarification remains pending and receives an attributed `question_reply`; `question_revise` changes only a pending question and fences stale choices. The model may withdraw a question with a reason, but cannot record a user answer. Plan acceptance retains its own explicit confirmation gate.
