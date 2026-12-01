@@ -14,6 +14,27 @@ pub(crate) enum ReviewAnswerModel {
     Override(AskModel),
 }
 
+/// Active execution clock and tool counts displayed by inline answer cards.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub(crate) struct CommentAnswerActivity {
+    elapsed_ms: u64,
+    running_since_ms: Option<i64>,
+    successful_tools: usize,
+    total_tools: usize,
+}
+
+impl CommentAnswerActivity {
+    /// Capture the exchange's active clock and tool counts without reading tool output.
+    pub(crate) fn from_exchange(exchange: &crate::exchange::Exchange) -> Self {
+        Self {
+            elapsed_ms: exchange.duration_ms(),
+            running_since_ms: exchange.execution_started_at_ms(),
+            successful_tools: exchange.tool_counter.completed,
+            total_tools: exchange.tool_counter.total,
+        }
+    }
+}
+
 /// Display settings captured when a review answer enters its forked session.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct ReviewAnswerProgress {
@@ -25,17 +46,17 @@ pub struct ReviewAnswerProgress {
 }
 
 impl ReviewAnswerProgress {
-    /// Publish the answer settings, tool summary, and visible reasoning preview to the requesting editor.
+    /// Publish the answer settings and current exchange activity to the requesting editor.
     pub(crate) fn publish(
         &self,
         sink: &forge_protocol::outbound::MessageSender,
         request_id: u64,
-        tool_summary: Option<&str>,
+        activity: Option<&CommentAnswerActivity>,
         reasoning_summary: Option<&str>,
     ) -> Result<()> {
         let mut payload = serde_json::to_value(self)?;
-        if let Some(summary) = tool_summary {
-            payload["tool_summary"] = json!(summary);
+        if let Some(activity) = activity {
+            payload["activity"] = serde_json::to_value(activity)?;
         }
         if let Some(summary) = reasoning_summary {
             payload["reasoning_summary"] = json!(summary);

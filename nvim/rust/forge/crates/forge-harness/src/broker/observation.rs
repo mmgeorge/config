@@ -991,7 +991,7 @@ impl BrokerObserver {
             "effort": session.effort, "service_tier": session.service_tier,
             "reasoning_summary": self.status_thoughts.load(Ordering::Relaxed)
                 .then(|| exchange.latest_reasoning_summary()).flatten(),
-            "tool_summary": exchange.running_tool_label(),
+            "activity": super::review_question::CommentAnswerActivity::from_exchange(&exchange),
             "answer": answer, "failure": failure,
         }))
     }

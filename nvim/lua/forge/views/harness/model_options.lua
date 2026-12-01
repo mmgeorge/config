@@ -155,6 +155,47 @@ function M.speeds(model, capability)
   return values
 end
 
+---List context tiers in provider order, excluding display-only runtime capacity.
+---@param model ForgeHarnessModel?
+---@return string[]
+function M.context_ids(model)
+  return vim.tbl_map(function(context) return context.id end, model and model.context_window or {})
+end
+
+---Resolve a context tier, falling back to the provider default when the selection is absent.
+---@param model ForgeHarnessModel?
+---@param selected string?
+---@return string?
+function M.context_id(model, selected)
+  local choices = M.context_ids(model)
+  if vim.tbl_contains(choices, selected) then return selected end
+  local default = model and model.default_context_window
+  if vim.tbl_contains(choices, default) then return default end
+  return choices[1]
+end
+
+---Display a tier's capacity when known, or its provider ID when no capacity is available.
+---@param model ForgeHarnessModel
+---@param id string?
+---@return string?
+function M.context_label(model, id)
+  local token_count
+  for _, context in ipairs(model.context_window or {}) do
+    if context.id == id then token_count = context.token_limit break end
+  end
+  if type(token_count) ~= "number" or token_count <= 0 then
+    if id then return id end
+    token_count = model.observed_context_token_limit
+  end
+  if type(token_count) ~= "number" or token_count <= 0 then return nil end
+  if token_count >= 1000000 then
+    local value = token_count / 1000000
+    return value == math.floor(value) and ("%dM"):format(value) or ("%.1fM"):format(value)
+  end
+  if token_count >= 1000 then return ("%dK"):format(math.floor((token_count + 500) / 1000)) end
+  return tostring(token_count)
+end
+
 --- Step through a list of choices, wrapping at both ends. An unknown current value starts
 --- from the first choice when moving forward and from the last when moving backward.
 ---@generic Choice

@@ -1,6 +1,6 @@
 use super::*;
 use crate::broker::publication::SessionUpdate;
-use crate::broker::review_question::{ReviewAnswerModel, ReviewAnswerProgress};
+use crate::broker::review_question::{CommentAnswerActivity, ReviewAnswerModel, ReviewAnswerProgress};
 use crate::exchange::ExchangeState;
 use crate::plan::review_answer::ReviewAnswerScope;
 use crate::session::state_machine::SessionPhase;
@@ -11,7 +11,7 @@ use crate::timeline::{
 
 #[derive(Clone, Default, Eq, PartialEq)]
 struct ReviewAnswerActivity {
-    tool_summary: Option<String>,
+    exchange: Option<CommentAnswerActivity>,
     reasoning_summary: Option<String>,
 }
 
@@ -30,10 +30,7 @@ impl ReviewAnswerActivity {
                         ExchangeState::Running | ExchangeState::Finalizing
                     ) =>
                 {
-                    self.tool_summary = crate::buffer::projection::tool_count_label(
-                        exchange.tool_counter.clone().into(),
-                        None,
-                    );
+                    self.exchange = Some(CommentAnswerActivity::from_exchange(exchange));
                 }
                 TimelineEntry::Status {
                     status:
@@ -44,16 +41,17 @@ impl ReviewAnswerActivity {
                     status_thoughts: true,
                     ..
                 } => {
-                    if let Some(preview) = reasoning_preview(summary) {
-                        self.reasoning_summary = Some(preview);
-                    }
+                    self.reasoning_summary = Some(summary.clone());
                 }
+                TimelineEntry::Status {
+                    status_thoughts: false,
+                    ..
+                } => self.reasoning_summary = None,
                 _ => {}
             }
         }
     }
 }
-
 pub(super) async fn answer(
     registry: Arc<SessionControllerRegistry>,
     source: Arc<SessionController>,
@@ -229,7 +227,7 @@ async fn observe_answer(
                     model.publish(
                         &sink,
                         request_id,
-                        activity.tool_summary.as_deref(),
+                        activity.exchange.as_ref(),
                         activity.reasoning_summary.as_deref(),
                     )?;
                 }
@@ -266,13 +264,4 @@ async fn observe_answer(
             Err(error.context(format!("review publication also failed: {publication:#}")))
         }
     }
-}
-
-fn reasoning_preview(summary: &str) -> Option<String> {
-    let mut words = summary.split_whitespace();
-    let mut preview = words.by_ref().take(6).collect::<Vec<_>>().join(" ");
-    if words.next().is_some() {
-        preview.push('…');
-    }
-    (!preview.is_empty()).then_some(preview)
 }

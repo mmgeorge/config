@@ -59,6 +59,11 @@ Complete configuration writes go through `thread_configure` after foreground col
 
 Copilot's `models.list` reports tier-specific prompt budgets under `billing.tokenPrices`. The adapter adds the model's output limit to each tier's prompt budget to get its total context size. If there is only one tier and its budget is unavailable, the adapter uses the advertised model-wide limit. For a model with two tiers, it leaves an unavailable size unknown rather than attributing the model-wide limit to either tier. The picker sends the native tier ID, not the displayed size.
 
+The Main model settings use the same context-tier labels as the model picker.
+Changing Context window writes the provider's `context_window` selection, not the
+compaction policy. A fixed reported capacity is display-only, and a model
+without a capacity or alternative tiers has no Context window row.
+
 Codex maps each model's `serviceTiers` `priority` ID to Forge's `fast` choice, and selectors offer only tiers the model advertises. `ModelPinStore` keeps pins per backend, changed through `provider.model.pin.set` outside the broker lock.
 
 Known unsupported controls reject before adapter allocation or native changes. Inheritance resolves unavailable access choices against capabilities; explicit changes reject unsupported choices. Copilot requires a discovered default-model entry for omitted model selection. Empty discovery cannot manufacture a model or authorize unverified session creation.

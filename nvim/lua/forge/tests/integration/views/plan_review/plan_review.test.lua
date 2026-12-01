@@ -293,7 +293,7 @@ T["review_answer_reasoning_preview"] = function()
 
   -- A follow-up reuses the first answer's binding, so the mock can stream its status in steps.
   request("session.provider.mock_response", { operation = "script", script = { steps = {
-    { kind = "message", content = { reasoning = "summary" }, text = "See   how we\n use this type and tests" },
+    { kind = "message", content = { reasoning = "summary" }, text = "**Inspecting   the\n declaration**" },
     { kind = "barrier", id = "review-first-thought" },
     { kind = "tool_event", id = "inspect", event = { kind = "announced",
       descriptor = { name = "inspect", title = "Inspect", semantics = { kind = "other" }, arguments = {} } } },
@@ -311,13 +311,16 @@ T["review_answer_reasoning_preview"] = function()
     request("session.provider.mock_response", { operation = operation, id = id }, answer_session)
   end
   for _, stage in ipairs({
-    { "review-first-thought", "See how we use this type…" },
-    { "review-tool-running", "0/1 tools · See how we use this type…" },
-    { "review-tool-complete", "1/1 tools · See how we use this type…" },
+    { "review-first-thought", "Inspecting the declaration" },
+    { "review-tool-running", "0/1 tools · Inspecting the declaration" },
+    { "review-tool-complete", "1/1 tools · Inspecting the declaration" },
     { "review-next-thought", "1/1 tools · Verifying the follow-up" },
   }) do
     barrier("wait", stage[1])
-    wait_until(function() return buffer.find_row(review.buf, progress_label .. " · " .. stage[2]) end,
+    wait_until(function()
+      local text = buffer.text(review.buf)
+      return text:find(progress_label, 1, true) and text:find("s · " .. stage[2], 1, true)
+    end,
       "review answer did not show " .. stage[2], { errors = errors })
     barrier("release", stage[1])
   end

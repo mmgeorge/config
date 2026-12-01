@@ -193,6 +193,13 @@ local function toggle_visibility(review, name)
 end
 
 local function action(review, name)
+  if name == "open" or name == "jump_entity" then
+    local destination = require("forge.draft_comments").link_at_cursor(review.win)
+    if destination then
+      require("forge.views.harness.source_actions").open_link(review.workspace or vim.fn.getcwd(), destination)
+      return
+    end
+  end
   local walkthrough = name == "walkthrough_next" or name == "walkthrough_previous"
   local file_review = name == "viewed" or name == "unviewed"
   if review.cancel_definition then review.cancel_definition() review.cancel_definition = nil end
@@ -527,7 +534,8 @@ function M.open(plan, options)
   vim.bo[native_buffer].bufhidden = "hide"
   vim.bo[native_buffer].swapfile = false
   local review = { plan = plan, buf = native_buffer, win = window, tab = vim.api.nvim_win_get_tabpage(window),
-    return_win = origin, return_tab = origin_tab, session_id = session.harness.session.id }
+    return_win = origin, return_tab = origin_tab, session_id = session.harness.session.id,
+    workspace = session.harness.session.workspace }
   session.harness.plan_review = review
   local loading_commands = command_set.new()
   command_set.register(loading_commands, "close", function() close_review(review) end)

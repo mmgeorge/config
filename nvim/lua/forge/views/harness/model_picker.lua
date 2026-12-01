@@ -8,16 +8,6 @@ local model_pins = require("forge.views.harness.model_pins")
 local notifications = require("forge.infra.notifications")
 local lifetime = 0
 
-local function format_token_count(token_count)
-  if not token_count then return nil end
-  if token_count >= 1000000 then
-    local value = token_count / 1000000
-    return value == math.floor(value) and ("%dM"):format(value) or ("%.1fM"):format(value)
-  end
-  if token_count >= 1000 then return ("%dK"):format(math.floor((token_count + 500) / 1000)) end
-  return tostring(token_count)
-end
-
 local function selected_value(value_list, selected, default_value)
   for _, value in ipairs(value_list) do
     if value == selected then return selected end
@@ -26,10 +16,6 @@ local function selected_value(value_list, selected, default_value)
     if value == default_value then return default_value end
   end
   return value_list[1]
-end
-
-local function context_id_list(model)
-  return vim.tbl_map(function(context) return context.id end, model.context_window or {})
 end
 
 local function selectable_field_list(model)
@@ -47,11 +33,7 @@ local function initialize_model(model)
     model.selected_reasoning,
     model_options.thinking(model, "default")
   )
-  model.picker_context_window = selected_value(
-    context_id_list(model),
-    model.selected_context_window,
-    model.default_context_window
-  )
+  model.picker_context_window = model_options.context_id(model, model.selected_context_window)
 end
 
 local function find_model(model_list, model_id)
@@ -67,7 +49,7 @@ end
 
 local function field_option_list(model, field)
   if field == "reasoning" then return model_options.reasoning_choices(model) end
-  return context_id_list(model)
+  return model_options.context_ids(model)
 end
 
 local function cycle_field(model, field, delta)
@@ -83,12 +65,7 @@ local function cycle_field(model, field, delta)
 end
 
 local function context_label(model)
-  for _, context in ipairs(model.context_window or {}) do
-    if context.id == model.picker_context_window then
-      return format_token_count(context.token_limit) or context.id
-    end
-  end
-  return format_token_count(model.observed_context_token_limit)
+  return model_options.context_label(model, model.picker_context_window)
 end
 
 local function column_layout(model_list)
@@ -107,11 +84,11 @@ local function column_layout(model_list)
     for _, context in ipairs(model.context_window or {}) do
       layout.context_window.width = math.max(
         layout.context_window.width,
-        vim.fn.strdisplaywidth(format_token_count(context.token_limit) or context.id)
+        vim.fn.strdisplaywidth(model_options.context_label(model, context.id) or "")
       )
     end
     layout.context_window.width = math.max(layout.context_window.width,
-      vim.fn.strdisplaywidth(format_token_count(model.observed_context_token_limit) or ""))
+      vim.fn.strdisplaywidth(model_options.context_label(model) or ""))
     if model.vision then layout.vision.width = vim.fn.strdisplaywidth("Vision") end
   end
   for _, column in pairs(layout) do

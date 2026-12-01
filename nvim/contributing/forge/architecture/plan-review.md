@@ -103,6 +103,14 @@ A follow-up question or comment carries its ancestors, oldest first and each wit
 
 Opening an editable Plan Review starts one read-only standby fork per source session. The provider opens the conversation without submitting a prompt. At the first Ask in a new chain, Forge checks that the native binding is live and that the source history, provider generation, access, model, effort, context window, speed, and resource settings still match. A matching fork starts answering immediately and Forge prepares its replacement in parallel. A missing, stale, or still-opening standby sends the question through ordinary fork creation. Additional views of the source share its standby. Closing the last editable view retires its unused fork.
 
+The answer request publishes the fork's active execution clock and tool counts
+as it works. Plan Review uses the same progress formatter and clock as the
+[Status question card](status.md), while keeping the reply in its own annotation.
+Both views remove inline link destinations before wrapping answer text and
+attach the destinations to the resulting label spans. The stored answer stays
+unchanged. The open action uses the same file navigation as the Harness
+timeline and records its origin in Neovim's jump list.
+
 Within the source session’s disposable state directory, each standby has a marker under `review-forks/unused`. Claiming it atomically renames the marker to `review-forks/chains/<chain-id>`, so reopening the card reaches the same provider conversation. Chains created through ordinary fork creation use their deterministic session ID. On reopening a review after a host interruption, Forge collects marked unused forks after checking their parent, purpose, and empty exchange history.
 
 ## Decisions

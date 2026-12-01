@@ -2,6 +2,7 @@
 --- Status-buffer ownership lives in views.status.comment_box_rows.
 
 local display_text = require("forge.render.display_text")
+local markdown_links = require("forge.render.markdown_links")
 local pad = "  "
 
 ---@class ForgeCommentBoxReply
@@ -42,6 +43,7 @@ local M = {}
 ---@field reply_start_list? integer[]
 ---@field markdown_rows table<integer, { first_col: integer, end_col: integer, starts_body: boolean }>
 ---@field status_rows table<integer, integer> Byte length of each literal status body.
+---@field link_rows table<integer, ForgeMarkdownLinkSpan[]>
 
 M.box_max_inner_width = 84
 
@@ -94,12 +96,15 @@ end
 ---@param lines string[]
 ---@param width integer
 ---@param markdown boolean?
----@return string[]
-function M.wrap_body(lines, width, markdown)
+---@param project_links? boolean
+---@return string[], table<integer, ForgeMarkdownLinkSpan[]>?
+function M.wrap_body(lines, width, markdown, project_links)
   if not markdown then return display_text.wrap(table.concat(lines, "\n"), width) end
   if #lines == 0 then return { "" } end
-  local wrapped, fence = {}, nil
-  for _, line in ipairs(lines) do
+  local wrapped, link_rows, fence = {}, {}, nil
+  local links
+  if project_links then lines, links = markdown_links.labels(lines) end
+  for index, line in ipairs(lines) do
     local marker, rest = line:match("^ ? ? ?(```+)(.*)$")
     if not marker then marker, rest = line:match("^ ? ? ?(~~~+)(.*)$") end
     if fence then
@@ -112,11 +117,18 @@ function M.wrap_body(lines, width, markdown)
       fence = marker
     elseif vim.fn.strdisplaywidth(line, 4) <= width then
       wrapped[#wrapped + 1] = line
+      link_rows[#wrapped] = links and links[index]
     else
-      vim.list_extend(wrapped, display_text.wrap(line, width))
+      local parts = display_text.wrap(line, width)
+      if links and links[index] then
+        for row, spans in pairs(markdown_links.wrap_spans(line, parts, links[index])) do
+          link_rows[#wrapped + row] = spans
+        end
+      end
+      vim.list_extend(wrapped, parts)
     end
   end
-  return wrapped
+  return wrapped, link_rows
 end
 
 ---@param window_width integer
@@ -164,11 +176,13 @@ function M.build_box_lines(desc, win_width, style)
   end
   local content_width = math.max(1, inner_width - 2)
 
-  ---@type { text?: string, hl?: string, divider?: boolean, markdown?: boolean, starts_body?: boolean, status?: {text: string, group: string}[] }[]
+  ---@type { text?: string, hl?: string, divider?: boolean, markdown?: boolean, links?: ForgeMarkdownLinkSpan[], starts_body?: boolean, status?: {text: string, group: string}[] }[]
   local content = {}
-  local function append_body(lines)
-    for index, line in ipairs(M.wrap_body(lines, content_width, desc.markdown)) do
-      content[#content + 1] = { text = line, hl = style.body, markdown = desc.markdown, starts_body = index == 1 }
+  local function append_body(lines, project_links)
+    local wrapped, link_rows = M.wrap_body(lines, content_width, desc.markdown, project_links)
+    for index, line in ipairs(wrapped) do
+      content[#content + 1] = { text = line, hl = style.body, markdown = desc.markdown,
+        starts_body = index == 1, links = link_rows and link_rows[index] }
       if desc.markdown then inner_width = math.max(inner_width, vim.fn.strdisplaywidth(line, body_column) + 2) end
     end
   end
@@ -186,7 +200,7 @@ function M.build_box_lines(desc, win_width, style)
       }
     end
     if reply.status then content[#content + 1] = { status = reply.status }
-    else append_body(reply.body_lines or {}) end
+    else append_body(reply.body_lines or {}, true) end
   end
   if desc.stale_note then
     content[#content + 1] = { text = "", hl = style.body }
@@ -198,6 +212,7 @@ function M.build_box_lines(desc, win_width, style)
   local box_lines = {}
   box_lines.markdown_rows = {}
   box_lines.status_rows = {}
+  box_lines.link_rows = {}
   box_lines.inner_width = inner_width
   box_lines[#box_lines + 1] = top_border(desc.heading, inner_width, style, desc.continuation, desc.thread)
   if desc.thread and desc.thread.folded then
@@ -223,6 +238,7 @@ function M.build_box_lines(desc, win_width, style)
         box_lines.markdown_rows[#box_lines + 1] = {
           first_col = #body_prefix, end_col = #body_prefix + #row.text, starts_body = row.starts_body,
         }
+        box_lines.link_rows[#box_lines + 1] = row.links
       end
       box_lines[#box_lines + 1] = {
         { body_prefix, style.border },

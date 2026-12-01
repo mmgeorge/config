@@ -408,8 +408,10 @@ Read the current root exchange opened by an input submitted to this session.
 - **Context:** Explicit existing session.
 - **Input:** `input_id`, the nonempty ID of the queued input.
 - **Result:** JSON null until the input owns an exchange. An exchange reports
-  `exchange_id`, `state`, model settings, and any current tool or reasoning
-  summary. A completed exchange includes its completed assistant response text
+  `exchange_id`, `state`, model settings, `activity`, and any visible
+  `reasoning_summary`. `activity` reports the accumulated `elapsed_ms`, the epoch
+  `running_since_ms` (null when paused or settled), and `successful_tools` and
+  `total_tools`. A completed exchange includes its completed assistant response text
   in `answer`. A failed exchange can include a diagnostic in `failure`.
 - **Boundary:** Reads committed exchange metadata without holding the execution
   permit or loading tool output. Rolled-back and superseded exchanges are excluded.

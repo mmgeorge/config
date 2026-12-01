@@ -14,6 +14,11 @@ local client = require("forge.client")
 
 local namespace = vim.api.nvim_create_namespace("forge.status.diff_questions")
 
+local instruction_by_action = {
+  ask = "Answer this Forge Status question about the captured Git diff. Do not change files or the Git index.",
+  request_changes = "Make the changes requested by the user below, using the captured Forge Status Git diff as context.",
+}
+
 local function live_scope(replica)
   local inventory = replica.inventory
   if not inventory or not inventory.view or inventory.view.kind ~= "status" then return end
@@ -171,7 +176,7 @@ end
 ---@return ForgeStatusDiffQuestions
 function M.attach(replica)
   ---@class ForgeStatusDiffQuestions : ForgeCommentComposerState
-  ---@field open fun(visual: boolean)
+  ---@field open fun(visual: boolean, action: "ask"|"request_changes")
   ---@field close fun()
   ---@field demand fun(done: table<integer|string, boolean>): integer|string?
   ---@field sync fun(window: integer, ready: fun())
@@ -237,6 +242,7 @@ function M.attach(replica)
         table.insert(reply.status, 1, { text = update.label, group = "ForgeStatusHint" })
       end
     end
+    if vim.deep_equal(card.annotation.replies, { reply }) then return end
     card.annotation.replies = { reply }
     if state then comments.redraw(state) end
   end
@@ -352,7 +358,7 @@ function M.attach(replica)
     end)
   end
 
-  function owner.open(visual)
+  function owner.open(visual, action)
     local active_id = session.active_session_id()
     local harness = active_id and session.harness_by_id[active_id]
     local window = vim.api.nvim_get_current_win()
@@ -381,6 +387,7 @@ function M.attach(replica)
     parent = target.parent and cards[target.parent.id]
     if parent then
       anchor, context, excerpt, harness = parent.anchor, parent.context, parent.excerpt, parent.harness
+      active_id = parent.session_id
     elseif not anchor then
       notifications.warn("Select a file or diff line to ask about.", "Forge diff question") return
     else
@@ -395,7 +402,7 @@ function M.attach(replica)
     if failure then notifications.warn(failure, "Forge diff question") return end
     require("forge.shared.comment_input").open(target, true, function()
       local parts = {
-        "Answer this Forge Status question about the captured Git diff. Do not change files or the Git index.",
+        instruction_by_action[action],
         assert(context),
         "Captured diff excerpt:\n" .. table.concat(vim.tbl_map(function(line) return "    " .. line end, excerpt), "\n"),
       }

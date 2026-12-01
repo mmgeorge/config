@@ -112,12 +112,20 @@ matches on disk before editing an unsaved buffer.
 If its buffer is already displayed, the command focuses that tab.
 
 Press `A` on a file heading, a diff line, or a Visual selection to ask the
-active Harness session about the change. Submit with `Ctrl-S` or Normal-mode
+active Harness session about the change without editing. Press `C` on the same
+targets to ask the session to make changes instead. Both use the same composer
+and session permissions. Submit with `Ctrl-S` or Normal-mode
 `Enter`. The reply appears beneath the diff and in that session’s timeline.
-Move the cursor into a question or answer and press `A` to follow up in the
+Move the cursor into a question or answer and press `A` or `C` to follow up in the
 same thread. To quote a particular phrase, select it in Visual mode before
-pressing `A`. The box borders are not part of the selection.
-If the session is busy, the question queues for its own turn. The inline card
+opening the composer. The box borders are not part of the selection.
+File links in Ask answers and the Harness timeline show their labels, not their
+destinations. Press `.` on a label to open its file and line in the current tab.
+Press `,` to jump back to the label. Web links still open in the browser.
+If the session is busy, the question queues for its own turn. While it runs,
+Status and Plan Review Ask cards show the model, active working time, successful
+tool calls out of total calls, and the latest visible thought in italics.
+Time spent waiting for input or approval does not count. The Status card
 follows the change when you stage, unstage, ignore, or unignore it. Folding
 the file hides its question threads; expanding it shows them again.
 When you reopen Status, it restores questions from the activated session on
@@ -658,7 +666,8 @@ Saved rules apply to the next turn and to new provider approval requests in the 
 A restrictive edit can invalidate a pending approval or a host tool that captured the earlier rules.
 
 Use `:tc` or `:tabclose` to close the Harness tab. The session keeps running
-and retains its unsent composer draft for when you reopen it.
+and retains its unsent composer draft for when you reopen it. Harness has no
+default close key; set `keymaps.harness.close = "q"` to bind one.
 
 `/clear` replaces the session in the current Harness tab after creation succeeds.
 `/new` opens a fresh session in a new tab. Both leave the composer in Normal mode when you
@@ -1186,8 +1195,12 @@ tier is available. Main and Background each start with a **Provider** field that
 which models the section lists. Activating
 Main's Provider switches the chat's provider by starting a new chat or resuming one, the
 same flow as `/provider`. Background's Provider cycles with Left/Right among providers that
-support Background sessions and leaves the chat unchanged. Main and Background
-include their own Compact toggle and threshold: 64k, 128k, 256k, or 512k. Once the provider
+support Background sessions and leaves the chat unchanged. **Main model → Context window**
+shows the provider's context size when known. Use Left/Right to choose a tier on
+models that offer multiple windows, such as supported Copilot CLI models. A tier
+without a reported size shows its name. This setting does not change automatic
+compaction. Main and Background include their own Compact toggle and threshold:
+64k, 128k, 256k, or 512k. Once the provider
 reports the main model's context window, the Main threshold offers only values below it.
 Ask lists the current session's models. A Background settings failure
 disables only the Background rows.

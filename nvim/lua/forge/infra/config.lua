@@ -294,6 +294,7 @@ M.defaults = {
       ignore = "I",
       discard = "j",
       ask = "A",
+      request_changes = "C",
       open = { "o", "<CR>", "." },
       commit = "cc",
       commit_amend = "ca",
@@ -348,7 +349,7 @@ M.defaults = {
       model = "oM",
       effort_down = { "<M-,>", "<C-,>" },
       effort_up = { "<M-.>", "<C-.>" },
-      close = "q",
+      close = false,
       help = "?",
     },
     plan_review = {

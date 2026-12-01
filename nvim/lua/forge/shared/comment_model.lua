@@ -58,13 +58,64 @@ local function border_title(title, width, status)
   return chunks
 end
 
+---@class ForgeCommentAnswerActivity
+---@field elapsed_ms integer Accumulated active execution time.
+---@field running_since_ms? integer Start of the current active interval, in epoch milliseconds.
+---@field successful_tools integer
+---@field total_tools integer
+
 ---@class ForgeCommentAnswerProgress
 ---@field model? string
 ---@field effort? string
 ---@field model_label? string
 ---@field service_tier? string
----@field tool_summary? string
+---@field activity? ForgeCommentAnswerActivity
 ---@field reasoning_summary? string
+
+---@param activity ForgeCommentAnswerActivity
+---@return integer
+local function elapsed_ms(activity)
+  if type(activity.running_since_ms) ~= "number" then return activity.elapsed_ms end
+  local seconds, microseconds = vim.uv.gettimeofday()
+  local now = seconds * 1000 + math.floor(microseconds / 1000)
+  return activity.elapsed_ms + math.max(0, now - activity.running_since_ms)
+end
+
+---Redraw at the next whole second while the exchange clock is running. Pass nil to release it.
+---@param redraw fun(): boolean? False when the answer no longer owns a card.
+---@return fun(progress: ForgeCommentAnswerProgress?)
+function M.track_clock(redraw)
+  local timer
+  local function stop()
+    if not timer then return end
+    timer:stop()
+    timer:close()
+    timer = nil
+  end
+  return function(progress)
+    local activity = progress and progress.activity
+    if type(activity) ~= "table" or type(activity.running_since_ms) ~= "number" then stop() return end
+    if timer then return end
+    local clock = assert(vim.uv.new_timer())
+    timer = clock
+    clock:start(1000 - elapsed_ms(activity) % 1000, 1000, vim.schedule_wrap(function()
+      if timer == clock and redraw() == false then stop() end
+    end))
+  end
+end
+
+---@param summary string
+---@return string
+local function thought_text(summary)
+  local text = vim.trim((summary:gsub("%s+", " ")))
+  for _, marker in ipairs({ "**", "__", "*", "_" }) do
+    local width = #marker
+    if #text > width * 2 and text:sub(1, width) == marker and text:sub(-width) == marker then
+      return vim.trim(text:sub(width + 1, -width - 1))
+    end
+  end
+  return text
+end
 
 ---Render the model and live activity in a question card or composer.
 ---@param state ForgeHarnessPresentationState?
@@ -84,14 +135,20 @@ function M.status(state, progress)
   local label = model_options.label(models, id, saved_label)
   local effort = model_options.thinking(model, progress.effort ~= "" and progress.effort or nil)
   local status = model_status.segments(label .. " " .. effort, progress.service_tier)
-  for _, summary in ipairs({
-    { progress.tool_summary, "ForgeStatusLabel" },
-    { progress.reasoning_summary, "ForgeHarnessCommentary" },
-  }) do
-    if type(summary[1]) == "string" and summary[1] ~= "" then
-      status[#status + 1] = keymaps.winbar_separator
-      status[#status + 1] = { text = summary[1]:gsub("[\r\n]", " "), group = summary[2] }
+  local function append(text, group)
+    if text == "" then return end
+    status[#status + 1] = keymaps.winbar_separator
+    status[#status + 1] = { text = text, group = group }
+  end
+  local activity = progress.activity
+  if type(activity) == "table" then
+    append(("%ds"):format(math.floor(elapsed_ms(activity) / 1000)), "ForgeStatusLabel")
+    if activity.total_tools > 0 then
+      append(("%d/%d tools"):format(activity.successful_tools, activity.total_tools), "ForgeStatusLabel")
     end
+  end
+  if type(progress.reasoning_summary) == "string" then
+    append(thought_text(progress.reasoning_summary), "ForgeHarnessCommentary")
   end
   return status
 end

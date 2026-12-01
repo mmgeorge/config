@@ -89,11 +89,15 @@ T["timeline_activation_dispatches_quickfix_and_source_columns"] = function()
   local received
   actions.quickfix = function(workspace, value) received = { workspace, value } end
   actions.open_file = function(workspace, value) received = { workspace, value } end
+  actions.open_link = function(workspace, value) received = { workspace, value } end
   controller.open_timeline_entry()
   eq(received, { "workspace", action })
   action = { kind = "file", path = "file.rs", line = 7, column = 9 }
   controller.open_timeline_entry()
   eq(received, { "workspace", action })
+  action = { kind = "url", url = "nested/source.rs#L9" }
+  controller.open_timeline_entry()
+  eq(received, { "workspace", action.url })
 end
 
 T["unavailable_owner_shows_failure_and_preserves_prompt"] = function()

@@ -3,6 +3,7 @@ local client = require("forge.client")
 local picker = require("forge.views.picker")
 local duration = require("forge.views.harness.duration")
 local threshold = require("forge.views.harness.compaction_threshold")
+local model_options = require("forge.views.harness.model_options")
 local notifications = require("forge.infra.notifications")
 local log_buffer_by_path = {}
 local log_revision_by_buffer = {}
@@ -24,6 +25,7 @@ local configuration_field_description = {
   ["main-model"] = "Used for chat, planning, and execution.",
   ["main-thinking"] = "How much reasoning the main model uses.",
   ["main-speed"] = "Service tier for main-model requests.",
+  ["main-context"] = "Provider context window for the main model, separate from the automatic compaction threshold.",
   ["ask-override"] = "By default, Ask uses the main model used for planning. Enable Override to choose separate settings.",
   ["ask-model"] = "Model used for Ask requests when Override is enabled.",
   ["ask-thinking"] = "How much reasoning the Ask model uses.",
@@ -664,7 +666,7 @@ function M.open(state, host, resume_state, defaults)
     end
     local function model_descriptor()
       local model = active.model == "default" and active.resolved_model or active.model
-      return require("forge.views.harness.model_options").find(main_catalog.model_list, model)
+      return model_options.find(main_catalog.model_list, model)
     end
     local function change_main(id, direction)
       if id == "main-model" then
@@ -673,8 +675,9 @@ function M.open(state, host, resume_state, defaults)
         local selected = cycle(values, active.model, direction)
         for _, model in ipairs(models) do
           if model.id == selected then
-            local speeds = require("forge.views.harness.model_options").speeds(model, state.capability or {})
+            local speeds = model_options.speeds(model, state.capability or {})
             configure({ model = selected, effort = model.default_reasoning or (model.reasoning or {})[1] or "default",
+              context_window = model_options.context_id(model) or vim.NIL,
               service_tier = vim.tbl_contains(speeds, active.service_tier or "default") and active.service_tier or "default" })
             return
           end
@@ -682,6 +685,12 @@ function M.open(state, host, resume_state, defaults)
       elseif id == "main-thinking" then
         local choices = require("forge.views.harness.model_options").reasoning_choices(model_descriptor())
         configure({ effort = cycle(choices, active.effort, direction) })
+      elseif id == "main-context" then
+        local model = model_descriptor()
+        local choices = model_options.context_ids(model)
+        if #choices < 2 then return end
+        local selected = model_options.context_id(model, active.context_window)
+        configure({ context_window = model_options.cycle(choices, selected, direction) })
       elseif id == "main-speed" then
         local values = require("forge.views.harness.model_options").speeds(model_descriptor(), state.capability or {})
         configure({ service_tier = cycle(values, active.service_tier or "default", direction) })
@@ -722,7 +731,10 @@ function M.open(state, host, resume_state, defaults)
       if id == "main-model" then
         local models = vim.deepcopy(main_catalog.model_list or {})
         for _, model in ipairs(models) do
-          if model.id == active.model then model.selected_reasoning = active.effort end
+          if model.id == active.model or active.model == "default" and model.is_default then
+            model.selected_reasoning = active.effort
+            model.selected_context_window = model_options.context_id(model, active.context_window)
+          end
         end
         picker.close(false)
         require("forge.views.harness.model_picker").open({ host = host, model_list = models,
@@ -755,7 +767,6 @@ function M.open(state, host, resume_state, defaults)
       local background_fields = { background.provider, background.model, background.thinking }
       if background.speed then background_fields[#background_fields + 1] = background.speed end
       local capability = state.capability or {}
-      local model_options = require("forge.views.harness.model_options")
       ---@param id string
       ---@param kind 'choice'|'toggle'|'input'|'action'
       ---@param value string|boolean
@@ -785,10 +796,28 @@ function M.open(state, host, resume_state, defaults)
         field("main-thinking", "choice", active.effort or "Default", "Thinking",
           thinking_disabled(model_descriptor())),
       }
-      local speeds = model_options.speeds(model_descriptor(), capability)
+      local main_model = model_descriptor()
+      local speeds = model_options.speeds(main_model, capability)
       main[#main + 1] = field("main-speed", "choice", active.service_tier or "default", "Speed",
         catalog_disabled or (#speeds == 1 and (active.service_tier or "default") == "default"
           and "This model only supports default speed" or nil))
+      if main_model then
+        local choices = model_options.context_ids(main_model)
+        local context_id = model_options.context_id(main_model, active.context_window)
+        local label = model_options.context_label(main_model, context_id)
+        if #choices > 1 or label and label ~= context_id then
+          if #choices > 1 then
+            for _, choice in ipairs(choices) do
+              if choice ~= context_id and model_options.context_label(main_model, choice) == label then
+                label = ("%s (%s)"):format(label, context_id)
+                break
+              end
+            end
+          end
+          main[#main + 1] = field("main-context", "choice", label, "Context window",
+            #choices < 2 and "This model has a fixed context window." or nil)
+        end
+      end
       local compaction = active.auto_compaction or { enabled = false, threshold_tokens = 128000 }
       main[#main + 1] = field("auto-compact", "toggle", compaction.enabled, "Compact",
         not capability.native_compact and "Compaction is unavailable for this provider" or nil)

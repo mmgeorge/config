@@ -221,11 +221,61 @@ async fn check_identity_survives_committing_unchanged_worktree() -> anyhow::Resu
         committed.check_identity(&objects, None, &[])?,
         "committing identical content invalidated verification"
     );
+    let engine = DiffEngine::new(Default::default(), 1);
+    assert_eq!(
+        checkpoint_diff(&objects, &repositories.reads, &engine, &dirty, &committed).await?,
+        "",
+        "committing identical bytes produced a phantom edit"
+    );
     fs::write(repository.path().join("tracked.txt"), "changed content\n")?;
     let changed = checkpoint
         .capture(&objects, &repositories, "checks", 4)
         .await?;
     assert_ne!(identity, changed.check_identity(&objects, None, &[])?);
+    Ok(())
+}
+
+/// Keep changes to file existence even when there are no lines to compare.
+#[tokio::test]
+async fn checkpoint_diff_preserves_empty_file_additions_and_deletions() -> Result<()> {
+    let repository = repository();
+    let data = tempfile::tempdir()?;
+    let objects = ObjectStore::open(data.path())?;
+    let repositories = Arc::new(RepositoryStore::default());
+    let checkpoint = GitCheckpoint::new(repository.path());
+    let before = checkpoint.capture(&objects, &repositories, "empty", 1).await?;
+    fs::write(repository.path().join("empty.txt"), "")?;
+    let after = checkpoint.capture(&objects, &repositories, "empty", 2).await?;
+    let engine = DiffEngine::new(Default::default(), 1);
+    let addition = checkpoint_diff(&objects, &repositories.reads, &engine, &before, &after).await?;
+    let deletion = checkpoint_diff(&objects, &repositories.reads, &engine, &after, &before).await?;
+    assert!(addition.contains("new file mode 100644\n"), "{addition}");
+    assert!(deletion.contains("deleted file mode 100644\n"), "{deletion}");
+    assert!(!addition.contains("@@") && !deletion.contains("@@"));
+    Ok(())
+}
+
+/// Keep an executable-bit change on identical bytes as an explicit metadata change.
+#[cfg(unix)]
+#[tokio::test]
+async fn checkpoint_diff_preserves_mode_only_changes() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repository = repository();
+    let data = tempfile::tempdir()?;
+    let objects = ObjectStore::open(data.path())?;
+    let repositories = Arc::new(RepositoryStore::default());
+    let checkpoint = GitCheckpoint::new(repository.path());
+    let before = checkpoint.capture(&objects, &repositories, "mode", 1).await?;
+    fs::set_permissions(
+        repository.path().join("tracked.txt"),
+        fs::Permissions::from_mode(0o755),
+    )?;
+    let after = checkpoint.capture(&objects, &repositories, "mode", 2).await?;
+    let engine = DiffEngine::new(Default::default(), 1);
+    let diff = checkpoint_diff(&objects, &repositories.reads, &engine, &before, &after).await?;
+    assert!(diff.contains("old mode 100644\nnew mode 100755\n"), "{diff}");
+    assert!(!diff.contains("@@"));
     Ok(())
 }
 

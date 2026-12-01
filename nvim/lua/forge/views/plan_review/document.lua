@@ -339,7 +339,17 @@ function M.attach(options, callback)
         comments.update(options.buffer, pending)
         for _, update in ipairs(pending) do
           local captured, capture_failure = input.capture(owner.replica, owner.current_view(), "session.plan.question.answer")
+          local current_progress
+          local function render_answer_progress()
+            if not alive() or owner.pending_reply_by_id[tostring(update.id)] ~= update then return false end
+            local status = answer_status(current_progress)
+            if vim.deep_equal(update.replies[1].status, status) then return end
+            update.replies = { { heading = "Plan answer", status = status } }
+            comments.update(options.buffer, { update })
+          end
+          local track_clock = comment_model.track_clock(render_answer_progress)
           local function answer_received(answer_result, answer_failure)
+            track_clock(nil)
             local id = tostring(update.id)
             if owner.pending_reply_by_id[id] ~= update then return end
             owner.pending_reply_by_id[id] = nil
@@ -361,10 +371,9 @@ function M.attach(options, callback)
           local function answer_progress(progress)
             if not alive() or owner.pending_reply_by_id[tostring(update.id)] ~= update
               or progress.question_id ~= tostring(update.id) then return end
-            local status = answer_status(progress)
-            if vim.deep_equal(update.replies[1].status, status) then return end
-            update.replies = { { heading = "Plan answer", status = status } }
-            comments.update(options.buffer, { update })
+            current_progress = progress
+            track_clock(progress)
+            render_answer_progress()
           end
           if captured then
             client.request({ session_id = options.session_id, method = "session.plan.question.answer",

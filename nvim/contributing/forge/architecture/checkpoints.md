@@ -30,6 +30,11 @@ a confirmed zero, while a pending, failed, or unreadable comparison supplies no 
 
 Checkpoint comparisons run on the runtime `DiffEngine`. `forge-diff::raw` uses histogram comparison with `imara-diff`, and its hunk identities include both source hashes, representations, and exact byte ranges. `SourceVersion` keeps complete bytes with a lazy SHA-256 identity. Saved patch presentation compares LF and CRLF lines by text and reports line-ending conversions separately, while the raw patch and restore keep the original bytes.
 
+The checkpoint writer compares bytes and modes before emitting a file section.
+Committing a dirty file changes where the checkpoint reads it from, not what the
+file contains, so equal bytes and modes produce no edit. File mode changes and
+empty-file additions or deletions retain Git metadata even without line hunks.
+
 Check source identities hash each selected path's working-content digest and file mode. Git-backed files use the object store's cached digest after applying the captured checkout conversion; captured overrides already carry the same content digest. Committing unchanged bytes therefore preserves verification, while content or mode changes invalidate it. These identities never include the storage variant or commit identity.
 
 Gitlinks identify submodules by their recorded commit pointer and mode. Identity comparison never loads the referenced commit from the parent repository, where that object need not exist. A changed submodule pointer invalidates verification, and checkpoint diffs render it as `Subproject commit <id>`. This does not inspect uncommitted content inside the submodule; restoration still rejects changed gitlinks before writing. Missing ordinary file blobs remain errors.

@@ -12,7 +12,7 @@ local function blocked(command)
 end
 
 local function notice()
-  vim.api.nvim_echo({ { "Harness panes are locked. Press q to exit Harness.", "WarningMsg" } }, false, {})
+  vim.api.nvim_echo({ { "Harness panes are locked. Use :tabclose to close the Harness tab.", "WarningMsg" } }, false, {})
 end
 
 ---@param state ForgeHarnessPresentationState
@@ -82,7 +82,7 @@ function M.attach(state)
       group = owner.group, buffer = buffer,
       callback = function()
         if owner.exiting then return end
-        error("Harness buffer is locked. Press q to exit Harness.", 0)
+        error("Harness buffer is locked. Use :tabclose to close the Harness tab.", 0)
       end,
     })
   end

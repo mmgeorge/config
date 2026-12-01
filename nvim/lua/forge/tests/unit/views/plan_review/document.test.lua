@@ -375,6 +375,7 @@ T["drafts"] = function()
 end
 
 T["questions"] = function()
+  require("forge.infra.highlights").setup()
   local encode_delivery = dofile("nvim/lua/forge/tests/support/plan_delivery.lua")
   local client = require("forge.client")
   local pending = {}
@@ -442,11 +443,21 @@ T["questions"] = function()
     "request did not display its resolved model and thinking")
   assert(not buffer_support.text(buffer):find(" tools", 1, true), "an answer with zero calls showed a tool count")
   pending[2].progress({ question_id = question_id, model = "test-ask-model", model_label = "Test Ask", effort = "high",
-    service_tier = "ultrafast", tool_summary = "0/1 tools" })
-  assert(buffer_support.text(buffer):find("󱐋 Test Ask high · 0/1 tools", 1, true), "tool progress waited for a thought")
+    service_tier = "ultrafast", activity = { elapsed_ms = 3800, successful_tools = 0, total_tools = 1 } })
+  assert(buffer_support.text(buffer):find("󱐋 Test Ask high · 3s · 0/1 tools", 1, true), "tool progress waited for a thought")
+  local thought = "Noting verification caveat"
   pending[2].progress({ question_id = question_id, model = "test-ask-model", model_label = "Test Ask", effort = "high",
-    service_tier = "ultrafast", tool_summary = "1/1 tools", reasoning_summary = "Checking who owns the state here…" })
-  leave_and_return("󱐋 Test Ask high · 1/1 tools · Checking who owns the state here…")
+    service_tier = "ultrafast", activity = { elapsed_ms = 4200, successful_tools = 4, total_tools = 5 },
+    reasoning_summary = "**" .. thought .. "**" })
+  leave_and_return("󱐋 Test Ask high · 4s · 4/5 tools · " .. thought)
+  local row = assert(buffer_support.find_row(buffer, thought)) - 1
+  local line = vim.api.nvim_buf_get_lines(buffer, row, row + 1, false)[1]
+  local first, last = assert(line:find(thought, 1, true))
+  local marks = vim.api.nvim_buf_get_extmarks(buffer, -1, { row, 0 }, { row, -1 }, { details = true })
+  assert(vim.iter(marks):any(function(mark)
+    return mark[3] == first - 1 and mark[4].end_col == last and mark[4].hl_group == "ForgeHarnessCommentary"
+      and vim.api.nvim_get_hl(0, { name = mark[4].hl_group, link = false }).italic
+  end), "the thought must be italic without Markdown delimiters")
   local function response(question, answer)
     return { annotation = { { id = question_id, kind = "question", source = { start_line = 1, end_line = 1, body = question },
       reply = { question_body = question, body = answer, duration_ms = 3210 } } } }

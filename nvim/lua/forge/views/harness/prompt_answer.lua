@@ -2,6 +2,7 @@ local M = {}
 local client = require("forge.client")
 local input_state = require("forge.views.harness.input_state")
 local activity = require("forge.views.harness.activity")
+local comment_model = require("forge.shared.comment_model")
 
 local terminal = { complete = true, failed = true, cancelled = true, interrupted = true }
 
@@ -37,9 +38,14 @@ function M.observe(state, input_id, changed)
   local selection = model(state.session)
   local exchange_id, cancelled, unsubscribe
   local stopped, reading, pending, scheduled = false, false, false, false
-  local observed_status, status_revision
+  local observed_status, revision_seen, label
+  local track_clock = comment_model.track_clock(function()
+    if stopped then return false end
+    changed({ model = selection, label = label })
+  end)
   local function close()
     stopped = true
+    track_clock(nil)
     if unsubscribe then unsubscribe() unsubscribe = nil end
   end
   local function finish(answer, failure)
@@ -75,11 +81,12 @@ function M.observe(state, input_id, changed)
           end
           return
         end
-        selection.tool_summary, selection.reasoning_summary = exchange.tool_summary, exchange.reasoning_summary
+        selection.activity, selection.reasoning_summary = exchange.activity, exchange.reasoning_summary
         local phase = observed_status and (not observed_status.exchange_id or observed_status.exchange_id == exchange_id)
           and observed_status.kind or nil
-        local label = ({ awaiting_approval = "Waiting for approval", awaiting_input = "Waiting for input",
+        label = ({ awaiting_approval = "Waiting for approval", awaiting_input = "Waiting for input",
           retrying_provider = "Retrying", paused = "Paused" })[phase]
+        track_clock(selection)
         changed({ model = selection, label = label })
       elseif exchange_id then
         finish(nil, "The exchange was removed from the session timeline.")
@@ -107,12 +114,11 @@ function M.observe(state, input_id, changed)
       schedule()
     elseif event == "document_changed" and type(payload.status) == "table" then
       local status = payload.status
-      local revision = payload.status_revision or payload.revision or 0
-      if status_revision and revision <= status_revision then return end
-      status_revision = revision
+      local revision = payload.revision or payload.status_revision or 0
+      if revision_seen and revision <= revision_seen then return end
+      revision_seen = revision
       if not observed_status or status.kind ~= observed_status.kind or status.activity == "handing_off"
-        or status.running_tool ~= observed_status.running_tool
-        or status.reasoning_summary ~= observed_status.reasoning_summary then schedule() end
+        or (exchange_id and (not status.exchange_id or status.exchange_id == exchange_id)) then schedule() end
       observed_status = status
     elseif event == "activity_changed" and payload.activity and payload.activity.phase ~= "working" then
       schedule()

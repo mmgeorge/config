@@ -51,6 +51,30 @@ T["empty_result_keeps_the_existing_quickfix_list"] = function()
   eq(vim.fn.getqflist({ id = 0, items = 0, title = 0 }), before)
 end
 
+T["markdown_source_link_jumps_in_place_and_returns_to_the_label"] = function()
+  local temp = dofile("nvim/lua/forge/tests/support/temp.lua")
+  local root = temp.directory("source-link")
+  local path = vim.fs.joinpath(root, "source file.rs")
+  vim.fn.writefile({ "one", "two", "three" }, path)
+  local origin = vim.api.nvim_create_buf(false, true)
+  local tab, window = vim.api.nvim_get_current_tabpage(), vim.api.nvim_get_current_win()
+  vim.bo[origin].bufhidden = "hide"
+  vim.api.nvim_set_current_buf(origin)
+  vim.api.nvim_buf_set_lines(origin, 0, -1, false, { "go to label" })
+  vim.api.nvim_win_set_cursor(window, { 1, 6 })
+  MiniTest.finally(function() vim.wo[window].winfixbuf = false end)
+  vim.wo[window].winfixbuf = true
+  require("forge.views.harness.source_actions").open_link(root, "source%20file.rs#L2-L3")
+  eq(vim.api.nvim_get_current_tabpage(), tab)
+  eq(vim.api.nvim_get_current_win(), window)
+  eq(vim.fs.normalize(vim.api.nvim_buf_get_name(0)), vim.fs.normalize(path))
+  eq(vim.api.nvim_win_get_cursor(0), { 2, 0 })
+  vim.cmd.normal({ args = { vim.keycode("<C-o>") }, bang = true })
+  eq(vim.api.nvim_get_current_buf(), origin)
+  eq(vim.api.nvim_win_get_cursor(0), { 1, 6 })
+  eq(vim.wo[window].winfixbuf, true)
+end
+
 T["source_and_quickfix_failures_are_reported"] = function()
   local notifications = require("forge.infra.notifications")
   local actions = require("forge.views.harness.source_actions")

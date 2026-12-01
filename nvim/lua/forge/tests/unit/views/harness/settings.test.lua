@@ -79,7 +79,9 @@ T["settings"] = function()
     end
     if method == "session.provider.model.list" then
       callback({
-        { id = "mock-model", reasoning = { "low", "medium", "high" }, default_reasoning = "medium", service_tiers = { "fast", "ultrafast" } },
+        { id = "mock-model", reasoning = { "low", "medium", "high" }, default_reasoning = "medium",
+          service_tiers = { "fast", "ultrafast" }, default_context_window = "default",
+          context_window = { { id = "default", token_limit = 200000 }, { id = "long_context", token_limit = 1100000 } } },
         { id = "other-model", reasoning = { "low", "high" }, default_reasoning = "low", service_tiers = { "fast", "ultrafast" } },
       })
       return
@@ -95,7 +97,7 @@ T["settings"] = function()
         callback({ ask_model = state.ask_model })
         return
       end
-      for _, key in ipairs({ "model", "effort", "service_tier", "auto_compaction", "approval_timeout", "answer_timeout" }) do
+      for _, key in ipairs({ "model", "effort", "context_window", "service_tier", "auto_compaction", "approval_timeout", "answer_timeout" }) do
         if params[key] ~= nil then configured_session[key] = params[key] end
       end
       if params.shell then configured_session.shell = params.shell end
@@ -228,6 +230,17 @@ T["settings"] = function()
     assert(rows[#rows - 1].label == "Compact" and rows[#rows].label == "Threshold",
       "model section must end with Compact and Threshold")
   end
+  local context_row, context_field = find("main-context")
+  eq({ context_row.section, context_row.label, context_field.value },
+    { "Main model", "Context window", "200K" })
+  local compaction = vim.deepcopy(configured_session.auto_compaction)
+  key("main-context", "<Right>")
+  eq(configured_session.context_window, "long_context")
+  local _, long_context = find("main-context")
+  eq(long_context.value, "1.1M")
+  eq(configured_session.auto_compaction, compaction)
+  key("main-context", "<CR>")
+  eq(configured_session.context_window, "default")
   for _, page in ipairs(instance.spec.page_list) do
     for _, row in ipairs(page.option_list) do
       assert(row.section ~= "Main compaction" and row.section ~= "Background compaction",
@@ -450,6 +463,8 @@ T["settings"] = function()
     and not picker._state_for_test().field_editor)
   key("main-model", "<Right>")
   assert(configured_session.model == "other-model" and configured_session.effort == "low")
+  eq(configured_session.context_window, vim.NIL)
+  assert(not pcall(find, "main-context"), "a model without context metadata gained a context setting")
   key("main-thinking", "<Right>")
   eq(configured_session.effort, "high")
   key("main-speed", "<Right>")

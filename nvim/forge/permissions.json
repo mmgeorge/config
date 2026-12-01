@@ -221,6 +221,7 @@
       "git describe *": "allow",
       "git diff": "allow",
       "git diff *": "allow",
+      "git grep *": "allow",
       "git log": "allow",
       "git log *": "allow",
       "git ls-files": "allow",

@@ -520,12 +520,25 @@ async fn checkpoint_diff_matching(
         if before_id == after_id {
             continue;
         }
+        let source = checkpoint_source(objects, reads, &before.workspace, before_id, after_id).await?;
+        let before_mode = before_id.map(|file| file.mode);
+        let after_mode = after_id.map(|file| file.mode);
+        if matches!(source, CheckpointSource::IdenticalBytes) && before_mode == after_mode {
+            continue;
+        }
         let before_name = format!("a/{path}");
         let after_name = format!("b/{path}");
         write_file_header(&before_name, &after_name, &mut output)?;
-        let pair = match checkpoint_source(objects, reads, &before.workspace, before_id, after_id)
-            .await?
-        {
+        match (before_mode, after_mode) {
+            (None, Some(mode)) => writeln!(output, "new file mode {mode:o}")?,
+            (Some(mode), None) => writeln!(output, "deleted file mode {mode:o}")?,
+            (Some(old), Some(new)) if old != new => {
+                writeln!(output, "old mode {old:o}\nnew mode {new:o}")?;
+            }
+            _ => {}
+        }
+        let pair = match source {
+            CheckpointSource::IdenticalBytes => continue,
             CheckpointSource::Text(pair) => pair,
             CheckpointSource::Binary => {
                 writeln!(output, "Binary files a/{path} and b/{path} differ")?;
@@ -560,6 +573,7 @@ async fn checkpoint_diff_matching(
 
 #[derive(Debug)]
 enum CheckpointSource {
+    IdenticalBytes,
     Text(SourcePair),
     Binary,
     UnsupportedEncoding,
@@ -589,6 +603,9 @@ async fn checkpoint_source(
                 None => Vec::new(),
             };
             cancellation.check()?;
+            if before_content == after_content {
+                return Ok(CheckpointSource::IdenticalBytes);
+            }
             let old = SourceVersion::new(before_content, Representation::Raw);
             cancellation.check()?;
             let new = SourceVersion::new(after_content, Representation::Raw);

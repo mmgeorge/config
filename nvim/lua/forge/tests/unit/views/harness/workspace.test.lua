@@ -23,6 +23,16 @@ T["workspace"] = function()
     state.session = { id = "workspace-test" }
     controller.attach()
   end
+  open()
+  for _, pane in ipairs({ state.transcript_buf, state.composer_buf }) do
+    eq(keymap.find("q", { buffer = pane }), nil, { fail_reason = "Harness bound q by default" })
+  end
+  local default_tab = state.timeline_tab
+  keymap.feed(":tabclose<CR>")
+  eq(vim.api.nvim_tabpage_is_valid(default_tab), false)
+  workspace.release(state)
+  require("forge.infra.config").setup({ keymaps = { harness = { close = "q" } } })
+
   local function intact()
     assert(vim.api.nvim_win_is_valid(state.transcript_win), "timeline window closed")
     assert(vim.api.nvim_win_is_valid(state.composer_win), "input window closed")

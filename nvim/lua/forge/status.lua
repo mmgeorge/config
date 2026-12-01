@@ -677,7 +677,22 @@ function M.action(state, action, visual)
     input_to_handler_us = input_at and math.floor((action_started - input_at) / 1000) }, action_started)
   if not host_current(state) then notice(host_unavailable_message) return end
   state.navigation = nil
+  if action == "ask" or action == "request_changes" then
+    state.diff_questions = state.diff_questions or require("forge.views.status.diff_questions").attach(state.replica)
+    state.diff_questions.open(visual, action)
+    return
+  end
   local window = vim.api.nvim_get_current_win()
+  if action == "open" and not visual then
+    local destination = require("forge.draft_comments").link_at_cursor(window)
+    if destination then
+      local context = state.replica.inventory and state.replica.inventory.context
+      local workspace = type(context) == "table" and context.workspace
+        or state.replica.workspace or state.replica.display_cwd or vim.fn.getcwd()
+      require("forge.views.harness.source_actions").open_link(workspace, destination)
+      return
+    end
+  end
   local view = view_for(state, window)
   local selection
   if visual then
@@ -960,10 +975,8 @@ function M.open(options)
     stage = function(visual) M.action(state, "stage", visual) end,
     unstage = function(visual) M.action(state, "unstage", visual) end,
     discard = function(visual) M.action(state, "discard", visual) end,
-    ask = function(visual)
-      state.diff_questions = state.diff_questions or require("forge.views.status.diff_questions").attach(state.replica)
-      state.diff_questions.open(visual)
-    end,
+    ask = function(visual) M.action(state, "ask", visual) end,
+    request_changes = function(visual) M.action(state, "request_changes", visual) end,
     ignore = function(visual) M.action(state, "ignore", visual) end,
     toggle_visibility = function() M.toggle_diff(state, "toggle_visibility") end,
     toggle_presentation = function() M.toggle_diff(state, "toggle_presentation") end,

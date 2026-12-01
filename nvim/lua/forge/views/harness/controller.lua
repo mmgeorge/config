@@ -1168,7 +1168,7 @@ end
 
 ---Show the first pending approval of `target_state`, or of the active state.
 ---
----The view's windows may be gone, for example after `q` closed the tab while the session kept its
+---The view's windows may be gone, for example after `:tabclose` while the session kept its
 ---event subscription. Presentation then waits: the flags stay clear, so reopening the view
 ---presents the approval through `activate_snapshot`.
 ---@param reopen? boolean
@@ -1587,7 +1587,8 @@ function M.open_timeline_entry()
       end
     elseif action.kind == "session" then session_navigation.open_parent(action.session_id)
     elseif action.kind == "agent" then M.select_agent(action.run_id)
-    elseif action.kind == "url" then vim.ui.open(action.url)
+    elseif action.kind == "url" then
+      require("forge.views.harness.source_actions").open_link(state.session.workspace, action.url)
     elseif action.kind == "declaration" then
       client.request({ session_id = state.session.id, method = "session.plan.declaration.get", params = action }, function(snapshot, failure)
         if failure then notifications.error(failure, "Plan declaration") return end

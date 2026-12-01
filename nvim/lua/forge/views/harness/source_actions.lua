@@ -25,6 +25,66 @@ local function source_path(workspace, path)
   return vim.fs.joinpath(workspace, path)
 end
 
+---Follow a rendered Markdown destination without opening another editor tab.
+---@param workspace string
+---@param destination string
+function M.open_link(workspace, destination)
+  if destination == "" or destination:find("%c") then
+    notifications.warn("Invalid link destination", "Forge link")
+    return
+  end
+  if destination:match("^https?://") or destination:match("^mailto:") then
+    local _, failure = vim.ui.open(destination)
+    if failure then notifications.error(failure, "Forge link") end
+    return
+  end
+  local path, line = destination:match("^(.-)#L(%d+)%-L%d+$")
+  if not path then path, line = destination:match("^(.-)#L(%d+)$") end
+  path = path or destination
+  if path:match("^file://") then path = vim.uri_to_fname(path)
+  elseif path:match("^%a[%w+.-]*:") and not path:match("^%a:[/\\]") then
+    notifications.warn("Unsupported link destination: " .. destination, "Forge link")
+    return
+  else path = vim.uri_decode(path) end
+  if path == "" or path:find("%c") or path:sub(1, 1) == "#" then
+    notifications.warn("Invalid file link: " .. destination, "Forge link")
+    return
+  end
+  path = source_path(workspace, path)
+  if vim.fn.filereadable(path) ~= 1 then
+    notifications.warn("Source file is no longer available: " .. path, "Forge link")
+    return
+  end
+  local window, origin = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
+  local pinned = vim.wo[window].winfixbuf
+  local presentation = require("forge.window_presentation")
+  local inherited = presentation.capture_inheritance(window)
+  vim.cmd("normal! m'")
+  vim.wo[window].winfixbuf = false
+  local opened, failure = pcall(vim.api.nvim_cmd, {
+    cmd = "edit", args = { path }, mods = { keepjumps = true }, magic = { file = false, bar = false },
+  }, {})
+  if not opened then
+    vim.wo[window].winfixbuf = pinned
+    notifications.error(failure, "Forge link")
+    return
+  end
+  if pinned and vim.api.nvim_win_get_buf(window) ~= origin then
+    vim.api.nvim_create_autocmd("BufEnter", { buffer = origin, callback = function()
+      if not vim.api.nvim_win_is_valid(window) then return true end
+      if vim.api.nvim_get_current_win() == window then
+        vim.wo[window].winfixbuf = true
+        return true
+      end
+    end })
+  else
+    vim.wo[window].winfixbuf = pinned
+  end
+  presentation.restore_inheritance(window, inherited)
+  local target_line = math.max(1, math.min(tonumber(line) or 1, vim.api.nvim_buf_line_count(0)))
+  vim.api.nvim_win_set_cursor(window, { target_line, 0 })
+end
+
 ---Open a source location, clamping stale coordinates to the current file.
 ---@param workspace string
 ---@param action ForgeHarnessSourceAction

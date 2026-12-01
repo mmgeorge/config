@@ -321,6 +321,16 @@ end
 ---@field line_meta_list table[]
 ---@field markdown_regions Range4[][]
 
+local function add_links(projection, row, spans, indent)
+  for _, span in ipairs(spans or {}) do
+    projection.frame_mark[#projection.frame_mark + 1] = {
+      row = row, col = indent + span.first,
+      options = { end_col = indent + span.after, url = span.destination, hl_group = "@markup.link.label",
+        priority = vim.hl.priorities.syntax - 1 },
+    }
+  end
+end
+
 --- Include only body bytes and newlines in each annotation's Markdown parse.
 ---@param projection ForgeDraftCommentProjection
 ---@param row integer
@@ -372,6 +382,7 @@ local function append_card(projection, box, ancestors, continuation)
         column = finish
       end
       projection.line_list[row + 1] = table.concat(body)
+      add_links(projection, row, box.link_rows[index], 0)
       projection.line_meta_list[row + 1] = { ancestor_ids = ancestors, comment_frame = frame }
       if span then add_markdown_row(projection, row, 0, body_length, span.starts_body) end
       if #headings > 0 then
@@ -575,7 +586,10 @@ local function build_projection(state, width)
             local row = shared_divider and index == 1 and first_row or #projection.line_list
             projection.line_list[row + 1] = text
             local markdown = box_lines.markdown_rows[index]
-            if markdown then add_markdown_row(projection, row, markdown.first_col, markdown.end_col, markdown.starts_body) end
+            if markdown then
+              add_markdown_row(projection, row, markdown.first_col, markdown.end_col, markdown.starts_body)
+              add_links(projection, row, box_lines.link_rows[index], markdown.first_col)
+            end
             projection.line_meta_list[row + 1] = {
               ancestor_ids = vim.deepcopy(source_row.ancestor_ids or {}),
             }
@@ -617,13 +631,14 @@ local function build_projection(state, width)
         for reply_index, reply in ipairs(replies or {}) do
           local first_reply_row = #projection.line_list - 1
           projection.line_list[#projection.line_list] = comment_editor.rule_line(" " .. reply.heading .. " ", "", width)
-          local reply_lines = comment_box.wrap_body(reply.status and { comment_box.status_text(reply.status) }
-            or reply.body_lines or {}, width, state.markdown)
+          local reply_lines, link_rows = comment_box.wrap_body(reply.status and { comment_box.status_text(reply.status) }
+            or reply.body_lines or {}, width, state.markdown, not reply.status)
           for index, line in ipairs(reply_lines) do
             projection.line_list[#projection.line_list + 1] = line
             projection.line_meta_list[#projection.line_list] = { ancestor_ids = vim.deepcopy(source_row.ancestor_ids or {}) }
             if state.markdown and not reply.status then
               add_markdown_row(projection, #projection.line_list - 1, 0, #line, index == 1)
+              add_links(projection, #projection.line_list - 1, link_rows and link_rows[index], 0)
             end
           end
           projection.line_list[#projection.line_list + 1] = comment_editor.footer_line(width)
@@ -1352,6 +1367,19 @@ end
 ---@param state ForgeDraftCommentState
 function M.redraw(state)
   render(state)
+end
+
+---Get the destination behind the rendered label under the cursor.
+---@param window integer
+---@return string?
+function M.link_at_cursor(window)
+  local buffer = vim.api.nvim_win_get_buf(window)
+  local position = vim.api.nvim_win_get_cursor(window)
+  local row, column = position[1] - 1, position[2]
+  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(buffer, namespace, { row, 0 }, { row, column }, { details = true })) do
+    local options = mark[4]
+    if options.url and column < options.end_col then return options.url end
+  end
 end
 
 --- Update thread presentation in one render without replacing local draft bodies.
