@@ -594,6 +594,9 @@ source.
 Saved rules apply to the next turn and to new provider approval requests in the current turn.
 A restrictive edit can invalidate a pending approval or a host tool that captured the earlier rules.
 
+Use `:tc` or `:tabclose` to close the Harness tab. The session keeps running
+and retains its unsent composer draft for when you reopen it.
+
 `/clear` replaces the session in the current Harness tab after creation succeeds.
 `/new` opens a fresh session in a new tab. Both leave the composer in Normal mode when you
 submit them; a mode you enter while the host creates the session is kept. The new tab's

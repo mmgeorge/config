@@ -3,7 +3,7 @@ local M = {}
 local owner_by_state = {}
 local protected_command = {
   close = true, only = true, bdelete = true, bwipeout = true, bunload = true,
-  quit = true, wq = true, exit = true, tabclose = true, tabonly = true,
+  quit = true, wq = true, exit = true, tabonly = true,
 }
 
 local function blocked(command)
@@ -34,6 +34,21 @@ function M.release(state)
       end)
     end
   end
+end
+
+---Release the view's locks and presentation while retaining the session buffers.
+---@param state ForgeHarnessPresentationState
+---@return boolean closed
+---@return string? failure
+function M.detach(state)
+  M.release(state)
+  local presentation = state.presentation
+  if not presentation then return true end
+  local ok, closed = pcall(presentation.close, { preserve_buffer = true })
+  if not ok then return false, tostring(closed) end
+  if not closed then return false end
+  if state.presentation == presentation then state.presentation = nil end
+  return true
 end
 
 ---@param state ForgeHarnessPresentationState
@@ -113,7 +128,8 @@ function M.attach(state)
         for window in pairs(owner.window) do
           if vim.api.nvim_win_is_valid(window) then return end
         end
-        M.release(state)
+        local _, failure = M.detach(state)
+        if failure then vim.notify(failure, vim.log.levels.ERROR, { title = "ForgeHarness" }) end
       end)
     end,
   })

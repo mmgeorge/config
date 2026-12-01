@@ -3191,16 +3191,12 @@ local function close()
   local state = harness_state()
   queue_editor.remember(state, composer_text(state.composer_buf))
   local workspace = require("forge.views.harness.workspace")
-  workspace.release(state)
-  if state.presentation then
-    local ok, closed = pcall(state.presentation.close, { preserve_buffer = true })
-    if not ok or not closed then
-      workspace.attach(state)
-      if not ok then error(closed, 0) end
-      return
-    end
+  local closed, failure = workspace.detach(state)
+  if not closed then
+    workspace.attach(state)
+    if failure then error(failure, 0) end
+    return
   end
-  state.presentation = nil
   recap.clear(state)
   local tab_count = vim.fn.tabpagenr("$")
   tabline.clear(state.timeline_tab)

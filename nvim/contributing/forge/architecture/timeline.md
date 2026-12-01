@@ -153,7 +153,13 @@ The Harness controller binds a native transcript document, a native status docum
 
 Switching a saved session into the current tab releases both window-bound presentations before transferring the panes. Their buffers, drafts, and queued input remain session-owned. The receiving session then binds fresh presentation, composer-height, and scroll observers to its new windows; closing only the old tab does not release those subscriptions.
 
-`views/harness/workspace.lua` locks the transcript and composer panes. It pins both windows with `winfixbuf` and blocks commands that would close or unload them. Neovim's `:windo`, `:bufdo`, and related list commands split a pinned window whose previous window is also pinned, and they leave that unowned split focused. Netrw runs `:windo` from a non-nested VimEnter handler, which suppresses WinNew, so opening Harness from a startup command otherwise leaves a second composer window as the current window. Approval and input routing then target the wrong window. The lock therefore sweeps the Harness tab at SafeState, after every command and handler has returned. It closes any unowned split that still displays a Harness buffer and returns focus to the owned pane. `:new` and `:split {file}` have replaced their copied buffer by then, so they keep their windows.
+`views/harness/workspace.lua` pins the transcript and composer with `winfixbuf`
+and blocks commands that would close an individual pane or unload its buffer.
+When `:tabclose` closes the tab, the workspace releases the pane locks and
+presentation after both windows close. The session and its buffers stay
+available for reopening.
+
+Neovim's `:windo`, `:bufdo`, and related list commands split a pinned window whose previous window is also pinned, and they leave that unowned split focused. Netrw runs `:windo` from a non-nested VimEnter handler, which suppresses WinNew, so opening Harness from a startup command otherwise leaves a second composer window as the current window. Approval and input routing then target the wrong window. The lock therefore sweeps the Harness tab at SafeState, after every command and handler has returned. It closes any unowned split that still displays a Harness buffer and returns focus to the owned pane. `:new` and `:split {file}` have replaced their copied buffer by then, so they keep their windows.
 
 Composer height follows wrapped rows within the configured bounds, and `smoothscroll` lets tall drafts scroll within one physical line. If the whole draft fits, the viewport starts at the first line, which stops Insert-mode scrolling from hiding the top of a short draft.
 

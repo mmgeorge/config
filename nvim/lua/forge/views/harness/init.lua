@@ -124,6 +124,12 @@ function M.open(target_session_id)
     vim.api.nvim_set_current_win(state.composer_win)
     return
   end
+  -- A reopen can run before the previous tab's WinClosed cleanup.
+  local detached, failure = require("forge.views.harness.workspace").detach(state)
+  if not detached then
+    notifications.error(failure or "Harness presentation cleanup did not complete", "ForgeHarness")
+    return
+  end
   if state.startup_trace then state.startup_trace.finish("superseded") end
   local startup = require("forge.harness_startup_log").begin({ workspace = vim.fn.getcwd() })
   state.startup_trace = startup

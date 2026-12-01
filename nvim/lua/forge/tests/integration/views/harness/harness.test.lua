@@ -149,6 +149,43 @@ T["editor_prompts_create_an_active_timeline_and_show_its_live_status"] = functio
 end
 
 -- requires-forge-host
+T["tabclose_hides_harness_and_keeps_the_draft"] = function()
+  local workspace = temp.directory("harness-tabclose")
+  host.start({ config = true })
+  vim.fn.chdir(workspace)
+  require("forge").setup({ harness = { provider = "mock" } })
+  local diagnostics = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+  local harness = require("forge.views.harness")
+  local session = require("forge.session")
+  local origin = vim.api.nvim_get_current_tabpage()
+  harness.open()
+  local state = session.harness
+  wait_until(function() return state.presentation and state.presentation.ready end,
+    "Harness did not open", { errors = diagnostics })
+  local tab, session_id = state.timeline_tab, state.session.id
+  local presentation = state.presentation
+  require("forge.views.harness.controller").activate_for_editor(state)
+  vim.api.nvim_set_current_win(state.composer_win)
+  buffer.set(state.composer_buf, "Unsent composer draft")
+  keymap.feed(":tabclose<CR>")
+  eq(vim.api.nvim_tabpage_is_valid(tab), false)
+  eq(vim.api.nvim_get_current_tabpage(), origin)
+  eq(session.active_session_id(), session_id)
+  eq(buffer.text(state.composer_buf), "Unsent composer draft")
+  wait_until(function() return presentation.closed end, "The closed tab kept its presentation", { errors = diagnostics })
+
+  eq(harness.open_active(), true)
+  wait_until(function()
+    return not state.initial_snapshot_pending and state.presentation and state.presentation.ready
+  end, "Harness did not reopen", { errors = diagnostics })
+  eq(state.session.id, session_id)
+  eq(state.presentation.status_view.options.composer_window, state.composer_win)
+  eq(vim.api.nvim_win_get_buf(state.composer_win), state.composer_buf)
+  eq(buffer.text(state.composer_buf), "Unsent composer draft")
+  diagnostics:assert_none()
+end
+
+-- requires-forge-host
 T["composer_arrows_prioritize_completion"] = function()
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   local workspace = temp.directory("composer-completion")
