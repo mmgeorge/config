@@ -3879,6 +3879,12 @@ impl HarnessBroker {
             RuntimeMethod::SessionExchangeAnswerGet => {
                 Ok((self.observer.exchange_answer(&params)?, Vec::new()))
             }
+            RuntimeMethod::SessionStatusQuestionList => {
+                Ok((self.observer.status_question_list(params)?, Vec::new()))
+            }
+            RuntimeMethod::SessionStatusQuestionSave => {
+                Ok((self.observer.status_question_save(params)?, Vec::new()))
+            }
             RuntimeMethod::SessionExchangeCommentSave => {
                 self.observer.save_exchange_comment(params)
             }

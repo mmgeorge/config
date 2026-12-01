@@ -31,7 +31,8 @@ end
 ---@param lines? string[] contents to write
 ---@return string path a temporary file deleted when the case ends
 function temp.file(label, lines)
-  local path = vim.fs.normalize(temporary_name(label))
+  local name = temporary_name(label)
+  local path = vim.fs.joinpath(assert(vim.uv.fs_realpath(vim.fs.dirname(name))), vim.fs.basename(name))
   if lines then assert(vim.fn.writefile(lines, path) == 0, "could not write " .. path) end
   MiniTest.finally(function() pcall(vim.fn.delete, path) end)
   return path

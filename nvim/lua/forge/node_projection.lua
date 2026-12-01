@@ -41,9 +41,14 @@ function M.source_position(session, block, position)
   return position
 end
 
+---Unlike cursor relocation, an annotation requires its exact source row.
+function M.exact_position(mapping, block, row)
+  local spans = mapping[block]
+  if spans then return mapped_row(spans, row) end
+end
+
 function M.contains(owner, block, row)
-  local mapping = owner.mapping[block]
-  return mapping ~= nil and mapped_row(mapping, row) ~= nil
+  return M.exact_position(owner.mapping, block, row) ~= nil
 end
 
 function M.visible_position(mapping, block, row)

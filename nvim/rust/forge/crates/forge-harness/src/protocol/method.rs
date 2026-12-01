@@ -144,6 +144,12 @@ pub enum RuntimeMethod {
     /// Read the root exchange that a queued user input opened.
     #[serde(rename = "session.exchange.answer.get")]
     SessionExchangeAnswerGet,
+    /// Read the activated session's links for one worktree and base.
+    #[serde(rename = "session.status.question.list")]
+    SessionStatusQuestionList,
+    /// Attach an accepted session input to a diff change.
+    #[serde(rename = "session.status.question.save")]
+    SessionStatusQuestionSave,
     #[serde(rename = "session.exchange.comment.save")]
     SessionExchangeCommentSave,
     #[serde(rename = "session.exchange.rollback.prepare")]

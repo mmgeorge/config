@@ -28,6 +28,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "observed_agent_record",
     "agent_task_record",
     "session_event_record",
+    "status_question",
     "fork_history_record",
     "session_deletion",
     "tool_output_owner",
@@ -323,6 +324,14 @@ pub(super) fn initialize(connection: &mut Connection) -> Result<()> {
                 payload TEXT NOT NULL,
                 PRIMARY KEY(session_id, ordinal),
                 FOREIGN KEY(session_id) REFERENCES session_record(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS status_question (
+                session_id TEXT NOT NULL REFERENCES session_record(id) ON DELETE CASCADE,
+                workspace TEXT NOT NULL,
+                base TEXT NOT NULL,
+                input_id TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                PRIMARY KEY(session_id, workspace, base, input_id)
             );
             "#,
     )?;

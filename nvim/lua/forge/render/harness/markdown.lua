@@ -561,8 +561,9 @@ function M.render(buf, win, range_list)
     state.on.render = function(context)
       on_render(context)
       local pending = render_pending[context.buf]
+      local ranges = layout_ranges[context.buf]
       if pending and pending.tick == vim.api.nvim_buf_get_changedtick(context.buf)
-        and vim.bo[context.buf].filetype == "ForgePlan" then
+        and ranges and ranges[#ranges] and ranges[#ranges].annotation then
         align_card_footers(context.buf, layout_ranges[context.buf], require("render-markdown.core.ui").ns)
       end
       if not pending or pending.rendered ~= nil or pending.window ~= context.win then return end

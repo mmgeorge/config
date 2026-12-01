@@ -24,7 +24,7 @@ M.specs = {
   { id = "unstage", label = "unstage", desc = "Unstage hunk/file/selection or unignore file", modes = { "n", "x" }, visual = true, pinned = true, views = { status = true } },
   { id = "ignore", label = "ignore", desc = "Ignore file in Forge only", modes = { "n", "x" }, visual = true, pinned = true, views = { status = true } },
   { id = "discard", label = "discard", desc = "Discard hunk/file/selection", modes = { "n", "x" }, visual = true, pinned = true, views = { status = true } },
-  { id = "ask", label = "ask", desc = "Ask the active session about the diff", modes = { "n", "x" }, visual = true, pinned = true, views = { status = true } },
+  { id = "ask", label = "ask", desc = "Ask about the diff or follow up in a question card", modes = { "n", "x" }, visual = true, pinned = true, views = { status = true } },
   { id = "commit", label = "commit", desc = "Commit", modes = "n", pinned = true, views = { status = true } },
   { id = "commit_amend", label = "amend", desc = "Edit latest commit message", modes = "n", pinned = false, views = { status = true } },
   { id = "regenerate_about", label = "regenerate About", desc = "Regenerate the About commit message", modes = "n", pinned = false, views = { status = true } },

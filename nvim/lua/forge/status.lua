@@ -356,8 +356,8 @@ local function visible_demand(state)
     local bounds = vim.api.nvim_win_call(window, function()
       return { vim.fn.line("w0") - 1, vim.fn.line("w$") - 1, vim.api.nvim_win_get_height(window) }
     end)
-    local last = state.fold_open and state.replica.row_count - 1
-      or math.min(state.replica.row_count - 1, bounds[2] + bounds[3])
+    local last_row = vim.api.nvim_buf_line_count(state.replica.buffer) - 1
+    local last = state.fold_open and last_row or math.min(last_row, bounds[2] + bounds[3])
     local row = bounds[1]
     while row <= last do
       local record = require("forge.nodes").at(state.replica, row)
@@ -407,7 +407,11 @@ end
 
 ---@param state ForgeNativeStatus
 function M.demand(state)
-  if not host_current(state) then return end
+  if not state.active or not host_current(state) then return end
+  if state.diff_questions and state.replica.status == "Applied" then
+    local window = vim.fn.win_findbuf(state.replica.buffer)[1]
+    if window then state.diff_questions.sync(window, function() M.demand(state) end) end
+  end
   if not state.active or state.navigation or state.request_active or state.pending or state.scheduled or state.replica.status ~= "Applied" then return end
   state.scheduled = true
   vim.schedule(function()
@@ -990,6 +994,10 @@ function M.open(options)
   state.commands = require("forge.document_commands").attach(state.replica, {
     view = options.comparison and "diff" or "status", title = comparison_title,
     narrow_title = comparison_title,
+    toggle_thread = function()
+      return state.diff_questions and require("forge.draft_comments").toggle_thread_fold(
+        state.replica.buffer, vim.api.nvim_get_current_win())
+    end,
     diff_view = function() return state.replica.inventory and state.replica.inventory.diff_view end,
     keymaps = options.keymaps, handler = vim.tbl_extend("force", handler, options.handler or {}), changed = function(identity, closed)
       local source = identity and state.replica.source_entry[identity]
@@ -1168,6 +1176,11 @@ function M.open(options)
         require("forge.walkthrough").open({ workspace = options.workspace or vim.fn.getcwd(), window = vim.api.nvim_get_current_win() })
       end
       bind_commands()
+    end
+    if options.bind ~= false and not options.comparison and not options.filename then
+      state.diff_questions = state.diff_questions or require("forge.views.status.diff_questions").attach(state.replica)
+      vim.api.nvim_create_autocmd("User", { group = state.group, pattern = "ForgeActiveSessionChanged",
+        callback = function() M.demand(state) end })
     end
     M.demand(state)
     require("forge.startup_log").write("status.demand.sent", { document = document, elapsed_us = math.floor((vim.uv.hrtime() - post_apply_started) / 1000) })

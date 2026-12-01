@@ -19,7 +19,8 @@ function M.attach(replica, save)
   replica.issues_editor = editor
   local function row()
     if not replica.block[key] then return nil end
-    return select(2, replica.sequence:position(key))
+    local _, source = replica.sequence:position(key)
+    return require("forge.buffer").physical_row(replica, source)
   end
   local function on_row()
     return vim.api.nvim_get_current_buf() == buffer and vim.api.nvim_win_get_cursor(0)[1] - 1 == row()
@@ -51,17 +52,21 @@ function M.attach(replica, save)
     editor.repairing = true
     vim.schedule(function()
       if not vim.api.nvim_buf_is_valid(buffer) or replica.status == "Closed" then return end
-      local lines = {}
-      for index = 0, replica.sequence:rows() - 1 do
-        local node = assert(replica.sequence:locate(index))
-        local _, start = replica.sequence:position(node.id)
-        local cached = replica.projection and replica.projection.cache[node.id]
-        local projected = cached and cached.block
-        lines[#lines + 1] = projected and projected.text[index - start + 1] or ""
-      end
       replica.applying = true
       vim.bo[buffer].modifiable = true
-      vim.api.nvim_buf_set_lines(buffer, 0, -1, false, lines)
+      if replica.render_folded then
+        replica.render_folded({ block = replica.projection.blocks })
+      else
+        local lines = {}
+        for index = 0, replica.sequence:rows() - 1 do
+          local node = assert(replica.sequence:locate(index))
+          local _, start = replica.sequence:position(node.id)
+          local cached = replica.projection and replica.projection.cache[node.id]
+          local projected = cached and cached.block
+          lines[#lines + 1] = projected and projected.text[index - start + 1] or ""
+        end
+        vim.api.nvim_buf_set_lines(buffer, 0, -1, false, lines)
+      end
       replica.changedtick = vim.api.nvim_buf_get_changedtick(buffer)
       replica.applying, editor.repairing = nil, nil
       editor.sync()

@@ -23,6 +23,15 @@ use crate::{
     mutation::{SelectionVersion, remember},
 };
 
+fn question_fingerprint(bytes: [u8; 32]) -> String {
+    use std::fmt::Write as _;
+    let mut fingerprint = String::with_capacity(64);
+    for byte in bytes {
+        write!(fingerprint, "{byte:02x}").expect("writing to a string cannot fail");
+    }
+    fingerprint
+}
+
 struct SourcePreparation {
     target: TargetId,
     generation: u64,
@@ -539,6 +548,13 @@ impl SourcePreparation {
             .map(|hunk| (hunk.id, (hunk.new_lines.len(), hunk.old_lines.len())))
             .collect::<HashMap<_, _>>();
         let mut projected_group = HashMap::new();
+        let analysis = projection.analysis();
+        let mut fingerprints = HashMap::new();
+        let mut occurrences = HashMap::new();
+        for hunk in analysis.hunks() {
+            *occurrences.entry(hunk.change_fingerprint).or_insert(0) += 1;
+            fingerprints.insert(hunk.id, hunk);
+        }
         let mut source = HashMap::new();
         let mut group = Vec::new();
         let mut group_action = None;
@@ -550,6 +566,26 @@ impl SourcePreparation {
                 SourceDiffElement::Row(row) => row.raw_id,
                 _ => None,
             };
+            if let SourceDiffElement::Row(row) = &element
+                && let Some(hunk) = raw_identity.and_then(|id| fingerprints.get(&id))
+                && occurrences.get(&hunk.change_fingerprint) == Some(&1)
+            {
+                let (old, new) = (&hunk.old_lines, &hunk.new_lines);
+                let position = row
+                    .new_coordinate()
+                    .filter(|coordinate| new.contains(&coordinate.line))
+                    .map(|coordinate| ("new", coordinate.line - new.start))
+                    .or_else(|| {
+                        row.old_coordinate()
+                            .filter(|coordinate| old.contains(&coordinate.line))
+                            .map(|coordinate| ("old", coordinate.line - old.start))
+                    });
+                if let Some((side, offset)) = position {
+                    let fingerprint = question_fingerprint(hunk.change_fingerprint);
+                    block.metadata.diff_question_anchor =
+                        Some(format!("{fingerprint}:{side}:{offset}"));
+                }
+            }
             let owner = block
                 .metadata
                 .content_node
@@ -689,6 +725,20 @@ impl SourcePreparation {
             );
             Ok(())
         })?;
+        if let Some(first) = blocks.first_mut() {
+            use sha2::{Digest, Sha256};
+            let mut digest = Sha256::new();
+            for identity in [
+                analysis.source().old.identity(),
+                analysis.source().new.identity(),
+            ] {
+                digest.update(identity.content_hash);
+            }
+            first.metadata.diff_question_file = Some(format!(
+                "file:{}",
+                question_fingerprint(digest.finalize().into())
+            ));
+        }
         if self.hunks_closed && projection.options().presentation == DiffPresentation::Full {
             for block in &mut blocks {
                 for fold in &mut block.metadata.fold {

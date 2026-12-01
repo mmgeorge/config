@@ -1404,6 +1404,94 @@ mod tests {
         }
     }
 
+    /// Publish both native tiers with their own total sizes, not the model-wide ceiling.
+    #[tokio::test]
+    async fn model_list_publishes_context_tier_sizes() {
+        let (client, peer) = super::super::test_peer::client(|request| {
+            assert_eq!(request["method"], "models.list");
+            let catalog = serde_json::json!({"models": [{
+                "id": "tiered",
+                "name": "Tiered",
+                "capabilities": {"limits": {
+                    "max_context_window_tokens": 1100000,
+                    "max_output_tokens": 32000
+                }},
+                "billing": {"tokenPrices": {
+                    "maxPromptTokens": 168000,
+                    "longContext": {"maxPromptTokens": 1068000}
+                }}
+            }]});
+            vec![super::super::test_peer::response(request, catalog)]
+        });
+        let client = CopilotClient::new(client, None);
+        let models = client.models().await.unwrap();
+        let [model] = models.as_slice() else {
+            panic!("expected one model, got {}", models.len());
+        };
+        assert_eq!(model.default_context_window.as_deref(), Some("default"));
+        let windows: Vec<_> = model
+            .context_window
+            .iter()
+            .map(|window| (window.id.as_str(), window.token_limit))
+            .collect();
+        let expected = [("default", Some(200_000)), ("long_context", Some(1_100_000))];
+        assert_eq!(windows, expected);
+        client.stop().await.unwrap();
+        peer.collected().await;
+    }
+
+    /// Keep a single model-wide size, and leave incomplete tier budgets unknown.
+    #[tokio::test]
+    async fn model_list_distinguishes_single_tier_and_incomplete_tier_limits() {
+        let (client, peer) = super::super::test_peer::client(|request| {
+            assert_eq!(request["method"], "models.list");
+            let catalog = serde_json::json!({"models": [{
+                "id": "single",
+                "name": "Single",
+                "capabilities": {"limits": {"max_context_window_tokens": 272000}}
+            }, {
+                "id": "partially-sized",
+                "name": "Partially Sized",
+                "capabilities": {"limits": {
+                    "max_context_window_tokens": 1100000,
+                    "max_output_tokens": 32000
+                }},
+                "billing": {"tokenPrices": {
+                    "contextMax": 168000,
+                    "longContext": {"inputPrice": 1.0}
+                }}
+            }, {
+                "id": "missing-output",
+                "name": "Missing Output",
+                "capabilities": {"limits": {"max_context_window_tokens": 1100000}},
+                "billing": {"tokenPrices": {
+                    "maxPromptTokens": 168000,
+                    "longContext": {"maxPromptTokens": 1068000}
+                }}
+            }]});
+            vec![super::super::test_peer::response(request, catalog)]
+        });
+        let client = CopilotClient::new(client, None);
+        let models = client.models().await.unwrap();
+        let windows = |id| {
+            models
+                .iter()
+                .find(|model| model.id == id)
+                .unwrap()
+                .context_window
+                .iter()
+                .map(|window| (window.id.as_str(), window.token_limit))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(windows("single"), [("default", Some(272_000))]);
+        let partial = [("default", Some(200_000)), ("long_context", None)];
+        assert_eq!(windows("partially-sized"), partial);
+        let unknown = [("default", None), ("long_context", None)];
+        assert_eq!(windows("missing-output"), unknown);
+        client.stop().await.unwrap();
+        peer.collected().await;
+    }
+
     /// Keep native catalog causes in diagnostics without changing normalized errors or logging RPC data.
     #[tokio::test]
     async fn model_list_failure_logs_native_cause_before_normalization() {

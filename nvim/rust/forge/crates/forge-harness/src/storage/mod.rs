@@ -21,6 +21,7 @@ mod recovery;
 pub(crate) use recovery::{DetachedSettlement, interrupt_detached_exchange};
 mod schema;
 pub mod state;
+pub(crate) mod status_question;
 mod task;
 mod terminal;
 pub(crate) use schema::{bootstrap_lock, exclusive_file_lock};

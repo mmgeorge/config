@@ -3,7 +3,6 @@ local client = require("forge.client")
 local buffer = require("forge.buffer")
 local input = require("forge.input")
 local comments = require("forge.draft_comments")
-local decorations = require("forge.decorations")
 local perf = require("forge.infra.perf")
 local node_projection = require("forge.node_projection")
 local comment_model = require("forge.shared.comment_model")
@@ -484,32 +483,8 @@ function M.attach(options, callback)
     local namespace = vim.api.nvim_create_namespace("ForgePlanDraftSource" .. options.buffer)
     local function paint(_, _, projection)
       owner.source_generation = (owner.source_generation or 0) + 1
-      vim.api.nvim_buf_clear_namespace(options.buffer, namespace, 0, -1)
       owner.projection = projection
-      for _, record in ipairs(projection.source_record_list) do
-        local row = (owner.optimistic_source or source)[record.source_index]
-        local metadata = row.metadata or {}
-        for _, decoration in ipairs(metadata.decoration or {}) do
-          local projected = decorations.project_row(decoration, row.position.row, record.row, #row.text, row.display_indent)
-          if projected then
-            vim.api.nvim_buf_set_extmark(options.buffer, namespace, record.row, projected.column, projected.options)
-          end
-        end
-        for _, conceal in ipairs(metadata.conceal or {}) do
-          local first, last = conceal.range.start, conceal.range["end"]
-          local relative = row.position.row
-          if relative >= first.row and (relative < last.row or relative == last.row and last.column > 0) then
-            local column = relative == first.row and first.column or 0
-            local finish = relative == last.row and math.min(last.column, #row.text) or #row.text
-            if column <= finish then
-              vim.api.nvim_buf_set_extmark(options.buffer, namespace, record.row, row.display_indent + column, {
-                end_row = record.row, end_col = row.display_indent + finish,
-                conceal = conceal.replacement, priority = conceal.priority,
-              })
-            end
-          end
-        end
-      end
+      require("forge.shared.comment_highlights").source(options.buffer, namespace, owner.optimistic_source or source, projection)
       if owner.comment_state and options.configure_view then options.configure_view(owner.view, owner) end
       local ranges = require("forge.views.plan_review.markdown").ranges(source, projection, owner.replica.projection.choice)
       for _, window in ipairs(vim.fn.win_findbuf(options.buffer)) do

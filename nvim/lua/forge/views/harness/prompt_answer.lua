@@ -26,16 +26,16 @@ local function model(settings)
     effort = settings.effort, service_tier = settings.service_tier }
 end
 
----Submit through the normal session queue and observe only the exchange opened by this input.
----An explicit queued input gets its own answer even when a different prompt is already running.
+---Observe an existing input without submitting it again.
 ---@param state ForgeHarnessPresentationState
----@param text string
+---@param input_id string
 ---@param changed fun(update: ForgePromptAnswerUpdate)
 ---@return fun() stop_observing
-function M.submit(state, text, changed)
+---@return fun(answer?: string, failure?: string) finish
+function M.observe(state, input_id, changed)
   local destination = assert(state.session).id
   local selection = model(state.session)
-  local input_id, exchange_id, cancelled, unsubscribe
+  local exchange_id, cancelled, unsubscribe
   local stopped, reading, pending, scheduled = false, false, false, false
   local observed_status, status_revision
   local function close()
@@ -64,7 +64,7 @@ function M.submit(state, text, changed)
       reading = false
       if stopped then return end
       if failure then finish(nil, failure) return end
-      if exchange then
+      if type(exchange) == "table" then
         selection, exchange_id = model(exchange), exchange.exchange_id
         if terminal[exchange.state] then
           if exchange.state ~= "complete" then
@@ -118,11 +118,28 @@ function M.submit(state, text, changed)
       schedule()
     end
   end)
-  changed({ model = selection, label = "Queued" })
+  schedule()
+  return close, finish
+end
+
+---Submit a question and report the input identity after the host accepts it.
+---@param state ForgeHarnessPresentationState
+---@param text string
+---@param changed fun(update: ForgePromptAnswerUpdate)
+---@param accepted? fun(input_id: string)
+---@return fun() stop_observing
+---@return string input_id
+function M.submit(state, text, changed, accepted)
+  local close, finish, input_id
+  changed({ model = model(state.session), label = "Queued" })
   input_id = input_state.submit(state, text, {}, "queue", nil, function(failure)
-    if failure then finish(nil, failure) else schedule() end
+    vim.schedule(function()
+      if failure then finish(nil, failure)
+      elseif accepted then accepted(input_id) end
+    end)
   end)
-  return close
+  close, finish = M.observe(state, input_id, changed)
+  return close, input_id
 end
 
 return M

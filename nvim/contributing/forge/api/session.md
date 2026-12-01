@@ -388,6 +388,19 @@ The `operation` discriminator selects a [PresentationRequest](operation-schemas.
 
 Document rendering and input projection do not mutate repository source. Provider generation/terminal operations and local tool-output export have the effects described above. Request completion is separate from future transcript events or previously admitted provider work. Invalid operation fields, closed documents, stale identity/revision/sequence, unavailable source/analysis/provider capability, and I/O failures remain explicit. Buffer patches require matching document and base revision; retain the prior usable view when validation fails.
 
+## `session.status.question.list`
+
+List inline Status question links for the explicit session. Pass `workspace`
+and `base` to select the worktree and base commit. The result is an array of
+links in submission order, without exchange answers.
+
+## `session.status.question.save`
+
+Record a link after the session accepts a Status question. Pass `scope`
+(`workspace` and `base`), `path`, the raw change row `anchor`, `input_id`,
+`body`, `context`, `excerpt`, and optional `parent_id` (the parent input ID).
+Repeating a save for the same scope and input leaves the original link intact.
+
 ## `session.exchange.answer.get`
 
 Read the current root exchange opened by an input submitted to this session.

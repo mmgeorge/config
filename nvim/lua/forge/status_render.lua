@@ -690,10 +690,13 @@ end
 ---@param column integer
 ---@return table?
 function M.locate(session, row, column)
-  local node = session.sequence:locate(row)
+  local source_row = session.decoration_location and session.decoration_location(row)
+  if session.decoration_location and not source_row then return nil end
+  local node = source_row and session.sequence.node[source_row.block] or session.sequence:locate(row)
   if not node then return nil end
   local _, start = session.sequence:position(node.id)
-  local relative = require("forge.node_projection").source_position(session, node.id, {row=row-start,column=column}).row
+  local relative = require("forge.node_projection").source_position(session, node.id,
+    source_row and source_row.position or {row=row-start,column=column}).row
   local source = session.source_entry[node.id] or node.entry
   local semantic = source.location
   local owner = session.body_owner[node.id]

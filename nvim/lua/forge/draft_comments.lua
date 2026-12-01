@@ -72,6 +72,7 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field blank_cursor? {window: integer, virtualedit: string}
 ---@field popup_input boolean
 ---@field markdown boolean
+---@field sync_editability? fun() Preserve the embedding document's edit and modified state.
 
 ---@class ForgeDraftSourceRow
 ---@field id string
@@ -85,6 +86,7 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field annotation_anchor? boolean
 ---@field hidden? boolean
 ---@field omit_text? boolean Omit the source text while retaining its anchored comment cards.
+---@field hide_annotations? boolean A collapsed heading retains its text but not its attached threads.
 
 ---@class ForgeDraftCommentOptions
 ---@field baseline? ForgeDraftCommentCapture[]
@@ -101,6 +103,7 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field folded_thread? table<string, boolean> Local fold choices keyed by root message ID.
 ---@field popup_input? boolean Keep annotations boxed during navigation and composition.
 ---@field markdown? boolean Render Markdown in compact bodies and read-only replies.
+---@field sync_editability? fun()
 
 ---@type table<integer, ForgeDraftCommentState>
 local state_by_buf = {}
@@ -493,7 +496,7 @@ local function build_projection(state, width)
       end
     end
     local anchors_annotation = annotation_row_by_source[source_line] == source_index
-    if anchors_annotation then
+    if anchors_annotation and not source_row.hide_annotations then
       for _, annotation in ipairs(annotation_by_source[source_line] or {}) do
       local first_row = #projection.line_list
       local source_message = state.source_message[source_line] == annotation
@@ -782,6 +785,7 @@ end
 ---@param state ForgeDraftCommentState
 ---@param win integer?
 local function sync_cursor_modifiable(state, win)
+  if state.sync_editability then state.sync_editability() return end
   local cursor_row = win and vim.api.nvim_win_get_cursor(win)[1] - 1 or -1
   local _, cursor_range, reply = annotation_at_row(state, cursor_row)
   local header_row, footer_row = nil, nil
@@ -928,7 +932,8 @@ local function install_autocmd(state)
     callback = function()
       if not state.rendering then
         sync_focused_body(state)
-        vim.bo[state.buf].modified = not vim.deep_equal(M.capture(state.buf), state.baseline)
+        if state.sync_editability then state.sync_editability()
+        else vim.bo[state.buf].modified = not vim.deep_equal(M.capture(state.buf), state.baseline) end
       end
     end,
   })
@@ -982,6 +987,7 @@ function M.attach(buf, win, source_lines, annotation_list, opts, mark_phase)
     heading = opts.heading or "Plan comment",
     source_label = opts.source_label or annotation_line_label,
     editable_source = opts.editable_source,
+    sync_editability = opts.sync_editability,
     baseline = vim.deepcopy(opts.baseline or {}),
     source_provider = opts.source_provider,
     before_render = opts.before_render,
@@ -1276,13 +1282,16 @@ end
 ---@field expand fun(): boolean Reveal the authored context before composing a reply.
 ---@field placement fun(): integer?, integer?, integer?, integer? Anchor row, column offset, interior width, and row offset.
 ---@field append fun(body: string, kind?: string, heading?: string): boolean
+---@field parent? ForgeDraftComment Captured parent when composing in a thread.
 
 --- Capture the selected source or message before moving the review viewport. A reply
 --- belongs to the selected message and appears after the last message in its thread.
 ---@param buf integer
+---@param prepare? fun(annotation: ForgeDraftComment): boolean Bind a new annotation to its source before publication.
 ---@return ForgeCommentInputTarget?
-function M.input_target(buf)
+function M.input_target(buf, prepare)
   local state = state_by_buf[buf]
+  if state and vim.api.nvim_get_current_buf() == buf then state.win = vim.api.nvim_get_current_win() end
   local win = state and displayed_window(state)
   if not state or not win or state.readonly then return end
   release_blank_cursor(state)
@@ -1331,10 +1340,18 @@ function M.input_target(buf)
     local annotation = { id = vim.text.hexencode(assert(vim.uv.random(16))), body = body, source_line = first, end_source_line = last,
       kind = kind, heading = heading,
       parent_id = parent and state.source_message[parent.source_line] ~= parent and tostring(parent.id) or nil }
+    if prepare and not prepare(annotation) then return false end
     M.add(buf, annotation, false)
     return true
   end
-  return { window = win, heading = state.heading, state = state, expand = expand, placement = placement, append = append }
+  return { window = win, heading = state.heading, state = state, expand = expand, placement = placement, append = append,
+    parent = parent }
+end
+
+---Republish a document-owned source or reply change without requesting a cursor move.
+---@param state ForgeDraftCommentState
+function M.redraw(state)
+  render(state)
 end
 
 --- Update thread presentation in one render without replacing local draft bodies.

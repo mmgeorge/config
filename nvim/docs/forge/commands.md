@@ -114,8 +114,17 @@ If its buffer is already displayed, the command focuses that tab.
 Press `A` on a file heading, a diff line, or a Visual selection to ask the
 active Harness session about the change. Submit with `Ctrl-S` or Normal-mode
 `Enter`. The reply appears beneath the diff and in that session’s timeline.
+Move the cursor into a question or answer and press `A` to follow up in the
+same thread. To quote a particular phrase, select it in Visual mode before
+pressing `A`. The box borders are not part of the selection.
 If the session is busy, the question queues for its own turn. The inline card
-follows the change when you stage, unstage, ignore, or unignore it.
+follows the change when you stage, unstage, ignore, or unignore it. Folding
+the file hides its question threads; expanding it shows them again.
+When you reopen Status, it restores questions from the activated session on
+matching changed lines. A new commit or a rewritten hunk leaves the discussion
+in the timeline without carrying it forward to the new diff. A question on a
+file heading can be restored if Status had loaded the complete comparison
+identity when you asked. Questions on unchanged context are not restored.
 
 ForgeStatus file rows, file-specific comparison labels, and single-file discard
 confirmations show paths relative to the editor cwd in the window that opened the view.
@@ -329,6 +338,9 @@ follow the name. Harness resolves the name against the provider's model catalog 
 anything, so a name that matches no model, or several, is refused with a notice listing the models
 it could have meant, the command stays in the composer, and the winbar never shows the refused
 selection.
+
+For Copilot models with two context tiers, the `/model` picker shows each tier's
+total token capacity when Copilot reports the limits needed to calculate it.
 
 New interactive sessions start with full reads, workspace writes, and `ask` approval.
 Reopening a session preserves its filesystem access and tool approval independently.

@@ -186,6 +186,12 @@ pub enum StatusHint {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockMetadata {
+    /// Identity of a changed diff row, independent of display and index placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_question_anchor: Option<String>,
+    /// Identity of the complete file diff, stored on the first body block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_question_file: Option<String>,
     /// Navigation evidence independent of executable targets and current display rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_anchor: Option<SourceAnchor>,

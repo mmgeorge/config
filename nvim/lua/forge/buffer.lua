@@ -1010,7 +1010,9 @@ local function publish_projection(session)
   local owner = session.projection
   session.next_projection_mapping = mapping
   local result
-  if session.revision == nil or session.status ~= "Applied" then
+  if session.render_folded then
+    result = M.apply_projected_snapshot(session, snapshot, function() session.render_folded(snapshot) end)
+  elseif session.revision == nil or session.status ~= "Applied" then
     result = M.apply_projected_snapshot(session, snapshot)
   else
     local patch = projection.patch(session, snapshot)
@@ -1029,7 +1031,7 @@ end
 ---@param render_source? fun() Synchronously renders a source-projected snapshot without replacing the full buffer.
 ---@param mark_phase? fun(field: string)
 function M.apply_snapshot(session, snapshot, render_source, mark_phase)
-  if session.physical or session.source_projected then return M.apply_projected_snapshot(session, snapshot, render_source, mark_phase) end
+  if session.physical or session.source_projected and not session.render_folded then return M.apply_projected_snapshot(session, snapshot, render_source, mark_phase) end
   if editable.suspend_generated_text(session.editable) then return {kind="Deferred"} end
   local nested = session.projection ~= nil
   for _, block in ipairs(snapshot.block) do nested = nested or #(block.metadata.fold or {}) > 0 end
@@ -1046,7 +1048,7 @@ function M.apply_snapshot(session, snapshot, render_source, mark_phase)
 end
 
 function M.apply_patch(session, patch)
-  if session.physical or session.source_projected then return M.apply_projected_patch(session, patch) end
+  if session.physical or session.source_projected and not session.render_folded then return M.apply_projected_patch(session, patch) end
   if editable.suspend_generated_text(session.editable) then return {kind="Deferred"} end
   if not session.projection then
     local nested = false

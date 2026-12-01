@@ -167,6 +167,7 @@ function M.attach(session, options)
   local normalize_gutter = options.view == "diff" or options.view == "status"
   local handler = vim.tbl_extend("force", {
     toggle = function()
+      if options.toggle_thread and options.toggle_thread() then return end
       local notified = false
       require("forge.nodes").toggle_heading(session, vim.api.nvim_get_current_win(), {
         on_toggled = function(identity, closed)

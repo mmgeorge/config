@@ -784,6 +784,8 @@ impl BrokerObserver {
                 serde_json::to_value(self.list_exchange_review()?)?
             }
             RuntimeMethod::SessionExchangeAnswerGet => self.exchange_answer(&params)?,
+            RuntimeMethod::SessionStatusQuestionList => self.status_question_list(params)?,
+            RuntimeMethod::SessionStatusQuestionSave => self.status_question_save(params)?,
             RuntimeMethod::SessionPromptHistoryRecord => {
                 self.record_prompt_history(params, SystemClock.now_ms())?.0
             }
@@ -923,6 +925,22 @@ impl BrokerObserver {
             },
         };
         Ok((serde_json::to_value(preview)?, Vec::new()))
+    }
+
+    /// Read inline links for one worktree and base.
+    pub(super) fn status_question_list(&self, params: Value) -> Result<Value> {
+        let store = crate::storage::HistoryReader::current(&self.data_root)?;
+        Ok(serde_json::to_value(store.status_question_list(
+            &self.session_id,
+            serde_json::from_value(params)?,
+        )?)?)
+    }
+
+    /// Save a link in the current session.
+    pub(super) fn status_question_save(&self, params: Value) -> Result<Value> {
+        let store = crate::storage::writer::HistoryWriter::lease_for(&self.data_root)?;
+        store.status_question_save(&self.session_id, serde_json::from_value(params)?)?;
+        Ok(json!({ "saved": true }))
     }
 
     /// Read the answer and progress of the exchange opened by one queued input.

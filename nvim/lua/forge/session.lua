@@ -245,13 +245,17 @@ function M.active_session_status() return active_session end
 ---@param session_id string
 ---@param model_status string
 function M.activate_session(session_id, model_status)
+  local changed = M.active_session_id() ~= session_id
   active_session = { id = session_id, model_status = model_status }
+  if changed then vim.api.nvim_exec_autocmds("User", { pattern = "ForgeActiveSessionChanged" }) end
 end
 
 ---@param session_id? string Clear only this session when supplied.
 function M.deactivate_session(session_id)
   if session_id and session_id ~= M.active_session_id() then return end
+  if not active_session then return end
   active_session = nil
+  vim.api.nvim_exec_autocmds("User", { pattern = "ForgeActiveSessionChanged" })
 end
 
 --- Constructs a fresh Harness presentation state container.

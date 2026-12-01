@@ -54,11 +54,70 @@ T["stage_from_subdirectory_with_literal_pathspecs"] = function()
   stage_from_subdirectory(true)
 end
 
+T["select_text_in_a_diff_answer_and_ask_a_follow_up"] = function()
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local render = require("forge.status_render")
+  local answers = require("forge.views.harness.prompt_answer")
+  local model = require("forge.shared.comment_model")
+  local unavailable, submit, attach = answers.unavailable, answers.submit, model.attach
+  MiniTest.finally(function() answers.unavailable, answers.submit, model.attach = unavailable, submit, attach end)
+  local prompts = {}
+  answers.unavailable = function() end
+  answers.submit = function(_, prompt, update)
+    prompts[#prompts + 1] = prompt
+    update({ text = "Answer " .. #prompts .. ": **selected** text" })
+    return function() end
+  end
+  model.attach = function()
+    return { slash = {}, when_configured = function(callback) callback() end, refresh_header = function() end }
+  end
+  local replica = render.open("selectable-card", {})
+  local questions = require("forge.views.status.diff_questions").attach(replica)
+  MiniTest.finally(function() questions.close() render.close(replica) end)
+  vim.api.nvim_set_current_buf(replica.buffer)
+  local function applied(result) MiniTest.expect.equality(result.kind, "Applied", { fail_reason = result.diagnostic }) end
+  applied(render.apply_snapshot(replica, fixture.snapshot(replica.document)))
+  applied(render.apply_body(replica, fixture.body(replica.document, { "first", "second", "third" })))
+  require("forge.buffer").set_expansion(replica, "file:1", true)
+  vim.keymap.set({ "n", "x" }, "A", function() questions.open(vim.fn.mode() == "v") end, { buffer = replica.buffer })
+  local function send(body)
+    local composer = vim.api.nvim_get_current_buf()
+    MiniTest.expect.equality(vim.bo[composer].filetype, "ForgeDiffQuestionInput")
+    vim.cmd("stopinsert")
+    vim.api.nvim_buf_set_lines(composer, -1, -1, false, { body })
+    keymap.invoke("<CR>", { buffer = composer })
+  end
+  vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(replica.buffer, "second")), 0 })
+  keymap.feed("v2lA")
+  MiniTest.expect.equality(buffer.line(vim.api.nvim_get_current_buf(), 1), "> sec")
+  send("Why this line?")
+  local row = assert(buffer.find_row(replica.buffer, "Answer 1:"), "The answer isn't selectable Status buffer text")
+  MiniTest.expect.equality(buffer.line(replica.buffer, row), "Answer 1: **selected** text")
+  MiniTest.expect.equality(render.locate(replica, row - 1, 0), nil)
+  vim.api.nvim_win_set_cursor(0, { row, 12 })
+  keymap.feed("v7lA")
+  MiniTest.expect.equality(buffer.line(vim.api.nvim_get_current_buf(), 1), "> selected")
+  send("Tell me more.")
+  assert(buffer.find_row(replica.buffer, "Answer 2:") < buffer.find_row(replica.buffer, "third"))
+  assert(prompts[2]:find("Why this line?", 1, true) and prompts[2]:find("Answer 1:", 1, true))
+  vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(replica.buffer, "Tell me more.")), 0 })
+  keymap.feed("A")
+  send("One more detail?")
+  assert(prompts[3]:find("Tell me more.", 1, true) and prompts[3]:find("Answer 2:", 1, true))
+  require("forge.buffer").set_expansion(replica, "file:1", false)
+  assert(not buffer.find_row(replica.buffer, "second"))
+  assert(not buffer.find_row(replica.buffer, "Why this line?"), "Collapsed diff still displays its question")
+  assert(not buffer.find_row(replica.buffer, "Answer 3:"))
+  require("forge.buffer").set_expansion(replica, "file:1", true)
+  assert(buffer.find_row(replica.buffer, "Answer 3:") < buffer.find_row(replica.buffer, "third"))
+end
+
 -- requires-forge-host
 T["diff_question_uses_active_timeline_and_follows_change"] = function()
   local original_directory = vim.fn.getcwd()
   MiniTest.finally(function() pcall(vim.fn.chdir, original_directory) end)
   local client = host.start({ config = true }).client
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   local original = {}
   for line = 1, 24 do original[line] = ("Original line %d"):format(line) end
   local repository = git_repository.create({ files = { ["change.txt"] = original } })
@@ -68,13 +127,11 @@ T["diff_question_uses_active_timeline_and_follows_change"] = function()
   vim.fn.chdir(repository.path)
   require("forge").setup({ harness = { provider = "mock" }, about_auto_generate = false })
   local diagnostics = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
-  local created
-  client.session_create({ provider = "mock" }, function(result, failure)
-    MiniTest.expect.equality(failure, nil)
-    created = result
-  end)
-  wait_until(function() return created end, "Mock session did not open", { errors = diagnostics })
-  local harness = require("forge.views.harness.session_navigation").retain(created)
+  stub(require("forge.harness.provider_preference"), "load", function() return "mock" end)
+  require("forge.views.harness").open()
+  local harness = require("forge.session").harness
+  wait_until(function() return harness.ready and harness.session and harness.presentation.ready end,
+    "Mock session did not open", { errors = diagnostics, timeout_ms = 4000 })
   require("forge.views.harness.controller").activate_for_editor(harness)
   local function request(method, params)
     local result, failure, finished
@@ -103,34 +160,37 @@ T["diff_question_uses_active_timeline_and_follows_change"] = function()
       local block = "file:" .. tostring(id)
       if model.record.path == "change.txt" and (not section or model.record.section == section)
         and state.replica.sequence.node[block] then
-        return select(2, state.replica.sequence:position(block)) + 1
+        local _, source_row = state.replica.sequence:position(block)
+        return require("forge.buffer").physical_row(state.replica, source_row) + 1, block
       end
     end
   end
   vim.api.nvim_win_set_cursor(window, { assert(file_row()), 0 })
   keymap.feed("<Tab>")
-  local function change_row() return buffer.find_row(buf, "new fixture content") end
+  local function change_row()
+    for row, text in ipairs(buffer.lines(buf)) do
+      if text:find("new fixture content", 1, true) and require("forge.status_render").locate(state.replica, row - 1, 0) then
+        return row
+      end
+    end
+  end
   wait_until(change_row, "The diff did not expand", { errors = diagnostics })
   vim.api.nvim_win_set_cursor(window, { change_row(), 0 })
   keymap.feed("VA")
   local composer = vim.api.nvim_get_current_buf()
   MiniTest.expect.equality(vim.bo[composer].filetype, "ForgeDiffQuestionInput")
   MiniTest.expect.equality(buffer.line(composer, 1):find("new fixture content", 1, true) ~= nil, true)
+  local quote = buffer.line(composer, 1)
   vim.cmd("stopinsert")
   vim.api.nvim_buf_set_lines(composer, -1, -1, false, { "Why is this line needed?" })
   keymap.invoke("<CR>", { buffer = composer })
   MiniTest.expect.equality(vim.api.nvim_get_current_win(), window)
   mock({ operation = "wait", id = "diff-question" })
 
-  local namespace = vim.api.nvim_get_namespaces()["forge.status.diff_questions"]
+  assert(buffer.find_row(buf, "Why is this line needed?"), "The question isn't selectable Status buffer text")
   local function card()
-    local mark = vim.api.nvim_buf_get_extmarks(buf, namespace, 0, -1, { details = true })[1]
-    if not mark then return end
-    local text = {}
-    for _, line in ipairs(mark[4].virt_lines) do
-      for _, part in ipairs(line) do text[#text + 1] = part[1] end
-    end
-    return mark[2] + 1, table.concat(text)
+    local first = buffer.find_row(buf, quote)
+    if first then return first - 1, buffer.text(buf) end
   end
   local function has_card_text(text)
     local _, body = card()
@@ -148,11 +208,16 @@ T["diff_question_uses_active_timeline_and_follows_change"] = function()
     MiniTest.finally(function() pcall(unsubscribe) end)
     keymap.invoke(key, { buffer = buf })
     wait_until(function()
-      if git_write and not (settled and state.replica.revision >= settled) then return false end
-      local row = file_row(section)
+      return (not git_write or settled and state.replica.revision >= settled) and file_row(section)
+    end, "The file did not move to " .. section, { errors = diagnostics })
+    local heading, block = file_row(section)
+    if require("forge.nodes").closed(state.replica, block) then
+      vim.api.nvim_win_set_cursor(window, { heading, 0 })
+      keymap.feed("<Tab>")
+    end
+    wait_until(function()
       local card_row = card()
-      if not row or not card_row then return false end
-      if card_row == row then return true end
+      if not card_row then return false end
       local located = require("forge.status_render").locate(state.replica, card_row - 1, 0)
       local file = located and located.location and state.replica.file[located.location.file]
       return file and file.record.section == section and card_row == change_row()
@@ -170,13 +235,72 @@ T["diff_question_uses_active_timeline_and_follows_change"] = function()
   local answer = "The selected line changes the fixture content."
   wait_until(function() return has_card_text(answer) end, "The card did not display the answer", { errors = diagnostics })
 
+  local answer_row = assert(buffer.find_row(buf, answer))
+  MiniTest.expect.equality(buffer.line(buf, answer_row), answer)
+  vim.api.nvim_win_set_cursor(window, { answer_row, 4 })
+  keymap.feed("v7lA")
+  composer = vim.api.nvim_get_current_buf()
+  MiniTest.expect.equality(vim.bo[composer].filetype, "ForgeDiffQuestionInput")
+  MiniTest.expect.equality(buffer.line(composer, 1), "> selected")
+  mock({ operation = "script", script = { steps = {
+    { kind = "message", content = "response", text = "It exercises the changed fixture." },
+  }, terminal = "completed" } })
+  vim.cmd("stopinsert")
+  vim.api.nvim_buf_set_lines(composer, -1, -1, false, { "Which fixture?" })
+  keymap.invoke("<CR>", { buffer = composer })
+  wait_until(function() return buffer.find_row(buf, "It exercises the changed fixture.") end,
+    "The follow-up did not receive its own answer", { errors = diagnostics })
+  assert(buffer.find_row(buf, "Which fixture?") > answer_row, "The follow-up did not follow its parent answer")
+  vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(buf, "Which fixture?")), 0 })
+  keymap.feed("A")
+  MiniTest.expect.equality(vim.bo.filetype, "ForgeDiffQuestionInput")
+  keymap.invoke("<C-c>", { buffer = vim.api.nvim_get_current_buf() })
+
   require("forge.views.harness").open_active()
   wait_until(function()
     return harness.transcript_buf and buffer.find_row(harness.transcript_buf, answer)
   end, "The same answer did not appear in the active timeline", { errors = diagnostics })
   local exchanges = request("session.exchange.list", {})
-  MiniTest.expect.equality(#exchanges, 1)
-  MiniTest.expect.equality(exchanges[1].prompt:find("Why is this line needed?", 1, true) ~= nil, true)
+  MiniTest.expect.equality(#exchanges, 2)
+  local follow_up = exchanges[1].prompt:find("Which fixture?", 1, true) and exchanges[1] or exchanges[2]
+  for _, context in ipairs({ "new fixture content", "Why is this line needed?", answer, "> selected", "Which fixture?" }) do
+    assert(follow_up.prompt:find(context, 1, true), "The follow-up prompt lost " .. context)
+  end
+
+  local scope = { workspace = repository.path, base = vim.trim(repository.run({ "rev-parse", "HEAD" })) }
+  local links = request("session.status.question.list", scope)
+  MiniTest.expect.equality(#links, 2)
+  MiniTest.expect.equality(links[2].parent_id, links[1].input_id)
+  status.close(state)
+  state = status.open()
+  buf, window = state.replica.buffer, vim.api.nvim_get_current_win()
+  wait_until(function() return state.ready end, "Status did not reopen", { errors = diagnostics })
+  vim.api.nvim_win_set_cursor(window, { assert(file_row("unstaged")), 0 })
+  keymap.feed("<Tab>")
+  wait_until(function() return buffer.find_row(buf, "It exercises the changed fixture.") end,
+    "Reopened Status did not restore the answer", { errors = diagnostics })
+  MiniTest.expect.equality(#request("session.exchange.list", {}), 2)
+
+  local function refresh()
+    local finished
+    status.refresh(state, function() finished = true end)
+    wait_until(function() return finished end, "Status did not refresh", { errors = diagnostics })
+  end
+  local rewritten = vim.deepcopy(edited)
+  rewritten[1] = "replacement in the same file"
+  vim.fn.writefile(rewritten, repository.path .. "/change.txt")
+  refresh()
+  wait_until(function() return buffer.find_row(buf, rewritten[1]) end, "Status did not show the rewritten hunk",
+    { errors = diagnostics })
+  MiniTest.expect.equality(buffer.find_row(buf, "Why is this line needed?"), nil)
+  repository.run({ "add", "change.txt" })
+  repository.run({ "commit", "-m", "Commit the replacement" })
+  rewritten[1] = edited[1]
+  vim.fn.writefile(rewritten, repository.path .. "/change.txt")
+  refresh()
+  wait_until(change_row, "Status did not show the post-commit change", { errors = diagnostics })
+  MiniTest.expect.equality(buffer.find_row(buf, "Why is this line needed?"), nil)
+  MiniTest.expect.equality(#request("session.status.question.list", scope), 2)
 end
 
 T["commit"] = function()

@@ -946,6 +946,18 @@
       "admission": "ordinary",
       "recovery": "none"
     },
+    "session.status.question.list": {
+      "session_context": "required",
+      "readiness": "runtime",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
+    "session.status.question.save": {
+      "session_context": "required",
+      "readiness": "runtime",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
     "session.exchange.comment.save": {
       "session_context": "required",
       "readiness": "runtime",

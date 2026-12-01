@@ -1,29 +1,38 @@
 use forge_provider_api::{ProviderContextWindow, ProviderModel};
 use github_copilot_sdk::Model;
 
+/// Normalize a native model with tier-specific context sizes when available.
 pub fn model_descriptor(model: Model) -> ProviderModel {
-    let context_limit = model
-        .capabilities
-        .limits
-        .as_ref()
-        .and_then(|limit| limit.max_context_window_tokens)
+    let limits = model.capabilities.limits.as_ref();
+    let model_capacity = limits
+        .and_then(|limits| limits.max_context_window_tokens)
         .and_then(|limit| u64::try_from(limit).ok())
         .filter(|limit| *limit > 0);
-    let token_price = model
+    let output_tokens = limits.and_then(|limits| limits.max_output_tokens);
+    let token_prices = model
         .billing
         .as_ref()
         .and_then(|billing| billing.token_prices.as_ref());
+    let long_context = token_prices.and_then(|prices| prices.long_context.as_ref());
+    #[allow(deprecated)] // Copilot used contextMax for the same prompt budget.
+    let default_capacity = token_prices.and_then(|prices| {
+        let prompt_tokens = prices.max_prompt_tokens.or(prices.context_max);
+        tier_capacity(prompt_tokens, output_tokens)
+    });
     let mut context_window = vec![ProviderContextWindow {
         id: "default".into(),
-        token_limit: context_limit,
+        token_limit: if long_context.is_none() {
+            default_capacity.or(model_capacity)
+        } else {
+            default_capacity
+        },
     }];
-    if token_price
-        .and_then(|price| price.long_context.as_ref())
-        .is_some()
-    {
+    if let Some(long_context) = long_context {
+        #[allow(deprecated)]
+        let prompt_tokens = long_context.max_prompt_tokens.or(long_context.context_max);
         context_window.push(ProviderContextWindow {
             id: "long_context".into(),
-            token_limit: None,
+            token_limit: tier_capacity(prompt_tokens, output_tokens),
         });
     }
     let vision = model
@@ -52,6 +61,16 @@ pub fn model_descriptor(model: Model) -> ProviderModel {
         vision,
         description: None,
     }
+}
+
+/// Calculate the total window only when Copilot reports both component budgets.
+fn tier_capacity(prompt_tokens: Option<i64>, output_tokens: Option<i64>) -> Option<u64> {
+    let prompt_tokens = u64::try_from(prompt_tokens?).ok()?;
+    if prompt_tokens == 0 {
+        return None;
+    }
+    let output_tokens = u64::try_from(output_tokens?).ok()?;
+    prompt_tokens.checked_add(output_tokens)
 }
 
 /// Order this provider's native effort vocabulary before publishing its model catalog.

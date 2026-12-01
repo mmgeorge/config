@@ -15,6 +15,8 @@ pub struct RawHunkId([u8; 32]);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RawHunk {
     pub id: RawHunkId,
+    /// Digest of the removed and added bytes, excluding file identities and offsets.
+    pub change_fingerprint: [u8; 32],
     pub old_lines: Range<usize>,
     pub new_lines: Range<usize>,
     pub old_bytes: Range<usize>,
@@ -277,8 +279,17 @@ fn make_hunk(
     ] {
         digest.update((position as u64).to_le_bytes());
     }
+    let mut change = Sha256::new();
+    for bytes in [
+        &source.old.bytes()[old_bytes.clone()],
+        &source.new.bytes()[new_bytes.clone()],
+    ] {
+        change.update((bytes.len() as u64).to_le_bytes());
+        change.update(bytes);
+    }
     RawHunk {
         id: RawHunkId(digest.finalize().into()),
+        change_fingerprint: change.finalize().into(),
         old_lines,
         new_lines,
         old_bytes,

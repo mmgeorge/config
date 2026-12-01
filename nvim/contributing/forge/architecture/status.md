@@ -30,16 +30,26 @@ Visual selection before leaving Visual mode. The question captures the diff
 excerpt and the active session at invocation. It submits through the session’s
 ordinary input queue, using the session’s model and conversation. The card
 observes the exchange by input ID through `session.exchange.answer.get` and shows its model, progress, and response
-using the shared comment-box renderer. Harness retains the exchange in its
-timeline.
+using the same physical comment projection and Markdown regions as Plan Review.
+The projection keeps frame decorations outside the selectable body text and
+resolves a follow-up to the message under the cursor. Status sends the original
+diff excerpt and that message’s chain of questions and answers to the thread’s
+session. Harness retains each exchange in its timeline. Status maps physical
+source rows back to diff positions for Git actions; card rows have no Git target.
 
-Status owns the cards for the lifetime of the open document. Each document
-publication resolves their repository paths, source sides, coordinates, and line
-text against the current projection. File handles and body block IDs can change
-when a change moves between Git sections. A card uses the file heading while
-its body is folded or unavailable and returns to its source row when visible.
-If staged and unstaged rows share a path, Status can load the matching diff
-without opening either fold.
+Harness stores submitted live-diff question links in the originating session's
+history database, keyed by worktree and base commit. The link holds the question
+as displayed, the captured context, and input and parent IDs. The exchange owns
+the answer; reopening Status observes that input without sending it again.
+
+The Status host fingerprints the removed and added bytes of raw hunks and
+publishes each changed row's side and offset within its hunk. Status indexes
+these identities by path as bodies arrive. Stage and unstage can move an intact
+hunk without changing its identity. A new base, a changed hunk, or an ambiguous
+match leaves the discussion in the timeline without drawing it inline. Status
+can load a matching diff without opening its fold. The shared comment renderer
+draws the card only when the exact anchor row is visible. Questions without a
+raw change anchor are not restored on reopen.
 
 ## Refresh
 
