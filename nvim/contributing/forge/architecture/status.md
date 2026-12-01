@@ -25,14 +25,18 @@ Display grouping merges adjacent hunks whose scopes are equal or nested and whos
 
 ## Diff questions
 
-Status opens the shared Plan Review comment composer on `A` or `C` and quotes a
-Visual selection before leaving Visual mode. `A` requests an answer without
+Status opens the shared Plan Review comment composer on `A` or `C` with a
+blank draft and the captured file and line range in its title. `A` requests an answer without
 edits; `C` requests changes. The host chooses the fixed instruction from the
 typed action, without changing session write or approval permissions. The composer captures the diff
 excerpt and the active session at invocation. It submits through the session’s
 ordinary input queue, using the session’s model and conversation. The queue
-retains the request text separately from the captured diff, unchanged Visual
-quote, and earlier discussion. Forge renders the instruction through
+retains the request text separately from the captured diff and earlier
+discussion. Status derives each excerpt row's old and new coordinates from the
+published source anchors, not the displayed buffer row numbers. It groups rows
+by file and comparison and marks additions and removals. Visual character and
+block selections keep their selected text; linewise selections use source text
+without the display gutter. Forge renders the instruction through
 `<instructions>` and the evidence through `<status_diff>` in the
 [provider context](providers.md#turn-context); only the request text opens the
 timeline exchange. The card

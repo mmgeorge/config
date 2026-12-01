@@ -1,6 +1,5 @@
 local M = {}
 local status_render = require("forge.status_render")
-local document_commands = require("forge.document_commands")
 local projection = require("forge.node_projection")
 local comments = require("forge.draft_comments")
 local highlight = require("forge.shared.comment_highlights")
@@ -41,12 +40,14 @@ end
 ---@field scope? {workspace: string, base: string}
 ---@field fingerprint? string
 ---@field generation? integer
+---@field heading? boolean
 
 ---@class ForgeStatusQuestionCard
 ---@field anchor ForgeStatusQuestionAnchor
 ---@field annotation ForgeDraftComment
 ---@field context string
 ---@field excerpt string[]
+---@field caption? string
 ---@field harness ForgeHarnessPresentationState
 ---@field parent? ForgeStatusQuestionCard
 ---@field matched? boolean
@@ -82,6 +83,7 @@ local function capture(replica, row)
     commit = model.owner and model.owner.oid, file = file,
     section = model.record.section, block = located.block, row = offset, text = entry.text[offset + 1],
     before = before, after = after, generation = model.record.generation,
+    heading = location.kind == "file" or type(entry.metadata.node) == "table" or #(entry.metadata.fold or {}) > 0,
     scope = not model.owner and live_scope(replica) or nil,
     fingerprint = location.kind == "file" and file_fingerprint(model) or entry.metadata.diff_question_anchor }
 end
@@ -147,28 +149,70 @@ local function relocate(replica, anchor)
   return projected_row(replica, file_block, 0), best_distance == 0
 end
 
-local function captured_context(replica, first, last)
-  local anchor, change, files, seen = nil, nil, {}, {}
+local function number_ranges(numbers, side)
+  if #numbers == 0 then return end
+  table.sort(numbers)
+  local span, first, last = {}, numbers[1], numbers[1]
+  for index = 2, #numbers do
+    local number = numbers[index]
+    if number > last + 1 then
+      span[#span + 1] = first == last and tostring(first) or ("%d–%d"):format(first, last)
+      first = number
+    end
+    last = number
+  end
+  span[#span + 1] = first == last and tostring(first) or ("%d–%d"):format(first, last)
+  local singular = #span == 1 and first == last
+  return ("%s %s %s"):format(side, singular and "line" or "lines", table.concat(span, ", "))
+end
+
+local function captured_context(replica, first, last, selection)
+  local anchor, change, files, by_file = nil, nil, {}, {}
   for row = first, last do
     local current = capture(replica, row)
     if current then
       if not anchor or current.before or current.after then anchor = current end
       if (current.before ~= nil) ~= (current.after ~= nil) then change = current end
-      if not seen[current.file] then
-        seen[current.file] = true
-        files[#files + 1] = ("%s (%s)"):format(current.path, current.commit or current.section)
+      local file = by_file[current.file]
+      if not file then
+        file = { path = current.path, origin = current.origin, comparison = current.commit or current.section,
+          before = {}, after = {}, lines = {} }
+        by_file[current.file] = file
+        files[#files + 1] = file
+      end
+      if not current.heading then
+        local before, after = current.before, current.after
+        local marker = before == nil and after ~= nil and "+" or after == nil and before ~= nil and "-" or " "
+        local coordinates = {}
+        if before ~= nil then
+          coordinates[#coordinates + 1] = ("old:%d"):format(before + 1)
+          file.before[#file.before + 1] = before + 1
+        end
+        if after ~= nil then
+          coordinates[#coordinates + 1] = ("new:%d"):format(after + 1)
+          file.after[#file.after + 1] = after + 1
+        end
+        local text = selection and selection[row - first + 1] or current.text
+        file.lines[#file.lines + 1] = ("%s %s | %s"):format(marker, table.concat(coordinates, " "), text)
       end
     end
   end
   if not anchor then return end
   if change and change.file == anchor.file then anchor = change end
-  local location = anchor.after and ("new line %d"):format(anchor.after + 1)
-    or anchor.before and ("old line %d"):format(anchor.before + 1)
-  if location then location = anchor.path .. ", " .. location end
   local repository = replica.inventory.context
   local workspace = type(repository) == "table" and repository.workspace or replica.workspace or replica.display_cwd
-  return anchor, "Repository: " .. tostring(workspace) .. "\nFiles: " .. table.concat(files, ", ")
-    .. (location and "\nAnchor: " .. location or "")
+  local labels, excerpt = {}, {}
+  for _, file in ipairs(files) do
+    local path = file.origin and ("%s -> %s"):format(file.origin, file.path) or file.path
+    local old = number_ranges(file.before, "old")
+    local new = number_ranges(file.after, "new")
+    local ranges = old and new and old .. ", " .. new or old or new
+    labels[#labels + 1] = path .. (ranges and " · " .. ranges or "")
+    excerpt[#excerpt + 1] = ("File: %s (%s)"):format(path, file.comparison)
+    vim.list_extend(excerpt, file.lines)
+  end
+  local caption = labels[1] .. (#labels > 1 and (" · +%d files"):format(#labels - 1) or "")
+  return anchor, "Repository: " .. tostring(workspace) .. "\nSelection: " .. table.concat(labels, "; "), excerpt, caption
 end
 
 ---@param replica ForgeStatusReplica
@@ -344,7 +388,8 @@ function M.attach(replica)
             local annotation = { id = id, transient = true, body = link.body, source_line = #source + 1,
               heading = "Diff question", parent_id = parent and parent.annotation.id }
             local card = { anchor = { path = link.path, fingerprint = link.anchor, scope = scope },
-              context = link.context, excerpt = link.excerpt, session_id = active_id, input_id = link.input_id,
+              context = link.context, excerpt = link.excerpt, caption = link.context:match("\nSelection: ([^\n]+)"),
+              session_id = active_id, input_id = link.input_id,
               harness = harness, parent = parent, annotation = annotation }
             cards[id], by_input[id] = card, card
             state.annotation_list[#state.annotation_list + 1] = annotation
@@ -362,31 +407,42 @@ function M.attach(replica)
     local harness = active_id and session.harness_by_id[active_id]
     local window = vim.api.nvim_get_current_win()
     local first, last = vim.api.nvim_win_get_cursor(window)[1] - 1
-    if visual then first, last = document_commands.visual_row_range(window) else last = first end
-    local anchor, context = captured_context(replica, first, last)
+    local selection, visual_lines
+    if visual then
+      local mode = vim.fn.mode()
+      local start, finish = vim.fn.getpos("v"), vim.fn.getpos(".")
+      local options = { type = mode }
+      local positions = vim.fn.getregionpos(start, finish, options)
+      if #positions == 0 then return end
+      first, last = positions[1][1][2] - 1, positions[#positions][2][2] - 1
+      visual_lines = vim.fn.getregion(start, finish, options)
+      if mode ~= "V" then selection = visual_lines end
+    else last = first end
+    local anchor, context, excerpt, caption = captured_context(replica, first, last, selection)
     if not state then
       local failure = prompt_answer.unavailable(harness)
       if failure then notifications.warn(failure, "Forge diff question") return end
       if not anchor then notifications.warn("Select a file or diff line to ask about.", "Forge diff question") return end
       if not mount(window) then return end
     end
-    local excerpt = visual and document_commands.selection_lines(replica)
-      or vim.api.nvim_buf_get_lines(replica.buffer, first, last + 1, true)
     local parent, card
     local target = comments.input_target(buf, function(annotation)
       local unavailable = prompt_answer.unavailable(harness)
       if unavailable then notifications.error(unavailable, "Forge diff question") return false end
       annotation.transient = true
-      card = { anchor = anchor, annotation = annotation, context = context, excerpt = excerpt,
+      card = { anchor = anchor, annotation = annotation, context = context, excerpt = excerpt, caption = caption,
         harness = harness, parent = parent, session_id = active_id }
       cards[annotation.id] = card
       return true
     end)
     if not target then return end
     parent = target.parent and cards[target.parent.id]
+    local discussion_selection
     if parent then
       anchor, context, excerpt, harness = parent.anchor, parent.context, parent.excerpt, parent.harness
       active_id = parent.session_id
+      caption = parent.caption or anchor.path
+      if visual_lines then discussion_selection = table.concat(visual_lines, "\n") end
     elseif not anchor then
       notifications.warn("Select a file or diff line to ask about.", "Forge diff question") return
     else
@@ -399,10 +455,10 @@ function M.attach(replica)
     end
     local failure = prompt_answer.unavailable(harness)
     if failure then notifications.warn(failure, "Forge diff question") return end
-    require("forge.shared.comment_input").open(target, true, function(quote)
+    require("forge.shared.comment_input").open(target, true, function()
       ---@type ForgeStatusDiffTarget
       local submission = { owner = "status_diff", action = action,
-        context = { location = assert(context), excerpt = excerpt, quote = quote, thread = {} } }
+        context = { location = assert(context), excerpt = excerpt, quote = discussion_selection, thread = {} } }
       local ancestors, ancestor = {}, parent
       while ancestor do ancestors[#ancestors + 1] = ancestor.annotation; ancestor = ancestor.parent end
       for index = #ancestors, 1, -1 do
@@ -426,7 +482,7 @@ function M.attach(replica)
           end)
         end, submission)
     end, harness, { heading = "Diff question", filetype = "ForgeDiffQuestionInput", session_model = true,
-      replica = replica, separate_quote = true })
+      source_caption = (action == "ask" and "Ask" or "Request changes") .. " · " .. caption })
   end
 
   function owner.close()

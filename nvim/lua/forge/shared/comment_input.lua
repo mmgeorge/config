@@ -8,11 +8,11 @@ local popup = require("forge.infra.popup_window")
 ---@field filetype? string
 ---@field session_model? boolean Display the active session model without changing its settings.
 ---@field replica? ForgeStatusReplica Include diff gutters in quotes selected with the gutter command.
----@field separate_quote? boolean Pass an untouched generated quote to save separately from the user's text.
+---@field source_caption? string Captured selection shown in the title instead of quoted into the draft.
 
 ---@param target ForgeCommentInputTarget
 ---@param question boolean
----@param save fun(quote?: string)
+---@param save fun()
 ---@param harness? ForgeHarnessPresentationState
 ---@param options? ForgeCommentComposerOptions
 function M.open(target, question, save, harness, options)
@@ -22,8 +22,10 @@ function M.open(target, question, save, harness, options)
   if not row or not indent or not width then return end
   local quote
   if vim.api.nvim_get_mode().mode:match("^[vV\22]") then
-    local commands = require("forge.document_commands")
-    quote = commands.quote_lines(commands.selection_lines(options.replica))
+    if not options.source_caption then
+      local commands = require("forge.document_commands")
+      quote = commands.quote_lines(commands.selection_lines(options.replica))
+    end
     vim.cmd("normal! " .. vim.keycode("<Esc>"))
   end
   if target.expand() then row, indent, width, offset = target.placement() end
@@ -45,7 +47,7 @@ function M.open(target, question, save, harness, options)
   local buf, win = popup.open({ parent_win = parent, bufpos = { row, 0 }, row = offset or 1, col = indent,
     width = width, height = height, filetype = options.filetype or "ForgePlanCommentInput", wrap = true, linebreak = true })
   local model = require("forge.shared.comment_model").attach({
-    buffer = buf, window = win, parent = parent, title = question and "Ask" or "Comment", harness = harness,
+    buffer = buf, window = win, parent = parent, title = options.source_caption or (question and "Ask" or "Comment"), harness = harness,
     session_model = options.session_model,
   })
   local function reposition()
@@ -78,14 +80,6 @@ function M.open(target, question, save, harness, options)
   local function finish(submit)
     if run_slash_command() then return end
     local body = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
-    local captured_quote
-    if options.separate_quote and quote then
-      local prefix = table.concat(quote, "\n"):gsub("\n+$", "")
-      if body == prefix or vim.startswith(body, prefix .. "\n") then
-        captured_quote = prefix
-        body = body:sub(#prefix + 2):gsub("^\n+", "")
-      end
-    end
     if vim.trim(body) == "" then popup.close(win) return end
     local changedtick = vim.api.nvim_buf_get_changedtick(buf)
     model.when_configured(function()
@@ -96,7 +90,7 @@ function M.open(target, question, save, harness, options)
         return
       end
       popup.close(win)
-      if submit then save(captured_quote) end
+      if submit then save() end
     end)
   end
   local function cancel() popup.close(win) end

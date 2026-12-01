@@ -29,6 +29,10 @@ local picker = require("forge.views.picker")
 ---@param status? { text: string, group: string }[]
 ---@return {[1]: string, [2]: string}[]
 local function border_title(title, width, status)
+  local title_width = math.max(1, width - 3)
+  if vim.fn.strdisplaywidth(title) > title_width then
+    title = display_text.take_prefix(title, title_width - 1).prefix .. "…"
+  end
   local chunks = { { "─", "FloatBorder" }, { " " .. title .. " ", "ForgeStatusLabel" } }
   local available = width - vim.fn.strdisplaywidth(title) - 7
   if not status or available < 2 then return chunks end

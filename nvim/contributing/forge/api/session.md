@@ -654,8 +654,9 @@ Accepts [InputOperation](runtime-schemas.md#inputoperation): nonempty `id`, inte
 
 For a ForgeStatus request, submit the literal user text and a top-level `target`
 with `owner: "status_diff"`, `action: "ask"` or `"request_changes"`, and `context`.
-Context carries `location`, an array of diff lines in `excerpt`, optional `quote`,
-and `thread` entries with an earlier `request` and an array of `replies`.
+Context carries `location`, file-grouped diff rows with old and new coordinates
+in `excerpt`, optional selected discussion text in `quote`, and `thread` entries
+with an earlier `request` and an array of `replies`.
 Harness queues the request, chooses the instruction from the action, and sends
 the context as data. The target grants no additional access.
 

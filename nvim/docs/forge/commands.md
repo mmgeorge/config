@@ -118,8 +118,10 @@ and session permissions. Submit with `Ctrl-S` or Normal-mode
 `Enter`. The timeline shows your request and the reply, not the captured diff
 or the instruction Forge sends with it. The reply also appears beneath the diff.
 Move the cursor into a question or answer and press `A` or `C` to follow up in the
-same thread. To quote a particular phrase, select it in Visual mode before
-opening the composer. The box borders are not part of the selection.
+same thread. A Visual selection opens a blank composer with the selected file
+and line range in its title. Forge sends the selected diff text with its old
+and new line numbers and `+`/`-` markers as context. Selecting text in a
+question or answer adds that text to the context without inserting a quote.
 File links in Ask answers and the Harness timeline show their labels, not their
 destinations. Press `.` on a label to open its file and line in the current tab.
 Press `,` to jump back to the label. Web links still open in the browser.
