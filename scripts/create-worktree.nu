@@ -30,7 +30,7 @@ def print-seed-results [seed_source: string, results: list<record>] {
       'missing' => { print $"  skipped ($result.path): not present in the source worktree" }
       'exists' => { print $"  skipped ($result.path): already present in the new worktree" }
       'failed' => {
-        print --stderr $"  warning: could not seed ($result.path); it will build cold: ($result.message)"
+        print --stderr $"  warning: could not seed ($result.path): ($result.message)"
       }
     }
   }
@@ -67,15 +67,15 @@ def create-worktree [
 
   # Seed before signalling readiness, so layout commands such as editors and
   # language servers cannot start a build into a partially copied directory.
-  # A seeding error leaves a usable worktree that builds cold.
+  # A seeding error leaves the worktree open for manual setup.
   if $seed_source != '' and ($seed_path | is-not-empty) {
-    print $"Seeding build output from ($seed_source)"
+    print $"Seeding worktree files from ($seed_source)"
     try {
       let started = date now
       print-seed-results $seed_source (seed-worktree --progress $seed_source $worktree_path $seed_path)
       print $"Seeded in ((date now) - $started)"
     } catch {|error|
-      print --stderr $"  warning: seeding stopped; the worktree will build cold: ($error.msg)"
+      print --stderr $"  warning: seeding stopped: ($error.msg)"
     }
   }
 

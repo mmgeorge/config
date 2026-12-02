@@ -4,7 +4,7 @@ use forge_git::checkpoint::{BaseFile, CheckoutRule};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 type ResolvedFileMap = BTreeMap<String, ResolvedFile>;
@@ -33,6 +33,8 @@ pub struct CheckpointRecord {
     pub head: String,
     /// Existing root tree, absent for an unborn repository.
     pub tree: Option<String>,
+    /// Forge-owned Git storage and physical-file overrides backed by native blob identities.
+    pub retained: Option<RetainedSources>,
     /// Changed or new file contents only.
     pub file: Vec<CheckpointFile>,
     /// Baseline paths absent from this checkpoint.
@@ -44,6 +46,15 @@ pub struct CheckpointRecord {
     pub excluded: BTreeSet<String>,
     /// Time at which capture completed.
     pub created_at_ms: i64,
+}
+
+/// Resolves native objects independently of live refs, index entries, and Git pruning.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RetainedSources {
+    /// Leased object repository for the tree and all referenced blobs.
+    pub repository: PathBuf,
+    /// Verified Git-backed overrides, with their physical mode and checkout recipe.
+    pub files: BTreeMap<String, BaseFile>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -59,6 +70,13 @@ pub(super) struct ResolvedFile {
 }
 
 impl CheckpointRecord {
+    /// Locate the repository that owns this record's immutable Git sources.
+    pub(super) fn git_root(&self) -> &Path {
+        self.retained
+            .as_ref()
+            .map_or_else(|| Path::new(&self.workspace), |r| r.repository.as_path())
+    }
+
     /// Identify selected working contents independently of Git and snapshot storage.
     pub(crate) fn check_identity(
         &self,
@@ -81,7 +99,7 @@ impl CheckpointRecord {
                 let identity = match file.source {
                     Content::Stored(identity) => identity,
                     Content::Git(baseline) => {
-                        objects.baseline_identity(Path::new(&self.workspace), &baseline)?
+                        objects.baseline_identity(self.git_root(), &baseline)?
                     }
                 };
                 Ok((path, (identity, file.mode)))
@@ -93,14 +111,22 @@ impl CheckpointRecord {
     /// Select changed paths using content identities without loading whole file contents.
     pub fn changed_paths(&self, other: &Self) -> Result<Vec<String>> {
         let (before, after) = self.resolve_pair(other)?;
-        Ok(before
-            .keys()
-            .chain(after.keys())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .filter(|path| before.get(*path) != after.get(*path))
-            .cloned()
-            .collect())
+        let mut changed = Vec::new();
+        for path in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
+            let left = before.get(path);
+            let right = after.get(path);
+            if left == right {
+                continue;
+            }
+            if let (Some(left), Some(right)) = (left, right)
+                && left.mode == right.mode
+                && left.digest(self.git_root())? == right.digest(other.git_root())?
+            {
+                continue;
+            }
+            changed.push(path.clone());
+        }
+        Ok(changed)
     }
 
     /// Resolves metadata without loading any file contents.
@@ -129,21 +155,20 @@ impl CheckpointRecord {
     }
 
     fn resolved_metadata(&self) -> Result<ResolvedFileMap> {
-        let mut files =
-            forge_git::checkpoint::tree_files(Path::new(&self.workspace), self.tree.as_deref())?
-                .into_iter()
-                .map(|(path, mut file)| {
-                    file.checkout = self.checkout.get(&path).cloned().unwrap_or_default();
-                    let mode = file.mode;
-                    (
-                        path,
-                        ResolvedFile {
-                            source: Content::Git(file),
-                            mode,
-                        },
-                    )
-                })
-                .collect::<BTreeMap<_, _>>();
+        let mut files = forge_git::checkpoint::tree_files(self.git_root(), self.tree.as_deref())?
+            .into_iter()
+            .map(|(path, mut file)| {
+                file.checkout = self.checkout.get(&path).cloned().unwrap_or_default();
+                let mode = file.mode;
+                (
+                    path,
+                    ResolvedFile {
+                        source: Content::Git(file),
+                        mode,
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
         for path in &self.deleted {
             files.remove(path);
         }
@@ -155,6 +180,17 @@ impl CheckpointRecord {
                     mode: file.mode,
                 },
             );
+        }
+        if let Some(retained) = &self.retained {
+            for (path, file) in &retained.files {
+                files.insert(
+                    path.clone(),
+                    ResolvedFile {
+                        source: Content::Git(file.clone()),
+                        mode: file.mode,
+                    },
+                );
+            }
         }
         files.retain(|path, _| !self.excluded.contains(path));
         Ok(files)
@@ -174,13 +210,13 @@ impl CheckpointRecord {
             if file == other_file {
                 continue;
             }
-            let identity = |file: &ResolvedFile, root: &str| -> Result<String> {
+            let identity = |file: &ResolvedFile, root: &Path| -> Result<String> {
                 match &file.source {
                     Content::Stored(identity) => Ok(identity.clone()),
-                    Content::Git(base) => objects.baseline_identity(Path::new(root), base),
+                    Content::Git(base) => objects.baseline_identity(root, base),
                 }
             };
-            if identity(file, &self.workspace)? != identity(other_file, &other.workspace)? {
+            if identity(file, self.git_root())? != identity(other_file, other.git_root())? {
                 return Ok(false);
             }
         }
@@ -201,26 +237,44 @@ impl CheckpointRecord {
         if let Some(file) = self.file.iter().find(|file| file.path == path) {
             return Ok(Some(objects.get(&file.object_id)?));
         }
+        if let Some(source) = self.retained.as_ref().and_then(|r| r.files.get(path)) {
+            return Ok(Some(forge_git::checkpoint::read_blob(
+                self.git_root(),
+                source,
+            )?));
+        }
         if self.deleted.iter().any(|deleted| deleted == path) {
             return Ok(None);
         }
-        let Some(mut file) = forge_git::checkpoint::tree_file(
-            Path::new(&self.workspace),
-            self.tree.as_deref(),
-            path,
-        )?
+        let Some(mut file) =
+            forge_git::checkpoint::tree_file(self.git_root(), self.tree.as_deref(), path)?
         else {
             return Ok(None);
         };
         file.checkout = self.checkout.get(path).cloned().unwrap_or_default();
         Ok(Some(forge_git::checkpoint::read_blob(
-            Path::new(&self.workspace),
+            self.git_root(),
             &file,
         )?))
     }
 }
 
 impl ResolvedFile {
+    /// Compare content rather than its storage representation without retaining blob-sized buffers.
+    fn digest(&self, root: &Path) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        match &self.source {
+            Content::Stored(identity) => Ok(identity.clone()),
+            Content::Git(file) if file.mode == 0o160000 => {
+                Ok(crate::plan::digest(file.object_id.as_bytes()))
+            }
+            Content::Git(file) => {
+                let mut digest = Sha256::new();
+                forge_git::checkpoint::write_blob(root, file, &mut digest)?;
+                Ok(hex::encode(digest.finalize()))
+            }
+        }
+    }
     pub(super) fn read(&self, objects: &ObjectStore, root: &Path) -> Result<Vec<u8>> {
         match &self.source {
             Content::Stored(identity) => objects.get(identity),

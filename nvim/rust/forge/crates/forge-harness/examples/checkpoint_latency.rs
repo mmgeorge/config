@@ -49,9 +49,10 @@ async fn main() -> Result<()> {
         let metadata = serde_json::to_vec(&record)?;
         let elapsed = started.elapsed();
         println!(
-            "{label}: {} ms, {} overrides, {} LFS exclusions, {} metadata bytes",
+            "{label}: {} ms, {} raw overrides, {} Git references, {} exclusions, {} metadata bytes",
             elapsed.as_millis(),
             record.file.len(),
+            record.retained.as_ref().map_or(0, |r| r.files.len()),
             record.excluded.len(),
             metadata.len()
         );

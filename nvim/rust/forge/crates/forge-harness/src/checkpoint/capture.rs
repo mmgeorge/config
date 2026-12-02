@@ -26,13 +26,22 @@ use super::restore::{RestoreJournal, RestorePreview};
 /// Owns Git-backed capture and a single reusable checkpoint for one worktree.
 pub struct GitCheckpoint {
     workspace: PathBuf,
-    cache: Arc<std::sync::Mutex<Option<CachedCheckpoint>>>,
+    cache: Arc<std::sync::Mutex<Option<Arc<CachedCheckpoint>>>>,
 }
 
 struct CachedCheckpoint {
     signature: forge_git::checkpoint::CheckpointSignature,
     record: CheckpointRecord,
     source: Vec<(PathBuf, crate::storage::objects::FileStamp)>,
+    references: BTreeMap<String, VerifiedReference>,
+    complete: bool,
+}
+
+/// Cache only positively verified byte representations, never a guess from index status.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct VerifiedReference {
+    stamp: crate::storage::objects::FileStamp,
+    file: super::manifest::Content,
 }
 
 impl CachedCheckpoint {
@@ -297,11 +306,13 @@ impl GitCheckpoint {
     ) -> Result<CheckpointRecord> {
         check()?;
         let signature = forge_git::checkpoint::signature(&self.workspace, &mut check)?;
-        if let Some(previous) = self
+        let previous = self
             .cache
             .lock()
             .map_err(|_| anyhow::anyhow!("checkpoint cache poisoned"))?
-            .as_ref()
+            .clone();
+        if let Some(previous) = &previous
+            && previous.complete
             && previous.signature == signature
             && previous.record.session_id == session_id
             && previous.unchanged()
@@ -310,6 +321,25 @@ impl GitCheckpoint {
             return Ok(previous.record.clone());
         }
         let inventory = forge_git::checkpoint::inventory(&self.workspace, &signature, &mut check)?;
+        let cache_dir = objects.git_storage().join("verified");
+        let cache_path = cache_dir.join(crate::plan::digest(
+            self.workspace.as_os_str().as_encoded_bytes(),
+        ));
+        let disk_cache: BTreeMap<String, VerifiedReference> = if previous.is_none() {
+            match fs::File::open(&cache_path) {
+                Ok(file) => serde_json::from_reader(std::io::BufReader::new(file))?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            Default::default()
+        };
+        let prior_refs = previous.as_ref().map_or(&disk_cache, |p| &p.references);
+        let verifier = (!inventory.staged.is_empty())
+            .then(|| forge_git::checkpoint::StagedVerifier::open(&self.workspace))
+            .transpose()?;
+        let mut references = BTreeMap::new();
+        let mut git_files = BTreeMap::new();
         let mut file = Vec::new();
         let mut deleted = inventory.missing.into_iter().collect::<Vec<_>>();
         let mut source = Vec::new();
@@ -362,6 +392,58 @@ impl GitCheckpoint {
                 .base
                 .get(relative)
                 .filter(|base| base.mode == mode && base.checkout.unsupported.is_none());
+            if metadata.is_file()
+                && (prior_refs.contains_key(relative) || inventory.staged.contains_key(relative))
+            {
+                use super::manifest::Content;
+                let stamp = crate::storage::objects::source_stamp(&path)?;
+                let verified =
+                    if let Some(saved) = prior_refs.get(relative).filter(|r| r.stamp == stamp) {
+                        Some(saved.file.clone())
+                    } else if let Some((verifier, staged)) =
+                        verifier.as_ref().zip(inventory.staged.get(relative))
+                    {
+                        verifier
+                            .verify(staged, &self.workspace, &path, mode, &mut check)?
+                            .filter(|_| {
+                                crate::storage::objects::source_stamp(&path)
+                                    .is_ok_and(|after| after == stamp)
+                            })
+                            .map(Content::Git)
+                    } else {
+                        None
+                    };
+                if let Some(mut content) = verified {
+                    source.push((path.clone(), stamp.clone()));
+                    match &mut content {
+                        Content::Git(blob) => {
+                            blob.mode = mode;
+                            if base != Some(blob) {
+                                git_files.insert(relative.clone(), blob.clone());
+                            }
+                        }
+                        Content::Stored(id) => {
+                            anyhow::ensure!(
+                                objects.path(id)?.is_file(),
+                                "cached raw checkpoint object is missing: {id}"
+                            );
+                            file.push(CheckpointFile {
+                                path: relative.clone(),
+                                object_id: id.clone(),
+                                mode,
+                            });
+                        }
+                    }
+                    references.insert(
+                        relative.clone(),
+                        VerifiedReference {
+                            stamp,
+                            file: content,
+                        },
+                    );
+                    continue;
+                }
+            }
             let identity = if matches!(kind, super::file_kind::FileKind::Symlink) {
                 let target = fs::read_link(&path)?;
                 let content = target.as_os_str().as_encoded_bytes();
@@ -404,6 +486,20 @@ impl GitCheckpoint {
                     continue;
                 };
                 if let Some(stamp) = captured.stamp {
+                    if let Some(content) = captured
+                        .object_id
+                        .as_ref()
+                        .map(|id| super::manifest::Content::Stored(id.clone()))
+                        .or_else(|| base.cloned().map(super::manifest::Content::Git))
+                    {
+                        references.insert(
+                            relative.clone(),
+                            VerifiedReference {
+                                stamp: stamp.clone(),
+                                file: content,
+                            },
+                        );
+                    }
                     source.push((path.clone(), stamp));
                 } else {
                     reusable = false;
@@ -420,6 +516,22 @@ impl GitCheckpoint {
             });
         }
         check()?;
+        let repository = forge_git::checkpoint::retain(
+            &self.workspace,
+            &objects.git_storage(),
+            inventory.tree.as_deref(),
+            git_files.values().map(|file| file.object_id.as_str()),
+            &mut check,
+        )?;
+        if !references.is_empty() || !prior_refs.is_empty() {
+            fs::create_dir_all(&cache_dir)?;
+            let mut temporary = tempfile::NamedTempFile::new_in(&cache_dir)?;
+            let mut writer = std::io::BufWriter::new(temporary.as_file_mut());
+            serde_json::to_writer(&mut writer, &references)?;
+            writer.flush()?;
+            drop(writer);
+            temporary.persist(cache_path)?;
+        }
         let head = inventory.head.unwrap_or_else(|| "UNBORN".into());
         let checkout = inventory
             .base
@@ -432,6 +544,7 @@ impl GitCheckpoint {
             session_id,
             &inventory.tree,
             &file,
+            &git_files,
             &deleted,
             &checkout,
             &excluded,
@@ -442,6 +555,10 @@ impl GitCheckpoint {
             workspace: self.workspace.to_string_lossy().into_owned(),
             head,
             tree: inventory.tree,
+            retained: Some(super::manifest::RetainedSources {
+                repository,
+                files: git_files,
+            }),
             file,
             deleted,
             checkout,
@@ -452,12 +569,13 @@ impl GitCheckpoint {
             signature,
             record: record.clone(),
             source,
+            references,
+            complete: reusable,
         };
-        let cached = (reusable && cached.unchanged()).then_some(cached);
         *self
             .cache
             .lock()
-            .map_err(|_| anyhow::anyhow!("checkpoint cache poisoned"))? = cached;
+            .map_err(|_| anyhow::anyhow!("checkpoint cache poisoned"))? = Some(Arc::new(cached));
         Ok(record)
     }
 }
@@ -520,8 +638,15 @@ async fn checkpoint_diff_matching(
         if before_id == after_id {
             continue;
         }
-        let source =
-            checkpoint_source(objects, reads, &before.workspace, before_id, after_id).await?;
+        let source = checkpoint_source(
+            objects,
+            reads,
+            before.git_root(),
+            after.git_root(),
+            before_id,
+            after_id,
+        )
+        .await?;
         let before_mode = before_id.map(|file| file.mode);
         let after_mode = after_id.map(|file| file.mode);
         if matches!(source, CheckpointSource::IdenticalBytes) && before_mode == after_mode {
@@ -584,24 +709,26 @@ enum CheckpointSource {
 async fn checkpoint_source(
     objects: &ObjectStore,
     reads: &BlockingReadPool,
-    workspace: &str,
+    before_root: &std::path::Path,
+    after_root: &std::path::Path,
     before_id: Option<&ResolvedFile>,
     after_id: Option<&ResolvedFile>,
 ) -> Result<CheckpointSource> {
     let before_id = before_id.cloned();
     let after_id = after_id.cloned();
-    let workspace = PathBuf::from(workspace);
-    let input_bytes = workspace.capacity() + 1024;
+    let before_root = before_root.to_owned();
+    let after_root = after_root.to_owned();
+    let input_bytes = before_root.capacity() + after_root.capacity() + 1024;
     let objects = objects.clone();
     reads
         .submit(input_bytes, move |cancellation| {
             let before_content = match before_id.as_ref() {
-                Some(identity) => identity.read(&objects, &workspace)?,
+                Some(identity) => identity.read(&objects, &before_root)?,
                 None => Vec::new(),
             };
             cancellation.check()?;
             let after_content = match after_id.as_ref() {
-                Some(identity) => identity.read(&objects, &workspace)?,
+                Some(identity) => identity.read(&objects, &after_root)?,
                 None => Vec::new(),
             };
             cancellation.check()?;

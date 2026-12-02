@@ -90,6 +90,10 @@ Keep this distinction explicit in labels and removal logic.
   `ActivateTab(0)`.
 - Repo-specific bootstrap commands should run only on first workspace creation,
   after the layout exists, usually in the primary pane.
+- For WebGIS, keep `.forge.json` and `.forge/checks/` beside the bare Git
+  directory. The creation runner copies only `.forge.json` before startup,
+  preserving any config the checkout already provides. The template uses an
+  absolute helper path so it works for both flat and nested worktree names.
 - Prefer putting `first_run_commands` on the tab or pane spec that should run
   them. Keep the older repo-level targeted form only as a fallback when you need
   a single shared bootstrap block.

@@ -37,6 +37,15 @@ def main [] {
   assert not (($seeded_directory | path join 'stale.rlib') | path exists)
   assert not (($destination_root | path join 'missing') | path exists)
 
+  let template = $source_root | path join '.forge.json'
+  let config = $destination_root | path join '.forge.json'
+  '{"checks":{}}' | save $template
+  assert equal (seed-worktree $source_root $destination_root ['.forge.json'] | get 0.status) 'copied'
+  assert equal (open --raw $config) (open --raw $template)
+  '{"checks":{"local":{}}}' | save --force $config
+  assert equal (seed-worktree $source_root $destination_root ['.forge.json'] | get 0.status) 'exists'
+  assert equal (open --raw $config) '{"checks":{"local":{}}}'
+
   # A destination under a regular file cannot be created; the failure is
   # reported and leaves neither the directory nor its staging copy behind.
   let blocked_root = $root | path join 'blocked'

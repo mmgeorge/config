@@ -8,6 +8,9 @@ use anyhow::{Result, ensure};
 use gix::bstr::ByteSlice;
 use serde::{Deserialize, Serialize};
 
+mod retention;
+pub use retention::retain;
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 /// Captures checkout conversion without retaining mutable repository configuration.
 pub struct CheckoutRule {
@@ -41,10 +44,106 @@ pub struct CheckpointInventory {
     pub base: BTreeMap<String, BaseFile>,
     /// Changed paths and non-LFS conversions requiring raw capture.
     pub candidate: BTreeSet<String>,
+    /// Stage-zero blobs for staged-only regular files, subject to byte verification.
+    pub staged: BTreeMap<String, StagedBlob>,
     /// Paths outside checkpoint ownership because their filter is Git LFS.
     pub excluded: BTreeSet<String>,
     /// Baseline spellings replaced by case-only renames on Windows.
     pub missing: BTreeSet<String>,
+}
+
+/// Identifies an index blob without treating Git's clean status as byte equality.
+#[derive(Debug, Eq, PartialEq)]
+pub struct StagedBlob(gix::ObjectId);
+
+/// Share object lookup and pack decoding across first observations in one capture.
+pub struct StagedVerifier(gix::Repository);
+
+impl StagedVerifier {
+    /// Open the source repository once per inventory.
+    pub fn open(root: &Path) -> Result<Self> {
+        Ok(Self(gix::open(root)?))
+    }
+
+    /// Certify the exact physical representation, not just equality after Git's clean filter.
+    pub fn verify(
+        &self,
+        staged: &StagedBlob,
+        root: &Path,
+        path: &Path,
+        mode: u32,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<BaseFile>> {
+        let mut source = BaseFile {
+            object_id: staged.0.to_string(),
+            checkout: CheckoutRule::default(),
+            mode,
+        };
+        let input = std::fs::File::open(path)?;
+        let length = input.metadata()?.len();
+        let size = self.0.find_header(staged.0)?.size();
+        if length < size || length > size.saturating_mul(2) {
+            return Ok(None);
+        }
+        source.checkout.crlf = length > size;
+        let mut compare = PhysicalComparison {
+            input,
+            remaining: length,
+            matches: true,
+            sniff: 8192,
+            check,
+        };
+        if size <= 8 * 1024 * 1024 {
+            let blob = self.0.find_blob(staged.0)?;
+            let mut converted = Vec::new();
+            let physical = if source.checkout.crlf
+                && gix::filter::plumbing::eol::convert_to_worktree(
+                    &blob.data,
+                    gix::filter::plumbing::eol::AttributesDigest::TextCrlf,
+                    &mut converted,
+                    Default::default(),
+                )? {
+                &converted
+            } else {
+                &blob.data
+            };
+            compare.write_all(physical)?;
+        } else {
+            write_blob(root, &source, &mut compare)?;
+        }
+        Ok((compare.matches && compare.remaining == 0).then_some(source))
+    }
+}
+
+struct PhysicalComparison<'a> {
+    input: std::fs::File,
+    remaining: u64,
+    matches: bool,
+    sniff: usize,
+    check: &'a mut dyn FnMut() -> Result<()>,
+}
+
+impl Write for PhysicalComparison<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let mut buffer = [0; 65536];
+        for expected in bytes.chunks(buffer.len()) {
+            (self.check)().map_err(std::io::Error::other)?;
+            let count = expected.len();
+            if !self.matches || count as u64 > self.remaining {
+                self.matches = false;
+                break;
+            }
+            self.input.read_exact(&mut buffer[..count])?;
+            let probe = self.sniff.min(count);
+            self.matches = expected == &buffer[..count] && !buffer[..probe].contains(&0);
+            self.sniff -= probe;
+            self.remaining -= count as u64;
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -146,9 +245,38 @@ pub fn signature(
         .map(crate::snapshot::directory_entry_path)
         .collect::<Result<Vec<_>>>()?;
     let mut observation = Vec::with_capacity(paths.len());
+    // Status paths share deep directory prefixes. Resolve each distinct parent inside the
+    // worktree once for this metadata-only pass. Content acquisition checks the path again.
+    let mut parents = BTreeMap::new();
+    let canonical_root = dunce::canonicalize(root)?;
     for path in &paths {
         check()?;
-        observation.push(crate::snapshot::read_worktree_stamp(root, &path.path)?);
+        let relative = std::path::PathBuf::from(crate::resolve_argument(&path.path)?);
+        let parent = relative
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("checkpoint path has no parent"))?;
+        let directory = if let Some(directory) = parents.get(parent) {
+            directory
+        } else {
+            let checked = crate::validate_path(&canonical_root, &path.path)?;
+            let checked = checked
+                .parent()
+                .expect("validated path is under the worktree");
+            let resolved = match dunce::canonicalize(checked) {
+                Ok(directory) => directory,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => checked.to_owned(),
+                Err(error) => return Err(error.into()),
+            };
+            ensure!(
+                resolved.starts_with(&canonical_root),
+                "checkpoint path parent escapes worktree"
+            );
+            parents.entry(parent.to_owned()).or_insert(resolved)
+        };
+        let name = relative
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("checkpoint path has no filename"))?;
+        observation.push(crate::snapshot::worktree_stamp_at(&directory.join(name))?);
     }
     let mut attributes = Vec::new();
     for name in listed
@@ -207,6 +335,20 @@ pub fn inventory(
         .iter()
         .map(|entry| path_key(entry.path.raw()))
         .collect::<BTreeSet<_>>();
+    let staged = signature
+        .paths
+        .iter()
+        .filter_map(|entry| {
+            use crate::snapshot::{ChangeKind, PathState};
+            let PathState::Tracked { index, .. } = &entry.state else {
+                return None;
+            };
+            (entry.staged != ChangeKind::Unchanged
+                && entry.unstaged == ChangeKind::Unchanged
+                && matches!(index.mode, 0o100644 | 0o100755))
+            .then(|| (path_key(entry.path.raw()), StagedBlob(index.object)))
+        })
+        .collect();
     let paths = base
         .keys()
         .chain(candidate.iter())
@@ -294,6 +436,7 @@ pub fn inventory(
         }
     }
     Ok(CheckpointInventory {
+        staged,
         head,
         tree: tree_id,
         base,

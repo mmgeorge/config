@@ -235,6 +235,7 @@ mod tests {
             workspace: workspace.path().to_string_lossy().into(),
             head: "UNBORN".into(),
             tree: None,
+            retained: None,
             file: Vec::new(),
             deleted: Vec::new(),
             checkout: BTreeMap::new(),

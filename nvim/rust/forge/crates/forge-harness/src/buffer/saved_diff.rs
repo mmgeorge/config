@@ -184,6 +184,7 @@ mod tests {
             workspace: workspace.to_string_lossy().into_owned(),
             head: "UNBORN".into(),
             tree: None,
+            retained: None,
             file: vec![CheckpointFile {
                 path: "source.rs".into(),
                 object_id,

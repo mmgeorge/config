@@ -761,6 +761,7 @@ fn script_evidence_does_not_reuse_an_undeclared_tool_identity() -> Result<()> {
         workspace: workspace.path().to_string_lossy().into_owned(),
         head: "UNBORN".into(),
         tree: None,
+        retained: None,
         file: Vec::new(),
         deleted: Vec::new(),
         checkout: Default::default(),

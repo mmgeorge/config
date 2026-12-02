@@ -13,7 +13,7 @@ pub use collect::{
 };
 pub(crate) use collect::{
     collect_affected, collect_comparison, collect_observation, metadata_stamp, read_head,
-    read_index_stamp, read_worktree_stamp,
+    read_index_stamp, read_worktree_stamp, worktree_stamp_at,
 };
 pub(crate) use count_cache::LineStatsCache;
 pub(crate) use stats::collect as collect_line_stats;

@@ -83,8 +83,8 @@ impl RestorePreview {
             if old == new && before.contains_key(&relative) {
                 continue;
             }
-            let old = prepare_content(objects, root, &relative, old)?;
-            let new = prepare_content(objects, root, &relative, new)?;
+            let old = prepare_content(objects, expected.git_root(), &relative, old)?;
+            let new = prepare_content(objects, target.git_root(), &relative, new)?;
             if old == new && !cfg!(windows) {
                 continue;
             }

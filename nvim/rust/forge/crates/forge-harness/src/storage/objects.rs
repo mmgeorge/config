@@ -21,8 +21,8 @@ struct SourceCapture {
     unchanged: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
 /// Identifies captured source bytes across replacement and metadata-preserving edits.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct FileStamp {
     length: u64,
     modified: std::time::SystemTime,
@@ -56,6 +56,11 @@ impl ObjectStore {
             cache: Arc::default(),
             baseline: Arc::default(),
         })
+    }
+
+    /// Locate retained native objects inside the same leased state version.
+    pub(crate) fn git_storage(&self) -> PathBuf {
+        self.root.with_file_name("git")
     }
 
     /// Publishes complete bytes without replacing an existing content identity.
@@ -399,16 +404,24 @@ fn file_stamp(metadata: &fs::Metadata) -> Result<FileStamp> {
 
 /// Reads file identity and timestamps, rejecting missing or nonregular sources.
 pub(crate) fn source_stamp(path: &Path) -> Result<FileStamp> {
-    ensure!(
-        fs::symlink_metadata(path)?.is_file(),
-        "checkpoint source is no longer a regular file"
-    );
-    let stamp = handle_stamp(&fs::File::open(path)?)?;
-    ensure!(
-        fs::symlink_metadata(path)?.is_file(),
-        "checkpoint source changed kind during acquisition"
-    );
-    Ok(stamp)
+    #[cfg(unix)]
+    {
+        // lstat supplies inode and change time without opening the file on the reuse path.
+        file_stamp(&fs::symlink_metadata(path)?)
+    }
+    #[cfg(not(unix))]
+    {
+        ensure!(
+            fs::symlink_metadata(path)?.is_file(),
+            "checkpoint source is no longer a regular file"
+        );
+        let stamp = handle_stamp(&fs::File::open(path)?)?;
+        ensure!(
+            fs::symlink_metadata(path)?.is_file(),
+            "checkpoint source changed kind during acquisition"
+        );
+        Ok(stamp)
+    }
 }
 
 fn handle_stamp(file: &fs::File) -> Result<FileStamp> {

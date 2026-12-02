@@ -417,7 +417,12 @@ fn read_index_file(
 
 pub(crate) fn read_worktree_stamp(root: &Path, path: &RepositoryPath) -> Result<WorktreeStamp> {
     let path = validate_path(root, path)?;
-    let metadata = match fs::symlink_metadata(&path) {
+    worktree_stamp_at(&path)
+}
+
+/// Inspect the leaf of a path whose parent has already been resolved inside the worktree.
+pub(crate) fn worktree_stamp_at(path: &Path) -> Result<WorktreeStamp> {
+    let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(WorktreeStamp::Missing),
         Err(error) => return Err(error).context("inspect observed worktree path"),

@@ -2781,6 +2781,7 @@ mod tests {
             for (id, text) in [("before", before), ("after", saved_after.as_str())] {
                 store.save_checkpoint(&crate::checkpoint::CheckpointRecord {
                     id: id.into(), session_id: "session".into(), workspace: saved_workspace.to_string_lossy().into_owned(), head: "UNBORN".into(), tree: None,
+                    retained: None,
                     file: vec![crate::checkpoint::CheckpointFile { path: "source.rs".into(), object_id: store.objects.put(text.as_bytes())?, mode: 0o100644 }],
                     deleted: Vec::new(), checkout: Default::default(), excluded: Default::default(), created_at_ms: 0,
                 })?;
@@ -3011,6 +3012,7 @@ mod tests {
             workspace: workspace.path().to_string_lossy().into_owned(),
             head: "UNBORN".into(),
             tree: None,
+            retained: None,
             file: vec![crate::checkpoint::CheckpointFile {
                 path: "source.rs".into(),
                 object_id: store.objects.put(later.as_bytes())?,

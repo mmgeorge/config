@@ -132,6 +132,9 @@ package.preload.wezterm = function()
       end
       if command_contains(command, 'show-ref --verify --quiet refs/heads/mmgeorge/progress')
         or command_contains(command, 'show-ref --verify --quiet refs/heads/mmgeorge/failed')
+        or command_contains(command, 'show-ref --verify --quiet refs/heads/mmgeorge/healthy')
+        or command_contains(command, 'show-ref --verify --quiet refs/heads/mmgeorge/recovered')
+        or command_contains(command, 'show-ref --verify --quiet refs/heads/mmgeorge/named-storage')
       then
         return false, '', ''
       end
@@ -602,6 +605,9 @@ fake_repository.branch_error = nil
 -- Bare detection must come from Git's inventory, not a directory spelling.
 fake_repository.common_dir = 'D:/code/test-wt/storage.git'
 fake_repository.worktrees = 'worktree D:/code/test-wt/storage.git\nbare\n\n'
+worktree.settings.layouts.by_repo['test-wt'] = {
+  new_worktree_setup = worktree.settings.layouts.by_repo.webgis.new_worktree_setup,
+}
 open_branch_source('new')
 choose_id('local')
 choose_id('main')
@@ -610,6 +616,9 @@ assert_equal(current_action.kind, 'workspace', 'arbitrarily named bare storage m
 assert_equal(current_action.spec.spawn.cwd, 'D:/code/test-wt/storage.git', 'Git operations must use the actual common directory')
 assert_equal(current_spawn_contains('--worktree-path D:/code/test-wt/mmgeorge/named-storage'), true,
   'bare worktree placement must not depend on the storage directory name')
+assert_equal(current_spawn_contains('--seed-source D:/code/test-wt .forge.json'), true,
+  'Forge config must be copied from beside bare storage without a default-branch checkout')
+worktree.settings.layouts.by_repo['test-wt'] = nil
 
 
 -- A bare layout has no protected primary checkout, even for main/master.

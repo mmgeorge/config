@@ -98,3 +98,9 @@ pnpm
 webgis
 
 Gl
+
+wezterm
+
+gix
+
+num

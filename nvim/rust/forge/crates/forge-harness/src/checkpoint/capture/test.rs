@@ -1,6 +1,163 @@
 use super::*;
 use crate::storage::SqliteStore;
 
+/// A staged-only checkpoint must not materialize the worktree as Forge content.
+#[tokio::test]
+async fn staged_checkpoint_reuses_git_references_after_restart_and_pruning() -> Result<()> {
+    let repository = repository();
+    let root = repository.path();
+    let data = tempfile::tempdir()?;
+    let store = SqliteStore::open(data.path())?;
+    let repositories = Arc::new(RepositoryStore::default());
+    let checkpoint = GitCheckpoint::new(root);
+    let path = root.join("tracked.txt");
+    let staged = b"uniquely staged\n";
+    fs::write(&path, staged)?;
+    git(root, &["add", "tracked.txt"]);
+    let before = checkpoint
+        .capture(&store.objects, &repositories, "staged", 1)
+        .await?;
+    assert!(
+        before.file.is_empty(),
+        "expected Git references, not raw overrides: {:?}",
+        before.file
+    );
+    let identity = crate::plan::digest(staged);
+    assert!(!store.objects.path(&identity)?.exists());
+
+    git(root, &["restore", "--staged", "tracked.txt"]);
+    git(root, &["prune", "--expire=now"]);
+    let unstaged = GitCheckpoint::new(root)
+        .capture(&store.objects, &repositories, "staged", 2)
+        .await?;
+    assert_eq!(before.id, unstaged.id);
+    assert!(!store.objects.path(&identity)?.exists());
+    git(root, &["add", "tracked.txt"]);
+
+    fs::write(&path, b"unstaged edit\n")?;
+    let after = checkpoint
+        .capture(&store.objects, &repositories, "staged", 3)
+        .await?;
+    assert_eq!(
+        after.read(&store.objects, "tracked.txt")?.as_deref(),
+        Some(b"unstaged edit\n".as_slice())
+    );
+    git(root, &["restore", "--staged", "tracked.txt"]);
+    git(root, &["prune", "--expire=now"]);
+    let reopened = ObjectStore::open(data.path())?;
+    assert_eq!(
+        before.read(&reopened, "tracked.txt")?.as_deref(),
+        Some(staged.as_slice())
+    );
+    assert_eq!(before.changed_paths(&after)?, ["tracked.txt"]);
+    let preview = RestorePreview::prepare(&reopened, root, &after, &before)?;
+    let restored = preview
+        .path
+        .iter()
+        .find(|p| p.path == "tracked.txt")
+        .and_then(|p| p.after.as_ref())
+        .context("restore must reference staged bytes")?;
+    reopened.restore_file(&restored.object_id, &path)?;
+    assert_eq!(fs::read(path)?, staged);
+    Ok(())
+}
+
+/// The saved tree and its clean blobs survive both a history rewrite and collection in the source.
+#[tokio::test]
+async fn pinned_base_survives_source_rewrite_and_gc() -> Result<()> {
+    let repository = repository();
+    let root = repository.path();
+    let data = tempfile::tempdir()?;
+    let objects = ObjectStore::open(data.path())?;
+    git(root, &["gc", "--prune=now"]);
+    let saved = GitCheckpoint::new(root)
+        .capture(&objects, &Arc::new(RepositoryStore::default()), "pin", 0)
+        .await?;
+    let branch = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["branch", "--show-current"])
+        .output()?;
+    assert!(branch.status.success());
+    git(root, &["switch", "--orphan", "replacement"]);
+    git(root, &["commit", "--allow-empty", "-qm", "replacement"]);
+    git(
+        root,
+        &["branch", "-D", std::str::from_utf8(&branch.stdout)?.trim()],
+    );
+    git(root, &["reflog", "expire", "--expire=now", "--all"]);
+    git(root, &["gc", "--prune=now"]);
+    let old = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["cat-file", "-e", saved.tree.as_ref().unwrap()])
+        .output()?;
+    assert!(
+        !old.status.success(),
+        "fixture did not prune the original tree"
+    );
+    let reopened: CheckpointRecord = serde_json::from_slice(&serde_json::to_vec(&saved)?)?;
+    assert_eq!(
+        reopened.read(&objects, "tracked.txt")?,
+        Some(b"before\n".to_vec())
+    );
+    Ok(())
+}
+
+/// Record the conversion when the native blob reproduces the exact CRLF working file.
+#[tokio::test]
+async fn staged_checkpoint_keeps_converted_worktree_bytes() -> Result<()> {
+    let repository = repository();
+    let root = repository.path();
+    let data = tempfile::tempdir()?;
+    let store = SqliteStore::open(data.path())?;
+    let repositories = Arc::new(RepositoryStore::default());
+    let checkpoint = GitCheckpoint::new(root);
+    fs::write(root.join(".gitattributes"), "tracked.txt text eol=crlf\n")?;
+    let content = b"staged with CRLF\r\n";
+    fs::write(root.join("tracked.txt"), content)?;
+    git(root, &["add", "tracked.txt"]);
+    let record = checkpoint
+        .capture(&store.objects, &repositories, "converted", 1)
+        .await?;
+    let file = record
+        .retained
+        .as_ref()
+        .and_then(|r| r.files.get("tracked.txt"))
+        .context("reproducible conversion must be recorded as a native reference")?;
+    assert!(file.checkout.crlf);
+    assert_eq!(
+        record.read(&store.objects, "tracked.txt")?.as_deref(),
+        Some(content.as_slice())
+    );
+    Ok(())
+}
+
+/// An unresolved index has no stage-zero source for the conflict-marker version on disk.
+#[tokio::test]
+async fn conflicted_worktree_remains_a_raw_override() -> Result<()> {
+    let repository = repository();
+    let root = repository.path();
+    git(root, &["switch", "-qc", "one-side"]);
+    fs::write(root.join("tracked.txt"), "one\n")?;
+    git(root, &["commit", "-qam", "one side"]);
+    git(root, &["switch", "-qc", "other-side", "HEAD^"]);
+    fs::write(root.join("tracked.txt"), "other\n")?;
+    git(root, &["commit", "-qam", "other side"]);
+    let merge = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["merge", "one-side"])
+        .output()?;
+    assert_eq!(merge.status.code(), Some(1));
+    let markers = fs::read(root.join("tracked.txt"))?;
+    let data = tempfile::tempdir()?;
+    let store = ObjectStore::open(data.path())?;
+    let record = GitCheckpoint::new(root)
+        .capture(&store, &Arc::new(RepositoryStore::default()), "merge", 0)
+        .await?;
+    assert!(record.file.iter().any(|file| file.path == "tracked.txt"));
+    assert_eq!(record.read(&store, "tracked.txt")?, Some(markers));
+    Ok(())
+}
+
 #[tokio::test]
 async fn reuses_unchanged_checkpoint_and_detects_external_dirty_edits() {
     let repository = repository();

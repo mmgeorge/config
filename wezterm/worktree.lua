@@ -97,6 +97,8 @@ M.settings = {
         env = {
         },
         new_worktree_setup = {
+          seed_paths = { '.forge.json' },
+          seed_source = 'worktree_parent',
           symlinks = {
             {
               path = '.screenshots',
@@ -1544,6 +1546,7 @@ local function resolve_new_worktree_setup(repo)
   local repo_setup = settings.new_worktree_setup or {}
   append_setup_specs(setup.symlinks, repo_setup.symlinks)
   append_seed_paths(setup.seed_paths, repo_setup.seed_paths)
+  setup.seed_source = repo_setup.seed_source or default_setup.seed_source
 
   return setup
 end
@@ -1826,13 +1829,20 @@ local function worktree_creation_command(repo, opts, workspace_name)
   table.insert(command, '--workspace-name')
   table.insert(command, workspace_name)
 
-  local seed_paths = resolve_new_worktree_setup(repo).seed_paths
-  local seed_source = #seed_paths > 0 and seed_source_path(repo, opts.path) or nil
-  if seed_source then
-    table.insert(command, '--seed-source')
-    table.insert(command, seed_source)
-    for _, path in ipairs(seed_paths) do
-      table.insert(command, path)
+  local setup = resolve_new_worktree_setup(repo)
+  if #setup.seed_paths > 0 then
+    local seed_source
+    if setup.seed_source == 'worktree_parent' then
+      seed_source = repo.worktree_parent
+    else
+      seed_source = seed_source_path(repo, opts.path)
+    end
+    if seed_source then
+      table.insert(command, '--seed-source')
+      table.insert(command, seed_source)
+      for _, path in ipairs(setup.seed_paths) do
+        table.insert(command, path)
+      end
     end
   end
 

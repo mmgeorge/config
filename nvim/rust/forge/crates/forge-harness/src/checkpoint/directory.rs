@@ -104,6 +104,7 @@ pub(crate) fn capture_directory(
         workspace: workspace.to_string_lossy().into_owned(),
         head: "UNTRACKED".into(),
         tree: None,
+        retained: None,
         file,
         deleted: Vec::new(),
         checkout: Default::default(),
