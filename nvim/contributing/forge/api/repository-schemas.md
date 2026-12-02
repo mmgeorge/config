@@ -106,6 +106,11 @@ pub enum StatusStatistics {
 
 Source: [nvim/rust/forge/crates/forge-status/src/protocol.rs](../../../rust/forge/crates/forge-status/src/protocol.rs).
 
+`section_edit` splices use zero-based file offsets within the named section at
+`base`. Each splice removes `removed` members at `start` and inserts `file` in
+the specified order. Splices for a section are ordered and disjoint. A delta
+cannot both replace and splice the same section. File handles are not offsets.
+
 ```rust
 #[derive(Clone, Debug, Serialize)]
 /// Contiguous inventory change. Body revisions advance independently of this revision.
@@ -118,6 +123,8 @@ pub struct StatusDelta {
     pub removed: Vec<u64>,
     pub file: Vec<StatusFile>,
     pub section: Vec<StatusSectionRecord>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub section_edit: Vec<SectionEdit>,
     pub pending: Vec<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head: Option<StatusHead>,
@@ -463,4 +470,3 @@ struct WalkthroughSource {
     review: bool,
 }
 ```
-

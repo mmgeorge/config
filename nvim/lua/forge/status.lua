@@ -150,6 +150,35 @@ local function request(state, params, callback, method, prepare)
   else start() end
 end
 
+-- Capture only demand results that could be invalidated by this transaction.
+-- A full recovery visits the demanded subset, not the repository inventory.
+local function demand_generations(state, updates)
+  local generations = {}
+  local function capture(key)
+    if state.done[key] ~= nil then
+      local model = state.replica.file[key]
+      generations[key] = model and model.record.generation or false
+    end
+  end
+  if updates then
+    for _, update in ipairs(updates) do
+      local owner = history.owner(state.replica, update.document)
+      for _, file in ipairs(update.delta.file or {}) do capture(owner and history.file_key(owner, file.id) or file.id) end
+      for _, id in ipairs(update.delta.removed or {}) do capture(owner and history.file_key(owner, id) or id) end
+    end
+  else
+    for key in pairs(state.done) do capture(key) end
+  end
+  return generations
+end
+
+local function retain_demand(state, generations)
+  for key, generation in pairs(generations) do
+    local model = state.replica.file[key]
+    if not model or model.record.generation ~= generation then state.done[key] = nil end
+  end
+end
+
 local function recover_commit(state, owner)
   if owner.recovering then return end
   owner.recovering = true
@@ -158,9 +187,10 @@ local function recover_commit(state, owner)
     if failure or not snapshot then notice(failure or "Missing commit snapshot") return end
     if state.replica.commit[owner.oid] ~= owner then return end
     if owner.snapshot and owner.snapshot.revision > snapshot.revision then return end
+    local generations = demand_generations(state)
     owner.snapshot = snapshot
     buffer.apply_snapshot(state.replica, state.replica.inventory)
-    state.done = {}
+    retain_demand(state, generations)
   end)
 end
 
@@ -169,12 +199,13 @@ local function recover(state)
   if state.recovering then return end
   state.recovering = true
   request(state, { operation = "snapshot", document = state.document }, function(result, failure)
-    if failure or not result then notice(failure or "Missing status snapshot") return end
+    if failure or not result then state.recovering = nil notice(failure or "Missing status snapshot") return end
+    local generations = demand_generations(state)
     local applied = buffer.apply_snapshot(state.replica, result)
-    if applied.kind ~= "Applied" and applied.kind ~= "Superseded" then return end
     state.recovering = nil
+    if applied.kind ~= "Applied" and applied.kind ~= "Superseded" then return end
     if applied.kind == "Superseded" and state.replica.status ~= "Applied" then recover(state) return end
-    if applied.kind == "Applied" then state.done = {} end
+    if applied.kind == "Applied" then retain_demand(state, generations) end
     M.demand(state)
   end)
 end
@@ -229,6 +260,7 @@ local function apply_diff_updates(state, updates)
     if update.resync then M.apply_update(state, update) else usable[#usable + 1] = update end
   end
   if #usable == 0 then return end
+  local generations = demand_generations(state, usable)
   local result = buffer.apply_updates(state.replica, usable)
   if result.kind == "Desynchronized" then
     recover(state)
@@ -236,7 +268,7 @@ local function apply_diff_updates(state, updates)
     return
   end
   if result.kind ~= "Applied" then return end
-  state.done = {}
+  retain_demand(state, generations)
   for _, update in ipairs(usable) do
     local owner = history.owner(state.replica, update.document)
     for _, delivery in ipairs(update.body or {}) do
@@ -586,6 +618,7 @@ function M.refresh(state, callback)
       end
       if failure then complete(failure) return end
       if snapshot then
+        local generations = demand_generations(state)
         buffer.apply_snapshot(state.replica, result, function(applied)
           record("snapshot.applied", { ms = perf.elapsed_ms(apply_started), status = applied.kind })
           if applied.kind == "Superseded" then
@@ -600,17 +633,26 @@ function M.refresh(state, callback)
             return
           end
           state.refresh_recover = false
-          if applied.kind == "Applied" then state.done = {} end
+          if applied.kind == "Applied" then retain_demand(state, generations) end
           if epoch ~= state.refresh_epoch then record("superseded") run() return end
           complete()
         end)
         return
       end
       if result and result ~= vim.NIL then
+        if result.next and result.next <= (state.replica.revision or -1) then complete() return end
+        if result.base ~= state.replica.revision then
+          state.refresh_recover = true
+          request(state, { operation = "snapshot", document = state.document }, function(value, err)
+            finish(value, err or (not value and "Missing status snapshot" or nil), true)
+          end)
+          return
+        end
+        local generations = demand_generations(state, { { document = state.document, delta = result } })
         local applied = buffer.apply_patch(state.replica, result)
         record("patch.applied", { ms = perf.elapsed_ms(apply_started), status = applied.kind })
         if applied.kind ~= "Applied" then complete("Status refresh could not be applied") return end
-        state.done = {}
+        retain_demand(state, generations)
       end
       complete()
     end
@@ -888,9 +930,8 @@ function M.action(state, action, visual)
       end
       if result.settlement_diagnostic then notice(result.settlement_diagnostic) end
       if result.patch and result.patch ~= vim.NIL then
-        buffer.apply_patch(state.replica, result.patch)
-        state.done = {}
-        M.demand(state)
+        M.apply_update(state, { document = state.document, delta = result.patch, body = {}, operation_id = result.operation_id or 0,
+          phase = "settled" })
       else M.refresh(state) end
       if result.operation_id then
         require("forge.client").request({ method = "repository.write", params = { operation = "acknowledge", operation_id = result.operation_id } }, function(_, ack_failure)
@@ -934,6 +975,7 @@ function M.apply_update(state, update)
     if owner then recover_commit(state, owner) else recover(state) end
     return
   end
+  local generations = demand_generations(state, {update})
   local result = buffer.apply_update(state.replica, update)
   if result.kind == "Desynchronized" then
     if owner then recover_commit(state, owner) else recover(state) end
@@ -944,7 +986,7 @@ function M.apply_update(state, update)
     "status.update.redraw", { operation = update.operation_id, phase = update.phase })
   state.applied_operation = state.applied_operation or {}
   if update.phase == "accepted" then state.applied_operation[update.operation_id] = vim.uv.hrtime() end
-  state.done = {}
+  retain_demand(state, generations)
   for _, delivery in ipairs(update.body or {}) do
     state.done[owner and history.file_key(owner, delivery.file) or delivery.file] = delivery.more ~= true
   end

@@ -978,12 +978,8 @@ impl StatusService {
             "comparison documents are read-only"
         );
         if (input.action == "ignore" || private_unignore) && input.revision != document.revision {
-            let captured = document
-                .history
-                .iter()
-                .rev()
-                .find(|version| version.revision() == input.revision)
-                .context("selected status revision expired")?;
+            let captured =
+                crate::mutation::SelectionVersion::historical(&document, input.revision)?;
             let rebased = captured.rebase_file_selection(&document, &input, selection.as_ref())?;
             input.location = rebased.target[0].clone();
             input.revision = document.revision;
@@ -1693,9 +1689,7 @@ fn resolve_location(
         }
         StatusLocation::Section { section } => {
             ensure!(
-                document.file.values().any(|file| file.section == *section
-                    || (*section == StatusSection::Unstaged
-                        && file.section == StatusSection::Untracked)),
+                document.section_files(*section).next().is_some(),
                 "status section disappeared"
             );
             Ok(Some(TargetId(format!("section:{section:?}"))))
@@ -1849,12 +1843,8 @@ fn select_target(
     selected: &mut HashMap<TargetId, SelectedFile>,
 ) {
     if let Some(section) = section_target(target) {
-        for (id, file) in &document.file {
-            if file.section == section
-                || (section == StatusSection::Unstaged && file.section == StatusSection::Untracked)
-            {
-                selected.entry(id.clone()).or_default().whole = true;
-            }
+        for id in document.section_files(section) {
+            selected.entry(id.clone()).or_default().whole = true;
         }
     } else if document.file.contains_key(target) {
         selected.entry(target.clone()).or_default().whole = true;

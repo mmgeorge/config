@@ -50,6 +50,15 @@ pub struct StatusSectionRecord {
     pub file: Vec<u64>,
 }
 
+/// Replace a contiguous membership range in base-revision section coordinates.
+#[derive(Clone, Debug, Serialize)]
+pub struct SectionEdit {
+    pub kind: StatusSection,
+    pub start: usize,
+    pub removed: usize,
+    pub file: Vec<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct StatusFile {
     pub header: Vec<forge_buffer::block::TextChunk>,
@@ -100,6 +109,8 @@ pub struct StatusDelta {
     pub removed: Vec<u64>,
     pub file: Vec<StatusFile>,
     pub section: Vec<StatusSectionRecord>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub section_edit: Vec<SectionEdit>,
     pub pending: Vec<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head: Option<StatusHead>,

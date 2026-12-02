@@ -206,6 +206,48 @@ impl FileTarget {
 }
 
 impl StatusDocument {
+    /// Locate a displayed path on both sides without enumerating unrelated files.
+    pub(crate) fn path_targets(&self, path: &forge_git::RepositoryPath) -> Vec<TargetId> {
+        let mut result = Vec::new();
+        for section in [
+            StatusSection::Unstaged,
+            StatusSection::Staged,
+            StatusSection::Conflicted,
+            StatusSection::Ignored,
+        ] {
+            if let Ok(index) = self.path_position(section, path) {
+                result.push(self.order[index].clone());
+            }
+        }
+        result
+    }
+
+    pub(crate) fn path_position(
+        &self,
+        section: StatusSection,
+        path: &forge_git::RepositoryPath,
+    ) -> Result<usize, usize> {
+        self.order.binary_search_by(|id| {
+            let file = &self.file[id];
+            section_rank(file.section)
+                .cmp(&section_rank(section))
+                .then_with(|| file.record.path.raw().cmp(path.raw()))
+        })
+    }
+
+    pub(crate) fn section_start(&self, section: StatusSection) -> usize {
+        self.order
+            .partition_point(|id| section_rank(self.file[id].section) < section_rank(section))
+    }
+
+    pub(crate) fn section_files(&self, section: StatusSection) -> impl Iterator<Item = &TargetId> {
+        self.order[self.section_start(section)..]
+            .iter()
+            .take_while(move |id| section_rank(self.file[*id].section) == section_rank(section))
+            .filter(move |id| {
+                self.file[*id].section == section || section == StatusSection::Unstaged
+            })
+    }
     pub fn new(
         id: DocumentId,
         repository: Arc<RepositoryState>,
@@ -326,6 +368,23 @@ impl StatusDocument {
         })
     }
 
+    /// Capture revision and pending operations without projecting any file rows.
+    pub(crate) fn empty_delta(&self) -> StatusDelta {
+        StatusDelta {
+            document: self.id.clone(),
+            base: self.revision,
+            next: self.revision,
+            removed: Vec::new(),
+            file: Vec::new(),
+            section: Vec::new(),
+            section_edit: Vec::new(),
+            pending: self.pending.clone(),
+            context: None,
+            head: None,
+            diff_view: None,
+        }
+    }
+
     pub fn snapshot(&self) -> StatusSnapshot {
         let view = if let Some(comparison) = &self.comparison {
             StatusView::Comparison {
@@ -343,23 +402,7 @@ impl StatusDocument {
         } else {
             StatusView::Status
         };
-        let head = match &self.observed_head {
-            HeadState::Unborn { reference } => StatusHead {
-                state: "unborn",
-                reference: Some(String::from_utf8_lossy(reference).into()),
-                object: None,
-            },
-            HeadState::Attached { reference, target } => StatusHead {
-                state: "attached",
-                reference: Some(String::from_utf8_lossy(reference).into()),
-                object: Some(target.to_string()),
-            },
-            HeadState::Detached { target } => StatusHead {
-                state: "detached",
-                reference: None,
-                object: Some(target.to_string()),
-            },
-        };
+        let head = self.status_head();
         let mut section: Vec<StatusSectionRecord> = Vec::new();
         let mut current: Option<StatusSectionRecord> = None;
         let file: Vec<_> = self
@@ -399,6 +442,26 @@ impl StatusDocument {
             section,
             file,
             pending: self.pending.clone(),
+        }
+    }
+
+    pub(crate) fn status_head(&self) -> StatusHead {
+        match &self.observed_head {
+            HeadState::Unborn { reference } => StatusHead {
+                state: "unborn",
+                reference: Some(String::from_utf8_lossy(reference).into()),
+                object: None,
+            },
+            HeadState::Attached { reference, target } => StatusHead {
+                state: "attached",
+                reference: Some(String::from_utf8_lossy(reference).into()),
+                object: Some(target.to_string()),
+            },
+            HeadState::Detached { target } => StatusHead {
+                state: "detached",
+                reference: None,
+                object: Some(target.to_string()),
+            },
         }
     }
 
@@ -444,8 +507,32 @@ pub(crate) fn inventory(
     previous: &HashMap<TargetId, FileTarget>,
     sequence: &mut u64,
 ) -> Result<(Vec<TargetId>, HashMap<TargetId, FileTarget>, usize)> {
+    let (order, file, file_bytes) =
+        inventory_for(observed_path, ignored, previous.values(), sequence)?;
+    let inventory_bytes = 1024
+        + ignored
+            .iter()
+            .map(|path| path.retained_bytes() + 64)
+            .sum::<usize>();
+    Ok((order, file, inventory_bytes + file_bytes))
+}
+
+pub(crate) fn section_rank(section: StatusSection) -> u8 {
+    match section {
+        StatusSection::Unstaged | StatusSection::Untracked => 0,
+        StatusSection::Staged => 1,
+        StatusSection::Conflicted => 2,
+        StatusSection::Ignored => 3,
+    }
+}
+
+pub(crate) fn inventory_for<'a>(
+    observed_path: &[forge_git::snapshot::ObservedPath],
+    ignored: &crate::ignored::IgnoredPathSet,
+    previous: impl Iterator<Item = &'a FileTarget>,
+    sequence: &mut u64,
+) -> Result<(Vec<TargetId>, HashMap<TargetId, FileTarget>, usize)> {
     let previous: HashMap<_, _> = previous
-        .values()
         .map(|file| {
             (
                 (file.section, &file.record.path),
@@ -455,11 +542,7 @@ pub(crate) fn inventory(
         .collect();
     let mut file = HashMap::new();
     let mut order = Vec::new();
-    let mut retained_bytes = 1024
-        + ignored
-            .iter()
-            .map(|path| path.retained_bytes() + 64)
-            .sum::<usize>();
+    let mut retained_bytes = 0;
     for section in [
         StatusSection::Unstaged,
         StatusSection::Staged,

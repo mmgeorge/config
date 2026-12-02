@@ -99,7 +99,11 @@ regions. A change to either region patches its source and visible rows without
 reconstructing the file inventory. Views with inline comment cards retain their
 source-aware publication path.
 
-Refresh returns `StatusDelta` with changed records, retired handles, and changed sections. A changed source increments the file generation and retires that body's targets, and Lua rejects late deliveries from an older generation. An inventory revision mismatch requests a full snapshot, and a body revision mismatch requests only that body. Read-only demand accepts an older inventory revision for a live handle, so unrelated updates cannot fail a visible read. Requests coalesce into one active and one pending refresh.
+An external refresh observes the whole inventory because Forge does not know which paths changed. A known write instead reconciles the staged and unstaged sides of its affected paths. Both send changed records, retired handles, and section edits. Adding one file to Staged sends its handle and insertion offset, not the other staged handles. The host still maintains a sorted vector, so an insertion can shift handles in memory without reading those files or serializing their rows.
+
+The editor applies section edits against the base revision. It uses the row index to skip consecutive runs of unchanged files, including their loaded bodies. For example, removing the last unstaged file changes the physical position of every staged file but does not require text or metadata edits for any of them. A matching settlement advances the inventory revision and pending operations without rewriting buffer text.
+
+Changing a source generation invalidates demand, counts, and body targets for that file. Read-only demand accepts an older inventory revision for a live handle, so unrelated updates cannot fail a visible read. An inventory revision gap requests a full snapshot. A body revision gap requests only that body. Refresh requests coalesce into one active and one pending refresh.
 
 Headers keep their counts through mutations, because whole-file stage and unstage transfer the selected side's counts to the destination. Displayed counts can therefore go stale after external edits, and they never serve as content identity or a write precondition. Unknown counts stay distinct from zero.
 

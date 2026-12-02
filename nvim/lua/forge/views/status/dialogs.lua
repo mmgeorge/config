@@ -42,11 +42,10 @@ function M.discard_message(replica, captured, selection)
   end
   for _, location in ipairs(target) do
     if location.kind == "section" then
-      for _, record in ipairs(replica.inventory.file) do
-        if record.section == location.section or location.section == "unstaged" and record.section == "untracked" then
-          local model = replica.file[record.id]
-          add(record, "file", model and model.display_path)
-        end
+      local group = require("forge.status_inventory").groups(replica)[location.section]
+      for i = 0, group and group.count - 1 or -1 do
+        local model = replica.file[replica.root:at(group.first + i).entry.file]
+        add(model.record, "file", model.display_path)
       end
     else
       local model = replica.file[location.id or location.file]

@@ -88,6 +88,14 @@ editor fixture records `status.fixture.large_inventory` with timings for the
 15,941-file render, 50 heading lookups, and a disjoint PR and stash update.
 The fixture excludes repository I/O and terminal input latency.
 
+For slow stage, unstage, or discard, compare `status.action.response` with
+`status.inventory.applied` and the physical `ui.buffer.patch` timing. A small
+number of text edits can hide thousands of metadata edits. The
+`discard_section_and_stage_do_not_touch_unrelated_staged_rows` fixture in
+`tests/integration/views/status/status.test.lua` exercises a 15,941-file list
+and checks the actual edited block IDs. Its `status.fixture.discard_section`
+timings measure editor publication, not Git write or redraw latency.
+
 For a slow file expansion, compare the `demand` request and response with
 `status.file.applied` and `status.body.first_redraw` in the same startup log.
 `status.file.applied` reports the number of blocks in the selected file region,

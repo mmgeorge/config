@@ -232,7 +232,7 @@ function M.attach(replica)
   local closed = false
   local scope_key, loaded_session
   local by_input = {}
-  local indexed_files, indexed_rows
+  local indexed_files, indexed_revision, indexed_rows
 
   local function matches_scope(scope)
     return vim.deep_equal(scope, live_scope(replica))
@@ -249,8 +249,8 @@ function M.attach(replica)
       end
       return
     end
-    if indexed_files ~= replica.file then
-      indexed_files, indexed_rows = replica.file, {}
+    if indexed_files ~= replica.file or indexed_revision ~= replica.publication_revision then
+      indexed_files, indexed_revision, indexed_rows = replica.file, replica.publication_revision, {}
     end
     local rows = indexed_rows[anchor.path]
     if not rows then

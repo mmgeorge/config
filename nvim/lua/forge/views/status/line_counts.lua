@@ -15,7 +15,7 @@ local lookahead_rows = 100
 ---@return ForgeStatusCountTarget[]?
 local function next_page(replica, cursor, epoch)
   local seen = {}
-  local inventory = replica.inventory.file
+  local inventory = require("forge.status_inventory")
   for row = cursor, math.min(cursor + lookahead_rows, vim.api.nvim_buf_line_count(replica.buffer) - 1) do
     local node
     if replica.decoration_location then
@@ -27,13 +27,13 @@ local function next_page(replica, cursor, epoch)
     local entry = node and replica.source_entry[node.id]
     local model = entry and replica.file[entry.file or replica.body_owner[node.id]]
     if model and model.ordinal then
-      local first = model.ordinal - (model.ordinal - 1) % page_size
+      local rank = inventory.rank(replica, model.record.id)
+      local first = rank - (rank - 1) % page_size
       if not seen[first] then
         seen[first] = true
         local page = {}
-        for index = first, math.min(first + page_size - 1, #inventory) do
-          local record = inventory[index]
-          local file = replica.file[record.id]
+        for _, file in ipairs(inventory.page(replica, first, first + page_size - 1)) do
+          local record = file.record
           if record.stats.state == "unknown" and not file.count and file.count_retry_epoch ~= epoch
             and replica.sequence.node["file:" .. record.id] then
             page[#page + 1] = { id = record.id, generation = record.generation }

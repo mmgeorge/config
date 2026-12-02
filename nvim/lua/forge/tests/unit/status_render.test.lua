@@ -8,6 +8,40 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["queued_splices_publish_once_and_revision_gaps_leave_rows_intact"] = function()
+  local render = require("forge.status_render")
+  local replica = render.open("queued-splices", { notice = function() end })
+  MiniTest.finally(function() pcall(render.close, replica) end)
+  local document = replica.document
+  local function event(base, removed, files, splices)
+    return { document = document, body = {}, delta = { document = document, base = base, next = base + 1,
+      removed = removed, file = files, section = {}, section_edit = splices, pending = {} } }
+  end
+  local function splice(start, removed, ids)
+    return { kind = "unstaged", start = start, removed = removed, file = ids }
+  end
+  local snapshot = fixture.snapshot(document)
+  assert(render.apply_snapshot(replica, snapshot).kind == "Applied")
+  local tick = replica.publication_revision
+  local first = event(0, {}, { fixture.file("second", 2) }, { splice(0, 0, { 2 }) })
+  local second = event(1, { 1 }, { fixture.file("third", 3) }, { splice(1, 1, { 3 }) })
+  local applied = render.apply_updates(replica, { first, second })
+  assert(applied.kind == "Applied", applied.diagnostic)
+  eq(replica.inventory.section[1].file, { 2, 3 })
+  eq(replica.publication_revision, tick + 1)
+  local lines = buffer_support.lines(replica.buffer)
+  local invalid = render.apply_updates(replica, { event(2, { 2 }, {}, { splice(0, 1, {}) }), event(4, {}, {}, {}) })
+  eq(invalid.kind, "Desynchronized")
+  eq(replica.revision, 2)
+  eq(lines, buffer_support.lines(replica.buffer))
+  snapshot.revision = 5
+  snapshot.section[1].file = { 7, 8 }
+  snapshot.file = { fixture.file("new branch", 7), fixture.file("another file", 8) }
+  assert(render.apply_snapshot(replica, snapshot).kind == "Applied")
+  eq(replica.inventory.section[1].file, { 7, 8 })
+  assert(not replica.file[2] and not replica.file[3] and replica.file[7].header.compact)
+end
+
 T["status_body_ordering"] = function()
   local render = require("forge.status_render")
   local nodes = require("forge.nodes")

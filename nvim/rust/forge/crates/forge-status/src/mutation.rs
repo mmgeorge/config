@@ -333,17 +333,15 @@ impl ProjectedIndex {
 #[derive(Clone)]
 pub(crate) struct SelectionVersion {
     revision: DocumentRevision,
+    /// IDs introduced after a partial before-image. None denotes a complete history entry.
+    introduced: Option<Vec<u64>>,
+    history_bytes: usize,
     file: HashMap<u64, SelectedSource>,
     target: HashMap<TargetId, (u64, Vec<RawHunkId>, Option<String>)>,
     visibility: DiffVisibility,
 }
 
 impl SelectionVersion {
-    /// Get the inventory revision retained by this selection snapshot.
-    pub(crate) fn revision(&self) -> DocumentRevision {
-        self.revision
-    }
-
     /// Preserve the original whole-file selection across unrelated inventory updates.
     pub(crate) fn rebase_file_selection(
         &self,
@@ -421,27 +419,105 @@ impl SelectionVersion {
                 .sum::<usize>()
     }
     pub(crate) fn capture(document: &StatusDocument) -> Self {
+        Self::capture_files(document, document.file.values())
+    }
+
+    fn capture_files<'a>(
+        document: &StatusDocument,
+        files: impl Iterator<Item = &'a FileTarget>,
+    ) -> Self {
+        let mut file_map = HashMap::new();
+        let mut target = HashMap::new();
+        for file in files {
+            file_map.insert(file.id, SelectedSource::capture(file, &document.hunk));
+            for id in &file.published_targets {
+                if let Some(hunk) = document.hunk.get(id) {
+                    target.insert(
+                        id.clone(),
+                        (file.id, hunk.raw.clone(), hunk.declaration.clone()),
+                    );
+                }
+            }
+        }
         Self {
             revision: document.revision,
+            introduced: None,
+            history_bytes: 0,
             visibility: document.diff_view.committed().visibility,
-            file: document
-                .file
-                .values()
-                .map(|file| (file.id, SelectedSource::capture(file, &document.hunk)))
-                .collect(),
-            target: document
-                .hunk
-                .iter()
-                .filter_map(|(id, hunk)| {
-                    document.file.get(&hunk.file).map(|file| {
-                        (
-                            id.clone(),
-                            (file.id, hunk.raw.clone(), hunk.declaration.clone()),
-                        )
-                    })
-                })
-                .collect(),
+            file: file_map,
+            target,
         }
+    }
+
+    fn for_input(
+        document: &StatusDocument,
+        input: &StatusInput,
+        selection: Option<&StatusSelection>,
+    ) -> Self {
+        let mut ids = HashSet::new();
+        for location in selection.map_or(std::slice::from_ref(&input.location), |s| {
+            s.target.as_slice()
+        }) {
+            match location {
+                StatusLocation::File { id } | StatusLocation::Body { file: id, .. } => {
+                    if let Some(file) = document.file.get(&file_target(*id)) {
+                        ids.extend(document.path_targets(&file.record.path));
+                    }
+                }
+                StatusLocation::Section { section } => {
+                    let start = document.section_start(*section);
+                    for target in &document.order[start..] {
+                        let file = &document.file[target];
+                        if crate::document::section_rank(file.section)
+                            != crate::document::section_rank(*section)
+                        {
+                            break;
+                        }
+                        ids.extend(document.path_targets(&file.record.path));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self::capture_files(document, ids.iter().map(|id| &document.file[id]))
+    }
+
+    pub(crate) fn historical(
+        document: &StatusDocument,
+        revision: DocumentRevision,
+    ) -> Result<Self> {
+        let index = document
+            .history
+            .iter()
+            .rposition(|v| v.revision == revision)
+            .context("selected status revision expired")?;
+        if document.history[index].introduced.is_none() {
+            return Ok(document.history[index].clone());
+        }
+        let mut current = Self::capture(document);
+        for version in document.history.range(index..).rev() {
+            if let Some(introduced) = &version.introduced {
+                ensure!(
+                    version.revision.next()? == current.revision,
+                    "selected status revision expired"
+                );
+                let mut affected: HashSet<_> = introduced.iter().copied().collect();
+                affected.extend(version.file.keys().copied());
+                for id in &affected {
+                    current.file.remove(id);
+                }
+                current
+                    .target
+                    .retain(|_, (file, _, _)| !affected.contains(file));
+                current.file.extend(version.file.clone());
+                current.target.extend(version.target.clone());
+                current.revision = version.revision;
+                current.visibility = version.visibility;
+            } else {
+                current = version.clone();
+            }
+        }
+        Ok(current)
     }
 
     fn select(
@@ -798,6 +874,99 @@ impl StatusService {
         Ok((path, head, observation))
     }
 
+    /// Adopt a confirmed discard only while its base document, HEAD, and repository
+    /// generation still match. Otherwise the editor requests a fresh observation.
+    pub async fn discard_settlement(
+        &self,
+        id: &DocumentId,
+        base: DocumentRevision,
+        outcome: &WriteOutcome,
+    ) -> Result<Option<crate::StatusDelta>> {
+        let Some(settled) = outcome.settled.as_ref().filter(|_| {
+            outcome.settlement_diagnostic.is_none()
+                && outcome
+                    .target
+                    .iter()
+                    .all(|target| target.completion == TargetCompletion::Completed)
+        }) else {
+            return Ok(None);
+        };
+        let owner = self.get(id)?;
+        let repository = Arc::clone(&owner.lock().await.repository);
+        let journal = self.lock_mutations(&repository).await?;
+        let mut document = owner.lock().await;
+        if journal.has_pending()
+            || document.revision != base
+            || document.observed_head != settled.head
+            || repository.generation() != settled.generation
+            || document.comparison.is_some()
+        {
+            return Ok(None);
+        }
+        document._admission.check()?;
+        let applicable = |path: &RepositoryPath| {
+            document
+                .local_path
+                .as_ref()
+                .is_none_or(|selected| selected == path)
+        };
+        let affected: HashSet<_> = outcome
+            .affected
+            .iter()
+            .filter(|path| applicable(path))
+            .cloned()
+            .chain(
+                settled
+                    .path
+                    .iter()
+                    .filter(|p| applicable(&p.change.path))
+                    .map(|p| p.change.path.clone()),
+            )
+            .collect();
+        let ids: Vec<_> = affected
+            .iter()
+            .flat_map(|path| document.path_targets(path))
+            .collect();
+        let mut history =
+            SelectionVersion::capture_files(&document, ids.iter().map(|id| &document.file[id]));
+        let before: HashMap<_, _> = ids
+            .iter()
+            .map(|id| (id.clone(), document.file[id].semantic()))
+            .collect();
+        let paths: Vec<_> = settled
+            .path
+            .iter()
+            .filter(|p| affected.contains(&p.change.path))
+            .cloned()
+            .collect();
+        let mut delta = document.empty_delta();
+        let next = base.next()?;
+        let (edits, selected) = crate::reconcile::paths(&mut document, &ids, &paths)?;
+        history.introduced = Some(
+            selected
+                .iter()
+                .filter(|id| !before.contains_key(*id))
+                .map(|id| document.file[id].id)
+                .collect(),
+        );
+        delta.section_edit = edits;
+        delta.removed = before
+            .iter()
+            .filter(|(id, _)| !document.file.contains_key(*id))
+            .map(|(_, f)| f.id)
+            .collect();
+        delta.file = selected
+            .iter()
+            .map(|id| (id, document.file[id].semantic()))
+            .filter(|(id, f)| before.get(*id) != Some(f))
+            .map(|(_, f)| f)
+            .collect();
+        delta.next = next;
+        document.revision = next;
+        remember(&mut document, history);
+        Ok(Some(delta))
+    }
+
     pub(crate) async fn admit_mutation(
         &self,
         input: StatusInput,
@@ -821,15 +990,9 @@ impl StatusService {
                 "status input sequence was already accepted"
             );
             let version = if input.revision == document.revision {
-                SelectionVersion::capture(&document)
+                SelectionVersion::for_input(&document, &input, selection.as_ref())
             } else {
-                document
-                    .history
-                    .iter()
-                    .rev()
-                    .find(|version| version.revision == input.revision)
-                    .context("selected status revision expired")?
-                    .clone()
+                SelectionVersion::historical(&document, input.revision)?
             };
             document.input.insert(input.view.clone(), input.sequence);
             (
@@ -975,13 +1138,14 @@ impl StatusService {
         // Use the same no-write outcome as a selection whose edits were already applied.
         target.retain(|target| target.edit.as_ref().is_none_or(|edit| !edit.is_empty()));
         if target.is_empty() {
-            let snapshot = self.snapshot(&input.document).await?;
+            let delta = self.get(&input.document)?.lock().await.empty_delta();
             let operation = OperationId::from_value(0)?;
             let outcome = Arc::new(WriteOutcome {
                 operation,
                 target: Vec::new(),
                 affected: Vec::new(),
                 settled: Some(forge_git::writer::WriteSettlement {
+                    generation: repository.generation(),
                     head: head.clone(),
                     path: Vec::new(),
                 }),
@@ -990,7 +1154,7 @@ impl StatusService {
             let (_, receiver) = watch::channel(Some(outcome));
             let update = StatusUpdate {
                 document: input.document,
-                delta: crate::reconcile::delta(&snapshot, &snapshot),
+                delta,
                 body: Vec::new(),
                 operation_id: 0,
                 phase: "noop",
@@ -1219,12 +1383,22 @@ impl StatusService {
             {
                 continue;
             }
-            let before = SelectionVersion::capture(&document);
-            let before_snapshot = document.snapshot();
+            let previous_ids: Vec<_> = affected
+                .iter()
+                .flat_map(|path| document.path_targets(path))
+                .collect();
+            let mut before = SelectionVersion::capture_files(
+                &document,
+                previous_ids.iter().map(|id| &document.file[id]),
+            );
+            let before_files: HashMap<_, _> = previous_ids
+                .iter()
+                .map(|id| (id.clone(), document.file[id].semantic()))
+                .collect();
             let revision = document.revision;
-            let mut expansion: HashMap<_, _> = document
-                .file
-                .values()
+            let mut expansion: HashMap<_, _> = previous_ids
+                .iter()
+                .map(|id| &document.file[id])
                 .filter_map(|file| {
                     file.source_view.as_ref().map(|view| {
                         (
@@ -1234,33 +1408,28 @@ impl StatusService {
                     })
                 })
                 .collect();
-            let loaded: HashMap<_, _> = document
-                .file
-                .values()
+            let loaded: HashMap<_, _> = previous_ids
+                .iter()
+                .map(|id| &document.file[id])
                 .filter(|file| file.body.is_some())
                 .map(|file| {
                     (
                         file.record.path.clone(),
-                        file.body.as_ref().map_or(128, |body| {
-                            body.snapshot()
-                                .block
-                                .iter()
-                                .map(|block| block.text.row_count())
-                                .sum::<usize>()
-                                .max(128)
-                        }),
+                        file.body
+                            .as_ref()
+                            .map_or(128, |body| body.row_count().max(128)),
                     )
                 })
                 .collect();
-            let syntax: Vec<_> = document
-                .file
-                .values()
+            let syntax: Vec<_> = previous_ids
+                .iter()
+                .map(|id| &document.file[id])
                 .flat_map(|file| [file.old_syntax.clone(), file.new_syntax.clone()])
                 .flatten()
                 .collect();
-            let mut observation: HashMap<_, _> = document
-                .file
-                .values()
+            let mut observation: HashMap<_, _> = previous_ids
+                .iter()
+                .map(|id| &document.file[id])
                 .map(|file| (file.record.path.clone(), observed(file)))
                 .collect();
             let mut source_statistics = HashMap::new();
@@ -1316,24 +1485,27 @@ impl StatusService {
                     observation.remove(path);
                 }
             }
-            let context = document.context.clone();
-            let mut ignored = document.ignored.clone();
             for pending in &journal.pending {
                 for target in &pending.target {
                     if target.section == StatusSection::Ignored {
-                        ignored.remove(&target.observed.change.path);
+                        document.ignored.remove(&target.observed.change.path);
                     }
                 }
             }
             let head = journal.head.as_ref().context("mutation HEAD missing")?;
-            crate::reconcile::reconcile(
+            let changed_head = if &document.observed_head != head {
+                document.observed_head = head.clone();
+                Some(document.status_head())
+            } else {
+                None
+            };
+            let (section_edit, selected) = crate::reconcile::paths(
                 &mut document,
-                head,
+                &previous_ids,
                 &observation.into_values().collect::<Vec<_>>(),
-                context,
-                ignored,
             )?;
-            for file in document.file.values_mut() {
+            for id in &selected {
+                let file = document.file.get_mut(id).expect("reconciled file");
                 if let Some(statistics) =
                     source_statistics.get(&(file.record.path.clone(), file.section))
                 {
@@ -1346,13 +1518,7 @@ impl StatusService {
                 .map(|pending| pending.operation.value())
                 .collect();
             let mut delivery = Vec::new();
-            let selected: Vec<_> = document
-                .file
-                .iter()
-                .filter(|(_, file)| affected.contains(&file.record.path))
-                .map(|(id, _)| id.clone())
-                .collect();
-            for id in selected {
+            for id in selected.iter().cloned() {
                 let std::collections::hash_map::Entry::Occupied(mut entry) =
                     document.file.entry(id)
                 else {
@@ -1446,10 +1612,38 @@ impl StatusService {
             if document.revision == revision {
                 document.revision = document.revision.next()?;
             }
+            before.introduced = Some(
+                selected
+                    .iter()
+                    .filter(|id| !before_files.contains_key(*id))
+                    .map(|id| document.file[id].id)
+                    .collect(),
+            );
             remember(&mut document, before);
             let update = StatusUpdate {
                 document: document.id.clone(),
-                delta: crate::reconcile::delta(&before_snapshot, &document.snapshot()),
+                delta: crate::StatusDelta {
+                    document: document.id.clone(),
+                    base: revision,
+                    next: document.revision,
+                    file: selected
+                        .iter()
+                        .map(|id| (id, document.file[id].semantic()))
+                        .filter(|(id, value)| before_files.get(*id) != Some(value))
+                        .map(|(_, value)| value)
+                        .collect(),
+                    removed: before_files
+                        .iter()
+                        .filter(|(id, _)| !document.file.contains_key(*id))
+                        .map(|(_, value)| value.id)
+                        .collect(),
+                    section: Vec::new(),
+                    section_edit,
+                    pending: document.pending.clone(),
+                    head: changed_head,
+                    context: None,
+                    diff_view: None,
+                },
                 body: delivery,
                 operation_id: operation,
                 phase,
@@ -1459,13 +1653,14 @@ impl StatusService {
             };
             let _ = self.mutation.event.send(Arc::new(update.clone()));
             updates.push(update);
-            self.queue_context(&mut document);
+            self.queue_context(&mut document, &selected);
         }
         Ok(updates)
     }
 
-    pub(crate) fn queue_context(&self, document: &mut StatusDocument) {
-        for file in document.file.values_mut() {
+    fn queue_context(&self, document: &mut StatusDocument, selected: &[TargetId]) {
+        for id in selected {
+            let file = document.file.get_mut(id).expect("reconciled file");
             if file.context_requested
                 || file.body.is_none()
                 || (file.old_syntax.is_some() && file.new_syntax.is_some())
@@ -1572,8 +1767,10 @@ impl StatusService {
             return Ok(());
         }
         let target = file_target(file_id);
-        let snapshot = document.snapshot();
-        let before = SelectionVersion::capture(&document);
+        let mut before =
+            SelectionVersion::capture_files(&document, document.file.get(&target).into_iter());
+        before.introduced = Some(Vec::new());
+        let mut delta = document.empty_delta();
         let StatusDocument {
             file: files, hunk, ..
         } = &mut *document;
@@ -1633,9 +1830,13 @@ impl StatusService {
         let delivery = result?;
         document.revision = document.revision.next()?;
         remember(&mut document, before);
+        delta.next = document.revision;
+        delta
+            .file
+            .push(document.file[&file_target(file_id)].semantic());
         let update = StatusUpdate {
             document: id.clone(),
-            delta: crate::reconcile::delta(&snapshot, &document.snapshot()),
+            delta,
             body: vec![delivery],
             operation_id: 0,
             phase: "context",
@@ -1924,6 +2125,7 @@ fn recovery_update(
             removed: Vec::new(),
             file: Vec::new(),
             section: Vec::new(),
+            section_edit: Vec::new(),
             pending: Vec::new(),
             head: None,
             context: None,
@@ -1960,7 +2162,7 @@ fn prediction_copy(state: &WorktreeJournal) -> WorktreeJournal {
     }
 }
 
-pub(crate) fn remember(document: &mut StatusDocument, before: SelectionVersion) {
+pub(crate) fn remember(document: &mut StatusDocument, mut before: SelectionVersion) {
     if document
         .history
         .back()
@@ -1968,17 +2170,22 @@ pub(crate) fn remember(document: &mut StatusDocument, before: SelectionVersion) 
     {
         document.history.pop_back();
     }
+    before.history_bytes = before.retained_bytes()
+        + before
+            .introduced
+            .as_ref()
+            .map_or(0, |ids| ids.capacity() * size_of::<u64>());
     document.history.push_back(before);
     let mut retained: usize = document
         .history
         .iter()
-        .map(SelectionVersion::retained_bytes)
+        .map(|version| version.history_bytes)
         .sum();
     while document.history.len() > 64 || retained > 16 * 1024 * 1024 {
         let Some(retired) = document.history.pop_front() else {
             break;
         };
-        retained = retained.saturating_sub(retired.retained_bytes());
+        retained = retained.saturating_sub(retired.history_bytes);
     }
 }
 

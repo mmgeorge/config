@@ -895,13 +895,37 @@ impl HostRouter {
                         serde_json::to_value(self.host.status.open_target(input).await?)?
                     }
                     StatusRequest::Input { input, selection } => {
+                        let discard = (input.action == "discard")
+                            .then(|| (input.document.clone(), input.revision));
                         match self.host.status.act(input, selection).await? {
                             forge_status::StatusAction::Accepted(accepted, _) => {
                                 serde_json::to_value(accepted)?
                             }
                             forge_status::StatusAction::Write(ticket) => {
                                 let outcome = ticket.finish().await?;
-                                crate::runtime::repository_write::outcome_value(&outcome)
+                                let mut value =
+                                    crate::runtime::repository_write::outcome_value(&outcome);
+                                if let Some((id, base)) = discard {
+                                    match self
+                                        .host
+                                        .status
+                                        .discard_settlement(&id, base, &outcome)
+                                        .await
+                                    {
+                                        Ok(Some(delta)) => {
+                                            value["patch"] = serde_json::to_value(delta)?
+                                        }
+                                        Ok(None) => value["requires_refresh"] = true.into(),
+                                        Err(error) => {
+                                            value["requires_refresh"] = true.into();
+                                            value["settlement_diagnostic"] = format!(
+                                                "Status discard reconciliation failed: {error:#}"
+                                            )
+                                            .into();
+                                        }
+                                    }
+                                }
+                                value
                             }
                             forge_status::StatusAction::Projection(patch) => {
                                 json!({"success":true,"patch":patch})

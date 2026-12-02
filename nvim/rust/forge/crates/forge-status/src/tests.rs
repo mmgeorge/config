@@ -45,6 +45,92 @@ pub(crate) async fn fixture() -> (
     (directory, service, diff, writer)
 }
 
+/// Publish only the selected path when moving it into a populated section.
+#[tokio::test]
+async fn writes_to_large_sections_emit_only_affected_handles() {
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    let names: Vec<_> = (0..256).map(|i| format!("other-{i:03}.txt")).collect();
+    for name in &names {
+        std::fs::write(root.join(name), "other\n").unwrap();
+    }
+    stage(root, &names.iter().map(String::as_str).collect::<Vec<_>>());
+    let doc = DocumentId("sparse-writes".into());
+    let mut snapshot = service.open(doc.clone(), root.to_owned()).await.unwrap();
+    let mut events = service.subscribe_updates();
+    for (sequence, action) in [(1, "stage"), (2, "unstage")] {
+        let crate::service::StatusAction::Accepted(accepted, ticket) = service
+            .act(input(&snapshot, "sample.txt", sequence, action), None)
+            .await
+            .unwrap()
+        else {
+            panic!("missing prediction")
+        };
+        let delta = &accepted.update.delta;
+        assert_eq!(delta.removed.len(), 1);
+        assert_eq!(delta.file.len(), 1);
+        assert_eq!(delta.file[0].path, "sample.txt");
+        assert!(delta.section.is_empty());
+        assert_eq!(
+            delta
+                .section_edit
+                .iter()
+                .map(|edit| edit.file.len())
+                .sum::<usize>(),
+            1
+        );
+        ticket.finish().await.unwrap();
+        loop {
+            let event = events.try_recv().expect("missing settlement");
+            if event.phase == "settled" && event.operation_id == accepted.operation_id {
+                assert!(
+                    event
+                        .delta
+                        .file
+                        .iter()
+                        .all(|file| file.path == "sample.txt")
+                );
+                assert!(event.delta.section.is_empty());
+                assert!(
+                    event
+                        .delta
+                        .section_edit
+                        .iter()
+                        .all(|edit| edit.file.len() <= 1)
+                );
+                break;
+            }
+        }
+        snapshot = service.snapshot(&doc).await.unwrap();
+    }
+    let crate::service::StatusAction::Write(ticket) = service
+        .act(input(&snapshot, "sample.txt", 3, "discard"), None)
+        .await
+        .unwrap()
+    else {
+        panic!("missing discard ticket")
+    };
+    let outcome = ticket.finish().await.unwrap();
+    let delta = service
+        .discard_settlement(&doc, snapshot.revision, &outcome)
+        .await
+        .unwrap()
+        .expect("verified discard");
+    assert_eq!(delta.removed, vec![file(&snapshot, "sample.txt", None).id]);
+    assert!(delta.file.is_empty() && delta.section.is_empty());
+    assert_eq!(delta.section_edit.len(), 1);
+    assert!(
+        service
+            .discard_settlement(&doc, snapshot.revision, &outcome)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let settled = service.snapshot(&doc).await.unwrap();
+    assert_eq!(settled.file.len(), names.len());
+    assert_eq!(std::fs::read(root.join("sample.txt")).unwrap(), b"old\n");
+}
+
 /// Render a hydrated LFS worktree as plain text without authorizing mutations.
 #[tokio::test]
 async fn text_lfs_diff_is_plain_and_read_only() {

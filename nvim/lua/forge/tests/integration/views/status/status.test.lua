@@ -10,6 +10,95 @@ local git_repository = dofile("nvim/lua/forge/tests/support/git_repository.lua")
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["discard_section_and_stage_do_not_touch_unrelated_staged_rows"] = function()
+    local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+    local render = require("forge.status_render")
+    local replica = render.open("sparse-refresh", { notice = error })
+    MiniTest.finally(function() pcall(render.close, replica) end)
+    vim.api.nvim_set_current_buf(replica.buffer)
+    local value = fixture.snapshot(replica.document)
+    value.section[2] = { kind = "staged", file = {} }
+    for i = 2, 15941 do
+      local file = fixture.file("tracked-" .. i, i)
+      file.section = "staged"
+      value.file[i], value.section[2].file[i-1] = file, i
+    end
+    local opened
+    render.apply_snapshot(replica, value, function(result) opened = result end)
+    wait_until(function() return opened end, "initial inventory did not open", 5000)
+    local held = replica.file[15000]
+    local raw = replica.block["file:15000"]
+    local _, row = replica.sequence:position("file:15000")
+    vim.api.nvim_win_set_cursor(0, { row + 1, 0 })
+    local delta = { document = replica.document, base = 0, next = 1, removed = { 1 }, file = {},
+      section = { { kind = "unstaged", file = {} } }, pending = {} }
+    local start = vim.uv.hrtime()
+    local physical = require("forge.buffer")
+    local publish = physical.apply_projected_patch
+    local allowed = {}
+    physical.apply_projected_patch = function(session, patch)
+      for _, change in ipairs(patch.metadata_edit) do
+        local id = change.block:match("^file:(%d+)")
+        assert(not id or allowed[tonumber(id)], "rewrote unrelated metadata: " .. change.block)
+      end
+      for _, change in ipairs(patch.text_edit) do
+        for offset = 0, change.removed_rows - 1 do
+          local id = session.sequence:locate(change.start_row + offset).id:match("^file:(%d+)")
+          assert(not id or allowed[tonumber(id)], "rewrote unrelated text: " .. tostring(id))
+        end
+      end
+      return publish(session, patch)
+    end
+    MiniTest.finally(function() physical.apply_projected_patch = publish end)
+    allowed[1] = true
+    local applied = render.apply_patch(replica, delta)
+    assert(applied.kind == "Applied", applied.diagnostic)
+    local elapsed = (vim.uv.hrtime() - start) / 1e6
+    assert(replica.file[15000] == held and replica.block["file:15000"] == raw, "discard rebuilt unchanged staged rows")
+    assert(not replica.file[1] and not replica.sequence.node["section:unstaged"])
+    assert(vim.api.nvim_get_current_line() == "Modified tracked-15000")
+    local timings = { discard_ms = elapsed, files = #value.file, metadata_edits = applied.metadata_edits }
+    local function update(phase, files, removed, edits, body)
+      local base = replica.inventory.revision
+      local started = vim.uv.hrtime()
+      local result = render.apply_update(replica, { document = replica.document, phase = phase, body = body or {}, delta = {
+        document = replica.document, base = base, next = base + 1, removed = removed, file = files, section = {},
+        section_edit = edits, pending = phase == "accepted" and { 42 } or {} } })
+      assert(result.kind == "Applied", result.diagnostic)
+      assert(replica.file[15000] == held and replica.block["file:15000"] == raw)
+      assert(vim.api.nvim_get_current_line() == "Modified tracked-15000")
+      return (vim.uv.hrtime() - started) / 1e6
+    end
+    local function settle()
+      local tick = vim.api.nvim_buf_get_changedtick(replica.buffer)
+      update("settled", {}, {}, {})
+      assert(vim.api.nvim_buf_get_changedtick(replica.buffer) == tick, "matching settlement changed text")
+    end
+    local path, id = "tracked-5000", 5000
+    allowed[id], allowed[16000], allowed[16001] = true, true, true
+    timings.unstage_ms = update("accepted", { fixture.file(path, 16000) }, { id }, {
+      { kind = "staged", start = id - 2, removed = 1, file = {} },
+      { kind = "unstaged", start = 0, removed = 0, file = { 16000 } } })
+    settle()
+    local staged = fixture.file(path, 16001)
+    staged.section = "staged"
+    local unstaged = fixture.file(path, 16000)
+    unstaged.generation = 2
+    local hunk = fixture.body(replica.document, { "remaining hunk" })
+    hunk.file, hunk.generation, hunk.snapshot.document = 16000, 2, "body:16000:2"
+    timings.hunk_ms = update("accepted", { unstaged, staged }, {}, {
+      { kind = "staged", start = id - 2, removed = 0, file = { 16001 } } }, { hunk })
+    settle()
+    staged = vim.deepcopy(staged)
+    staged.generation = 2
+    timings.stage_ms = update("accepted", { staged }, { 16000 }, {
+      { kind = "unstaged", start = 0, removed = 1, file = {} } })
+    settle()
+    update("settled", {}, { 16001 }, { { kind = "staged", start = id - 2, removed = 1, file = {} } })
+    MiniTest.add_note(vim.inspect(timings))
+    require("forge.startup_log").write("status.fixture.discard_section", timings)
+end
+
 T["large_inventory_cursor_and_sidebar_updates"] = function()
   local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
   local render = require("forge.status_render")
@@ -403,10 +492,12 @@ T["stash_unfold_and_pop_preserve_the_saved_index_split"] = function()
   MiniTest.expect.equality(buffer.find_row(buf, "Staged changes (1):") ~= nil, true)
   MiniTest.expect.equality(buffer.find_row(buf, "New%s+new%.txt", { pattern = true }) ~= nil, true)
   vim.api.nvim_win_set_cursor(0, { stash_row(), 0 })
-  keymap.feed("<CR>")
-  keymap.feed("P")
+  keymap.invoke("<CR>")
+  keymap.invoke("zp")
   wait_until(function() return #state.replica.stash == 0 end,
-    "P did not remove the popped stash", { errors = errors, timeout_ms = 3000 })
+    "Pop did not remove the selected stash", { errors = errors, timeout_ms = 3000,
+      context = function() return vim.inspect({ line = vim.api.nvim_get_current_line(), mode = vim.fn.mode(),
+        active = state.replica.active_stash, status = state.replica.status, diagnostic = state.replica.diagnostic }) end })
   MiniTest.expect.equality(buffer.find_row(buf, "Stashes ("), nil)
   MiniTest.expect.equality(state.replica.active_stash, nil)
   MiniTest.expect.equality(repository.run({ "show", ":source.txt" }), "staged version\n")
@@ -1424,6 +1515,7 @@ end
 -- requires-forge-host
 T["commit_accept_preserves_status_tab"] = function()
   local root = vim.fn.getcwd()
+  vim.opt.runtimepath:prepend(root .. "/nvim")
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   host.start({ config = true })
   local repository = git_repository.create({ files = { ["tracked.txt"] = { "before" } } })
@@ -1438,6 +1530,8 @@ T["commit_accept_preserves_status_tab"] = function()
   local github = require("forge.integrations.gh")
   stub(github, "prs_for_branch_async", function(_, _, _, callback) callback({ ok = true, prs = {} }) end)
   stub(github, "current_pr_async", function(_, callback) callback({ ok = true }) end)
+  local open_errors = notify.capture({ min_level = vim.log.levels.ERROR })
+  await_status_host(require("forge.client"))
   local state = require("forge.views.commands").open()
   MiniTest.finally(function()
     if commit._active then pcall(keymap.invoke, "<C-q>") end
@@ -1445,7 +1539,7 @@ T["commit_accept_preserves_status_tab"] = function()
     pcall(host.stop)
     vim.fn.chdir(root)
   end)
-  wait_until(function() return state.ready end, "Status did not open")
+  wait_until(function() return state.ready end, "Status did not open", { errors = open_errors })
   local status_window = vim.api.nvim_get_current_win()
   local status_tab = vim.api.nvim_get_current_tabpage()
   keymap.invoke("cc")
@@ -1502,7 +1596,8 @@ T["empty_diff_cursor"] = function()
   assert(vim.bo[status_buffer].filetype == "ForgeStatus")
   local file_row
   for row, line in ipairs(vim.api.nvim_buf_get_lines(status_buffer, 0, -1, true)) do
-    if line:match("^Modified sample%.lua ") then file_row = row break end
+    local block = state.replica.source_entry["file:" .. state.replica.inventory.file[1].id]
+    if block and line == block.text[1] and line:match("^Modified sample%.lua%f[%W]") then file_row = row break end
   end
   assert(file_row, "native Status omitted file header: " .. table.concat(vim.api.nvim_buf_get_lines(status_buffer, 0, -1, true), "\n"))
   moved(file_row)
@@ -2495,7 +2590,8 @@ T["push"] = function()
   local left_status, progress_seen = false, false
   vim.api.nvim_create_autocmd("BufWinLeave", { buffer = state.replica.buffer, callback = function() left_status = true end })
   writer.execute = function(workspace, action, callback, progress)
-    assert(workspace == repository and action.kind == "push", "unexpected write")
+    assert(action.kind == "push", "unexpected Git action: " .. tostring(action.kind))
+    assert(vim.uv.fs_realpath(workspace) == assert(vim.uv.fs_realpath(repository)), "push targeted " .. workspace)
     assert(vim.api.nvim_get_current_buf() == state.replica.buffer, "push switched buffers before starting")
     assert(state.replica.presentation.remote_action.status:find(" Pushing…", 1, true), "push did not present initial progress")
     writes = writes + 1
@@ -2519,7 +2615,7 @@ T["push"] = function()
   end
   vim.o.timeout, vim.o.timeoutlen = true, 300
   keymap.feed("opp")
-  wait_until(function() return outcome ~= nil end, "push did not finish", { timeout_ms = 4000 })
+  wait_until(function() return outcome ~= nil end, "push did not finish", { timeout_ms = 4000, errors = errors })
   push_check()
 
   vim.fn.writefile({ "#!/bin/sh", "echo fixture-push-rejected >&2", "exit 1" }, remote .. "/hooks/pre-receive")

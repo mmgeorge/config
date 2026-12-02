@@ -13,8 +13,9 @@ local attributes = { row_count = 1, kind = "file", compact = true, metadata = me
 -- Keep the final file of each section in the ordinary projection: section ends
 -- then remain valid when the other one-row headings are inserted before it.
 ---@param snapshot table Native Status inventory.
+---@param session ForgeStatusReplica
 ---@return table skeleton, table<string, integer[]> anchors, table<integer, integer> ordinal
-function M.skeleton(snapshot)
+function M.skeleton(snapshot, session)
   local anchors, section, file, ordinal = {}, {}, {}, {}
   for index, value in ipairs(snapshot.file) do
     assert(not ordinal[value.id], "duplicate status file")
@@ -24,16 +25,23 @@ function M.skeleton(snapshot)
   for i, group in ipairs(snapshot.section) do
     local last = group.file[#group.file]
     assert(last, "empty status section")
+    local endpoints, run = {}, {}
     for _, id in ipairs(group.file) do
       local value = snapshot.file[assert(ordinal[id], "section refers to missing file")]
       assert(not used[id], "duplicate file in section")
       assert(value.section == group.kind or group.kind == "unstaged" and value.section == "untracked",
         "file belongs to another section")
       used[id] = true
+      run[#run + 1] = id
+      local previous = session.file[id]
+      local key = "file:" .. string.format("%.0f", id)
+      if id == last or previous and (previous.body and previous.record.generation == value.generation
+        or session.projection and session.projection.choice[key] == false) then
+        anchors[key], run = run, {}
+        file[#file + 1], endpoints[#endpoints + 1] = value, id
+      end
     end
-    anchors["file:" .. string.format("%.0f", last)] = group.file
-    file[i] = snapshot.file[ordinal[last]]
-    section[i] = { kind = group.kind, file = {last} }
+    section[i] = { kind = group.kind, file = endpoints }
   end
   for id in pairs(ordinal) do assert(used[id], "status file has no section") end
   return vim.tbl_extend("force", snapshot, { section = section, file = file }), anchors, ordinal
@@ -55,18 +63,8 @@ local function sequence_entries(sequence)
   return entries
 end
 
----Insert validated file headings into the same row indexes used by body delivery.
----Only section ends and sidebar blocks need generic source and layout preparation.
----@param snapshot table
----@param prepared table
----@param initial table
----@param anchors table<string, integer[]>
----@param ordinal table<integer, integer>
----@param make_model fun(record: ForgeStatusFileRecord, index: integer): table, string
 ---@param header_text fun(record: ForgeStatusFileRecord, path: string, chunks: table): string
-function M.insert(snapshot, prepared, initial, anchors, ordinal, make_model, header_text)
-  local source, physical = initial.owner.source, initial.validated
-  local insertions = {}
+function M.factory(header_text)
   local compact = { __index = function(header, key)
     if key == "chunk" then
       local chunks = {}
@@ -79,6 +77,23 @@ function M.insert(snapshot, prepared, initial, anchors, ordinal, make_model, hea
     end
     return attributes[key]
   end }
+  return function(record, display_path, line)
+    return setmetatable({ id = "file:" .. string.format("%.0f", record.id), file = record.id,
+      record = record, display_path = display_path, text = { line } }, compact)
+  end
+end
+
+---Insert validated file headings into the same row indexes used by body delivery.
+---@param snapshot table
+---@param prepared table
+---@param initial table
+---@param anchors table<string, integer[]>
+---@param ordinal table<integer, integer>
+---@param make_model fun(record: ForgeStatusFileRecord, index: integer): table, string
+---@param make_header fun(record: ForgeStatusFileRecord, path: string, line: string): table
+function M.insert(snapshot, prepared, initial, anchors, ordinal, make_model, make_header)
+  local source, physical = initial.owner.source, initial.validated
+  local insertions = {}
   for anchor, ids in pairs(anchors) do
     local entries = {}
     insertions[anchor] = entries
@@ -87,17 +102,18 @@ function M.insert(snapshot, prepared, initial, anchors, ordinal, make_model, hea
       local key = ids[i]
       local index = ordinal[key]
       local model, line = make_model(snapshot.file[index], index)
-      local id = "file:" .. string.format("%.0f", key)
-      local header = setmetatable({ id = id, file = key, record = model.record, display_path = model.display_path,
-        text = {line} }, compact)
+      local header = make_header(model.record, model.display_path, line)
+      local id = header.id
       model.header = header
       entries[i] = { id = id, entry = header }
       prepared.file[key], prepared.block[id] = model, header
       initial.entries[id] = header
       local cached = { block = header, entry = header, spans = spans, fold = empty, base = metadata }
-      initial.cache[id], initial.owner.cache[id] = cached, cached
-      initial.owner.mapping[id] = spans
-      source.block[id], physical.block[id] = header, header
+      initial.cache[id], source.block[id] = cached, header
+      if physical.block[anchor] then
+        initial.owner.cache[id], initial.owner.mapping[id] = cached, spans
+        physical.block[id] = header
+      end
       if i % 256 == 0 then cooperative.checkpoint(256) end
     end
   end

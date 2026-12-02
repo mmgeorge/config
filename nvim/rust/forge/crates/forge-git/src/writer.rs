@@ -347,6 +347,8 @@ pub struct WriteOutcome {
 
 #[derive(Clone, Debug)]
 pub struct WriteSettlement {
+    /// Generation fenced by the affected-path read.
+    pub generation: crate::repository::RepositoryGeneration,
     pub head: crate::snapshot::HeadState,
     pub path: Vec<crate::snapshot::ObservedPath>,
 }
@@ -1733,6 +1735,7 @@ fn write_path(prefix: &[u8], path: &[u8], output: &mut Vec<u8>) -> Result<()> {
 
 fn settle_paths(repository: &RepositoryState, paths: &[RepositoryPath]) -> Result<WriteSettlement> {
     let started = Instant::now();
+    let generation = repository.generation();
     let mut check = || {
         ensure!(
             started.elapsed() < Duration::from_secs(30),
@@ -1761,7 +1764,12 @@ fn settle_paths(repository: &RepositoryState, paths: &[RepositoryPath]) -> Resul
         );
         settled.extend(collected.path);
     }
+    ensure!(
+        generation == repository.generation(),
+        "affected-path settlement was invalidated"
+    );
     Ok(WriteSettlement {
+        generation,
         head,
         path: settled,
     })

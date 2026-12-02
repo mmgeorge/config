@@ -75,21 +75,51 @@ pub(crate) fn delta(before: &crate::StatusSnapshot, after: &crate::StatusSnapsho
     let previous: std::collections::HashMap<_, _> =
         before.file.iter().map(|file| (file.id, file)).collect();
     let current: HashSet<_> = after.file.iter().map(|file| file.id).collect();
-    let mut section: Vec<_> = after
-        .section
-        .iter()
-        .filter(|section| !before.section.contains(section))
-        .cloned()
-        .collect();
-    for previous in &before.section {
-        if !after
-            .section
-            .iter()
-            .any(|section| section.kind == previous.kind)
-        {
-            section.push(StatusSectionRecord {
-                kind: previous.kind,
-                file: Vec::new(),
+    let mut section_edit = Vec::new();
+    for kind in [
+        StatusSection::Unstaged,
+        StatusSection::Staged,
+        StatusSection::Conflicted,
+        StatusSection::Ignored,
+    ] {
+        let members = |snapshot: &crate::StatusSnapshot| -> Vec<u64> {
+            snapshot
+                .section
+                .iter()
+                .find(|s| s.kind == kind)
+                .map(|s| s.file.clone())
+                .unwrap_or_default()
+        };
+        let old = members(before);
+        let new = members(after);
+        if old == new {
+            continue;
+        }
+        let positions: std::collections::HashMap<_, _> =
+            old.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+        let (mut left, mut right) = (0, 0);
+        for (next, id) in new.iter().enumerate() {
+            if let Some(&index) = positions.get(id)
+                && index >= left
+            {
+                if left < index || right < next {
+                    section_edit.push(SectionEdit {
+                        kind,
+                        start: left,
+                        removed: index - left,
+                        file: new[right..next].to_vec(),
+                    });
+                }
+                left = index + 1;
+                right = next + 1;
+            }
+        }
+        if left < old.len() || right < new.len() {
+            section_edit.push(SectionEdit {
+                kind,
+                start: left,
+                removed: old.len() - left,
+                file: new[right..].to_vec(),
             });
         }
     }
@@ -114,7 +144,8 @@ pub(crate) fn delta(before: &crate::StatusSnapshot, after: &crate::StatusSnapsho
             })
             .cloned()
             .collect(),
-        section,
+        section: Vec::new(),
+        section_edit,
         pending: after.pending.clone(),
         head: (before.head != after.head).then_some(after.head.clone()),
         context: (before.context != after.context)
@@ -123,6 +154,116 @@ pub(crate) fn delta(before: &crate::StatusSnapshot, after: &crate::StatusSnapsho
     }
 }
 
+/// Reconcile the observed sides of known paths. Positions in the emitted edits
+/// refer to the base order, even when several paths enter at the same offset.
+pub(crate) fn paths(
+    doc: &mut StatusDocument,
+    old: &[forge_buffer::identity::TargetId],
+    observed: &[forge_git::snapshot::ObservedPath],
+) -> Result<(Vec<SectionEdit>, Vec<forge_buffer::identity::TargetId>)> {
+    use crate::document::{inventory_for, section_rank};
+    use std::collections::BTreeMap;
+    let mut sequence = doc.sequence;
+    let (order, mut files, _) = inventory_for(
+        observed,
+        &doc.ignored,
+        old.iter().map(|id| &doc.file[id]),
+        &mut sequence,
+    )?;
+    let mut splices = BTreeMap::new();
+    let mut unchanged = HashSet::new();
+    let cost = |f: &FileTarget| {
+        f.record.path.retained_bytes() * 4
+            + 1024
+            + f.retained_bytes
+            + f.prepared.as_ref().map_or(0, |p| p.retained_bytes())
+    };
+    let mut bytes = doc.retained_bytes;
+    for id in old {
+        let previous = &doc.file[id];
+        bytes = bytes.saturating_sub(cost(previous));
+        if let Some(next) = files.get_mut(id) {
+            if same_source(previous, next) {
+                if let Some(statistics) = previous.source_statistics {
+                    next.retain_statistics(statistics);
+                }
+                unchanged.insert(id.clone());
+            } else {
+                ensure!(
+                    previous.generation < forge_buffer::MAX_COUNTER,
+                    "body generation exhausted"
+                );
+                next.generation = previous.generation + 1;
+            }
+        } else {
+            let kind = if previous.section == StatusSection::Untracked {
+                StatusSection::Unstaged
+            } else {
+                previous.section
+            };
+            let start = doc
+                .path_position(kind, &previous.record.path)
+                .map_err(|_| anyhow::anyhow!("missing ordered file"))?;
+            let edit = splices
+                .entry((start, section_rank(kind)))
+                .or_insert_with(|| SectionEdit {
+                    kind,
+                    start: start - doc.section_start(kind),
+                    removed: 0,
+                    file: Vec::new(),
+                });
+            edit.removed += 1;
+        }
+    }
+    for id in &order {
+        let file = &files[id];
+        if doc.file.contains_key(id) {
+            continue;
+        }
+        let kind = if file.section == StatusSection::Untracked {
+            StatusSection::Unstaged
+        } else {
+            file.section
+        };
+        let start = doc
+            .path_position(kind, &file.record.path)
+            .unwrap_or_else(|index| index);
+        splices
+            .entry((start, section_rank(kind)))
+            .or_insert_with(|| SectionEdit {
+                kind,
+                start: start - doc.section_start(kind),
+                removed: 0,
+                file: Vec::new(),
+            })
+            .file
+            .push(file.id);
+    }
+    for id in old {
+        let mut previous = doc.file.remove(id).expect("captured file");
+        if unchanged.contains(id) {
+            let next = files.get_mut(id).expect("retained file");
+            previous.record = next.record.clone();
+            previous.stamp = next.stamp.clone();
+            previous.origin_stamp = next.origin_stamp.clone();
+            *next = previous;
+        } else {
+            for target in &previous.published_targets {
+                doc.hunk.remove(target);
+            }
+        }
+    }
+    for ((start, _), edit) in splices.iter().rev() {
+        doc.order.splice(
+            *start..start + edit.removed,
+            edit.file.iter().copied().map(file_target),
+        );
+    }
+    doc.sequence = sequence;
+    doc.retained_bytes = bytes + files.values().map(cost).sum::<usize>();
+    doc.file.extend(files);
+    Ok((splices.into_values().collect(), order))
+}
 fn same_source(previous: &FileTarget, next: &FileTarget) -> bool {
     if previous.section != next.section || previous.record.path != next.record.path {
         return false;

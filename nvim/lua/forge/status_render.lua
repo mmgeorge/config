@@ -157,6 +157,7 @@ local function header_text(record, display_path, chunks)
   return line
 end
 
+local compact_header = require("forge.status_collapsed").factory(header_text)
 local function file_header(record, body, key, display_path)
   local chunk = {}
   local line = header_text(record, display_path, chunk)
@@ -258,7 +259,7 @@ local function context_entries(session, context)
   return leading, recent
 end
 
-local function prepare(session, snapshot, checkpoint, totals)
+local function prepare(session, snapshot, checkpoint, totals, candidates)
   local publication_revision = session.publication_revision
   assert(snapshot.document == session.document, "status document differs")
   counter(snapshot.revision)
@@ -297,12 +298,14 @@ local function prepare(session, snapshot, checkpoint, totals)
   local prefix_count = #entries
   for index, value in ipairs(snapshot.file) do
     assert(not file[value.id], "duplicate status file")
-    local previous = session.file[value.id]
+    local previous = candidates and candidates[value.id] or session.file[value.id]
     local body = previous and previous.record.generation == value.generation and previous.body or nil
     local display_path = relative_file_path(session, snapshot, value.path)
-    local same_header = previous and previous.header and not previous.header.compact
+    local same_header = previous and previous.header and (not totals or candidates or not previous.header.compact)
       and previous.record == value and previous.display_path == display_path
-    local header = same_header and previous.header or file_header(value, body, nil, display_path)
+    local header = same_header and previous.header or candidates and not body
+      and (not previous or not previous.header or previous.header.compact)
+      and compact_header(value, display_path, header_text(value, display_path)) or file_header(value, body, nil, display_path)
     file[value.id] = { record = value, display_path = display_path, header = header, body = body, ordinal = index,
       count = previous and previous.record.generation == value.generation and previous.count or nil,
       count_retry_epoch = previous and previous.record.generation == value.generation and previous.count_retry_epoch or nil,
@@ -312,7 +315,7 @@ local function prepare(session, snapshot, checkpoint, totals)
   local seen = {}
   local function push_file(key, model)
     local node = push(file_key(key), model.header)
-    fold(file_key(key), node, 0, node, model.header.row_count, true)
+    if not model.header.compact then fold(file_key(key), node, 0, node, model.header.row_count, true) end
     if model.body then
       for body_id, value in pairs(model.body.block) do block[body_id], body_owner[body_id] = value, key end
       for fold_id, value in pairs(model.body.fold.record) do record[fold_id] = value end
@@ -321,7 +324,7 @@ local function prepare(session, snapshot, checkpoint, totals)
   end
   local function push_comparison_file(owner, value, ordinal)
     local key = history.file_key(owner, value.id)
-    local previous = session.file[key]
+    local previous = candidates and candidates[key] or session.file[key]
     local body = previous and previous.record.generation == value.generation and previous.body or nil
     local display_path = relative_file_path(session, snapshot, value.path)
     local model = { record = value, display_path = display_path, body = body, owner = owner, comparison_ordinal = ordinal,
@@ -438,6 +441,12 @@ local function source_blocks(session, prepared)
   local cache = {}
   local function append(id, entry, text)
     local retained = previous[id]
+    if entry.compact then
+      source_entry[id] = entry
+      source.block[#source.block+1] = entry
+      cache[id] = { block = entry, entry = entry, base = entry.metadata }
+      return
+    end
     local metadata = retained and retained.entry == entry and retained.base or vim.deepcopy(entry.metadata)
     metadata.fold = metadata.fold or {}
     local column
@@ -477,7 +486,7 @@ local function source_blocks(session, prepared)
           local item = body.sequence:at(child)
           append(item.id, item.entry, item.entry.text)
         end
-      else
+      elseif not node.entry.compact then
         append(node.id .. ":placeholder", { metadata = {target={},decoration={},editable_region={}} }, {""})
       end
       last_block[node.id] = source.block[#source.block]
@@ -655,6 +664,41 @@ end
 
 ---@param session ForgeStatusReplica
 ---@param snapshot table
+---@param started integer
+---@param checkpoint? fun()
+local function bulk_snapshot(session, snapshot, started, checkpoint)
+  local seed, anchors, ordinal, totals = snapshot, nil, nil, nil
+  if snapshot.view.kind == "status" and #snapshot.file > 0 then
+    seed, anchors, ordinal = require("forge.status_collapsed").skeleton(snapshot, session)
+    totals = {}
+    for _, section in ipairs(snapshot.section) do totals[section.kind] = #section.file end
+  end
+  local prepared = prepare(session, seed, checkpoint, totals)
+  local formatted = elapsed(started)
+  local source, entries, cache, regions = source_blocks(session, prepared)
+  local buffer_started = vim.uv.hrtime()
+  local projection = require("forge.node_projection")
+  local owner = projection.new(buffer.fragment(source, true))
+  if session.projection then owner.choice = vim.tbl_extend("force", {}, session.projection.choice) end
+  local visible, mapping = projection.render(owner)
+  owner.blocks, owner.mapping = visible.block, mapping
+  local validated = buffer.prepare_projected_snapshot(session, visible)
+  local initial = { entries = entries, cache = cache, regions = regions, owner = owner,
+    visible = visible, validated = validated }
+  if anchors then
+    require("forge.status_collapsed").insert(snapshot, prepared, initial, anchors, ordinal, function(record, index)
+      local path = relative_file_path(session, snapshot, record.path)
+      local previous = session.file[record.id]
+      local same = previous and previous.record.generation == record.generation
+      return { record = record, display_path = path, ordinal = index, count = same and previous.count or nil,
+        count_retry_epoch = same and previous.count_retry_epoch or nil }, header_text(record, path)
+    end, compact_header)
+  end
+  return prepared, initial, formatted, buffer_started
+end
+
+---@param session ForgeStatusReplica
+---@param snapshot table
 ---@param callback? fun(result: table)
 ---@return table?
 function M.apply_snapshot(session, snapshot, callback)
@@ -664,29 +708,7 @@ function M.apply_snapshot(session, snapshot, callback)
     local revision = session.publication_revision
     local prepared, initial, formatted, buffer_started
     cooperative.run(function()
-      local seed, anchors, ordinal, totals = snapshot, nil, nil, nil
-      if snapshot.view.kind == "status" and #snapshot.file > 0 then
-        seed, anchors, ordinal = require("forge.status_collapsed").skeleton(snapshot)
-        totals = {}
-        for _, section in ipairs(snapshot.section) do totals[section.kind] = #section.file end
-      end
-      prepared = prepare(session, seed, cooperative.checkpoint, totals)
-      formatted = elapsed(started)
-      local source, entries, cache, regions = source_blocks(session, prepared)
-      buffer_started = vim.uv.hrtime()
-      local projection = require("forge.node_projection")
-      local owner = projection.new(buffer.fragment(source, true))
-      local visible, mapping = projection.render(owner)
-      owner.blocks, owner.mapping = visible.block, mapping
-      local validated = buffer.prepare_projected_snapshot(session, visible)
-      initial = { entries = entries, cache = cache, regions = regions, owner = owner,
-        visible = visible, validated = validated }
-      if anchors then
-        require("forge.status_collapsed").insert(snapshot, prepared, initial, anchors, ordinal, function(record, index)
-          local path = relative_file_path(session, snapshot, record.path)
-          return { record = record, display_path = path, ordinal = index }, header_text(record, path)
-        end, header_text)
-      end
+      prepared, initial, formatted, buffer_started = bulk_snapshot(session, snapshot, started, cooperative.checkpoint)
     end, function()
       return session.status ~= "Closed" and session.publication_revision == revision
         and vim.api.nvim_buf_is_valid(session.buffer) and vim.api.nvim_buf_get_changedtick(session.buffer) == tick
@@ -710,11 +732,19 @@ function M.apply_snapshot(session, snapshot, callback)
   local budget = started
   local timing = { files = #snapshot.file, callback_count = 0, longest_callback_us = 0, work_us = 0 }
   local function prepare_snapshot()
-    local prepared = prepare(session, snapshot, callback and function()
+    local checkpoint = callback and function()
       if elapsed(budget) >= 4000 then coroutine.yield() budget = vim.uv.hrtime() end
-    end)
+    end
+    local prepared, initial
+    if snapshot.view.kind == "status" and snapshot ~= session.inventory and not session.render_folded then
+      -- Fence the whole candidate, including the time spent choosing representatives.
+      local publication = session.publication_revision
+      if checkpoint then checkpoint() end
+      if session.publication_revision ~= publication then return { kind = "Superseded" } end
+      prepared, initial = bulk_snapshot(session, snapshot, started, checkpoint)
+    else prepared = prepare(session, snapshot, checkpoint) end
     local formatting_us = elapsed(started) - prepared.index_us
-    local result = adopt(session, prepared)
+    local result = adopt(session, prepared, initial)
     if result.kind == "Applied" then
       timing.rows, timing.formatting_us = session.row_count, formatting_us
       timing.index_us, timing.buffer_us = prepared.index_us, result.buffer_us
@@ -770,8 +800,16 @@ local function delta_snapshot(inventory, delta)
     for _, id in ipairs(delta.removed) do file[id] = nil end
     for _, value in ipairs(delta.file) do file[value.id] = value end
     local section = {}
-    for _, value in ipairs(snapshot.section) do section[value.kind] = value end
+    for _, value in ipairs(inventory.section) do section[value.kind] = value end
     for _, value in ipairs(delta.section) do section[value.kind] = value end
+    for i = #(delta.section_edit or {}), 1, -1 do
+      local edit = delta.section_edit[i]
+      local ids = vim.list_slice(section[edit.kind] and section[edit.kind].file or {})
+      assert(edit.start + edit.removed <= #ids, "invalid section splice")
+      for _ = 1, edit.removed do table.remove(ids, edit.start + 1) end
+      for j = #edit.file, 1, -1 do table.insert(ids, edit.start+1, edit.file[j]) end
+      section[edit.kind] = { kind = edit.kind, file = ids }
+    end
     snapshot.file, snapshot.section = {}, {}
     for _, kind in ipairs(section_order) do
       local value = section[kind]
@@ -791,12 +829,7 @@ end
 ---@param delta table
 ---@return table
 function M.apply_patch(session, delta)
-  local ok, result = pcall(function()
-    local snapshot = delta_snapshot(session.inventory, delta)
-    return adopt(session, prepare(session, snapshot))
-  end)
-  if not ok then return buffer.fail_apply(session, result) end
-  return result
+  return M.apply_updates(session, { { document = delta.document, delta = delta, body = {} } })
 end
 
 ---@param session ForgeStatusReplica
@@ -814,6 +847,83 @@ function M.apply_updates(session, updates)
   local previous_file, previous_inventory = session.file, session.inventory
   local previous_snapshot, candidate_file = {}, nil
   local ok, result = pcall(function()
+    if session.status == "Applied" and session.projection
+      and session.inventory.view.kind == "status" and session.presentation_regions and session.presentation_regions.tail_count then
+      local inventory = require("forge.status_inventory")
+      local candidates, main, bodies = {}, {}, {}
+      local function receive(delivery, value)
+        local id = delivery.file
+        local previous = candidates[id] or session.file[id]
+        assert(delivery.document == session.document and delivery.generation == value.generation, "status update body generation differs")
+        local body = previous and previous.record.generation == value.generation and previous.body
+        local document = "body:" .. identity_text(id) .. ":" .. identity_text(delivery.generation)
+        if optional(delivery.snapshot) then
+          assert(delivery.snapshot.document == document, "status update body identity differs")
+          if not body or body.revision < delivery.snapshot.revision then body = buffer.fragment(delivery.snapshot) end
+        elseif optional(delivery.patch) then
+          assert(body and delivery.patch.document == document, "status update body patch has no base")
+          if body.revision < delivery.patch.next then
+            body = buffer.fork_fragment(body)
+            buffer.apply_fragment_patch(body, delivery.patch, buffer.prepare_fragment_patch(body, delivery.patch))
+          end
+        end
+        candidates[id] = { record = value, body = body, count = previous and previous.record.generation == value.generation and previous.count or nil }
+      end
+      for _, update in ipairs(updates) do
+        if update.document == session.document then main[#main + 1] = update
+        else
+          local owner = history.owner(session, update.document)
+          if owner and owner.snapshot and update.delta.next > owner.snapshot.revision then
+            previous_snapshot[owner] = previous_snapshot[owner] or owner.snapshot
+            owner.snapshot = delta_snapshot(owner.snapshot, update.delta)
+            local records = {}
+            for _, value in ipairs(owner.snapshot.file) do records[value.id] = value end
+            for _, delivery in ipairs(update.body) do
+              receive(history.delivery(session, delivery), assert(records[delivery.file], "body without comparison file"))
+            end
+          end
+        end
+      end
+      local delta, validated
+      if #main == 1 and main[1].delta.next > previous_inventory.revision then
+        delta = main[1].delta
+        for _, delivery in ipairs(main[1].body) do
+          assert(not bodies[delivery.file], "duplicate status body delivery")
+          bodies[delivery.file] = delivery
+        end
+      else
+        delta = inventory.combine(session, main, receive)
+        validated = delta.next
+      end
+      local children_changed = next(previous_snapshot) ~= nil
+      if delta.next == previous_inventory.revision and not children_changed then return { kind = "Discarded" } end
+      local plan = inventory.plan(session, delta, bodies, validated)
+      if children_changed then
+        plan.previous_children = {}
+        for owner, snapshot in pairs(previous_snapshot) do
+          local keys = {}
+          for _, file in ipairs(snapshot.file) do keys[#keys + 1] = history.file_key(owner, file.id) end
+          plan.previous_children[#plan.previous_children + 1] = keys
+        end
+      end
+      for id, delivery in pairs(bodies) do receive(delivery, assert(plan.changed[id])) end
+      if #plan.bands == 0 and not next(candidates) and next(plan.removed) and not next(session.commit) and not session.render_folded then
+        return M.apply_snapshot(session, plan.mini)
+      end
+      if not children_changed and not next(plan.changed) and not next(plan.removed) and #delta.section == 0
+        and #(delta.section_edit or {}) == 0 and not optional(delta.head) and not optional(delta.context) then
+        session.inventory = require("forge.status_inventory").snapshot(session, plan.fields)
+        session.revision, session.projection.source.revision = plan.fields.revision, plan.fields.revision
+        session.publication_revision = session.publication_revision + 1
+        return { kind = "Applied", revision = session.revision, edits = 0, metadata_edits = 0 }
+      end
+      local prepared = prepare(session, plan.mini, nil, plan.totals, candidates)
+      local source, entries, cache, regions = source_blocks(session, prepared)
+      local applied = require("forge.status_bands").apply(session, prepared, source, entries, cache, regions, plan)
+      trace(session, "status.inventory.applied", { revision = session.revision, text_edits = applied.edits,
+        metadata_edits = applied.metadata_edits })
+      return applied
+    end
     local inventory = previous_inventory
     local file = vim.tbl_extend("force", {}, previous_file)
     candidate_file = file
@@ -919,11 +1029,13 @@ function M.apply_body(session, delivery, expanded)
     if record and model.owner then model.owner.snapshot.file[model.comparison_ordinal] = record end
     if file_local(session) then
       local applied = publish_file(session, delivery.file, model, expanded)
-      if record and model.ordinal then session.inventory.file[model.ordinal] = record end
+      if record and model.ordinal and rawget(session.inventory, "file") then
+        session.inventory.file[require("forge.status_inventory").rank(session, record.id)] = record
+      end
       return applied
     end
     session.file[delivery.file] = model
-    if record and model.ordinal then session.inventory.file[model.ordinal] = record end
+    if record and model.ordinal then session.inventory.file[require("forge.status_inventory").rank(session, record.id)] = record end
     return adopt(session, prepare(session, session.inventory))
   end)
   if not ok then
@@ -1141,9 +1253,9 @@ function M.present_context(session, presentation)
         count = count + 1
       end
       if not changed and count == #leading then return end
-      session.root:splice(0, count, leading)
-      adopt(session, { root = session.root, file = session.file, body_owner = session.body_owner,
-        inventory = session.inventory, fold = session.source_fold, publication_revision = session.publication_revision })
+      -- Annotation rows use their own physical coordinates. Recreate their
+      -- projection with the same logical prefix and tail indexes as open.
+      adopt(session, prepare(session, session.inventory))
     end)
     if not ok then buffer.fail_apply(session, failure) end
   end
