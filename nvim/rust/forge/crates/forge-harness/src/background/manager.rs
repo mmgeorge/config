@@ -446,7 +446,8 @@ impl BackgroundManager {
                                     thread_id,
                                     event:
                                         forge_provider_api::ThreadEvent::CompactionUpdated {
-                                            compaction, ..
+                                            compaction,
+                                            ..
                                         },
                                 } = boxed_native_event.as_ref()
                                 && thread_id == &root_thread

@@ -79,10 +79,18 @@ Stage and unstage use one native mutation journal per worktree, shared by every 
 
 Staging an already-staged selection, or unstaging an already-unstaged selection, completes without a write or an error. Inventory refreshes retain bounded selection history. Queued whole-file Ignore and Unignore actions can cross an unrelated revision change only after validating every original file's identity, section, source generation, and observed source. Section selections retain their original membership; newly appearing files are not added. Hunk selections and Discard keep their stricter revision checks.
 
+For Visual stage and unstage, Lua submits each selected visible body row. The
+captured body maps changed rows to a raw hunk and a line on its old or new side.
+Context and diff headings carry no line edits. A selected file heading represents
+the whole file when its body is absent from the selection. The journal captures
+line edits against the same source as hunk edits, preserving exact removal
+offsets even for repeated lines. Partial replacements keep surviving old lines
+before new lines within each raw hunk.
+
 Each action has its own precondition:
 
 - **Whole-file staging** writes the worktree content current at execution, and requires no unchanged index entry. At execution it drops any path absent from both the worktree and the index, because that path's deletion is already staged and Git rejects it as an unmatched pathspec.
-- **Hunk staging** checks displayed worktree metadata at execution and again before the write, verifies the exact index source, and rejects a changed source without applying the patch.
+- **Hunk and line staging** check displayed worktree metadata at execution and again before the write, verify the exact index source, and reject a changed source without applying the patch.
 - **Discard** fingerprints content and validates the selected source. Its confirmation keeps the captured target and rejects changed ownership.
 
 Every policy observes cancellation, deadlines, and HEAD validation. Metadata sampling cannot detect edits that preserve every sampled field.

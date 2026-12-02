@@ -358,10 +358,10 @@ impl SelectionVersion {
                 "invalid status selection size"
             );
             for location in &selection.target {
-                self.select(location, &mut selected)?;
+                self.select(location, SelectionUnit::Hunk, &mut selected)?;
             }
         } else {
-            self.select(&input.location, &mut selected)?;
+            self.select(&input.location, SelectionUnit::Hunk, &mut selected)?;
         }
         let mut target = Vec::with_capacity(selected.len());
         for (id, selection) in selected {
@@ -404,6 +404,7 @@ impl SelectionVersion {
                         .map(|target| target.len() * 192)
                         .sum::<usize>()
                     + file.hunk.len() * 128
+                    + file.changed_row.len() * 128
                     + file
                         .group
                         .iter()
@@ -446,6 +447,7 @@ impl SelectionVersion {
     fn select(
         &self,
         location: &StatusLocation,
+        unit: SelectionUnit,
         selected: &mut HashMap<u64, crate::selection::ChangeSelection>,
     ) -> Result<()> {
         match location {
@@ -495,15 +497,34 @@ impl SelectionVersion {
                     .get(&actual.id)
                     .context("selected row is not a hunk")?;
                 ensure!(*owner == *file, "selected hunk belongs to another file");
-                selected
-                    .entry(*file)
-                    .or_default()
-                    .include(raw, declaration.as_deref());
+                match unit {
+                    SelectionUnit::Hunk => selected
+                        .entry(*file)
+                        .or_default()
+                        .include(raw, declaration.as_deref()),
+                    SelectionUnit::Line => {
+                        if let Some(&(hunk, coordinate)) = source.changed_row.get(block) {
+                            ensure!(
+                                position.row == 0 && raw.contains(&hunk),
+                                "selected line differs from its raw hunk"
+                            );
+                            selected
+                                .entry(*file)
+                                .or_default()
+                                .include_line(hunk, coordinate);
+                        }
+                    }
+                }
             }
             _ => anyhow::bail!("selected status row has no changes"),
         }
         Ok(())
     }
+}
+
+enum SelectionUnit {
+    Hunk,
+    Line,
 }
 
 fn contains(target: &TargetRange, position: TextPosition) -> bool {
@@ -690,10 +711,10 @@ impl StatusService {
                 "invalid status selection size"
             );
             for location in selection.target {
-                version.select(&location, &mut selected)?;
+                version.select(&location, SelectionUnit::Line, &mut selected)?;
             }
         } else {
-            version.select(&input.location, &mut selected)?;
+            version.select(&input.location, SelectionUnit::Hunk, &mut selected)?;
         }
         crate::source::ensure_writable(
             &self.store,
@@ -1950,6 +1971,7 @@ fn reset_body(document: &mut StatusDocument, file: &mut FileTarget) -> Result<()
     file.hunk.clear();
     file.group.clear();
     file.source_row.clear();
+    file.changed_row.clear();
     file.projection = crate::document::SourceProjection::Deferred;
     file.notice_delivered = false;
     file.context_requested = false;

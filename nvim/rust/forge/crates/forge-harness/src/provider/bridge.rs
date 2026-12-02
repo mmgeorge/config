@@ -3744,9 +3744,7 @@ async fn relay_events(
                                 ..
                             },
                         ..
-                    } => {
-                        events.registrations().registered_turn(turn_id)
-                    }
+                    } => events.registrations().registered_turn(turn_id),
                     ProviderEvent::Agent {
                         event: forge_provider_api::agent::AgentEvent::Lifecycle { event },
                         ..
@@ -3791,8 +3789,7 @@ async fn relay_events(
                     // Completed or unconfirmed compaction may have summarized away earlier context.
                     ProviderEvent::Thread {
                         thread_id,
-                        event:
-                            forge_provider_api::ThreadEvent::CompactionUpdated { compaction, .. },
+                        event: forge_provider_api::ThreadEvent::CompactionUpdated { compaction, .. },
                     } if thread_id == &owner.thread_id()
                         && matches!(
                             compaction.state,
@@ -3934,46 +3931,48 @@ async fn relay_events(
                 let observed_context = (|| -> Result<_, ProviderError> {
                     // Late compaction uses its retained turn identity for timeline ownership and
                     // needs neither a live invocation nor an observed child's tool context.
-                    Ok(if invocation.is_none()
-                        && !matches!(
-                            &observation.event,
-                            ProviderEvent::Thread {
-                                event: forge_provider_api::ThreadEvent::CompactionUpdated { .. },
-                                ..
+                    Ok(
+                        if invocation.is_none()
+                            && !matches!(
+                                &observation.event,
+                                ProviderEvent::Thread {
+                                    event: forge_provider_api::ThreadEvent::CompactionUpdated { .. },
+                                    ..
+                                }
+                            )
+                        {
+                            if let Some(child) = scope.invocation() {
+                                let ownership = host
+                                    .observation
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .ownership
+                                    .clone()
+                                    .ok_or(EventDeliveryError::InvalidTransportData)?;
+                                let association = ownership
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .observed_child(
+                                        &child.owner().thread_id(),
+                                        &child.turn_id().map_err(|_| {
+                                            EventDeliveryError::InvalidTransportData
+                                        })?,
+                                    )?;
+                                let authority = host
+                                    .observed_authorities
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .get(&association.parent().turn_id)
+                                    .cloned()
+                                    .ok_or(EventDeliveryError::InvalidTransportData)?;
+                                Some(authority.context_for(&host, &association)?)
+                            } else {
+                                None
                             }
-                        )
-                    {
-                        if let Some(child) = scope.invocation() {
-                            let ownership = host
-                                .observation
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .ownership
-                                .clone()
-                                .ok_or(EventDeliveryError::InvalidTransportData)?;
-                            let association = ownership
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .observed_child(
-                                    &child.owner().thread_id(),
-                                    &child
-                                        .turn_id()
-                                        .map_err(|_| EventDeliveryError::InvalidTransportData)?,
-                                )?;
-                            let authority = host
-                                .observed_authorities
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .get(&association.parent().turn_id)
-                                .cloned()
-                                .ok_or(EventDeliveryError::InvalidTransportData)?;
-                            Some(authority.context_for(&host, &association)?)
                         } else {
                             None
-                        }
-                    } else {
-                        None
-                    })
+                        },
+                    )
                 })();
                 let observed_context = match observed_context {
                     Ok(context) => context,

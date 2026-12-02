@@ -4840,8 +4840,7 @@ async fn observe_compaction(
                 AdapterActivity::Thread {
                     event:
                         forge_provider_api::ThreadEvent::CompactionUpdated {
-                            compaction: update,
-                            ..
+                            compaction: update, ..
                         },
                     ..
                 } if update.thread_id == session.owner.clone().as_str()

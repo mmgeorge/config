@@ -697,7 +697,7 @@ function M.action(state, action, visual)
   local selection
   if visual then
     local first, last = require("forge.document_commands").visual_row_range(window)
-    local ok, result = pcall(buffer.selection, state.replica, first, last)
+    local ok, result = pcall(buffer.selection, state.replica, first, last, action)
     if not ok then notice(tostring(result)) return end
     selection = result
   end

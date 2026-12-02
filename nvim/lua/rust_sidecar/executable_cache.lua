@@ -87,7 +87,10 @@ function M.acquire(source, root, executable, callback)
     vim.defer_fn(function() prune(cache_root, source, executable) end, 1000)
   end
   local created, create_error = pcall(vim.fn.mkdir, directory, "p")
-  if not created then finish(tostring(create_error), 0) return end
+  if not created then
+    local existing = vim.uv.fs_stat(directory)
+    if not existing or existing.type ~= "directory" then finish(tostring(create_error), 0) return end
+  end
   local temporary = vim.fs.joinpath(directory, ("%s-%s.tmp"):format(vim.fn.getpid(), vim.uv.hrtime()))
   local copy_started = vim.uv.hrtime()
   vim.uv.fs_copyfile(source, temporary, 0, vim.schedule_wrap(function(copy_error)

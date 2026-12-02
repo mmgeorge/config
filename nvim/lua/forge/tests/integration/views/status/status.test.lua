@@ -54,6 +54,70 @@ T["stage_from_subdirectory_with_literal_pathspecs"] = function()
   stage_from_subdirectory(true)
 end
 
+-- requires-forge-host
+T["visual_stage_and_unstage_select_lines_within_a_hunk"] = function()
+  local original_directory = vim.fn.getcwd()
+  vim.opt.runtimepath:prepend(original_directory .. "/nvim")
+  MiniTest.finally(function() pcall(vim.fn.chdir, original_directory) end)
+  local started = host.start({ config = true })
+  local repository = git_repository.create({ files = { ["source.txt"] = { "start", "end" } } })
+  local path = repository.path .. "/source.txt"
+  local worktree = { "start", "first addition", "second addition", "third addition", "end" }
+  vim.fn.writefile(worktree, path)
+  vim.fn.chdir(repository.path)
+  require("forge").setup({ harness = { provider = "mock" }, about_auto_generate = false })
+  local status = require("forge.status")
+  local errors = notify.capture({ min_level = vim.log.levels.ERROR })
+  local state = status.open()
+  MiniTest.finally(function() pcall(status.close, state) end)
+  wait_until(function() return state.ready end, "Status did not open", { errors = errors })
+
+  local buf = state.replica.buffer
+  local settled_revision
+  local unsubscribe = started.client.document_events_subscribe(state.document, function(event, update)
+    if event == "status.update" and update.phase == "settled" then settled_revision = update.delta.next end
+  end)
+  MiniTest.finally(function() pcall(unsubscribe) end)
+  local function expand(section, line)
+    local render = require("forge.status_render")
+    for id, model in pairs(state.replica.file) do
+      if model.record.section == section then
+        local block = "file:" .. id
+        if require("forge.nodes").closed(state.replica, block) then
+          local _, row = state.replica.sequence:position(block)
+          vim.api.nvim_win_set_cursor(0, { require("forge.buffer").physical_row(state.replica, row) + 1, 0 })
+          keymap.feed("<Tab>")
+        end
+      end
+    end
+    local found
+    wait_until(function()
+      for row, text in ipairs(buffer.lines(buf)) do
+        if text == line then
+          local located = render.locate(state.replica, row - 1, 0)
+          local model = located and located.location and state.replica.file[located.location.file]
+          if model and model.record.section == section then found = row return true end
+        end
+      end
+    end, "Status did not show " .. line, { errors = errors })
+    return found
+  end
+  local function apply(row, keys, expected)
+    settled_revision = nil
+    vim.api.nvim_win_set_cursor(0, { row, 0 })
+    keymap.feed(keys)
+    wait_until(function()
+      return settled_revision and state.replica.revision >= settled_revision
+    end, "Index change did not settle", { errors = errors })
+    MiniTest.expect.equality(repository.run({ "show", ":source.txt" }), expected)
+  end
+
+  apply(expand("unstaged", "third addition"), "VgkS", "start\nsecond addition\nthird addition\nend\n")
+  apply(expand("unstaged", "first addition"), "S", table.concat(worktree, "\n") .. "\n")
+  apply(expand("staged", "first addition"), "vU", "start\nsecond addition\nthird addition\nend\n")
+  MiniTest.expect.equality(vim.fn.readfile(path), worktree)
+end
+
 T["select_text_in_a_diff_answer_and_ask_a_follow_up"] = function()
   local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
   local render = require("forge.status_render")

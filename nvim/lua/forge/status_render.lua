@@ -750,31 +750,40 @@ end
 ---@param session ForgeStatusReplica
 ---@param first integer
 ---@param last integer
+---@param action? string
 ---@return table
-function M.selection(session, first, last)
+function M.selection(session, first, last, action)
+  local index_lines = action == "stage" or action == "unstage"
   local candidates, hunk_file, raw_file = {}, {}, {}
   for row = first, last do
-    local located = M.locate(session, row, 0)
-    if located and located.target and located.location then
-      local location = located.location
-      local model = session.file[location.kind == "file" and location.id or location.file]
-      assert(not model or not model.owner, "Historical commit diffs are read-only")
-      local endpoint = row == first or row == last
-      candidates[#candidates + 1] = { location = location, target = located.target, endpoint = endpoint }
-      if location.kind == "body" then
-        hunk_file[location.file] = true
-        if located.target:match("^hunk:") then raw_file[location.file] = true end
+    local folded = index_lines and vim.fn.foldclosed(row + 1) or -1
+    if folded == -1 or folded == row + 1 then
+      local located = M.locate(session, row, 0)
+      if located and located.target and located.location then
+        local location = located.location
+        local model = session.file[location.kind == "file" and location.id or location.file]
+        assert(not model or not model.owner, "Historical commit diffs are read-only")
+        candidates[#candidates + 1] = { location = location, target = located.target, row = row }
+        if location.kind == "body" then
+          hunk_file[location.file] = true
+          if located.target:match("^hunk:") then raw_file[location.file] = true end
+        end
       end
     end
   end
   local selected, seen = {}, {}
   for _, candidate in ipairs(candidates) do
     local location = candidate.location
-    local skip = not candidate.endpoint and (location.kind == "section"
-      or location.kind == "file" and hunk_file[location.id]
-      or location.kind == "body" and candidate.target:match("^group:") and raw_file[location.file])
-    if not skip and location.kind ~= "context" and not seen[candidate.target] then
-      selected[#selected + 1], seen[candidate.target] = location, true
+    local key, skip = candidate.target, false
+    if index_lines then
+      if location.kind == "body" then key = candidate.row end
+      skip = location.kind == "section" and first ~= last or location.kind == "file" and hunk_file[location.id]
+    elseif candidate.row ~= first and candidate.row ~= last then
+      skip = location.kind == "section" or location.kind == "file" and hunk_file[location.id]
+        or location.kind == "body" and candidate.target:match("^group:") and raw_file[location.file]
+    end
+    if not skip and location.kind ~= "context" and not seen[key] then
+      selected[#selected + 1], seen[key] = location, true
     end
   end
   assert(#selected > 0, "invalid status selection size")

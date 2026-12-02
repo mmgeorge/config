@@ -123,6 +123,13 @@ matches on disk before editing an unsaved buffer.
 `:ForgeStatus` opens in a new tab, preserving the invoking window and its buffer.
 If its buffer is already displayed, the command focuses that tab.
 
+Expand a file with `<Tab>`, select diff lines in Visual mode, and press `S` to
+stage them or `U` to unstage them. Each selected added or deleted row counts as a
+whole line. Select both sides of a replacement to move both changes. Context
+rows and hidden fold contents carry no line edits. In Normal mode, `S` and `U`
+act on the hunk or file under the cursor. `I` ignores whole files in Forge,
+including when invoked from a Visual selection.
+
 Press `A` on a file heading, a diff line, or a Visual selection to ask the
 active Harness session about the change without editing. Press `C` on the same
 targets to ask the session to make changes instead. Both use the same composer

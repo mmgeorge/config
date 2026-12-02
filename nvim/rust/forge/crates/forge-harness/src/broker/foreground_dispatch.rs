@@ -149,7 +149,8 @@ impl TurnTransaction {
                         || transaction.native_ready_awaits_children,
                     collection_requested: transaction.collection.is_some(),
                     pending_observations: transaction.pending_session_observations.len(),
-                    observation_publication_in_flight: transaction.observation_publication_in_flight,
+                    observation_publication_in_flight: transaction
+                        .observation_publication_in_flight,
                     ..TurnWaitDetails::default()
                 }
             }

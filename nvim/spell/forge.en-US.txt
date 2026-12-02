@@ -90,3 +90,5 @@ astra
 xhigh
 
 ack
+
+magit

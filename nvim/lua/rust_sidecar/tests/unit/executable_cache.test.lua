@@ -3,9 +3,30 @@ local MiniTest = require("mini.test")
 local isolation = dofile("nvim/lua/forge/tests/support/isolation.lua")
 local wait_until = dofile("nvim/lua/forge/tests/support/wait.lua")
 local temp = dofile("nvim/lua/forge/tests/support/temp.lua")
+local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
 local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
+
+T["acquire_accepts_a_cache_directory_created_by_another_process"] = function()
+  local root = temp.directory("cache")
+  local source = root .. "/source.exe"
+  vim.fn.writefile({ "executable" }, source)
+  local cache = require("rust_sidecar.executable_cache")
+  local mkdir = vim.fn.mkdir
+  stub(vim.fn, "mkdir", function(directory, flags)
+    mkdir(directory, flags)
+    error("Vim:E739: Cannot create directory: file already exists")
+  end)
+  local lease, failure
+  cache.acquire(source, root, "fixture.exe", function(value, error)
+    lease, failure = value, error
+  end)
+  wait_until(function() return lease or failure end, "cache acquisition did not complete")
+  if lease then MiniTest.finally(function() pcall(lease.release) end) end
+  eq(failure, nil)
+  eq(vim.fn.readfile(assert(lease).path), { "executable" })
+end
 
 T["sidecar_cache"] = function()
   local leases = {}

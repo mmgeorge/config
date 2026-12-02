@@ -68,6 +68,8 @@ pub(crate) struct FileTarget {
     pub hunk: HashMap<RawHunkId, TargetId>,
     pub group: HashMap<usize, DisplayGroupTarget>,
     pub source_row: HashMap<BlockId, Vec<Option<forge_diff::source::SourceCoordinate>>>,
+    /// Canonical changed rows in the published body.
+    pub changed_row: HashMap<BlockId, (RawHunkId, forge_diff::source::SourceCoordinate)>,
     pub projection: SourceProjection,
     pub source_view: Option<forge_diff::source_projection::SourceDiffProjection>,
     pub old_syntax: Option<SyntaxHandle>,
@@ -511,6 +513,7 @@ pub(crate) fn inventory(
                     source_statistics: None,
                     notice_delivered: false,
                     source_row: HashMap::new(),
+                    changed_row: HashMap::new(),
                     projection: SourceProjection::Deferred,
                     source_view: None,
                     hunk: HashMap::new(),

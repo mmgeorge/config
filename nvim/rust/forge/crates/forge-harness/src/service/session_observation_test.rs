@@ -521,21 +521,17 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
     assert_eq!(compaction.state, CompactionState::Completed);
     assert_eq!(compaction.result.context_tokens_before, Some(100));
     assert_eq!(compaction.result.context_tokens_after, Some(25));
-    assert!(
-        !stored.iter().any(|record| matches!(
-            &record.detail, crate::timeline::SessionEventKind::Compaction { compaction }
-            if compaction.id == "late-turn-compaction"
-        ))
-    );
+    assert!(!stored.iter().any(|record| matches!(
+        &record.detail, crate::timeline::SessionEventKind::Compaction { compaction }
+        if compaction.id == "late-turn-compaction"
+    )));
     let exchange = store
         .load_exchange(&exchange.id)?
         .context("compaction owner missing")?;
-    assert!(
-        exchange.node_list.iter().any(|node| matches!(
-            node, crate::exchange::ExchangeNode::Compaction { compaction, .. }
-            if compaction.id == "late-turn-compaction"
-        ))
-    );
+    assert!(exchange.node_list.iter().any(|node| matches!(
+        node, crate::exchange::ExchangeNode::Compaction { compaction, .. }
+        if compaction.id == "late-turn-compaction"
+    )));
     let mut display = crate::buffer::identity::DisplayRegistry::default();
     for expanded in [false, true] {
         let projection = crate::buffer::projection::project(
@@ -549,10 +545,10 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
         )?;
         let visible = crate::buffer::sections::preview(projection.entry)?;
         assert_eq!(
-            visible
-                .block
-                .iter()
-                .any(|block| block.text.rows().any(|row| row.contains("Context compacted"))),
+            visible.block.iter().any(|block| block
+                .text
+                .rows()
+                .any(|row| row.contains("Context compacted"))),
             expanded
         );
     }

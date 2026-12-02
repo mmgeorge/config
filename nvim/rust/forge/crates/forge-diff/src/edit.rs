@@ -9,7 +9,7 @@ use std::{
 use crate::{
     raw::{RawDiff, RawHunk, RawHunkId, compute_hunks},
     semantic_view::{DeclarationInventory, SourceComparison},
-    source::{SourceError, SourcePair, SourceVersion},
+    source::{SourceError, SourcePair, SourceSide, SourceVersion},
     view::DiffVisibility,
 };
 
@@ -17,6 +17,24 @@ use crate::{
 pub enum EditDirection {
     Forward,
     Reverse,
+}
+
+/// Selected zero-based source lines on each side of a raw hunk.
+#[derive(Clone, Default)]
+pub struct HunkLineSelection {
+    old: HashSet<usize>,
+    new: HashSet<usize>,
+}
+
+impl HunkLineSelection {
+    /// Include a changed line from the indicated side of the comparison.
+    pub fn include(&mut self, side: SourceSide, line: usize) {
+        match side {
+            SourceSide::Old => &mut self.old,
+            SourceSide::New => &mut self.new,
+        }
+        .insert(line);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -49,6 +67,8 @@ pub struct AppliedEdit {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EditError {
     UnknownHunk,
+    /// A selected line falls outside its raw hunk.
+    UnknownLine,
     DifferentSource,
     AmbiguousScope,
     Overlap,
@@ -61,6 +81,7 @@ impl fmt::Display for EditError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownHunk => formatter.write_str("selected edit belongs to another comparison"),
+            Self::UnknownLine => formatter.write_str("selected line is outside its raw hunk"),
             Self::DifferentSource => formatter.write_str("selected edit source changed externally"),
             Self::AmbiguousScope => {
                 formatter.write_str("partial edit has no unique source ownership anchor")
@@ -113,6 +134,42 @@ impl EditSelection {
             before: before.clone(),
             replacement,
         })
+    }
+
+    /// Capture only the selected additions and removals within each raw hunk.
+    /// A partial replacement keeps the retained old lines before the retained new lines.
+    pub fn capture_lines(
+        analysis: &RawDiff,
+        selected: &HashMap<RawHunkId, HunkLineSelection>,
+        direction: EditDirection,
+    ) -> Result<Self, EditError> {
+        let pair = analysis.source();
+        let before = match direction {
+            EditDirection::Forward => &pair.old,
+            EditDirection::Reverse => &pair.new,
+        };
+        let mut edit = Self {
+            before: before.clone(),
+            replacement: Vec::new(),
+        };
+        let mut found = 0;
+        for hunk in analysis.hunks() {
+            let Some(lines) = selected.get(&hunk.id) else {
+                continue;
+            };
+            found += 1;
+            if lines.old.iter().any(|line| !hunk.old_lines.contains(line))
+                || lines.new.iter().any(|line| !hunk.new_lines.contains(line))
+            {
+                return Err(EditError::UnknownLine);
+            }
+            edit.replacement
+                .extend(line_replacements(pair, hunk, lines, direction)?);
+        }
+        if found != selected.len() {
+            return Err(EditError::UnknownHunk);
+        }
+        Ok(edit)
     }
 
     /// Capture raw edits within selected declarations or visibility, including descendants.
@@ -397,6 +454,126 @@ impl EditSelection {
             replacement,
         })
     }
+}
+
+fn line_replacements(
+    pair: &SourcePair,
+    hunk: &RawHunk,
+    selected: &HunkLineSelection,
+    direction: EditDirection,
+) -> Result<Vec<ByteReplacement>, EditError> {
+    let (before, baseline, outgoing, source, incoming, inserts) = match direction {
+        EditDirection::Forward => (
+            &pair.old,
+            (&hunk.old_bytes, hunk.old_lines.start),
+            &selected.old,
+            &pair.new,
+            (&hunk.new_bytes, hunk.new_lines.start),
+            &selected.new,
+        ),
+        EditDirection::Reverse => (
+            &pair.new,
+            (&hunk.new_bytes, hunk.new_lines.start),
+            &selected.new,
+            &pair.old,
+            (&hunk.old_bytes, hunk.old_lines.start),
+            &selected.old,
+        ),
+    };
+    // Preserve exact deletion offsets even when adjoining source lines have identical bytes.
+    let mut replacement: Vec<ByteReplacement> = Vec::new();
+    let mut offset = baseline.0.start;
+    for (line, bytes) in before.bytes()[baseline.0.clone()]
+        .split_inclusive(|byte| *byte == b'\n')
+        .enumerate()
+    {
+        let end = offset + bytes.len();
+        if outgoing.contains(&(baseline.1 + line)) {
+            if let Some(previous) = replacement
+                .last_mut()
+                .filter(|edit| edit.range.end == offset)
+            {
+                previous.range.end = end;
+            } else {
+                replacement.push(ByteReplacement {
+                    range: offset..end,
+                    source: before.clone(),
+                    replacement: 0..0,
+                });
+            }
+        }
+        offset = end;
+    }
+    if inserts.is_empty() {
+        return Ok(replacement);
+    }
+
+    // Keep surviving old lines before new lines. Absorb the deletion at the insertion
+    // boundary so the journal can move the exact replacement through later edits.
+    let (index, anchor, touches) = match direction {
+        EditDirection::Forward => (
+            replacement.len().saturating_sub(1),
+            baseline.0.end,
+            replacement
+                .last()
+                .is_some_and(|edit| edit.range.end == baseline.0.end),
+        ),
+        EditDirection::Reverse => (
+            0,
+            baseline.0.start,
+            replacement
+                .first()
+                .is_some_and(|edit| edit.range.start == baseline.0.start),
+        ),
+    };
+    let range = if touches {
+        replacement.remove(index).range
+    } else {
+        anchor..anchor
+    };
+    let newline = if before.newline().newline_count == 0 {
+        source.newline()
+    } else {
+        before.newline()
+    };
+    let separator = if newline.crlf_count > 0 && newline.crlf_count == newline.newline_count {
+        b"\r\n".as_slice()
+    } else {
+        b"\n".as_slice()
+    };
+    let mut content = Vec::new();
+    if range.start > 0 && before.bytes()[range.start - 1] != b'\n' {
+        content.extend_from_slice(separator);
+    }
+    for (line, bytes) in source.bytes()[incoming.0.clone()]
+        .split_inclusive(|byte| *byte == b'\n')
+        .enumerate()
+    {
+        if inserts.contains(&(incoming.1 + line)) {
+            content.extend_from_slice(bytes);
+        }
+    }
+    if range.end < before.bytes().len() && !content.ends_with(b"\n") {
+        content.extend_from_slice(separator);
+    }
+    if before.bytes()[range.clone()] != content {
+        let source = SourceVersion::new(content, before.identity().representation)
+            .map_err(EditError::Source)?;
+        let size = source.bytes().len();
+        let index = match direction {
+            EditDirection::Forward => replacement.len(),
+            EditDirection::Reverse => 0,
+        };
+        replacement.insert(
+            index,
+            ByteReplacement {
+                range,
+                source,
+                replacement: 0..size,
+            },
+        );
+    }
+    Ok(replacement)
 }
 
 fn scoped_owner(
@@ -685,6 +862,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn partial_lines_select_each_side_and_preserve_line_endings() {
+        let analysis = comparison(
+            "opening\r\nold one\r\nold two",
+            "opening\r\nnew one\r\nnew two",
+        );
+        let hunk = analysis.hunks()[0].id;
+        let mut selected = HunkLineSelection::default();
+        selected.include(SourceSide::Old, 1);
+        selected.include(SourceSide::New, 2);
+        let selected = HashMap::from([(hunk, selected)]);
+        for (direction, expected) in [
+            (EditDirection::Forward, "opening\r\nold two\r\nnew two"),
+            (EditDirection::Reverse, "opening\r\nold one\r\nnew one\r\n"),
+        ] {
+            let edit = EditSelection::capture_lines(&analysis, &selected, direction).unwrap();
+            let applied = edit.apply().unwrap();
+            assert_eq!(applied.after().text(), expected);
+            assert_eq!(
+                applied.inverse().apply().unwrap().after().text(),
+                edit.before().text()
+            );
+        }
+    }
+
+    #[test]
+    fn partial_line_deletions_of_identical_rows_rebase_independently() {
+        let analysis = comparison("before\nduplicate\nduplicate\nafter\n", "before\nafter\n");
+        let hunk = analysis.hunks()[0].id;
+        let capture = |line| {
+            let mut selected = HunkLineSelection::default();
+            selected.include(SourceSide::Old, line);
+            EditSelection::capture_lines(
+                &analysis,
+                &HashMap::from([(hunk, selected)]),
+                EditDirection::Forward,
+            )
+            .unwrap()
+        };
+        let first = capture(1).apply().unwrap();
+        assert_eq!(first.after().text(), "before\nduplicate\nafter\n");
+        let second = capture(2).rebase_over(&first).unwrap();
+        assert_eq!(second.apply().unwrap().after().text(), "before\nafter\n");
     }
 
     #[test]

@@ -242,7 +242,9 @@ impl SessionUpdate {
                         crate::session::ContextUsage::from_report(report)
                             .map(|usage| Self::ContextUsage { usage })
                     }
-                    ThreadEvent::IdentityResolved(_) | ThreadEvent::CompactionUpdated { .. } => None,
+                    ThreadEvent::IdentityResolved(_) | ThreadEvent::CompactionUpdated { .. } => {
+                        None
+                    }
                 },
                 ProviderEvent::Turn {
                     thread_id,

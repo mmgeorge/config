@@ -6,9 +6,10 @@ use std::{
 use anyhow::{Context, Result};
 use forge_diff::{
     cache::AnalysisHandle,
-    edit::{EditDirection, EditSelection},
+    edit::{EditDirection, EditSelection, HunkLineSelection},
     raw::{RawDiff, RawHunkId},
     semantic_view::SourceComparison,
+    source::SourceCoordinate,
     syntax::SyntaxHandle,
     view::DiffVisibility,
     workers::{WorkBudget, WorkPriority},
@@ -26,6 +27,7 @@ use forge_git::snapshot::ObservedPath;
 pub(crate) struct ChangeSelection {
     pub whole: bool,
     pub hunk: HashMap<RawHunkId, Option<HashSet<String>>>,
+    line: HashMap<RawHunkId, HunkLineSelection>,
 }
 
 impl ChangeSelection {
@@ -49,9 +51,20 @@ impl ChangeSelection {
         }
     }
 
+    /// Select one published changed row from its raw hunk.
+    pub fn include_line(&mut self, hunk: RawHunkId, coordinate: SourceCoordinate) {
+        self.line
+            .entry(hunk)
+            .or_default()
+            .include(coordinate.side, coordinate.line);
+    }
+
     pub fn requires_comparison(&self, visibility: DiffVisibility) -> bool {
-        visibility == DiffVisibility::Public
-            || !self.whole && self.hunk.values().any(Option::is_some)
+        if self.whole {
+            return visibility == DiffVisibility::Public;
+        }
+        self.line.is_empty()
+            && (visibility == DiffVisibility::Public || self.hunk.values().any(Option::is_some))
     }
 
     pub fn raw_ids(&self, analysis: &RawDiff) -> Vec<RawHunkId> {
@@ -71,6 +84,11 @@ impl ChangeSelection {
     ) -> Result<Option<EditSelection>> {
         if self.whole && visibility == DiffVisibility::All {
             return Ok(None);
+        }
+        if !self.whole && !self.line.is_empty() {
+            return Ok(Some(EditSelection::capture_lines(
+                analysis, &self.line, direction,
+            )?));
         }
         let raw = self.raw_ids(analysis);
         if !self.requires_comparison(visibility) {
@@ -119,6 +137,8 @@ pub(crate) struct SelectedSource {
     pub(crate) generation: u64,
     pub(crate) body_revision: Option<DocumentRevision>,
     pub(crate) block: HashMap<BlockId, Vec<TargetRange>>,
+    /// Canonical changed rows in the captured body revision.
+    pub(crate) changed_row: HashMap<BlockId, (RawHunkId, SourceCoordinate)>,
     pub(crate) hunk: HashMap<RawHunkId, TargetId>,
     pub(crate) group: Vec<(crate::document::DisplayGroupTarget, Vec<RawHunkId>)>,
 }
@@ -248,6 +268,7 @@ impl SelectedSource {
                         .collect()
                 })
                 .unwrap_or_default(),
+            changed_row: file.changed_row.clone(),
             hunk: file.hunk.clone(),
             group: file
                 .group

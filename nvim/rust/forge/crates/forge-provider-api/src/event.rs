@@ -51,7 +51,9 @@ pub enum ProviderConnectionEvent {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum ThreadEvent {
-    Error { error: ProviderFailure },
+    Error {
+        error: ProviderFailure,
+    },
     IdentityResolved(ProviderSessionId),
     ContextUsage(crate::context::ContextUsage),
     TerminalsUpdated(Result<crate::terminal::TerminalInventory, ProviderFailure>),

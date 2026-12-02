@@ -57,6 +57,7 @@ struct PreparedSource {
     raw_target: HashMap<RawHunkId, TargetId>,
     group: HashMap<usize, DisplayGroupTarget>,
     source: HashMap<BlockId, Vec<Option<SourceCoordinate>>>,
+    changed_row: HashMap<BlockId, (RawHunkId, SourceCoordinate)>,
     retained: usize,
 }
 
@@ -505,6 +506,7 @@ impl SourcePreparation {
             fingerprints.insert(hunk.id, hunk);
         }
         let mut source = HashMap::new();
+        let mut changed_row = HashMap::new();
         let mut group = Vec::new();
         let mut group_action = None;
         let mut declaration = HashMap::new();
@@ -593,11 +595,15 @@ impl SourcePreparation {
                     if row.is_gap() {
                         return Ok(());
                     }
+                    let coordinate = row.new_coordinate().or(row.old_coordinate());
+                    if let Some((identity, coordinate)) = row.raw_id.zip(coordinate) {
+                        changed_row.insert(block.id.clone(), (identity, coordinate));
+                    }
                     (
                         row.raw_id
                             .map_or_else(|| group.clone(), |identity| vec![identity]),
                         owner,
-                        row.new_coordinate().or(row.old_coordinate()),
+                        coordinate,
                     )
                 }
                 SourceDiffElement::Declaration(signature) => {
@@ -743,6 +749,7 @@ impl SourcePreparation {
             raw_target,
             group: projected_group,
             source,
+            changed_row,
             retained,
         })
     }
@@ -780,6 +787,7 @@ impl PreparedSource {
         file.body = Some(self.body);
         file.source_view = Some(self.projection);
         file.source_row = self.source;
+        file.changed_row = self.changed_row;
         file.hunk = self.raw_target;
         file.group = self.group;
         if let crate::document::SourceProjection::Loaded { complete, .. } = &mut file.projection {
