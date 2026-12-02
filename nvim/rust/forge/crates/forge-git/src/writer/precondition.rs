@@ -27,7 +27,6 @@ use super::{GitWriteAction, PatchDirection, git_command};
 
 #[derive(Debug, Eq, PartialEq)]
 struct PathPrecondition {
-    path: RepositoryPath,
     index: Vec<u8>,
     head_tracked: bool,
     worktree_policy: WorktreePolicy,
@@ -69,7 +68,7 @@ impl WorktreePolicy {
 pub(super) struct WritePrecondition {
     head: HeadState,
     index: Option<IndexStamp>,
-    path: Vec<PathPrecondition>,
+    path: HashMap<RepositoryPath, PathPrecondition>,
     publish_upstream: Option<Vec<u8>>,
 }
 
@@ -83,13 +82,9 @@ impl WritePrecondition {
             self.head == *head,
             "HEAD changed since the displayed observation; refresh Forge"
         );
-        let selected: HashMap<_, _> = self
-            .path
-            .iter()
-            .map(|target| (&target.path, target))
-            .collect();
         for source in observed {
-            let target = selected
+            let target = self
+                .path
                 .get(&source.change.path)
                 .context("observed source was not prepared")?;
             if target.worktree_policy == WorktreePolicy::Current {
@@ -143,7 +138,7 @@ impl WritePrecondition {
                 ..
             } = &source.change.state
                 && relocation.kind == crate::snapshot::ChangeKind::Renamed
-                && let Some(origin) = selected.get(&relocation.origin)
+                && let Some(origin) = self.path.get(&relocation.origin)
             {
                 if source.change.staged == crate::snapshot::ChangeKind::Renamed {
                     ensure!(
@@ -220,8 +215,8 @@ impl WritePrecondition {
         };
         timing.insert("index", started.elapsed().as_micros());
         let started = Instant::now();
-        let mut path = Vec::new();
         let selected = action.paths();
+        let mut path = HashMap::with_capacity(selected.len());
         let actions = match action {
             GitWriteAction::Batch { action } => action.as_slice(),
             action => std::slice::from_ref(action),
@@ -230,8 +225,11 @@ impl WritePrecondition {
             .iter()
             .flat_map(|action| {
                 let policy = match action {
-                    GitWriteAction::Stage { .. } => WorktreePolicy::Current,
+                    GitWriteAction::Stage { .. } | GitWriteAction::StageAll { .. } => {
+                        WorktreePolicy::Current
+                    }
                     GitWriteAction::Unstage { .. }
+                    | GitWriteAction::UnstageAll { .. }
                     | GitWriteAction::Patch {
                         direction: PatchDirection::Unstage,
                         ..
@@ -266,13 +264,15 @@ impl WritePrecondition {
                 selected_index.remove(target).unwrap_or_default()
             };
             let worktree = worktree_policy.capture(repository, target, check)?;
-            path.push(PathPrecondition {
-                head_tracked: selected_head.contains(target),
-                worktree_policy,
-                path: target.clone(),
-                index,
-                worktree,
-            });
+            path.insert(
+                target.clone(),
+                PathPrecondition {
+                    head_tracked: selected_head.contains(target),
+                    worktree_policy,
+                    index,
+                    worktree,
+                },
+            );
         }
         timing.insert("selected_paths", started.elapsed().as_micros());
         let started = Instant::now();
@@ -294,10 +294,11 @@ impl WritePrecondition {
         timing.insert("index_recheck", started.elapsed().as_micros());
         let started = Instant::now();
         let mut current_index = bulk_index(repository, &inspected, check)?;
-        for target in &path {
+        for selected in &selected {
+            let target = &path[selected];
             ensure!(
                 target.worktree_policy == WorktreePolicy::Current
-                    || target.index == current_index.remove(&target.path).unwrap_or_default(),
+                    || target.index == current_index.remove(selected).unwrap_or_default(),
                 "target index changed while preparing write"
             );
             if let Some((stamp, _)) = &target.worktree {
@@ -309,7 +310,7 @@ impl WritePrecondition {
                                 .worktree_root
                                 .as_ref()
                                 .context("missing worktree")?,
-                            &target.path
+                            selected
                         )?,
                     "target changed while preparing write"
                 );
@@ -357,11 +358,7 @@ impl WritePrecondition {
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
         check()?;
-        let target = self
-            .path
-            .iter()
-            .find(|target| &target.path == path)
-            .context("target was not captured")?;
+        let target = self.path.get(path).context("target was not captured")?;
         ensure!(
             self.head == read_head(&repository.local_repository()?)?,
             "HEAD changed before target execution"
@@ -398,9 +395,9 @@ impl WritePrecondition {
         let inspected: Vec<_> = path
             .iter()
             .filter(|path| {
-                self.path.iter().any(|captured| {
-                    captured.path == **path && captured.worktree_policy != WorktreePolicy::Current
-                })
+                self.path
+                    .get(*path)
+                    .is_some_and(|captured| captured.worktree_policy != WorktreePolicy::Current)
             })
             .cloned()
             .collect();
@@ -408,8 +405,7 @@ impl WritePrecondition {
         for path in path {
             let captured = self
                 .path
-                .iter()
-                .find(|captured| &captured.path == path)
+                .get(path)
                 .context("chunk target was not captured")?;
             ensure!(
                 captured.worktree_policy == WorktreePolicy::Current
@@ -432,8 +428,7 @@ impl WritePrecondition {
 
     pub(super) fn tracked(&self, path: &RepositoryPath) -> bool {
         self.path
-            .iter()
-            .find(|target| &target.path == path)
+            .get(path)
             .is_some_and(|target| !target.index.is_empty() || target.head_tracked)
     }
 
@@ -449,11 +444,7 @@ impl WritePrecondition {
         {
             return (before_exists, after_exists);
         }
-        let target = self
-            .path
-            .iter()
-            .find(|target| &target.path == path)
-            .expect("captured patch target");
+        let target = self.path.get(path).expect("captured patch target");
         if matches!(
             direction,
             PatchDirection::Unstage | PatchDirection::DiscardStaged
@@ -504,11 +495,23 @@ pub(super) fn stageable_paths(
         }
     }
     let indexed = bulk_index(repository, &missing, check)?;
+    let missing: HashSet<_> = missing.into_iter().collect();
     Ok(path
         .iter()
         .filter(|target| !missing.contains(target) || indexed.contains_key(*target))
         .cloned()
         .collect())
+}
+
+/// Restrict small read-only Git queries at the source. Bulk callers filter the same records locally.
+fn select_read_paths(command: &mut std::process::Command, paths: &[RepositoryPath]) -> Result<()> {
+    if crate::reader::prefer_literal_paths(paths) {
+        command.arg("--");
+        for path in paths {
+            command.arg(resolve_argument(path)?);
+        }
+    }
+    Ok(())
 }
 
 fn bulk_index(
@@ -522,6 +525,7 @@ fn bulk_index(
     let selected: HashSet<&[u8]> = path.iter().map(RepositoryPath::raw).collect();
     let mut command = git_command(repository)?;
     command.args(["ls-files", "--stage", "-z"]);
+    select_read_paths(&mut command, path)?;
     let output = read_command(
         &mut command,
         CommandLimits {
@@ -577,6 +581,7 @@ fn bulk_head(
     let selected: HashSet<&[u8]> = path.iter().map(RepositoryPath::raw).collect();
     let mut command = git_command(repository)?;
     command.args(["ls-tree", "-r", "-z", "HEAD"]);
+    select_read_paths(&mut command, path)?;
     let output = read_command(
         &mut command,
         CommandLimits {

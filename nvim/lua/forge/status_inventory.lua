@@ -3,6 +3,35 @@ local kinds = { "unstaged", "staged", "conflicted", "ignored" }
 local function key(id) return "file:" .. string.format("%.0f", id) end
 local function group(kind) return kind == "untracked" and "unstaged" or kind end
 
+---Resolve moves from this step's base, never from a later queued revision.
+---@param delta table
+---@param lookup fun(id: integer): ForgeStatusFileRecord?
+---@return table
+function M.expand_moves(delta, lookup)
+  if not delta.moved or #delta.moved == 0 then return delta end
+  local removed, seen, files = {}, {}, {}
+  for _, id in ipairs(delta.removed) do removed[id] = true end
+  for _, file in ipairs(delta.file) do files[#files + 1], seen[file.id] = file, true end
+  for _, move in ipairs(delta.moved) do
+    local old, id, section = move[1], move[2], move[3]
+    local before = assert(lookup(old), "missing base file for section move")
+    assert(removed[old] and not removed[id] and not seen[id] and not lookup(id)
+      and ((section == "staged" and group(before.section) == "unstaged")
+        or (before.section == "staged" and group(section) == "unstaged")), "invalid file move")
+    removed[old], seen[id] = nil, true
+    local untracked, header = section == "untracked", before.header
+    -- Only the trailing unknown-count marker changes for new files crossing the index.
+    if untracked ~= before.untracked and before.stats.state == "unknown" then
+      assert(before.change == "added", "unexpected moved file kind")
+      header = { header[1], header[2] }
+      if untracked then header[3] = { text = " new", capture = "ForgeStatusPath" } end
+    end
+    files[#files + 1] = { id = id, generation = 1, section = section, untracked = untracked,
+      path = before.path, change = before.change, origin = before.origin, stats = before.stats, header = header }
+  end
+  return vim.tbl_extend("force", delta, { file = files, moved = {} })
+end
+
 -- Logical root positions count headers, not the physical rows in expanded bodies.
 function M.groups(session)
   local result = {}
@@ -66,7 +95,7 @@ end
 
 -- Represent each consecutive run of unchanged files by its final file. The
 -- renderer uses its actual fold endpoint while the splice skips the entire run.
-function M.plan(session, delta, bodies, validated_revision)
+function M.plan(session, delta, bodies, validated_revision, candidates)
   local previous = session.inventory
   assert(delta.document == session.document and delta.base == previous.revision and delta.next == (validated_revision or delta.base + 1),
     "status delta revision differs")
@@ -84,9 +113,23 @@ function M.plan(session, delta, bodies, validated_revision)
     assert(session.file[id] and not removed[id], "unknown or duplicate removed file")
     removed[id] = true
   end
+  local confirmed = {}
   for _, file in ipairs(delta.file) do
-    assert(not removed[file.id] and not changed[file.id], "conflicting file delta")
-    changed[file.id] = file
+    local id = file.id
+    assert(not removed[id] and not changed[id] and not confirmed[id], "conflicting file delta")
+    local model = session.file[id]
+    local before = model and model.record
+    if model and not bodies[id] and not (candidates and candidates[id])
+      and (before.generation == file.generation or not model.body and not model.recovering)
+      and before.section == file.section and before.path == file.path
+      and before.change == file.change and before.origin == file.origin and before.untracked == file.untracked
+      and type(file.generation) == "number" and file.generation >= before.generation
+      and file.generation % 1 == 0 and file.generation <= 9007199254740991
+      and vim.deep_equal(before.header, file.header) and vim.deep_equal(before.stats, file.stats) then
+      confirmed[id] = file
+    else
+      changed[id] = file
+    end
   end
   for id in pairs(bodies) do
     changed[id] = changed[id] or assert(session.file[id], "status update body has no file").record
@@ -185,7 +228,20 @@ function M.plan(session, delta, bodies, validated_revision)
   for id in pairs(removed) do assert(detached[id] and not attached[id], "removed file retained by section") end
   for id in pairs(detached) do assert(removed[id] or attached[id], "section dropped a live file") end
   for id in pairs(attached) do assert(not session.file[id] or detached[id], "duplicate live file in section") end
-  return { mini = mini, fields = fields, bands = bands, totals = totals, removed = removed, changed = changed }
+  return { mini = mini, fields = fields, bands = bands, totals = totals, removed = removed, changed = changed,
+    confirmed = confirmed }
+end
+
+---Adopt source identities only after validation, without replacing identical file headings.
+function M.confirm(session, confirmed)
+  for id, record in pairs(confirmed) do
+    local model = session.file[id]
+    if model.record.generation ~= record.generation then
+      model.count, model.count_retry_epoch, model.region = nil, nil, nil
+    end
+    model.record = record
+    if model.header.compact then model.header.record = record end
+  end
 end
 
 -- Queued controls can advance several revisions before a single redraw. Only
@@ -208,6 +264,9 @@ function M.combine(session, updates, receive_body)
     assert(step.document == session.document, "status update identity differs")
     if step.next > delta.next then
       assert(step.base == delta.next and step.next == step.base + 1, "status delta revision differs")
+      step = M.expand_moves(step, function(id)
+        if not retired[id] then return record[id] or (session.file[id] and session.file[id].record) end
+      end)
       delta.next = step.next
       local touched, replaced, limit = {}, {}, {}
       for _, id in ipairs(step.removed) do

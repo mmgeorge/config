@@ -45,6 +45,7 @@ function M.push(state, chunk)
   if type(chunk) ~= "string" then return true end
   local offset = 1
   while offset <= #chunk do
+    state.frame_started = state.frame_started or vim.uv.hrtime()
     local newline = chunk:find("\n", offset, true)
     local finish = newline and newline - 1 or #chunk
     local length = finish - offset + 1
@@ -62,10 +63,11 @@ function M.push(state, chunk)
     end
     if not newline then break end
     state.tail = state.tail + 1
-    state.queue[state.tail] = { line = table.concat(state.parts), bytes = state.partial_bytes + 1,
+    state.queue[state.tail] = { line = table.concat(state.parts), bytes = state.partial_bytes + 1, first_byte_at = state.frame_started,
       received_at = vim.uv.hrtime() }
     state.bytes = state.bytes + 1
     state.parts, state.partial_bytes = {}, 0
+    state.frame_started = nil
     offset = newline + 1
     schedule(state)
   end
@@ -111,10 +113,11 @@ drain = function(state)
       break
     end
     local decode_started = vim.uv.hrtime()
-    local ok, message, decode_error = pcall(state.options.decode, frame.line)
-    local timing = { received_at = frame.received_at, bytes = frame.bytes,
-      queue_wait_us = math.floor((decode_started - frame.received_at) / 1000),
-      decode_us = math.floor((vim.uv.hrtime() - decode_started) / 1000) }
+    local timing = { received_at = frame.received_at, first_byte_at = frame.first_byte_at, bytes = frame.bytes,
+      queue_wait_us = math.floor((decode_started - frame.received_at) / 1000) }
+    local details = state.options.measure_decode and state.options.measure_decode() and timing or nil
+    local ok, message, decode_error = pcall(state.options.decode, frame.line, details)
+    timing.decode_us = math.floor((vim.uv.hrtime() - decode_started) / 1000)
     if not ok or not message then
       fail(state, tostring(decode_error or message or "Invalid Forge frame"))
       return

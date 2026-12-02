@@ -124,6 +124,7 @@ pub(crate) fn delta(before: &crate::StatusSnapshot, after: &crate::StatusSnapsho
         }
     }
     StatusDelta {
+        moved: Vec::new(),
         diff_view: (before.diff_view != after.diff_view).then_some(after.diff_view),
         document: after.document.clone(),
         base: before.revision,
@@ -154,6 +155,81 @@ pub(crate) fn delta(before: &crate::StatusSnapshot, after: &crate::StatusSnapsho
     }
 }
 
+/// Merge sorted affected files with the existing inventory, recording base-relative runs.
+fn dense_order(
+    doc: &StatusDocument,
+    old: &[forge_buffer::identity::TargetId],
+    order: &[forge_buffer::identity::TargetId],
+    files: &std::collections::HashMap<forge_buffer::identity::TargetId, FileTarget>,
+) -> (Vec<forge_buffer::identity::TargetId>, Vec<SectionEdit>) {
+    use crate::document::section_rank;
+    use std::cmp::Ordering;
+    let replaced: HashSet<_> = old.iter().collect();
+    let mut merged = Vec::with_capacity(doc.order.len() - old.len() + order.len());
+    let mut edits: Vec<SectionEdit> = Vec::new();
+    let mut base_position = [0; 4];
+    let (mut left, mut right) = (0, 0);
+    while left < doc.order.len() || right < order.len() {
+        let prior = doc.order.get(left);
+        let next = order.get(right);
+        let comparison = match (prior, next) {
+            (Some(a), Some(b)) => {
+                let (a, b) = (&doc.file[a], &files[b]);
+                section_rank(a.section)
+                    .cmp(&section_rank(b.section))
+                    .then_with(|| a.record.path.raw().cmp(b.record.path.raw()))
+            }
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => break,
+        };
+        let take_old = comparison != Ordering::Greater;
+        let take_new = comparison != Ordering::Less;
+        let record = if take_old {
+            &doc.file[&doc.order[left]]
+        } else {
+            &files[&order[right]]
+        };
+        let kind = if record.section == StatusSection::Untracked {
+            StatusSection::Unstaged
+        } else {
+            record.section
+        };
+        let start = &mut base_position[usize::from(section_rank(kind))];
+        let retained =
+            prior == next || (take_old && !take_new && !replaced.contains(&doc.order[left]));
+        if !retained {
+            if edits
+                .last()
+                .is_none_or(|edit| edit.kind != kind || edit.start + edit.removed != *start)
+            {
+                edits.push(SectionEdit {
+                    kind,
+                    start: *start,
+                    removed: 0,
+                    file: Vec::new(),
+                });
+            }
+            let edit = edits.last_mut().expect("active section splice");
+            edit.removed += usize::from(take_old);
+            if take_new {
+                edit.file.push(files[&order[right]].id);
+            }
+        }
+        if take_new {
+            merged.push(order[right].clone());
+            right += 1;
+        } else if retained {
+            merged.push(doc.order[left].clone());
+        }
+        if take_old {
+            left += 1;
+            *start += 1;
+        }
+    }
+    (merged, edits)
+}
+
 /// Reconcile the observed sides of known paths. Positions in the emitted edits
 /// refer to the base order, even when several paths enter at the same offset.
 pub(crate) fn paths(
@@ -171,6 +247,8 @@ pub(crate) fn paths(
         &mut sequence,
     )?;
     let mut splices = BTreeMap::new();
+    let dense = (old.len().max(order.len()) >= doc.order.len().div_ceil(8))
+        .then(|| dense_order(doc, old, &order, &files));
     let mut unchanged = HashSet::new();
     let cost = |f: &FileTarget| {
         f.record.path.retained_bytes() * 4
@@ -195,7 +273,7 @@ pub(crate) fn paths(
                 );
                 next.generation = previous.generation + 1;
             }
-        } else {
+        } else if dense.is_none() {
             let kind = if previous.section == StatusSection::Untracked {
                 StatusSection::Unstaged
             } else {
@@ -215,7 +293,10 @@ pub(crate) fn paths(
             edit.removed += 1;
         }
     }
-    for id in &order {
+    for id in order
+        .iter()
+        .take(if dense.is_some() { 0 } else { order.len() })
+    {
         let file = &files[id];
         if doc.file.contains_key(id) {
             continue;
@@ -253,16 +334,22 @@ pub(crate) fn paths(
             }
         }
     }
-    for ((start, _), edit) in splices.iter().rev() {
-        doc.order.splice(
-            *start..start + edit.removed,
-            edit.file.iter().copied().map(file_target),
-        );
-    }
+    let edits = if let Some((merged, edits)) = dense {
+        doc.order = merged;
+        edits
+    } else {
+        for ((start, _), edit) in splices.iter().rev() {
+            doc.order.splice(
+                *start..start + edit.removed,
+                edit.file.iter().copied().map(file_target),
+            );
+        }
+        splices.into_values().collect()
+    };
     doc.sequence = sequence;
     doc.retained_bytes = bytes + files.values().map(cost).sum::<usize>();
     doc.file.extend(files);
-    Ok((splices.into_values().collect(), order))
+    Ok((edits, order))
 }
 fn same_source(previous: &FileTarget, next: &FileTarget) -> bool {
     if previous.section != next.section || previous.record.path != next.record.path {

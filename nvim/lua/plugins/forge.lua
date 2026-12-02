@@ -5,7 +5,7 @@ return {
     dependencies = { "folke/snacks.nvim" },
     keys = {
       { "A", function() require("forge.views.harness.editor_prompt").prefill() end,
-        mode = { "n", "x" }, desc = "Quote editor text in the active Harness prompt" },
+        mode = "x", desc = "Quote selected editor text in the active Harness prompt" },
       { "oa", function()
         local harness = require("forge.views.harness")
         if not harness.open_active() then harness.open() end

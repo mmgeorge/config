@@ -797,6 +797,7 @@ local function delta_snapshot(inventory, delta)
     local snapshot = vim.tbl_extend("force", inventory, { revision = counter(delta.next) })
     local file = {}
     for _, value in ipairs(inventory.file) do file[value.id] = value end
+    delta = require("forge.status_inventory").expand_moves(delta, function(id) return file[id] end)
     for _, id in ipairs(delta.removed) do file[id] = nil end
     for _, value in ipairs(delta.file) do file[value.id] = value end
     local section = {}
@@ -886,7 +887,7 @@ function M.apply_updates(session, updates)
       end
       local delta, validated
       if #main == 1 and main[1].delta.next > previous_inventory.revision then
-        delta = main[1].delta
+        delta = inventory.expand_moves(main[1].delta, function(id) return session.file[id] and session.file[id].record end)
         for _, delivery in ipairs(main[1].body) do
           assert(not bodies[delivery.file], "duplicate status body delivery")
           bodies[delivery.file] = delivery
@@ -897,7 +898,7 @@ function M.apply_updates(session, updates)
       end
       local children_changed = next(previous_snapshot) ~= nil
       if delta.next == previous_inventory.revision and not children_changed then return { kind = "Discarded" } end
-      local plan = inventory.plan(session, delta, bodies, validated)
+      local plan = inventory.plan(session, delta, bodies, validated, candidates)
       if children_changed then
         plan.previous_children = {}
         for owner, snapshot in pairs(previous_snapshot) do
@@ -911,7 +912,9 @@ function M.apply_updates(session, updates)
         return M.apply_snapshot(session, plan.mini)
       end
       if not children_changed and not next(plan.changed) and not next(plan.removed) and #delta.section == 0
-        and #(delta.section_edit or {}) == 0 and not optional(delta.head) and not optional(delta.context) then
+        and #(delta.section_edit or {}) == 0 and not optional(delta.head) and not optional(delta.context)
+        and not optional(delta.diff_view) then
+        inventory.confirm(session, plan.confirmed)
         session.inventory = require("forge.status_inventory").snapshot(session, plan.fields)
         session.revision, session.projection.source.revision = plan.fields.revision, plan.fields.revision
         session.publication_revision = session.publication_revision + 1

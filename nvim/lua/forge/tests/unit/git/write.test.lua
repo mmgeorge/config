@@ -155,4 +155,23 @@ T["native_git_write"] = function()
   eq(table.concat(operation_list, ","), "prepare,submit,cancel", { fail_reason = "uncertain cancellation acknowledged a recoverable outcome" })
 end
 
+T["status_flush_records_native_write_phases"] = function()
+  local perf = require("forge.infra.perf")
+  local writer = require("forge.git.write")
+  local recorded = {}
+  perf.enabled = function(scope) return scope == "diff" end
+  perf.event = function(_, event, fields) recorded[event] = fields end
+  require("forge.client").request = function(request, callback)
+    eq(request.params.operation, "trace")
+    callback({ host_id = "fixture", trace = { sequence = 1, events = {
+      { sequence = 1, phase = "settling_paths", operation_id = 17, elapsed_us = 3000,
+        phase_us = 2500, timing_us = { group_validation = 1250 } },
+    } } })
+  end
+  writer.flush_trace()
+  eq(recorded["git.write.timing.group_validation"].ms, 1.25)
+  eq(recorded["git.write.timing.group_validation"].operation_id, 17)
+  eq(recorded["git.write.native.settling_paths"].phase_ms, 2.5)
+end
+
 return T

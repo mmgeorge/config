@@ -37,6 +37,8 @@ struct HostInitialize {
     recovery_directory: Option<PathBuf>,
     status_ignored_directory: Option<PathBuf>,
     git_config_cache_path: Option<PathBuf>,
+    #[serde(default)]
+    status_delivery_timing: bool,
 }
 
 #[derive(Deserialize)]
@@ -335,6 +337,8 @@ enum StatusRequest {
     Input {
         input: forge_status::StatusInput,
         selection: Option<forge_status::StatusSelection>,
+        #[serde(default)]
+        accepted_via_event: bool,
     },
     CloseView {
         document: DocumentId,
@@ -542,7 +546,9 @@ fn decode_method(method: &str) -> Result<RoutedMethod> {
 }
 
 enum StatusSubscription {
-    Idle,
+    Idle {
+        delivery_timing: bool,
+    },
     Active {
         stop: tokio::sync::oneshot::Sender<()>,
         task: tokio::task::JoinHandle<Result<()>>,
@@ -560,7 +566,9 @@ impl HostRouter {
     pub(crate) fn new(host: Arc<ForgeRuntime>) -> Self {
         Self {
             host,
-            status_events: std::sync::Mutex::new(StatusSubscription::Idle),
+            status_events: std::sync::Mutex::new(StatusSubscription::Idle {
+                delivery_timing: false,
+            }),
         }
     }
 
@@ -611,11 +619,16 @@ impl HostRouter {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Forge status subscription owner poisoned"))?;
             match &*subscription {
-                StatusSubscription::Idle => {
+                StatusSubscription::Idle { delivery_timing } => {
                     let updates = self.host.status.subscribe_updates();
                     let (stop, stopped) = tokio::sync::oneshot::channel();
                     let sink = sink.clone();
-                    let task = tokio::spawn(forward_status_updates(sink, updates, stopped));
+                    let task = tokio::spawn(forward_status_updates(
+                        sink,
+                        updates,
+                        stopped,
+                        *delivery_timing,
+                    ));
                     *subscription = StatusSubscription::Active { stop, task };
                 }
                 StatusSubscription::Active { .. } => {}
@@ -894,12 +907,28 @@ impl HostRouter {
                     StatusRequest::OpenTarget { input } => {
                         serde_json::to_value(self.host.status.open_target(input).await?)?
                     }
-                    StatusRequest::Input { input, selection } => {
+                    StatusRequest::Input {
+                        input,
+                        selection,
+                        accepted_via_event,
+                    } => {
                         let discard = (input.action == "discard")
                             .then(|| (input.document.clone(), input.revision));
                         match self.host.status.act(input, selection).await? {
                             forge_status::StatusAction::Accepted(accepted, _) => {
-                                serde_json::to_value(accepted)?
+                                let serialization_started = std::time::Instant::now();
+                                let mut result = if accepted_via_event
+                                    && accepted.update.phase == "accepted"
+                                    && !accepted.update.resync
+                                {
+                                    json!({"operation_id":accepted.operation_id, "accepted_revision":accepted.update.delta.next,
+                                        "native_us":accepted.update.elapsed_us})
+                                } else {
+                                    serde_json::to_value(accepted)?
+                                };
+                                result["router_serialization_us"] =
+                                    json!(serialization_started.elapsed().as_micros());
+                                result
                             }
                             forge_status::StatusAction::Write(ticket) => {
                                 let outcome = ticket.finish().await?;
@@ -1436,43 +1465,55 @@ impl HostRouter {
                 let _ = stop.send(());
                 Ok(Some(task))
             }
-            StatusSubscription::Idle | StatusSubscription::Closed => Ok(None),
+            StatusSubscription::Idle { .. } | StatusSubscription::Closed => Ok(None),
         }
     }
 }
 
-pub(crate) fn validate_initialize(params: &Value) -> Result<()> {
-    let initialize: HostInitialize =
-        serde_json::from_value(params.clone()).context("decode Forge host handshake")?;
-    ensure!(
-        initialize.protocol_version == forge_protocol::WIRE_VERSION,
-        "Forge wire version mismatch"
-    );
-    if let Some(path) = initialize.git_config_cache_path {
+impl HostRouter {
+    /// Validate the handshake and select delivery diagnostics before the subscription starts.
+    pub(crate) fn configure_status_events(&self, params: &Value) -> Result<()> {
+        let initialize: HostInitialize =
+            serde_json::from_value(params.clone()).context("decode Forge host handshake")?;
         ensure!(
-            path.is_absolute(),
-            "Git configuration cache must be an absolute path"
+            initialize.protocol_version == forge_protocol::WIRE_VERSION,
+            "Forge wire version mismatch"
         );
+        if let Some(path) = initialize.git_config_cache_path {
+            ensure!(
+                path.is_absolute(),
+                "Git configuration cache must be an absolute path"
+            );
+        }
+        if let Some(directory) = initialize.recovery_directory {
+            ensure!(
+                directory.is_absolute(),
+                "GitHub recovery directory must be an absolute path"
+            );
+        }
+        if let Some(directory) = initialize.status_ignored_directory {
+            ensure!(
+                directory.is_absolute(),
+                "Status ignored directory must be an absolute path"
+            );
+        }
+        let mut subscription = self
+            .status_events
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Forge status subscription owner poisoned"))?;
+        let StatusSubscription::Idle { delivery_timing } = &mut *subscription else {
+            anyhow::bail!("Status subscription already started");
+        };
+        *delivery_timing = initialize.status_delivery_timing;
+        Ok(())
     }
-    if let Some(directory) = initialize.recovery_directory {
-        ensure!(
-            directory.is_absolute(),
-            "GitHub recovery directory must be an absolute path"
-        );
-    }
-    if let Some(directory) = initialize.status_ignored_directory {
-        ensure!(
-            directory.is_absolute(),
-            "Status ignored directory must be an absolute path"
-        );
-    }
-    Ok(())
 }
 
 async fn forward_status_updates(
     sink: MessageSender,
     mut updates: tokio::sync::broadcast::Receiver<Arc<forge_status::StatusUpdate>>,
     mut stopped: tokio::sync::oneshot::Receiver<()>,
+    delivery_timing: bool,
 ) -> Result<()> {
     use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
@@ -1497,7 +1538,7 @@ async fn forward_status_updates(
         };
         match update {
             Ok(update) => {
-                if let Err(error) = send_status_update(&sink, &update).await {
+                if let Err(error) = send_status_update(&sink, &update, delivery_timing).await {
                     sink.send_wait(Message::DocumentEvent(DocumentEvent {
                         document: update.document.0.clone(),
                         event: "status.resync".into(),
@@ -1523,35 +1564,70 @@ async fn forward_status_updates(
 async fn send_status_update(
     sink: &MessageSender,
     update: &forge_status::StatusUpdate,
+    delivery_timing: bool,
 ) -> Result<()> {
+    use forge_protocol::outbound::InlineDelivery;
+    use std::time::Instant;
+    let mut framing = (delivery_timing && matches!(update.phase, "accepted" | "settled"))
+        .then(forge_protocol::outbound::SendTiming::default);
+    let started = Instant::now();
+    let subscription_wait_us = started.duration_since(update.published_at).as_micros();
     let message = Message::DocumentEvent(DocumentEvent {
         document: update.document.0.clone(),
         event: "status.update".into(),
         payload: serde_json::to_value(update)?,
     });
-    if forge_protocol::outbound::encode(&message, forge_protocol::MAX_FRAME_BYTES).is_ok() {
-        sink.send_wait(message).await?;
-        return Ok(());
-    }
-    let _permit = sink.begin_transfer().await?;
-    let transfer = forge_protocol::transfer::JsonTransfer::new(&message)?;
-    let complete =
-        json!({"part_count": transfer.part_count(), "total_bytes": transfer.total_bytes()});
-    for part in transfer {
-        sink.send_wait(Message::DocumentEvent(DocumentEvent {
+    let value_us = started.elapsed().as_micros();
+    let mut size_probe_us = 0;
+    let mut transfer_wait_us = 0;
+    let mut transfer_encode_us = 0;
+    let message_bytes = match sink.send_inline(&message, framing.as_mut()).await? {
+        InlineDelivery::Sent { bytes } => bytes,
+        InlineDelivery::NeedsTransfer { probe_us } => {
+            size_probe_us = probe_us;
+            let waiting = Instant::now();
+            let _permit = sink.begin_transfer().await?;
+            transfer_wait_us = waiting.elapsed().as_micros();
+            let encoding = Instant::now();
+            let transfer = forge_protocol::transfer::JsonTransfer::new(&message)?;
+            transfer_encode_us = encoding.elapsed().as_micros();
+            let size = transfer.total_bytes();
+            let complete = json!({"part_count": transfer.part_count(), "total_bytes": size});
+            for part in transfer {
+                sink.send_wait_with_timing(
+                    Message::DocumentEvent(DocumentEvent {
+                        document: update.document.0.clone(),
+                        event: "document.part".into(),
+                        payload: serde_json::to_value(part)?,
+                    }),
+                    framing.as_mut(),
+                )
+                .await?;
+                tokio::task::yield_now().await;
+            }
+            sink.send_wait_with_timing(
+                Message::DocumentEvent(DocumentEvent {
+                    document: update.document.0.clone(),
+                    event: "document.complete".into(),
+                    payload: complete,
+                }),
+                framing.as_mut(),
+            )
+            .await?;
+            size
+        }
+    };
+    if let Some(framing) = framing {
+        sink.send_progress(Message::DocumentEvent(DocumentEvent {
             document: update.document.0.clone(),
-            event: "document.part".into(),
-            payload: serde_json::to_value(part)?,
-        }))
-        .await?;
-        tokio::task::yield_now().await;
+            event: "status.delivery_timing".into(),
+            payload: json!({"operation_id":update.operation_id, "phase":update.phase, "revision":update.delta.next,
+                "message_bytes":message_bytes, "file_count":update.delta.file.len(), "removed_count":update.delta.removed.len(),
+                "moved_count":update.delta.moved.len(), "splice_count":update.delta.section_edit.len(), "subscription_wait_us":subscription_wait_us,
+                "value_us":value_us, "size_probe_us":size_probe_us, "transfer_wait_us":transfer_wait_us,
+                "transfer_encode_us":transfer_encode_us, "framing":framing, "enqueue_total_us":started.elapsed().as_micros()}),
+        }))?;
     }
-    sink.send_wait(Message::DocumentEvent(DocumentEvent {
-        document: update.document.0.clone(),
-        event: "document.complete".into(),
-        payload: complete,
-    }))
-    .await?;
     Ok(())
 }
 

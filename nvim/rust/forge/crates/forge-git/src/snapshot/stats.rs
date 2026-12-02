@@ -56,6 +56,26 @@ pub(crate) fn collect(
     let mut unstaged_position = 0;
     let mut staged_position = unstaged_count;
     for path in paths {
+        let eligible_pairs =
+            usize::from(eligible(&path.change, false)) + usize::from(eligible(&path.change, true));
+        if eligible_pairs == 0 {
+            continue;
+        }
+        let mut opaque = false;
+        for source in path.change.source_paths() {
+            if batch.is_lfs(source, check)? {
+                opaque = true;
+                break;
+            }
+        }
+        if opaque {
+            path.change.staged_stats = LineStats::Unknown;
+            path.change.unstaged_stats = LineStats::Unknown;
+            path.analysis = Default::default();
+            timing.eligible_pairs += eligible_pairs;
+            timing.skipped_pairs += eligible_pairs;
+            continue;
+        }
         // Keep only this path's index allocation between its two comparisons.
         let mut index_content = None;
         for staged in [false, true] {

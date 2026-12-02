@@ -27,7 +27,7 @@ Lua prepares the candidate in scheduled slices. Closing the view, changing its
 text, or publishing a newer inventory prevents a late candidate from overwriting
 it. The final buffer write and cursor restoration run together on the editor thread.
 
-Expanding a file sends its handle through `StatusInput`. Rust acquires the source lazily and returns `BodyDelivery`, with a first body snapshot followed by patches under the body's own document identity. Initial demand gets the two verified sources, parses them, and requests a declaration comparison when their syntax handles support it. A parse failure returns a line diff with a diagnostic. After comparing, the service checks the repository generation for freshly read, prepared, and LFS sources. Projected index sources keep their own admission path.
+Expanding a file sends its handle through `StatusInput`. Rust acquires the source lazily and returns `BodyDelivery`, with a first body snapshot followed by patches under the body's own document identity. Initial demand gets the two verified sources, parses them, and requests a declaration comparison when their syntax handles support it. A parse failure returns a line diff with a diagnostic. After comparing, the service checks the repository generation for freshly read and prepared sources. Projected index sources keep their own admission path.
 
 Opening or refreshing the main Status inventory does not read file contents for line counts. Lua displays the paths first and requests counts from the Git worker in pages of 100 file headers. It prioritizes the cursor's page and starts prefetching another page when its first displayed header is within 100 buffer lines ahead. A jump skips intervening pages. Only one count request runs per view document, and its completion checks the file generation before painting a suffix. Count delivery does not rewrite the buffer, advance the document revision, or create a body. While building the folds, Lua records each file's last body or placeholder block and resolves fold ends directly from that index.
 
@@ -42,7 +42,7 @@ annotation-aware document renderer.
 
 When staging publishes a predicted index before its syntax is ready, the immediate body can use the line matcher. The background syntax task computes the supported declaration comparison before adopting the new body and counts under the document lock. Adoption verifies the file generation and both source identities. A hunk keeps its identity when both matchers produce the same edit.
 
-LFS-marked files use locally resolved text payloads rather than canonical pointers. Status bypasses cached pointer comparisons, skips syntax parsing and semantic declaration grouping, and keeps those diffs read-only. Stage, unstage, and discard reject LFS selections before publishing predicted edits, including collapsed files and selections spanning ordinary and LFS files. Missing or invalid payloads remain visible diagnostics; loading a diff never downloads content.
+Status lists files marked `filter=lfs` but does not inspect their contents. Count collection checks attributes before consulting its cache or reading sources. Expanding an LFS file shows a notice instead of loading either the pointer or the payload. Whole-file stage and unstage pass paths to Git, including when a section contains both ordinary and LFS files. Git applies its configured clean filter when staging. LFS files expose no line or hunk targets, and discard still rejects an LFS selection before writing.
 
 Repository invalidation during content acquisition or cached-analysis validation leaves the body deferred, not failed. Its delivery requests another demand without publishing an error body, so Lua retains the pending expansion and retries while the file remains requested. An unchanged-source refresh preserves that retryable state. Non-transient read failures and unsupported sources remain terminal diagnostics rather than automatic retry loops.
 
@@ -111,6 +111,22 @@ Headers keep their counts through mutations, because whole-file stage and unstag
 
 Stage and unstage use one native mutation journal per worktree, shared by every open Status document. Admission returns an `accepted` `StatusDelta` before Git runs, holding one confirmed observation and an ordered predicted index. A second action resolves against that prediction. Closing a view never releases an admitted write.
 
+The journal builds one set of affected paths per prediction. It uses that set to reuse loaded sources from either side of a file without scanning the write targets for every file. Git still receives targets in order. The writer looks up each target's precondition by raw path, and the journal indexes completed paths and observed records once when the write settles.
+
+For dense changes, the host merges the sorted affected files with the existing
+inventory in one walk and emits contiguous edits per section. Sparse changes
+still use indexed lookups. A subscribed Status editor gets the prediction
+through its document event and a small acknowledgement through its input request.
+
+An unfiltered whole-section write with unloaded sources captures its targets in
+display order. If those paths move one-to-one into an empty section, the host
+keeps that order instead of sorting a replacement inventory. The delta retires
+each source handle and gives the destination a fresh one. For a collapsed row
+with the same path, change, origin and counts, Lua reuses the base heading.
+It resolves each move against that step's base even when two queued updates
+share a redraw. Loaded bodies, overlapping sides and changed headings still
+use normal reconciliation. None of these display shortcuts authorize a write.
+
 Staging an already-staged selection, or unstaging an already-unstaged selection, completes without a write or an error. Inventory refreshes retain bounded selection history. Queued whole-file Ignore and Unignore actions can cross an unrelated revision change only after validating every original file's identity, section, source generation, and observed source. Section selections retain their original membership; newly appearing files are not added. Hunk selections and Discard keep their stricter revision checks.
 
 For Visual stage and unstage, Lua submits each selected visible body row. The
@@ -129,7 +145,30 @@ Each action has its own precondition:
 
 Every policy observes cancellation, deadlines, and HEAD validation. Metadata sampling cannot detect edits that preserve every sampled field.
 
-The writer groups adjacent compatible targets into commands of at most 256 paths and passes NUL-delimited pathspecs through stdin. A failed group marks all its targets uncertain, keeps completed earlier groups, and leaves later groups unstarted. After a write, the writer rereads the affected paths as literal names relative to the worktree root, even when the host started in a subdirectory. The coordinator adopts that observation and replays later edits through known byte transitions, cancelling an overlapping edit with a diagnostic. An unverified write quarantines conflicting writes until a read-only observation reconciles them, and a HEAD change cancels queued mutations.
+The writer sends adjacent compatible targets in one command regardless of file count. An unfiltered whole-section stage or unstage keeps its intent while queued. After earlier writes settle, replay updates its targets without converting it into a file selection. With a HEAD and no conflicts or Forge ignore markers, the writer can use the worktree root (`-- .`). Just before running Git it checks that the command would not include another changed path. Otherwise it sends the captured paths through stdin as NUL-delimited literals. The root command follows normal Git semantics if another process edits the checkout after that check.
+
+After a successful root stage or unstage, the writer confirms the index change
+with one whole-worktree status enumeration and one metadata sample. HEAD,
+index stamp, and repository generation must still match. This observation
+can age if another process edits the worktree. It is not proof of unchanged
+file contents for a subsequent hunk edit or discard. Those writes still check
+their own sources at execution.
+
+Failed or uncertain writes and writes to captured selections retain two verification
+passes. For captured selections the status reader and the writer's index and HEAD
+queries use literal paths when there are at most 100 and their names plus separators
+fit in 8 KiB. Otherwise they enumerate without pathspecs and filter by raw path
+in memory. This threshold changes how Forge reads, never which files it writes.
+A failed group marks all its targets uncertain, keeps completed earlier groups,
+and leaves later groups unstarted. An unverified write quarantines conflicting
+writes until a read-only observation reconciles them. A HEAD change cancels queued mutations.
+
+When confirmation changes a file's source generation but not its displayed heading, Lua updates the unloaded file's model and drops its old count without reinstalling its buffer row or folds. Loaded bodies that changed generation still go through normal body invalidation.
+
+Each verification metadata pass resolves the worktree root once, shares resolved
+parent directories among siblings, and checks their resolutions again before
+publishing. The next pass starts with an empty cache. Content reads and writes
+do not use these cached resolutions.
 
 Forge Ignore on a staged file unstages it first, including both rename endpoints, and saves the ignore marker only after the unstage completes.
 

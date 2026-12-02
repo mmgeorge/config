@@ -72,6 +72,7 @@ local host_unavailable_message = "Forge host stopped or restarted; refresh or re
 ---@field refresh_callback? table<integer, fun(success: boolean, failure?: string)>
 ---@field unsubscribe_document? fun()
 ---@field applied_operation? table<integer, integer>
+---@field awaiting_visible? table<integer, fun(at: integer)>
 ---@field diff_questions? ForgeStatusDiffQuestions
 ---@field count_pending? boolean Whether a cursor-driven count read is in flight.
 
@@ -84,6 +85,14 @@ local function host_current(state)
   if runner_for_test or not state.host_generation then return true end
   local client = require("forge.client")
   return state.host_generation == client.host_get_generation() and client.host_is_accepting()
+end
+
+local function accepted_visible(state, operation)
+  local now = vim.uv.hrtime()
+  local finish = state.awaiting_visible and state.awaiting_visible[operation]
+  if finish then finish(now) return end
+  state.applied_operation = state.applied_operation or {}
+  state.applied_operation[operation] = now
 end
 
 ---@param state ForgeNativeStatus
@@ -196,6 +205,7 @@ end
 
 ---@param state ForgeNativeStatus
 local function recover(state)
+  state.awaiting_visible = nil
   if state.recovering then return end
   state.recovering = true
   request(state, { operation = "snapshot", document = state.document }, function(result, failure)
@@ -247,6 +257,14 @@ local function view_for(state, window)
   return view
 end
 
+local function log_apply(update, result, started, applying, batch_size, dispatched)
+  require("forge.startup_log").write("status.delivery.apply", { document = update.document,
+    operation = update.operation_id, phase = update.phase, revision = update.delta.next,
+    callback_wait_us = dispatched and math.floor((started - dispatched) / 1000),
+    generations_us = math.floor((applying - started) / 1000), buffer_apply_us = math.floor((vim.uv.hrtime() - applying) / 1000),
+    batch_size = batch_size, status = result.kind, text_edits = result.edits, metadata_edits = result.metadata_edits })
+end
+
 local function apply_diff_updates(state, updates)
   local queued = state.diff_update or {}
   state.diff_update = nil
@@ -260,8 +278,11 @@ local function apply_diff_updates(state, updates)
     if update.resync then M.apply_update(state, update) else usable[#usable + 1] = update end
   end
   if #usable == 0 then return end
+  local started = vim.uv.hrtime()
   local generations = demand_generations(state, usable)
+  local applying = vim.uv.hrtime()
   local result = buffer.apply_updates(state.replica, usable)
+  if perf.enabled("diff") then log_apply(usable[#usable], result, started, applying, #usable) end
   if result.kind == "Desynchronized" then
     recover(state)
     for _, owner in pairs(state.replica.commit) do if owner.snapshot then recover_commit(state, owner) end end
@@ -271,6 +292,8 @@ local function apply_diff_updates(state, updates)
   retain_demand(state, generations)
   for _, update in ipairs(usable) do
     local owner = history.owner(state.replica, update.document)
+    if not owner and update.phase == "accepted" then accepted_visible(state, update.operation_id) end
+    if update.phase == "settled" and state.applied_operation then state.applied_operation[update.operation_id] = nil end
     for _, delivery in ipairs(update.body or {}) do
       state.done[owner and history.file_key(owner, delivery.file) or delivery.file] = delivery.more ~= true
     end
@@ -904,23 +927,33 @@ function M.action(state, action, visual)
   local function submit()
     log.write("status.action.submit", { document = state.document, action_id = action_id,
       elapsed_us = math.floor((vim.uv.hrtime() - action_started) / 1000) })
-    request(state, { operation = "input", input = captured, selection = selection }, function(result, request_failure)
+    request(state, { operation = "input", input = captured, selection = selection,
+      accepted_via_event = state.unsubscribe_document and (action == "stage" or action == "unstage") or nil }, function(result, request_failure)
       log.write("status.action.response", { document = state.document, action_id = action_id,
         operation = result and result.operation_id, error = request_failure,
+        router_serialization_us = result and result.router_serialization_us,
         elapsed_us = math.floor((vim.uv.hrtime() - action_started) / 1000) })
       if request_failure or not result then notice(request_failure or "Missing Git write outcome") return end
-      if result.update then
-        M.apply_update(state, result.update)
-        local visible = state.applied_operation and state.applied_operation[result.operation_id] or vim.uv.hrtime()
-        require("forge.startup_log").write("status.action.visible", { operation = result.operation_id, action = action, action_id = action_id,
-          elapsed_us = math.floor((visible - action_started) / 1000), native_us = result.update.elapsed_us })
-        log.watch_redraw(state.replica.buffer, state.document, input_at or action_started,
-          "status.action.redraw", { operation = result.operation_id, action = action, action_id = action_id })
-        vim.schedule(function()
-          log.write("status.action.loop_resumed", { document = state.document, action_id = action_id,
-            elapsed_us = math.floor((vim.uv.hrtime() - action_started) / 1000) })
-        end)
-        if state.applied_operation then state.applied_operation[result.operation_id] = nil end
+      if result.update or result.accepted_revision then
+        local function finish(visible)
+          log.write("status.action.visible", { operation = result.operation_id, action = action, action_id = action_id,
+            elapsed_us = math.floor((visible - action_started) / 1000), native_us = result.native_us or result.update.elapsed_us })
+          log.watch_redraw(state.replica.buffer, state.document, input_at or action_started,
+            "status.action.redraw", { operation = result.operation_id, action = action, action_id = action_id })
+          vim.schedule(function()
+            log.write("status.action.loop_resumed", { document = state.document, action_id = action_id,
+              elapsed_us = math.floor((vim.uv.hrtime() - action_started) / 1000) })
+          end)
+          if state.applied_operation then state.applied_operation[result.operation_id] = nil end
+          if state.awaiting_visible then state.awaiting_visible[result.operation_id] = nil end
+        end
+        if result.update then M.apply_update(state, result.update) end
+        local visible = state.applied_operation and state.applied_operation[result.operation_id]
+        if visible or result.update or state.replica.revision >= result.accepted_revision then finish(visible or vim.uv.hrtime())
+        else
+          state.awaiting_visible = state.awaiting_visible or {}
+          state.awaiting_visible[result.operation_id] = finish
+        end
         return
       end
       if not result.success then
@@ -960,8 +993,11 @@ end
 
 ---@param state ForgeNativeStatus
 ---@param update table
-function M.apply_update(state, update)
+function M.apply_update(state, update, dispatched)
   if not state.active or not host_current(state) then return end
+  if not runner_for_test and (update.phase == "accepted" or update.phase == "settled") then
+    require("forge.git.write").flush_trace()
+  end
   if state.diff_active then
     state.diff_update = state.diff_update or {}
     state.diff_update[#state.diff_update + 1] = update
@@ -975,8 +1011,13 @@ function M.apply_update(state, update)
     if owner then recover_commit(state, owner) else recover(state) end
     return
   end
+  local started = vim.uv.hrtime()
   local generations = demand_generations(state, {update})
+  local applying = vim.uv.hrtime()
   local result = buffer.apply_update(state.replica, update)
+  if perf.enabled("diff") and (update.phase == "accepted" or update.phase == "settled") then
+    log_apply(update, result, started, applying, 1, dispatched)
+  end
   if result.kind == "Desynchronized" then
     if owner then recover_commit(state, owner) else recover(state) end
     return
@@ -984,8 +1025,8 @@ function M.apply_update(state, update)
   if result.kind ~= "Applied" then return end
   require("forge.startup_log").watch_redraw(state.replica.buffer, state.document, vim.uv.hrtime(),
     "status.update.redraw", { operation = update.operation_id, phase = update.phase })
-  state.applied_operation = state.applied_operation or {}
-  if update.phase == "accepted" then state.applied_operation[update.operation_id] = vim.uv.hrtime() end
+  if not owner and update.phase == "accepted" then accepted_visible(state, update.operation_id) end
+  if update.phase == "settled" and state.applied_operation then state.applied_operation[update.operation_id] = nil end
   retain_demand(state, generations)
   for _, delivery in ipairs(update.body or {}) do
     state.done[owner and history.file_key(owner, delivery.file) or delivery.file] = delivery.more ~= true
@@ -1086,10 +1127,11 @@ function M.open(options)
   state.group = vim.api.nvim_create_augroup("ForgeNativeStatus" .. next_document, { clear = true })
   if not runner_for_test then
     state.unsubscribe_document = require("forge.client").document_events_subscribe(document, function(event, update, generation)
+      local dispatched = vim.uv.hrtime()
       vim.schedule(function()
         if not state.active or (state.host_generation and generation ~= state.host_generation) then return end
         if event == "status.resync" then recover(state)
-        elseif event == "status.update" then M.apply_update(state, update) end
+        elseif event == "status.update" then M.apply_update(state, update, dispatched) end
       end)
     end)
   end

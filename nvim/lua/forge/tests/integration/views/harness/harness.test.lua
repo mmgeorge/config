@@ -140,10 +140,12 @@ T["editor_ask_key_appends_to_the_active_draft_without_submitting"] = function()
   vim.api.nvim_set_current_win(source_window)
   vim.api.nvim_win_set_cursor(source_window, { 2, 0 })
   keymap.feed("A<Esc>")
+  eq(vim.api.nvim_get_current_win(), source_window)
+  keymap.feed("VA<Esc>")
   eq(vim.api.nvim_get_current_win(), active.composer_win)
   eq(buffer.lines(active.composer_buf), {
     "Draft already in progress", "", "File: " .. source_path, "Location: line 1", "", "> name", "",
-    "File: " .. source_path, "Location: line 2, byte column 1", "", "> console.log(name)", "", "",
+    "File: " .. source_path, "Location: line 2", "", "> console.log(name)", "", "",
   })
   eq(buffer.text(other.composer_buf), "Leave this draft alone")
   eq(buffer.lines(source), { "const name = 'example'", "console.log(name)" })

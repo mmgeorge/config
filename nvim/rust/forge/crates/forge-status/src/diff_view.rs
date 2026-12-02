@@ -241,6 +241,7 @@ impl StatusService {
                         remember(current, version);
                         update.push(StatusUpdate {
                             document: current.id.clone(),
+                            published_at: Instant::now(),
                             delta: crate::reconcile::delta(&before, &current.snapshot()),
                             body,
                             operation_id: 0,

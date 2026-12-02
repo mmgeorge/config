@@ -53,8 +53,10 @@ local function excerpt(buffer, command)
   return location, lines
 end
 
----Append the current buffer excerpt to the active session without submitting it.
+---Append the characterwise or linewise selection to the active session without submitting it.
 function M.prefill()
+  local mode = vim.fn.mode()
+  if mode ~= "v" and mode ~= "V" then return end
   local buffer = vim.api.nvim_get_current_buf()
   local filetype = vim.bo[buffer].filetype
   if filetype == "ForgeHarnessInput" then vim.cmd("startinsert!") return end
@@ -73,7 +75,7 @@ function M.prefill()
   }
   if vim.bo[buffer].modified then source[#source + 1] = "The editor excerpt includes unsaved changes." end
   source[#source + 1] = ""
-  if vim.fn.mode():match("^[vV\22]") then vim.cmd("normal! " .. vim.keycode("<Esc>")) end
+  vim.cmd("normal! " .. vim.keycode("<Esc>"))
   require("forge.views.harness").open_active(function(state)
     local composer, window = state.composer_buf, state.composer_win
     if not (state.session and state.session.id == destination and composer and window

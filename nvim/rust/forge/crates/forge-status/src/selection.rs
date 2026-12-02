@@ -133,7 +133,7 @@ pub(crate) struct SelectedSource {
     pub(crate) old_syntax: Option<SyntaxHandle>,
     pub(crate) new_syntax: Option<SyntaxHandle>,
     pub(crate) prepared: Option<forge_git::snapshot::PreparedAnalysis>,
-    pub(crate) projected: Option<ProjectedIndex>,
+    pub(crate) projected: Option<Arc<ProjectedIndex>>,
     pub(crate) generation: u64,
     pub(crate) body_revision: Option<DocumentRevision>,
     pub(crate) block: HashMap<BlockId, Vec<TargetRange>>,
@@ -160,7 +160,7 @@ impl SelectedSource {
                     &self.observed.change,
                     self.section,
                     self.prepared.as_ref(),
-                    self.projected.as_ref(),
+                    self.projected.as_deref(),
                 )
                 .await
             {

@@ -13,11 +13,14 @@ function M.encode_request(id, method, params, session_id)
 end
 
 ---@param line string
+---@param timing? table Optional breakdown of the single existing decode pass.
 ---@return table?
 ---@return string?
-function M.decode_message(line)
+function M.decode_message(line, timing)
   local ok, message = pcall(function()
+    local started = timing and vim.uv.hrtime() or 0
     local value = vim.json.decode(line)
+    if timing then timing.json_us = math.floor((vim.uv.hrtime() - started) / 1000) end
     assert(type(value) == "table", "expected a message object")
     local identity_key, channel
     for key, name in pairs({ id = "response", request_id = "request", document = "document", session_id = "session" }) do
@@ -53,7 +56,9 @@ function M.decode_message(line)
         elseif type(item) == "table" then normalize(item) end
       end
     end
+    started = timing and vim.uv.hrtime() or 0
     normalize(value)
+    if timing then timing.normalize_us = math.floor((vim.uv.hrtime() - started) / 1000) end
     return value
   end)
   if not ok then return nil, "Invalid Forge host message: " .. tostring(message) end

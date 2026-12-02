@@ -12,6 +12,7 @@ local MAX_COUNTER = 9007199254740991
 ---@field finished? boolean
 ---@field started_at? integer
 ---@field accept_us? integer
+---@field delivery? table<string, number> Aggregate Status receive timing, present only with diff logging enabled.
 
 local function counter(value, minimum, maximum)
   return type(value) == "number" and value >= minimum and value <= maximum and value == math.floor(value)

@@ -89,8 +89,8 @@ replaying an uncertain prompt.
 
 ## Editor prompts
 
-Press `A` in a regular buffer to open the active session and append the current
-line or exact Visual selection to its composer. Forge adds the file or buffer
+In a regular buffer, select text with `v` or whole lines with `V`, then press `A`
+to append the selection to the active session's composer. Forge adds the file or buffer
 name and source line numbers, keeps any existing draft, and leaves the prompt
 unsent. Buffer-local ForgeStatus, timeline, and Plan Review bindings keep their
 own behavior. Activate a session first if none is active.
@@ -133,6 +133,12 @@ whole line. Select both sides of a replacement to move both changes. Context
 rows and hidden fold contents carry no line edits. In Normal mode, `S` and `U`
 act on the hunk or file under the cursor. `I` ignores whole files in Forge,
 including when invoked from a Visual selection.
+
+Use `S` on **Unstaged changes** or `U` on **Staged changes** for a whole
+section. An unfiltered section can use Git's worktree-root operation when
+its selection covers all eligible changes, even when queued behind another
+write. Forge checks that coverage when it runs the command. File, hunk, and
+Visual selections never become whole-worktree operations.
 
 ### Stashes
 
@@ -197,11 +203,10 @@ syntax colors and hunk context. A syntax failure reports the error and still sho
 An expanded editable file's heading counts the additions and removals in Forge's loaded
 comparison. Those counts can change when matching by declaration exposes moved lines.
 
-Text LFS files show read-only line diffs without syntax highlighting or semantic
-declaration grouping. Forge resolves pointers from local LFS storage and supports
-UTF-8 content without NUL bytes; it does not download missing objects. Missing or
-corrupt objects and unsupported content produce diagnostics. Stage, unstage, and
-discard reject selections containing LFS files.
+Use `S` or `U` on a Git LFS file heading or a whole section to stage or unstage it.
+A section can contain both ordinary and LFS files. Git handles LFS filters when
+staging. ForgeStatus shows no diff or line counts for LFS files, so there are no
+hunks or lines to select. Discard still rejects selections containing LFS files.
 
 Completed stage and unstage actions invalidate the native Git index cache before
 settlement. Files retain their settled section even when the replacement index has

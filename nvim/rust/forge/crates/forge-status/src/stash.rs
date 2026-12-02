@@ -156,7 +156,7 @@ impl StatusService {
             .writer
             .reserve(repository, GitWriteAction::Stash(Box::new(action)))?;
         if let Some((head, observation)) = expected {
-            intent.validate_observed_sources(&head, &observation)?;
+            intent.validate_observed_sources(&head, observation)?;
         }
         let ticket = self.writer.submit(intent)?;
         let outcome = ticket.finish().await?;

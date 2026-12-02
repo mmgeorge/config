@@ -8,6 +8,86 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["compact_moves_resolve_against_each_queued_revision"] = function()
+  local render = require("forge.status_render")
+  local replica = render.open("compact-section", { notice = function() end })
+  MiniTest.finally(function() pcall(render.close, replica) end)
+  local snapshot = fixture.snapshot(replica.document)
+  assert(render.apply_snapshot(replica, snapshot).kind == "Applied")
+  local function event(base, old, id, from, to)
+    return { document = replica.document, body = {}, delta = { document = replica.document,
+      base = base, next = base + 1, removed = { old }, file = {}, moved = { { old, id, to } },
+      section = {}, section_edit = { { kind = from, start = 0, removed = 1, file = {} },
+        { kind = to, start = 0, removed = 0, file = { id } } }, pending = {} } }
+  end
+  local first = event(0, 1, 2, "unstaged", "staged")
+  local second = event(1, 2, 3, "staged", "unstaged")
+  eq(render.apply_updates(replica, { first, second }).kind, "Applied")
+  eq(replica.file[3].record, vim.tbl_extend("force", snapshot.file[1], { id = 3 }))
+  eq(replica.file[1], nil)
+  eq(replica.file[2], nil)
+  local invalid = event(2, 3, 4, "unstaged", "staged")
+  invalid.delta.moved[1][1] = 77
+  eq(render.apply_update(replica, invalid).kind, "Desynchronized")
+  eq(replica.revision, 2)
+end
+
+T["moving_untracked_headings_updates_marker_but_not_counts_or_base"] = function()
+  local expand = require("forge.status_inventory").expand_moves
+  for _, exact in ipairs({ false, true }) do
+    local original = fixture.file("new.txt", 1)
+    original.change, original.untracked, original.section = "added", true, "untracked"
+    original.header[1] = { text = "New", capture = "ForgeStatusFileNew" }
+    if exact then
+      original.stats = { state = "exact", added = 1, deleted = 0 }
+      original.header[3] = { text = "+1", capture = "ForgeAddRange" }
+    else original.header[3] = { text = " new", capture = "ForgeStatusPath" } end
+    local function move(record, id, section)
+      return expand({ file = {}, moved = { { record.id, id, section } }, removed = { record.id } },
+        function(key) if key == record.id then return record end end).file[1]
+    end
+    local staged = move(original, 2, "staged")
+    eq(staged.untracked, false)
+    eq(#staged.header, exact and 3 or 2)
+    eq(move(staged, 3, "untracked"), vim.tbl_extend("force", original, { id = 3 }))
+    eq(#original.header, 3)
+  end
+end
+
+T["confirmation_updates_generations_without_reinstalling_collapsed_rows"] = function()
+  local render = require("forge.status_render")
+  local replica = render.open("confirmed-rows", { notice = function() end })
+  MiniTest.finally(function() pcall(render.close, replica) end)
+  local snapshot = fixture.snapshot(replica.document)
+  for i = 2, 200 do
+    snapshot.file[i], snapshot.section[1].file[i] = fixture.file("file-" .. i, i), i
+  end
+  assert(render.apply_snapshot(replica, snapshot).kind == "Applied")
+  local header = replica.file[42].header
+  replica.file[42].count = {}
+  local function confirmation(base, rename)
+    local files = vim.deepcopy(snapshot.file)
+    for _, file in ipairs(files) do file.generation = base + 2 end
+    if rename then
+      files[1].path = "renamed"
+      files[1].header = fixture.header("renamed")
+    end
+    return render.apply_patch(replica, { document = replica.document, base = base, next = base + 1,
+      file = files, section = {}, removed = {}, pending = {} })
+  end
+  local tick = vim.api.nvim_buf_get_changedtick(replica.buffer)
+  local same = confirmation(0, false)
+  eq(same.kind, "Applied")
+  eq(same.metadata_edits, 0)
+  eq(vim.api.nvim_buf_get_changedtick(replica.buffer), tick)
+  local mixed = confirmation(1, true)
+  eq(mixed.kind, "Applied")
+  assert(mixed.metadata_edits < 10 and replica.file[42].header == header)
+  eq(replica.file[42].record.generation, 3)
+  eq(replica.file[42].count, nil)
+  assert(vim.tbl_contains(buffer_support.lines(replica.buffer), "Modified renamed"))
+end
+
 T["queued_splices_publish_once_and_revision_gaps_leave_rows_intact"] = function()
   local render = require("forge.status_render")
   local replica = render.open("queued-splices", { notice = function() end })

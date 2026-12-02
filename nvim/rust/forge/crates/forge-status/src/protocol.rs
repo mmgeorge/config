@@ -107,6 +107,10 @@ pub struct StatusDelta {
     pub base: DocumentRevision,
     pub next: DocumentRevision,
     pub removed: Vec<u64>,
+    /// Reuse a retired heading for a fresh generation-one handle on the opposite side.
+    /// Each tuple contains the base handle, new handle and destination section.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub moved: Vec<(u64, u64, StatusSection)>,
     pub file: Vec<StatusFile>,
     pub section: Vec<StatusSectionRecord>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

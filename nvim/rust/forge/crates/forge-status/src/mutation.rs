@@ -54,6 +54,9 @@ struct PreparedContext {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct StatusUpdate {
+    /// Host-local origin for the subscription delivery timer, never sent to the editor.
+    #[serde(skip)]
+    pub published_at: Instant,
     pub document: DocumentId,
     pub delta: crate::StatusDelta,
     pub body: Vec<BodyDelivery>,
@@ -68,7 +71,7 @@ pub struct StatusUpdate {
 #[derive(Clone, Debug, Serialize)]
 pub struct StatusActionAccepted {
     pub operation_id: u64,
-    pub update: StatusUpdate,
+    pub update: Arc<StatusUpdate>,
 }
 
 pub enum StatusOperationTicket {
@@ -113,7 +116,7 @@ pub(crate) struct WorktreeJournal {
     confirmed_source: HashMap<RepositoryPath, SourceVersion>,
     head_source: HashMap<RepositoryPath, SourceVersion>,
     worktree_source: HashMap<RepositoryPath, SourceVersion>,
-    projected: HashMap<RepositoryPath, ProjectedIndex>,
+    projected: HashMap<RepositoryPath, Arc<ProjectedIndex>>,
     pending: VecDeque<PendingMutation>,
     transition: VecDeque<(RepositoryPath, AppliedEdit)>,
     running: bool,
@@ -129,6 +132,7 @@ impl WorktreeJournal {
 
 struct PendingMutation {
     operation: OperationId,
+    whole_section: bool,
     intent: Option<GitWriteIntent>,
     target: Vec<MutationTarget>,
     completion: watch::Sender<Option<Arc<WriteOutcome>>>,
@@ -426,7 +430,7 @@ impl SelectionVersion {
         document: &StatusDocument,
         files: impl Iterator<Item = &'a FileTarget>,
     ) -> Self {
-        let mut file_map = HashMap::new();
+        let mut file_map = HashMap::with_capacity(files.size_hint().0);
         let mut target = HashMap::new();
         for file in files {
             file_map.insert(file.id, SelectedSource::capture(file, &document.hunk));
@@ -465,16 +469,11 @@ impl SelectionVersion {
                     }
                 }
                 StatusLocation::Section { section } => {
-                    let start = document.section_start(*section);
-                    for target in &document.order[start..] {
-                        let file = &document.file[target];
-                        if crate::document::section_rank(file.section)
-                            != crate::document::section_rank(*section)
-                        {
-                            break;
-                        }
-                        ids.extend(document.path_targets(&file.record.path));
-                    }
+                    let paths = document
+                        .section_files(*section)
+                        .map(|id| &document.file[id].record.path)
+                        .collect();
+                    ids.extend(document.affected_targets(&paths));
                 }
                 _ => {}
             }
@@ -610,7 +609,9 @@ fn contains(target: &TargetRange, position: TextPosition) -> bool {
 }
 
 fn empty() -> SourceVersion {
-    SourceVersion::empty(Representation::GitCanonical)
+    static EMPTY: std::sync::LazyLock<SourceVersion> =
+        std::sync::LazyLock::new(|| SourceVersion::empty(Representation::GitCanonical));
+    EMPTY.clone()
 }
 
 fn object_state(record: &PathRecord) -> (ObjectState, ObjectState) {
@@ -797,15 +798,12 @@ impl StatusService {
             !selected.is_empty(),
             "select files, hunks, or changed lines for the stash"
         );
-        crate::source::ensure_writable(
+        crate::source::ensure_non_lfs(
             &self.store,
             repository,
             selected
                 .keys()
-                .map(|id| {
-                    let file = &version.file[id];
-                    (file.observed.change.path.clone(), file.analysis.clone())
-                })
+                .flat_map(|id| version.file[id].observed.change.source_paths().cloned())
                 .collect(),
         )
         .await?;
@@ -974,7 +972,7 @@ impl StatusService {
     ) -> Result<(StatusActionAccepted, StatusOperationTicket)> {
         let started = Instant::now();
         let owner = self.get(&input.document)?;
-        let (repository, head, mut version) = {
+        let (repository, head, mut version, whole_worktree, ordered) = {
             let mut document = owner.lock().await;
             document._admission.check()?;
             input.validate()?;
@@ -989,7 +987,62 @@ impl StatusService {
                     .is_none_or(|sequence| *sequence < input.sequence),
                 "status input sequence was already accepted"
             );
-            let version = if input.revision == document.revision {
+            let whole_worktree = selection.is_none()
+                && input.revision == document.revision
+                && document.local_path.is_none()
+                && document.ignored.is_empty()
+                && document
+                    .section_files(StatusSection::Conflicted)
+                    .next()
+                    .is_none()
+                && document.diff_view.committed().visibility == DiffVisibility::All
+                && matches!(
+                    (&input.action[..], &input.location),
+                    (
+                        "stage",
+                        StatusLocation::Section {
+                            section: StatusSection::Unstaged
+                        }
+                    ) | (
+                        "unstage",
+                        StatusLocation::Section {
+                            section: StatusSection::Staged
+                        }
+                    )
+                );
+            let ordered = if let StatusLocation::Section { section } = input.location
+                && whole_worktree
+                && document
+                    .file
+                    .values()
+                    .all(|f| f.projection.analysis().is_none())
+            {
+                Some(
+                    document
+                        .section_files(section)
+                        .map(|id| {
+                            let file = &document.file[id];
+                            MutationTarget {
+                                observed: observed(file),
+                                section: file.section,
+                                stage: section == StatusSection::Unstaged,
+                                edit: None,
+                                source: None,
+                                after_exists: if section == StatusSection::Unstaged {
+                                    file.record.worktree_mode.is_some()
+                                } else {
+                                    object_state(&file.record).0.mode != 0
+                                },
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                None
+            };
+            let version = if ordered.is_some() {
+                SelectionVersion::capture_files(&document, std::iter::empty())
+            } else if input.revision == document.revision {
                 SelectionVersion::for_input(&document, &input, selection.as_ref())
             } else {
                 SelectionVersion::historical(&document, input.revision)?
@@ -999,6 +1052,8 @@ impl StatusService {
                 Arc::clone(&document.repository),
                 document.observed_head.clone(),
                 version,
+                whole_worktree,
+                ordered,
             )
         };
         let mut selected = HashMap::new();
@@ -1010,28 +1065,50 @@ impl StatusService {
             for location in selection.target {
                 version.select(&location, SelectionUnit::Line, &mut selected)?;
             }
-        } else {
+        } else if ordered.is_none() {
             version.select(&input.location, SelectionUnit::Hunk, &mut selected)?;
         }
-        crate::source::ensure_writable(
-            &self.store,
-            &repository,
-            selected
-                .keys()
-                .map(|id| {
-                    let source = &version.file[id];
-                    (source.observed.change.path.clone(), source.analysis.clone())
-                })
-                .collect(),
-        )
-        .await?;
+        // Collapsed whole-file actions need only a Git pathspec. Check attributes
+        // when an action would capture, classify or reuse content for prediction.
+        let paths: Vec<_> = selected
+            .iter()
+            .filter(|(id, choice)| {
+                !choice.whole
+                    || choice.requires_comparison(version.visibility)
+                    || version.file[id].analysis.is_some()
+            })
+            .flat_map(|(id, _)| version.file[id].observed.change.source_paths().cloned())
+            .collect();
+        let opaque: HashSet<_> = if paths.is_empty() {
+            HashSet::new()
+        } else {
+            repository
+                .lfs_paths(&self.store, paths)
+                .await?
+                .value
+                .into_iter()
+                .collect()
+        };
         for (id, selected) in &selected {
+            let file = version
+                .file
+                .get_mut(id)
+                .context("selected source expired")?;
+            if file
+                .observed
+                .change
+                .source_paths()
+                .any(|path| opaque.contains(path))
+            {
+                ensure!(
+                    selected.whole,
+                    "Git LFS files can only be staged or unstaged as whole files"
+                );
+                file.analysis = None;
+                continue;
+            }
             if selected.requires_comparison(version.visibility) {
-                version
-                    .file
-                    .get_mut(id)
-                    .context("selected source expired")?
-                    .prepare_comparison(self, &repository, selected.whole)
+                file.prepare_comparison(self, &repository, selected.whole)
                     .await?;
             }
         }
@@ -1063,7 +1140,8 @@ impl StatusService {
         }
         state.repository = Some(Arc::clone(&repository));
         state.head = Some(head.clone());
-        let mut target = Vec::new();
+        let sorted = ordered.is_some();
+        let mut target = ordered.unwrap_or_default();
         for (id, raw) in selected {
             let source = &version.file[&id];
             let stage = input.action == "stage";
@@ -1154,6 +1232,7 @@ impl StatusService {
             let (_, receiver) = watch::channel(Some(outcome));
             let update = StatusUpdate {
                 document: input.document,
+                published_at: Instant::now(),
                 delta,
                 body: Vec::new(),
                 operation_id: 0,
@@ -1165,23 +1244,30 @@ impl StatusService {
             return Ok((
                 StatusActionAccepted {
                     operation_id: 0,
-                    update,
+                    update: Arc::new(update),
                 },
                 StatusOperationTicket::Pending(receiver),
             ));
         }
-        target.sort_by(|left, right| {
-            left.observed
-                .change
-                .path
-                .raw()
-                .cmp(right.observed.change.path.raw())
-        });
+        if !sorted {
+            target.sort_by(|left, right| {
+                left.observed
+                    .change
+                    .path
+                    .raw()
+                    .cmp(right.observed.change.path.raw())
+            });
+        }
         let action = write_action(&target)?;
+        let action = if whole_worktree {
+            action.for_worktree_section()?
+        } else {
+            action
+        };
         let mut intent = self.writer.reserve(Arc::clone(&repository), action)?;
         intent.validate_observed_sources(
             &head,
-            &target
+            target
                 .iter()
                 .map(|target| target.observed.clone())
                 .collect::<Vec<_>>(),
@@ -1204,14 +1290,10 @@ impl StatusService {
                 .clone()
                 .context("ignored paths require worktree")?;
             intent.set_settlement_handler(Arc::new(move |outcome| {
+                let succeeded = completed_paths(outcome);
                 let completed: Vec<_> = private_path
                     .iter()
-                    .filter(|path| {
-                        outcome.target.iter().any(|target| {
-                            target.path.as_ref() == Some(path)
-                                && target.completion == TargetCompletion::Completed
-                        })
-                    })
+                    .filter(|path| succeeded.contains(*path))
                     .cloned()
                     .collect();
                 let expected = completed.iter().cloned().collect();
@@ -1219,34 +1301,55 @@ impl StatusService {
             }))?;
         }
         let operation = intent.operation();
+        self.store.writes.timed_phase(
+            operation,
+            "status_prediction",
+            std::collections::BTreeMap::from([(
+                "admission_before_prediction",
+                started.elapsed().as_micros(),
+            )]),
+        );
         let (completion, receiver) = watch::channel(None);
-        let mut prediction = prediction_copy(&state);
+        // Partial edits can fail. Only those need a scratch copy to roll back the journal.
+        let mut scratch = target
+            .iter()
+            .any(|t| t.edit.is_some())
+            .then(|| prediction_copy(&state));
+        let prediction = scratch.as_mut().unwrap_or(&mut state);
+        if prediction.confirmed.is_empty() {
+            prediction.confirmed.reserve(target.len());
+        }
+        if prediction.projected.is_empty() {
+            prediction.projected.reserve(target.len());
+        }
+        let affected: HashSet<_> = target
+            .iter()
+            .map(|target| target.observed.change.path.clone())
+            .collect();
         for source in version.file.values() {
-            if !target
-                .iter()
-                .any(|target| target.observed.change.path == source.observed.change.path)
-            {
+            let Some(analysis) = &source.analysis else {
+                continue;
+            };
+            let path = &source.observed.change.path;
+            if !affected.contains(path) {
                 continue;
             }
-            if let Some(analysis) = &source.analysis {
-                let path = source.observed.change.path.clone();
-                if source.section == StatusSection::Staged {
+            if source.section == StatusSection::Staged {
+                prediction
+                    .head_source
+                    .entry(path.clone())
+                    .or_insert_with(|| analysis.source().old.clone());
+            } else {
+                prediction
+                    .worktree_source
+                    .entry(path.clone())
+                    .or_insert_with(|| analysis.source().new.clone());
+                let (head, index) = object_state(&source.observed.change);
+                if head == index {
                     prediction
                         .head_source
-                        .entry(path)
-                        .or_insert_with(|| analysis.source().old.clone());
-                } else {
-                    prediction
-                        .worktree_source
                         .entry(path.clone())
-                        .or_insert_with(|| analysis.source().new.clone());
-                    let (head, index) = object_state(&source.observed.change);
-                    if head == index {
-                        prediction
-                            .head_source
-                            .entry(path)
-                            .or_insert_with(|| analysis.source().old.clone());
-                    }
+                        .or_insert_with(|| analysis.source().old.clone());
                 }
             }
         }
@@ -1275,20 +1378,19 @@ impl StatusService {
                         .or_insert_with(|| candidate.clone());
                 }
             }
-            apply_prediction(&mut prediction, selected)?;
+            apply_prediction(prediction, selected)?;
         }
-        state.confirmed = prediction.confirmed;
-        state.confirmed_source = prediction.confirmed_source;
-        state.head_source = prediction.head_source;
-        state.worktree_source = prediction.worktree_source;
-        state.projected = prediction.projected;
-        state.transition = prediction.transition;
-        let affected: HashSet<_> = target
-            .iter()
-            .map(|target| target.observed.change.path.clone())
-            .collect();
+        if let Some(prediction) = scratch {
+            state.confirmed = prediction.confirmed;
+            state.confirmed_source = prediction.confirmed_source;
+            state.head_source = prediction.head_source;
+            state.worktree_source = prediction.worktree_source;
+            state.projected = prediction.projected;
+            state.transition = prediction.transition;
+        }
         state.pending.push_back(PendingMutation {
             operation,
+            whole_section: whole_worktree,
             intent: Some(intent),
             target,
             completion,
@@ -1296,11 +1398,12 @@ impl StatusService {
             document: input.document.clone(),
             omitted: Vec::new(),
         });
+        self.store.writes.phase(operation, "status_projection");
         let updates = self
             .project_mutations(
                 &mut state,
                 &affected,
-                operation.value(),
+                operation,
                 "accepted",
                 Vec::new(),
                 started,
@@ -1311,15 +1414,15 @@ impl StatusService {
                 .into_iter()
                 .find(|update| update.document == input.document)
                 .unwrap_or_else(|| {
-                    recovery_update(
+                    Arc::new(recovery_update(
                         &input.document,
                         operation.value(),
                         "accepted",
                         Vec::new(),
                         started,
-                    )
+                    ))
                 }),
-            Err(error) => recovery_update(
+            Err(error) => Arc::new(recovery_update(
                 &input.document,
                 operation.value(),
                 "accepted",
@@ -1327,8 +1430,9 @@ impl StatusService {
                     "Action accepted, status projection requires recovery: {error:#}"
                 )],
                 started,
-            ),
+            )),
         };
+        self.store.writes.phase(operation, "status_queued");
         let launch = !state.running;
         state.running = true;
         drop(state);
@@ -1351,11 +1455,13 @@ impl StatusService {
         &self,
         journal: &mut WorktreeJournal,
         affected: &HashSet<RepositoryPath>,
-        operation: u64,
+        operation: OperationId,
         phase: &'static str,
         diagnostic: Vec<String>,
         started: Instant,
-    ) -> Result<Vec<StatusUpdate>> {
+    ) -> Result<Vec<Arc<StatusUpdate>>> {
+        let projection_started = Instant::now();
+        let mut reconcile_us = 0;
         let repository = journal
             .repository
             .as_ref()
@@ -1383,18 +1489,30 @@ impl StatusService {
             {
                 continue;
             }
-            let previous_ids: Vec<_> = affected
-                .iter()
-                .flat_map(|path| document.path_targets(path))
-                .collect();
+            if phase == "accepted"
+                && let Some(pending) = journal.pending.back().filter(|p| p.whole_section)
+                && let Some(delta) = move_collapsed_section(&mut document, journal, pending, hash)?
+            {
+                let update = Arc::new(StatusUpdate {
+                    document: document.id.clone(),
+                    delta,
+                    body: Vec::new(),
+                    operation_id: operation.value(),
+                    phase,
+                    diagnostic: diagnostic.clone(),
+                    elapsed_us: started.elapsed().as_micros(),
+                    published_at: Instant::now(),
+                    resync: false,
+                });
+                let _ = self.mutation.event.send(Arc::clone(&update));
+                updates.push(update);
+                continue;
+            }
+            let previous_ids = document.affected_targets(affected);
             let mut before = SelectionVersion::capture_files(
                 &document,
                 previous_ids.iter().map(|id| &document.file[id]),
             );
-            let before_files: HashMap<_, _> = previous_ids
-                .iter()
-                .map(|id| (id.clone(), document.file[id].semantic()))
-                .collect();
             let revision = document.revision;
             let mut expansion: HashMap<_, _> = previous_ids
                 .iter()
@@ -1499,11 +1617,13 @@ impl StatusService {
             } else {
                 None
             };
+            let reconcile_started = Instant::now();
             let (section_edit, selected) = crate::reconcile::paths(
                 &mut document,
                 &previous_ids,
                 &observation.into_values().collect::<Vec<_>>(),
             )?;
+            reconcile_us += reconcile_started.elapsed().as_micros();
             for id in &selected {
                 let file = document.file.get_mut(id).expect("reconciled file");
                 if let Some(statistics) =
@@ -1612,31 +1732,75 @@ impl StatusService {
             if document.revision == revision {
                 document.revision = document.revision.next()?;
             }
-            before.introduced = Some(
-                selected
-                    .iter()
-                    .filter(|id| !before_files.contains_key(*id))
-                    .map(|id| document.file[id].id)
-                    .collect(),
-            );
+            let whole_section =
+                phase == "accepted" && journal.pending.back().is_some_and(|p| p.whole_section);
+            let mut old_side = HashMap::new();
+            if whole_section {
+                for (&id, prior) in &before.file {
+                    old_side
+                        .entry(&prior.observed.change.path)
+                        .and_modify(|v| *v = None)
+                        .or_insert(Some(id));
+                }
+            }
+            let mut moved = Vec::new();
+            let mut retained = HashSet::new();
+            let mut introduced = Vec::new();
+            let mut changed_files = Vec::new();
+            for id in &selected {
+                let file = &document.file[id];
+                if let Some(prior) = before.file.get(&file.id) {
+                    retained.insert(file.id);
+                    if prior.generation == file.generation && prior.section == file.section {
+                        if prior.observed.change == file.record {
+                            continue;
+                        }
+                        let current = file.semantic();
+                        if crate::protocol::StatusFile::from_record(
+                            file.id,
+                            prior.generation,
+                            prior.section,
+                            &prior.observed.change,
+                        ) != current
+                        {
+                            changed_files.push(current);
+                        }
+                        continue;
+                    }
+                } else {
+                    introduced.push(file.id);
+                    if let Some(Some(old)) = old_side.get(&file.record.path)
+                        && !loaded.contains_key(&file.record.path)
+                        && can_move_heading(
+                            &before.file[old].observed.change,
+                            before.file[old].section,
+                            &file.record,
+                            file.section,
+                        )
+                    {
+                        moved.push((*old, file.id, file.section));
+                        continue;
+                    }
+                }
+                changed_files.push(file.semantic());
+            }
+            let removed = before
+                .file
+                .keys()
+                .filter(|id| !retained.contains(*id))
+                .copied()
+                .collect();
+            before.introduced = Some(introduced);
             remember(&mut document, before);
             let update = StatusUpdate {
                 document: document.id.clone(),
                 delta: crate::StatusDelta {
+                    moved,
                     document: document.id.clone(),
                     base: revision,
                     next: document.revision,
-                    file: selected
-                        .iter()
-                        .map(|id| (id, document.file[id].semantic()))
-                        .filter(|(id, value)| before_files.get(*id) != Some(value))
-                        .map(|(_, value)| value)
-                        .collect(),
-                    removed: before_files
-                        .iter()
-                        .filter(|(id, _)| !document.file.contains_key(*id))
-                        .map(|(_, value)| value.id)
-                        .collect(),
+                    file: changed_files,
+                    removed,
                     section: Vec::new(),
                     section_edit,
                     pending: document.pending.clone(),
@@ -1645,16 +1809,26 @@ impl StatusService {
                     diff_view: None,
                 },
                 body: delivery,
-                operation_id: operation,
+                operation_id: operation.value(),
                 phase,
                 diagnostic: diagnostic.clone(),
                 elapsed_us: started.elapsed().as_micros(),
+                published_at: Instant::now(),
                 resync: false,
             };
-            let _ = self.mutation.event.send(Arc::new(update.clone()));
+            let update = Arc::new(update);
+            let _ = self.mutation.event.send(Arc::clone(&update));
             updates.push(update);
             self.queue_context(&mut document, &selected);
         }
+        self.store.writes.timed_phase(
+            operation,
+            phase,
+            std::collections::BTreeMap::from([
+                ("projection", projection_started.elapsed().as_micros()),
+                ("reconcile_paths", reconcile_us),
+            ]),
+        );
         Ok(updates)
     }
 
@@ -1736,6 +1910,7 @@ impl StatusService {
                 {
                     let _ = service.mutation.event.send(Arc::new(StatusUpdate {
                         document,
+                        published_at: Instant::now(),
                         delta: crate::reconcile::delta(&snapshot, &snapshot),
                         body: Vec::new(),
                         operation_id: 0,
@@ -1836,6 +2011,7 @@ impl StatusService {
             .push(document.file[&file_target(file_id)].semantic());
         let update = StatusUpdate {
             document: id.clone(),
+            published_at: Instant::now(),
             delta,
             body: vec![delivery],
             operation_id: 0,
@@ -1906,12 +2082,24 @@ impl StatusService {
                 .iter()
                 .map(|target| target.observed.change.path.clone())
                 .collect();
+            let completed_paths = completed_paths(&outcome);
+            let observed: HashMap<_, _> = outcome
+                .settled
+                .iter()
+                .flat_map(|settled| &settled.path)
+                .map(|record| (&record.change.path, record))
+                .collect();
+            // A whole-worktree command can observe paths that appeared after prediction.
+            for record in observed.values() {
+                if affected.insert(record.change.path.clone()) {
+                    state
+                        .confirmed
+                        .insert(record.change.path.clone(), (*record).clone());
+                }
+            }
             for target in &targets {
                 let path = &target.observed.change.path;
-                let succeeded = outcome.target.iter().any(|target| {
-                    target.path.as_ref() == Some(path)
-                        && target.completion == TargetCompletion::Completed
-                });
+                let succeeded = completed_paths.contains(path);
                 if succeeded {
                     let source = if let Some(edit) = &target.edit {
                         edit.apply().ok().map(|applied| applied.after().clone())
@@ -1930,13 +2118,7 @@ impl StatusService {
                         state.confirmed_source.remove(path);
                     }
                 }
-                let actual = outcome.settled.as_ref().and_then(|settled| {
-                    settled
-                        .path
-                        .iter()
-                        .find(|record| record.change.path == *path)
-                });
-                if let Some(actual) = actual {
+                if let Some(&actual) = observed.get(path) {
                     state.confirmed.insert(path.clone(), actual.clone());
                 } else if outcome.settled.is_some()
                     && let Some(mut observed) = state.confirmed.get(path).cloned()
@@ -2076,7 +2258,7 @@ impl StatusService {
                 .project_mutations(
                     &mut state,
                     &affected,
-                    operation.value(),
+                    operation,
                     "settled",
                     diagnostic.clone(),
                     started,
@@ -2108,6 +2290,166 @@ impl StatusService {
     }
 }
 
+/// Check that the destination heading can reuse every base field except the untracked marker.
+fn can_move_heading(
+    old: &PathRecord,
+    from: StatusSection,
+    new: &PathRecord,
+    to: StatusSection,
+) -> bool {
+    let fields = |record: &PathRecord, section| match section {
+        StatusSection::Staged => (record.staged, record.staged_stats),
+        StatusSection::Untracked => (ChangeKind::Added, record.unstaged_stats),
+        _ => (record.unstaged, record.unstaged_stats),
+    };
+    let sole_destination = match (&new.state, to) {
+        (PathState::Untracked, StatusSection::Untracked) => from == StatusSection::Staged,
+        (PathState::Tracked { .. }, StatusSection::Unstaged) => {
+            from == StatusSection::Staged
+                && new.staged == ChangeKind::Unchanged
+                && new.unstaged != ChangeKind::Unchanged
+        }
+        (PathState::Tracked { .. }, StatusSection::Staged) => {
+            matches!(from, StatusSection::Unstaged | StatusSection::Untracked)
+                && new.unstaged == ChangeKind::Unchanged
+                && new.staged != ChangeKind::Unchanged
+        }
+        _ => false,
+    };
+    sole_destination
+        && fields(old, from) == fields(new, to)
+        && old.source_paths().eq(new.source_paths())
+}
+
+/// Move one ordered section into an empty destination without rebuilding the path inventory.
+fn move_collapsed_section(
+    doc: &mut StatusDocument,
+    journal: &WorktreeJournal,
+    pending: &PendingMutation,
+    hash: gix::hash::Kind,
+) -> Result<Option<crate::StatusDelta>> {
+    let targets = &pending.target;
+    if doc.order.len() != targets.len()
+        || targets.is_empty()
+        || !doc.ignored.is_empty()
+        || journal.head.as_ref() != Some(&doc.observed_head)
+    {
+        return Ok(None);
+    }
+    let stage = targets[0].stage;
+    let (from, to) = if stage {
+        (StatusSection::Unstaged, StatusSection::Staged)
+    } else {
+        (StatusSection::Staged, StatusSection::Unstaged)
+    };
+    // Validate the entire run before retiring any handles. Loaded sources need normal diff projection.
+    let mut prepared = Vec::with_capacity(targets.len());
+    for (id, target) in doc.order.iter().zip(targets) {
+        let file = &doc.file[id];
+        if target.observed.change.path != file.record.path
+            || target.stage != stage
+            || crate::document::section_rank(file.section) != crate::document::section_rank(from)
+            || file.body.is_some()
+            || !matches!(file.projection, crate::document::SourceProjection::Deferred)
+            || file.retained_bytes != 0
+            || file.prepared.is_some()
+            || file.source_view.is_some()
+            || !file.published_targets.is_empty()
+        {
+            return Ok(None);
+        }
+        let projection = &journal.projected[&file.record.path];
+        let mut observed = projection.record(hash)?;
+        // Resetting to HEAD gives the invisible staged side two identical sources.
+        // Record its zero counts without submitting a diff for every unstaged file.
+        for side in [StatusSection::Staged, StatusSection::Unstaged] {
+            if let Some(pair) = projection.captured_sources(side) {
+                if pair.old.identity() != pair.new.identity() {
+                    return Ok(None);
+                }
+                let zero = LineStats::Exact {
+                    added: 0,
+                    deleted: 0,
+                };
+                if side == StatusSection::Staged {
+                    observed.change.staged_stats = zero;
+                } else {
+                    observed.change.unstaged_stats = zero;
+                }
+            }
+        }
+        let section = if !stage && matches!(observed.change.state, PathState::Untracked) {
+            StatusSection::Untracked
+        } else {
+            to
+        };
+        if !can_move_heading(&file.record, file.section, &observed.change, section) {
+            return Ok(None);
+        }
+        prepared.push((observed, section, projection));
+    }
+    let mut delta = doc.empty_delta();
+    delta.next = doc.revision.next()?;
+    ensure!(
+        u64::try_from(targets.len())? <= forge_buffer::MAX_COUNTER - doc.sequence,
+        "status identity exhausted"
+    );
+    let before = SelectionVersion::capture(doc);
+    let mut inserted = Vec::with_capacity(targets.len());
+    for (slot, (observed, section, projection)) in doc.order.iter_mut().zip(prepared) {
+        let mut file = doc.file.remove(slot).expect("prepared section file");
+        doc.sequence += 1;
+        delta.removed.push(file.id);
+        delta.moved.push((file.id, doc.sequence, section));
+        file.id = doc.sequence;
+        file.generation = 1;
+        file.section = section;
+        file.record = observed.change;
+        file.stamp = observed.worktree;
+        file.origin_stamp = observed.origin;
+        file.projected = Some(projection.clone());
+        file.source_statistics = None;
+        file.context_requested = false;
+        file.notice_delivered = false;
+        inserted.push(file.id);
+        *slot = file_target(file.id);
+        doc.file.insert(slot.clone(), file);
+    }
+    delta.section_edit = vec![
+        crate::protocol::SectionEdit {
+            kind: from,
+            start: 0,
+            removed: targets.len(),
+            file: Vec::new(),
+        },
+        crate::protocol::SectionEdit {
+            kind: to,
+            start: 0,
+            removed: 0,
+            file: inserted,
+        },
+    ];
+    doc.pending = journal
+        .pending
+        .iter()
+        .map(|p| p.operation.value())
+        .collect();
+    delta.pending.clone_from(&doc.pending);
+    doc.revision = delta.next;
+    remember(doc, before);
+    Ok(Some(delta))
+}
+
+/// Index confirmed successes without treating rejected or unstarted targets as completed.
+fn completed_paths(outcome: &WriteOutcome) -> HashSet<&RepositoryPath> {
+    outcome
+        .target
+        .iter()
+        .filter(|target| target.completion == TargetCompletion::Completed)
+        .filter_map(|target| target.path.as_ref())
+        .collect()
+}
+
 fn recovery_update(
     document: &DocumentId,
     operation_id: u64,
@@ -2117,8 +2459,10 @@ fn recovery_update(
 ) -> StatusUpdate {
     StatusUpdate {
         document: document.clone(),
+        published_at: Instant::now(),
         delta: crate::StatusDelta {
             diff_view: None,
+            moved: Vec::new(),
             document: document.clone(),
             base: DocumentRevision(0),
             next: DocumentRevision(0),
@@ -2409,7 +2753,7 @@ fn replay_pending(state: &mut WorktreeJournal, pending: &mut PendingMutation) ->
     intent.replace_action(write_action(&pending.target)?)?;
     intent.validate_observed_sources(
         state.head.as_ref().context("mutation HEAD missing")?,
-        &pending
+        pending
             .target
             .iter()
             .map(|target| target.observed.clone())
@@ -2447,6 +2791,29 @@ fn rebase(
 }
 
 fn write_action(target: &[MutationTarget]) -> Result<GitWriteAction> {
+    if let Some(first) = target.first()
+        && target
+            .iter()
+            .all(|t| t.edit.is_none() && t.stage == first.stage)
+    {
+        let mut path = Vec::with_capacity(target.len());
+        for t in target {
+            path.push(t.observed.change.path.clone());
+            if let PathState::Tracked {
+                relocation: Some(r),
+                ..
+            } = &t.observed.change.state
+                && r.kind == ChangeKind::Renamed
+            {
+                path.push(r.origin.clone());
+            }
+        }
+        return Ok(if first.stage {
+            GitWriteAction::Stage { path }
+        } else {
+            GitWriteAction::Unstage { path }
+        });
+    }
     let mut action = Vec::new();
     for target in target {
         let path = target.observed.change.path.clone();
@@ -2571,7 +2938,7 @@ fn apply_prediction(state: &mut WorktreeJournal, target: &MutationTarget) -> Res
             state.transition.pop_front();
         }
     }
-    state.projected.insert(path, projection);
+    state.projected.insert(path, Arc::new(projection));
     Ok(())
 }
 
@@ -2580,7 +2947,6 @@ mod tests {
     use super::*;
     use crate::tests::{fixture, input};
     use forge_diff::engine::DiffEngine;
-    use forge_git::test_support::{lfs_pointer, set_config, stage_and_commit};
 
     fn version(bytes: &[u8]) -> SourceVersion {
         SourceVersion::new(
@@ -2670,31 +3036,10 @@ mod tests {
     async fn late_invalidation_fences_repository_sources_but_accepts_predictions() {
         use forge_diff::workers::{WorkBudget, WorkPriority};
 
-        for (use_prepared, lfs, prediction) in [
-            (true, false, false),
-            (false, false, false),
-            (false, true, false),
-            (false, false, true),
-        ] {
+        for (use_prepared, prediction) in [(true, false), (false, false), (false, true)] {
             let (directory, mut service, _, _) = fixture().await;
             let root = directory.path();
-            let path = if lfs {
-                let path = "sample-lfs.txt";
-                let (pointer, _) = lfs_pointer(&root.join(".git/lfs"), b"previous content\n");
-                std::fs::write(
-                    root.join(".gitattributes"),
-                    "sample-lfs.txt filter=lfs -text\n",
-                )
-                .unwrap();
-                std::fs::write(root.join(path), pointer).unwrap();
-                stage_and_commit(root, &[".gitattributes", path], "LFS body source");
-                set_config(root, "filter \"lfs\"", "process", "");
-                set_config(root, "filter \"lfs\"", "clean", "");
-                std::fs::write(root.join(path), "updated content\n").unwrap();
-                path
-            } else {
-                "sample.txt"
-            };
+            let path = "sample.txt";
             let id = DocumentId("late-invalidation".into());
             let snapshot = if use_prepared {
                 service.open_local(id, root.join(path)).await.unwrap()

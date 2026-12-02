@@ -500,6 +500,14 @@ T["status_document_events"] = function()
   local client = require("forge.client")
   local builder = require("forge.builder")
   local received = {}
+  local metrics = {}
+  require("forge.infra.perf").enabled = function(scope) return scope == "diff" end
+  local log = require("forge.startup_log")
+  local write = log.write
+  log.write = function(event, fields, ...)
+    if vim.startswith(event, "status.delivery.") then metrics[event] = fields end
+    return write(event, fields, ...)
+  end
   local emit
   client._host_reset_for_test()
   builder.ensure = function(callback) callback({ ok = true, path = "document-event-fixture" }) end
@@ -533,11 +541,27 @@ T["status_document_events"] = function()
   emit({ document = "status", event = "document.complete", payload = { part_count = part_count, total_bytes = #encoded } })
   wait_until(function() return #received == 1 end, "completed document update did not arrive")
   assert(received[1].payload.content == update.payload.content and received[1].generation == client._client.generation)
+  local multipart = metrics["status.delivery.received"]
+  eq(multipart.operation, 0)
+  eq(multipart.message_bytes, #encoded)
+  eq(multipart.frames, part_count + 1)
+  assert(multipart.wire_bytes > #encoded and multipart.assembly_us >= 0 and multipart.inner_decode_us >= 0)
+  assert(multipart.json_us >= 0 and multipart.normalize_us >= 0 and not multipart.content)
   eq(client._client.transfer_bytes, 0)
   update.payload = { operation_id = 0, phase = "settled", diagnostic = { "write rejected" } }
   emit(update)
   emit(update)
   wait_until(function() return #received == 3 end, "operation-zero updates did not arrive")
+  local direct = metrics["status.delivery.received"]
+  eq(direct.frames, 1)
+  eq(direct.wire_bytes, #vim.json.encode(update) + 1)
+  eq(direct.message_bytes, direct.wire_bytes)
+  eq(direct.phase, "settled")
+  emit({ document = "status", event = "status.delivery_timing", payload = { operation_id = 0, phase = "settled",
+    revision = 2, message_bytes = direct.message_bytes, framing = { wire_bytes = direct.wire_bytes, frames = 1 } } })
+  wait_until(function() return metrics["status.delivery.host"] end, "host timing did not reach the log")
+  eq(metrics["status.delivery.host"].revision, 2)
+  eq(#received, 3)
   assert(#notices == 1 and notices[1].message == "write rejected", "operation zero lost or duplicated its diagnostic")
   emit({ document = "status", event = "document.complete", payload = { part_count = 1, total_bytes = 1 } })
   wait_until(function() return #received == 4 end, "malformed completion did not resynchronize the document")

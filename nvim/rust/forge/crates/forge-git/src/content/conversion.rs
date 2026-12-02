@@ -59,7 +59,7 @@ pub(super) struct ConversionSession {
 }
 
 impl ConversionSession {
-    /// Resolve and retain the LFS attribute decision for verification after a display read.
+    /// Resolve the filter without building a conversion outcome or reading file contents.
     pub(super) fn is_lfs(
         &mut self,
         local: &gix::Repository,
@@ -67,7 +67,7 @@ impl ConversionSession {
         path: &RepositoryPath,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<bool> {
-        let selection = resolve_attributes(
+        let attributes = resolve_attribute_states(
             local,
             repository,
             path,
@@ -76,9 +76,9 @@ impl ConversionSession {
             check,
         )?;
         self.used
-            .push((path.clone(), attribute_digest(&selection.attribute)?));
+            .push((path.clone(), attribute_digest(&attributes)?));
         Ok(
-            matches!(&selection.attribute[FILTER_ATTRIBUTE], State::Value(name) if name.as_ref().as_bstr() == b"lfs".as_bstr()),
+            matches!(&attributes[FILTER_ATTRIBUTE], State::Value(name) if name.as_ref().as_bstr() == b"lfs".as_bstr()),
         )
     }
 
@@ -123,7 +123,7 @@ impl ConversionSession {
         );
         for (path, expected) in &self.used {
             check()?;
-            let selection = resolve_attributes(
+            let attributes = resolve_attribute_states(
                 local,
                 repository,
                 path,
@@ -132,7 +132,7 @@ impl ConversionSession {
                 check,
             )?;
             ensure!(
-                *expected == attribute_digest(&selection.attribute)?,
+                *expected == attribute_digest(&attributes)?,
                 "attributes changed during canonical conversion"
             );
         }

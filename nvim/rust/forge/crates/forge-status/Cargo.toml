@@ -12,7 +12,7 @@ forge-buffer = { workspace = true }
 forge-diff = { workspace = true }
 forge-git = { workspace = true }
 gix = { workspace = true, features = ["sha1", "sha256"] }
-serde = { workspace = true, features = ["derive"] }
+serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time"] }

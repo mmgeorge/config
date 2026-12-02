@@ -302,7 +302,7 @@ local function await_status_host(client)
   MiniTest.expect.equality(failure, nil)
 end
 
-local function stage_from_subdirectory(literal_pathspec)
+local function stage_from_subdirectory(literal_pathspec, whole_section)
   local original_directory = vim.fn.getcwd()
   vim.opt.runtimepath:prepend(original_directory .. "/nvim")
   MiniTest.finally(function() pcall(vim.fn.chdir, original_directory) end)
@@ -312,7 +312,15 @@ local function stage_from_subdirectory(literal_pathspec)
   if literal_pathspec then repository.run({ "config", "gitoxide.pathspec.literal", "true" }) end
   vim.fn.writefile({ "after" }, repository.path .. "/" .. path)
   vim.fn.chdir(repository.path .. "/nested")
-  require("forge").setup({ harness = { provider = "mock" }, about_auto_generate = false })
+  require("forge").setup({ harness = { provider = "mock" }, about_auto_generate = false, diff_logging = true })
+  local stage_timings = {}
+  local log = require("forge.startup_log")
+  local log_write = log.write
+  log.write = function(event, fields, ...)
+    if event:match("^status%.delivery%.") and fields.phase == "accepted" then stage_timings[event] = fields end
+    return log_write(event, fields, ...)
+  end
+  MiniTest.finally(function() log.write = log_write end)
   local status = require("forge.status")
   local errors = notify.capture({ min_level = vim.log.levels.ERROR })
   await_status_host(started.client)
@@ -329,7 +337,7 @@ local function stage_from_subdirectory(literal_pathspec)
   end)
   MiniTest.finally(function() pcall(unsubscribe) end)
   local file_row = "Modified [tracked].txt"
-  local row = assert(buffer.find_row(state.replica.buffer, file_row))
+  local row = assert(buffer.find_row(state.replica.buffer, whole_section and "Unstaged changes (1):" or file_row))
   vim.api.nvim_win_set_cursor(0, { row, 0 })
   keymap.feed("S")
   wait_until(function()
@@ -339,11 +347,26 @@ local function stage_from_subdirectory(literal_pathspec)
   MiniTest.expect.equality(state.replica.inventory.file[1] and state.replica.inventory.file[1].section, "staged")
   local staged_row = assert(buffer.find_row(state.replica.buffer, "Staged changes (1):"))
   MiniTest.expect.equality(buffer.find_row(state.replica.buffer, file_row), staged_row + 1)
+  wait_until(function()
+    return stage_timings["status.delivery.host"] and stage_timings["status.delivery.received"] and stage_timings["status.delivery.apply"]
+  end, "missing accepted delivery metrics", { errors = errors })
+  local native, received, applied = stage_timings["status.delivery.host"], stage_timings["status.delivery.received"], stage_timings["status.delivery.apply"]
+  MiniTest.expect.equality({ native.operation, native.revision, native.wire_bytes, native.frames },
+    { received.operation, received.revision, received.wire_bytes, received.frames })
+  MiniTest.expect.equality({ applied.operation, applied.revision }, { native.operation, native.revision })
+  MiniTest.expect.equality({ native.frames, native.size_probe_us }, { 1, 0 })
+  if whole_section then MiniTest.expect.equality({ native.moved_count, native.file_count }, { 1, 0 }) end
+  assert(native.message_bytes > 0 and native.frame_encode_us >= 0 and native.capacity_wait_us >= 0 and applied.buffer_apply_us >= 0)
 end
 
 -- requires-forge-host
 T["stage_from_subdirectory"] = function()
   stage_from_subdirectory(false)
+end
+
+-- requires-forge-host
+T["collapsed_section_from_subdirectory_reuses_base_heading"] = function()
+  stage_from_subdirectory(false, true)
 end
 
 -- requires-forge-host

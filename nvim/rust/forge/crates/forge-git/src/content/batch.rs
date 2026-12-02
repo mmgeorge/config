@@ -20,6 +20,35 @@ impl ContentBatch {
         }
     }
 
+    /// Share the attribute stack across eligibility checks and canonical reads.
+    fn prepare_conversion(&mut self, check: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        if self.session.is_none() {
+            let started = Instant::now();
+            self.session = Some(conversion::ConversionSession::new(
+                &mut self.local,
+                &self.repository,
+                check,
+            )?);
+            self.preparation_us += started.elapsed().as_micros();
+        }
+        Ok(())
+    }
+
+    /// Check the filter attribute before looking up counts or opening either source.
+    pub(crate) fn is_lfs(
+        &mut self,
+        path: &RepositoryPath,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<bool> {
+        self.prepare_conversion(check)?;
+        self.session.as_mut().expect("prepared conversion").is_lfs(
+            &self.local,
+            &self.repository,
+            path,
+            check,
+        )
+    }
+
     pub(crate) fn acquire(
         &mut self,
         source: ContentSource,
@@ -36,14 +65,8 @@ impl ContentBatch {
                 check,
             ),
             ContentSource::Worktree { path, conversion } => {
-                if conversion == WorktreeConversion::GitCanonical && self.session.is_none() {
-                    let started = Instant::now();
-                    self.session = Some(conversion::ConversionSession::new(
-                        &mut self.local,
-                        &self.repository,
-                        check,
-                    )?);
-                    self.preparation_us += started.elapsed().as_micros();
+                if conversion == WorktreeConversion::GitCanonical {
+                    self.prepare_conversion(check)?;
                 }
                 let result = read_worktree(
                     &mut self.local,

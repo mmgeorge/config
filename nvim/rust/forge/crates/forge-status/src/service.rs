@@ -827,7 +827,7 @@ impl StatusService {
                     &captured.0,
                     captured.2,
                     captured.3.as_ref(),
-                    captured.4.as_ref(),
+                    captured.4.as_deref(),
                 )
                 .await;
             ensure!(
@@ -999,16 +999,10 @@ impl StatusService {
             let repository = Arc::clone(&document.repository);
             let sources = selected
                 .iter()
-                .map(|(id, _)| {
-                    let file = &document.file[id];
-                    (
-                        file.record.path.clone(),
-                        file.projection.analysis().cloned(),
-                    )
-                })
+                .flat_map(|(id, _)| document.file[id].record.source_paths().cloned())
                 .collect();
             drop(document);
-            crate::source::ensure_writable(&self.store, &repository, sources).await?;
+            crate::source::ensure_non_lfs(&self.store, &repository, sources).await?;
             document = owner.lock().await;
             document._admission.check()?;
             ensure!(
@@ -1302,7 +1296,7 @@ impl StatusService {
             GitWriteAction::Batch { action }
         };
         let mut intent = self.writer.prepare(repository, action).await?;
-        intent.validate_observed_sources(&observed_head, &observed)?;
+        intent.validate_observed_sources(&observed_head, observed)?;
         if !private_path.is_empty() {
             let directory = directory.context("ignored persistence unavailable")?;
             let stage = input.action == "stage";
@@ -1545,6 +1539,17 @@ impl StatusService {
         Option<String>,
     )> {
         let generation = repository.generation();
+        if !repository
+            .lfs_paths(&self.store, record.source_paths().cloned().collect())
+            .await?
+            .value
+            .is_empty()
+        {
+            return Err(crate::source::SourceUnavailable(
+                "Git LFS file: no diff or line counts".into(),
+            )
+            .into());
+        }
         let source = if let Some(projected) = projected {
             projected.sources(self, repository, section).await?.0
         } else {

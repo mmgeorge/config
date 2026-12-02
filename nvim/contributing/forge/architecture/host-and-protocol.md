@@ -22,6 +22,11 @@ The client sends `protocol_version` during initialization, and the host requires
 
 `HarnessMethod` enumerates every accepted Harness wire name. The router decodes the method before resolving a session, so an unknown name fails without touching Harness state.
 
+Wire version 54 supports base-relative moves between Status sections and lets a client request `status_delivery_timing` at initialization.
+After enqueueing an accepted or settled Status update the host can send one advisory
+`status.delivery_timing` record. It contains counters and durations, not the update.
+The transport consumes it without notifying document subscribers. Saturation may drop it.
+
 Wire version 52 adds steering input identities to status blocks and allows a Stop request to prioritize selected steering after its native interrupt.
 
 Wire version 51 adds the `input_received` event. Forge sends this receipt through reserved output capacity as soon as it stores a queued prompt or steer.

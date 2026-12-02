@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     ffi::OsString,
     fs::{self, File, Metadata},
     io::{self, Read, Seek, SeekFrom},
@@ -115,6 +116,7 @@ enum CollectionMode<'cache> {
         bool,
     ),
     Verified,
+    IndexConfirmation,
     Comparison,
 }
 
@@ -158,9 +160,12 @@ fn collect_with(
 ) -> Result<CollectedObservation> {
     let collection_started = Instant::now();
     let verify_metadata = matches!(mode, CollectionMode::Verified | CollectionMode::Comparison);
+    let sample_metadata = verify_metadata || matches!(mode, CollectionMode::IndexConfirmation);
     let (analysis, counts, skip_line_stats) = match mode {
         CollectionMode::Display(analysis, counts, skip) => (Some(analysis), Some(counts), skip),
-        CollectionMode::Verified | CollectionMode::Comparison => (None, None, true),
+        CollectionMode::Verified
+        | CollectionMode::Comparison
+        | CollectionMode::IndexConfirmation => (None, None, true),
     };
     check()?;
     let root = identity
@@ -176,7 +181,7 @@ fn collect_with(
     let initial_status_ms = phase_started.elapsed().as_millis();
     let phase_started = Instant::now();
     let mut path = Vec::with_capacity(initial.path.len());
-    let stamp = if !verify_metadata {
+    let stamp = if !sample_metadata {
         initial
             .path
             .iter()
@@ -186,7 +191,7 @@ fn collect_with(
             })
             .collect()
     } else {
-        read_path_stamps(root, &initial.path, check)?
+        read_path_stamps(root, initial.path.iter(), check)?
     };
     for (change, stamp) in initial.path.into_iter().zip(stamp) {
         path.push(ObservedPath {
@@ -229,7 +234,7 @@ fn collect_with(
         check,
     )?;
     let line_stats_ms = phase_started.elapsed().as_millis();
-    if !verify_metadata {
+    if !sample_metadata {
         // Line statistics stamp only the worktree files whose text they read. A deletion, a binary
         // file, or a submodule would stay unobserved, and a document reconciling against an
         // unobserved path must assume its worktree side changed on every refresh.
@@ -245,11 +250,7 @@ fn collect_with(
     }
     let phase_started = Instant::now();
     if verify_metadata {
-        let changes = path
-            .iter()
-            .map(|observed| observed.change.clone())
-            .collect::<Vec<_>>();
-        let stamp = read_path_stamps(root, &changes, check)?;
+        let stamp = read_path_stamps(root, path.iter().map(|observed| &observed.change), check)?;
         for (observed, stamp) in path.iter().zip(stamp) {
             check()?;
             ensure!(
@@ -294,40 +295,123 @@ fn collect_with(
     })
 }
 
-fn read_path_stamps(
+fn read_path_stamps<'a>(
     root: &Path,
-    path: &[PathRecord],
+    path: impl Iterator<Item = &'a PathRecord>,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Vec<PathStamp>> {
-    let read = |change: &PathRecord| -> Result<PathStamp> {
-        Ok(PathStamp {
-            worktree: read_worktree_stamp(root, &change.path)?,
-            origin: rename_origin(change)
-                .map(|origin| read_worktree_stamp(root, origin))
-                .transpose()?,
-        })
+    // The cache belongs to this metadata pass, never to content acquisition or write authorization.
+    let root = dunce::canonicalize(root).context("resolve worktree root")?;
+    let mut directories = HashMap::new();
+    directories.insert(PathBuf::new(), Some(root.clone()));
+    let mut stamp = |path: &RepositoryPath| -> Result<WorktreeStamp> {
+        let relative = PathBuf::from(crate::resolve_argument(path)?);
+        let parent = relative.parent().context("missing worktree parent")?;
+        if !directories.contains_key(parent) {
+            let mut prefix = PathBuf::new();
+            for component in parent.components() {
+                let std::path::Component::Normal(name) = component else {
+                    anyhow::bail!("repository path escapes worktree");
+                };
+                let previous = prefix.clone();
+                prefix.push(name);
+                if directories.contains_key(&prefix) {
+                    continue;
+                }
+                let resolved = if let Some(base) = &directories[&previous] {
+                    let absolute = base.join(name);
+                    match fs::symlink_metadata(&absolute) {
+                        Ok(_) => {
+                            let resolved = dunce::canonicalize(absolute)
+                                .context("resolve repository path parent")?;
+                            ensure!(
+                                resolved.starts_with(&root),
+                                "repository path parent escapes worktree"
+                            );
+                            ensure!(
+                                resolved.is_dir(),
+                                "repository path parent is not a directory"
+                            );
+                            Some(resolved)
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                        Err(error) => return Err(error).context("inspect repository path parent"),
+                    }
+                } else {
+                    None
+                };
+                directories.insert(prefix.clone(), resolved);
+            }
+        }
+        match &directories[parent] {
+            Some(directory) => worktree_stamp_at(
+                &directory.join(relative.file_name().context("missing worktree filename")?),
+            ),
+            None => Ok(WorktreeStamp::Missing),
+        }
     };
-    path.iter()
+    let stamps: Vec<_> = path
         .map(|change| {
             check()?;
-            read(change)
+            Ok(PathStamp {
+                worktree: stamp(&change.path)?,
+                origin: rename_origin(change).map(&mut stamp).transpose()?,
+            })
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    // Detect a parent that was replaced after a sibling populated the cache.
+    for (relative, expected) in &directories {
+        check()?;
+        let current = match dunce::canonicalize(root.join(relative)) {
+            Ok(directory) => Some(directory),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("verify repository path parent"),
+        };
+        ensure!(
+            current == *expected,
+            "worktree metadata changed during observation"
+        );
+    }
+    Ok(stamps)
+}
+
+/// Select the observation contract after a write. Only successful root index commands
+/// may confirm the display without requiring the working tree to stay unchanged.
+#[derive(Clone, Copy)]
+pub(crate) enum SettlementScope<'a> {
+    Paths(&'a [RepositoryPath]),
+    Worktree,
+    ConfirmIndex,
 }
 
 pub(crate) fn collect_affected(
     repository: &gix::Repository,
     identity: &RepositoryIdentity,
-    paths: &[RepositoryPath],
+    scope: SettlementScope<'_>,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<CollectedObservation> {
-    collect_with(
-        repository,
-        identity,
-        CollectionMode::Verified,
-        check,
-        |check| StatusReader::status_paths(repository, paths, check),
-    )
+    let (paths, mode) = match scope {
+        SettlementScope::Paths(paths) => (Some(paths), CollectionMode::Verified),
+        SettlementScope::Worktree => (None, CollectionMode::Verified),
+        SettlementScope::ConfirmIndex => (None, CollectionMode::IndexConfirmation),
+    };
+    let selected = paths
+        .filter(|paths| !crate::reader::prefer_literal_paths(paths))
+        .map(|paths| paths.iter().collect::<std::collections::HashSet<_>>());
+    collect_with(repository, identity, mode, check, |check| {
+        if let Some(paths) = paths
+            && selected.is_none()
+        {
+            return StatusReader::status_paths(repository, paths, check);
+        }
+        let mut enumeration = StatusReader::worktree_paths(repository, check)?;
+        if let Some(selected) = &selected {
+            enumeration
+                .path
+                .retain(|record| selected.contains(&record.path));
+        }
+        Ok(enumeration)
+    })
 }
 
 pub(crate) fn read_head(repository: &gix::Repository) -> Result<HeadState> {
@@ -478,6 +562,32 @@ mod tests {
     use super::*;
     use crate::test_support::init_repository;
 
+    #[cfg(unix)]
+    #[test]
+    fn stamps_reject_retargeted_parent_before_publication() {
+        use std::os::unix::fs::symlink;
+        let fixture = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        init_repository(root);
+        fs::create_dir(root.join("inside")).unwrap();
+        fs::write(root.join("inside/a"), "one").unwrap();
+        fs::write(root.join("inside/b"), "two").unwrap();
+        let (_, shared) = crate::identity::discover_repository(root).unwrap().unwrap();
+        let status =
+            StatusReader::status_native(&shared.to_thread_local(), &mut || Ok(())).unwrap();
+        let mut calls = 0;
+        let result = read_path_stamps(root, status.path.iter(), &mut || {
+            calls += 1;
+            if calls == 2 {
+                fs::rename(root.join("inside"), root.join("original"))?;
+                symlink(outside.path(), root.join("inside"))?;
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+    }
+
     #[test]
     fn worktree_change_after_status_rejects_the_observation() {
         let fixture = tempfile::tempdir().unwrap();
@@ -511,5 +621,47 @@ mod tests {
                 .to_string()
                 .contains("worktree metadata changed")
         );
+    }
+
+    #[test]
+    fn root_index_confirmation_enumerates_once_and_rejects_a_changed_index() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        init_repository(root);
+        fs::write(root.join("tracked"), "new").unwrap();
+        let (identity, shared) = crate::identity::discover_repository(root).unwrap().unwrap();
+        let local = shared.to_thread_local();
+        for change_index in [false, true] {
+            let mut calls = 0;
+            let observed = collect_with(
+                &local,
+                &identity,
+                CollectionMode::IndexConfirmation,
+                &mut || Ok(()),
+                |check| {
+                    calls += 1;
+                    let status = StatusReader::worktree_paths(&local, check)?;
+                    if change_index {
+                        crate::test_support::stage(root, &["tracked"]);
+                    }
+                    Ok(status)
+                },
+            );
+            assert_eq!(calls, 1);
+            if change_index {
+                assert!(
+                    observed
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("index changed")
+                );
+            } else {
+                assert!(matches!(
+                    observed.unwrap().path[0].worktree,
+                    WorktreeStamp::File(_)
+                ));
+            }
+        }
     }
 }

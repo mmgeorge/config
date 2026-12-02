@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use forge_diff::{
     body::BodyKind,
     source::{Representation, SourcePair, SourceVersion},
@@ -72,7 +72,7 @@ fn selection(record: &PathRecord, section: StatusSection) -> Result<SourceSelect
     Ok(SourceSelection { old, new, kind })
 }
 
-/// Acquire display bytes for expanded LFS, verified cached bytes, or fresh canonical bytes.
+/// Load a verified cached analysis source or acquire fresh canonical bytes.
 pub(crate) async fn body_sources(
     store: &RepositoryStore,
     repository: &Arc<RepositoryState>,
@@ -80,14 +80,6 @@ pub(crate) async fn body_sources(
     section: StatusSection,
     prepared: Option<&forge_git::snapshot::PreparedAnalysis>,
 ) -> Result<SourcePair> {
-    let selected = selection(record, section)?;
-    if let Some(source) = repository
-        .lfs_diff_sources(store, record.path.clone(), [selected.old, selected.new])
-        .await?
-        .value
-    {
-        return Ok(source);
-    }
     if let Some(prepared) = prepared
         && let Some(analysis) = prepared.load(repository, store).await?
     {
@@ -173,38 +165,17 @@ pub(crate) fn diff_language(
     language(path)
 }
 
-/// Reject LFS mutations before publication, including collapsed files and stale display analyses.
-pub(crate) async fn ensure_writable(
+/// Reject selected stash transfers and discards that touch an LFS path.
+pub(crate) async fn ensure_non_lfs(
     store: &RepositoryStore,
     repository: &Arc<RepositoryState>,
-    selected: Vec<(
-        forge_git::RepositoryPath,
-        Option<forge_diff::cache::AnalysisHandle>,
-    )>,
+    selected: Vec<forge_git::RepositoryPath>,
 ) -> Result<()> {
-    for (path, analysis) in &selected {
-        if let Some(analysis) = analysis {
-            let source = analysis.source();
-            ensure!(
-                source.old.identity().representation != Representation::DisplayOnly
-                    && source.new.identity().representation != Representation::DisplayOnly,
-                "LFS diffs are read-only: {}",
-                path.display_label()
-            );
-        }
+    if let Some(path) = repository.lfs_paths(store, selected).await?.value.first() {
+        anyhow::bail!(
+            "This action does not support Git LFS files: {}",
+            path.display_label()
+        );
     }
-    let paths = repository
-        .lfs_paths(store, selected.into_iter().map(|(path, _)| path).collect())
-        .await?
-        .value;
-    ensure!(
-        paths.is_empty(),
-        "LFS diffs are read-only: {}",
-        paths
-            .iter()
-            .map(|path| path.display_label())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
     Ok(())
 }

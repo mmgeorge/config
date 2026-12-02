@@ -43,6 +43,10 @@ poll_trace = function(final)
       perf.event("diff", "git.write.trace.dropped", { host_id = trace.host, dropped = page.dropped })
     end
     for _, event in ipairs(page.events or {}) do
+      for phase, duration in pairs(event.timing_us or {}) do
+        perf.event("diff", "git.write.timing." .. phase, { host_id = trace.host, operation_id = event.operation_id,
+          phase = event.phase, ms = duration / 1000, file_count = event.file_count })
+      end
       perf.event("diff", "git.write.native." .. event.phase, {
         host_id = trace.host, native_sequence = event.sequence,
         operation_id = event.operation_id, operation = event.operation,
@@ -63,6 +67,11 @@ poll_trace = function(final)
       end, trace.final and 25 or 250)
     end
   end)
+end
+
+---Drain native phase records for Status writes that do not go through execute().
+function M.flush_trace()
+  poll_trace(true)
 end
 
 ---@class ForgeGitWriteResult

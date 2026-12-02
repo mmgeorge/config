@@ -26,6 +26,7 @@ use crate::{
     mutation::{MutationScope, OperationCompletion, OperationId},
     repository::RepositoryState,
     resolve_argument,
+    snapshot::SettlementScope,
     store::RepositoryStore,
 };
 
@@ -50,6 +51,12 @@ enum PathCommand {
     DiscardHead,
 }
 
+#[derive(Default)]
+struct BulkExecution {
+    command_us: u128,
+    used_root: bool,
+}
+
 #[derive(Clone, Copy)]
 enum ReversePatchStep {
     CheckIndex,
@@ -58,32 +65,10 @@ enum ReversePatchStep {
     ApplyWorktree,
 }
 
-struct PathBatch {
-    first: RepositoryPath,
-    rest: Vec<RepositoryPath>,
-}
-
-impl PathBatch {
-    fn iter(&self) -> impl Iterator<Item = &RepositoryPath> {
-        std::iter::once(&self.first).chain(&self.rest)
-    }
-}
-
 struct PatchCapture<'action> {
     target: &'action PatchTarget,
     before_exists: bool,
     after_exists: bool,
-}
-
-struct PatchBatch<'action> {
-    first: PatchCapture<'action>,
-    rest: Vec<PatchCapture<'action>>,
-}
-
-impl<'action> PatchBatch<'action> {
-    fn iter(&self) -> impl Iterator<Item = &PatchCapture<'action>> {
-        std::iter::once(&self.first).chain(&self.rest)
-    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -143,11 +128,11 @@ impl SingleWrite<'_> {
 enum WriteGroup<'action> {
     Bulk {
         action: BulkAction,
-        target: PathBatch,
+        target: Vec<RepositoryPath>,
     },
     Patch {
         direction: GroupPatchDirection,
-        target: PatchBatch<'action>,
+        target: Vec<PatchCapture<'action>>,
     },
     Single(SingleWrite<'action>),
 }
@@ -158,16 +143,12 @@ fn append_bulk_group(groups: &mut Vec<WriteGroup<'_>>, action: BulkAction, path:
         target,
     }) = groups.last_mut()
         && *previous == action
-        && target.rest.len() < 255
     {
-        target.rest.push(path.clone());
+        target.push(path.clone());
     } else {
         groups.push(WriteGroup::Bulk {
             action,
-            target: PathBatch {
-                first: path.clone(),
-                rest: Vec::new(),
-            },
+            target: vec![path.clone()],
         });
     }
 }
@@ -182,16 +163,12 @@ fn append_patch_group<'action>(
         target,
     }) = groups.last_mut()
         && *previous == direction
-        && target.rest.len() < 255
     {
-        target.rest.push(patch);
+        target.push(patch);
     } else {
         groups.push(WriteGroup::Patch {
             direction,
-            target: PatchBatch {
-                first: patch,
-                rest: Vec::new(),
-            },
+            target: vec![patch],
         });
     }
 }
@@ -235,6 +212,14 @@ pub enum GitWriteAction {
         path: Vec<RepositoryPath>,
     },
     Unstage {
+        path: Vec<RepositoryPath>,
+    },
+    /// Stage the unfiltered worktree. Keep captured paths for prediction and reconciliation.
+    StageAll {
+        path: Vec<RepositoryPath>,
+    },
+    /// Unstage the unfiltered index without moving HEAD or touching working files.
+    UnstageAll {
         path: Vec<RepositoryPath>,
     },
     /// Restores selected source state and deletes only explicit captured untracked file targets.
@@ -410,7 +395,7 @@ impl GitWriteService {
             .admit(action.scopes(&repository)?, action.retained_bytes()?)?;
         self.store
             .writes
-            .describe(operation, action.trace_kind(), action.paths().len());
+            .describe(operation, action.trace_kind(), action.path_slice().len());
         Ok(GitWriteIntent {
             store: Arc::clone(&self.store),
             repository,
@@ -628,38 +613,62 @@ impl GitWriteIntent {
     pub fn validate_observed_sources(
         &self,
         head: &crate::snapshot::HeadState,
-        observed: &[crate::snapshot::ObservedPath],
+        observed: Vec<crate::snapshot::ObservedPath>,
     ) -> Result<()> {
-        let selected: HashSet<_> = self.action.paths().into_iter().collect();
-        ensure!(
-            observed
-                .iter()
-                .all(|source| selected.contains(&source.change.path)),
-            "observation contains an unselected write source"
-        );
+        let paths = self.action.path_slice();
+        if !paths
+            .iter()
+            .eq(observed.iter().map(|source| &source.change.path))
+        {
+            let selected: HashSet<_> = paths.iter().collect();
+            ensure!(
+                observed
+                    .iter()
+                    .all(|source| selected.contains(&source.change.path)),
+                "observation contains an unselected write source"
+            );
+        }
         if let Some(precondition) = &self.precondition {
-            precondition.validate_observed(head, observed)
+            precondition.validate_observed(head, &observed)
         } else {
             *self.expected.lock().expect("write expected-source lock") =
-                Some((head.clone(), observed.to_vec()));
+                Some((head.clone(), observed));
             Ok(())
         }
     }
 
-    /// Replaces an unprepared queued action after exact local replay, retaining its original scopes.
+    /// Replace replayed targets without dropping a whole-section intent or widening a selection.
     pub fn replace_action(&mut self, action: GitWriteAction) -> Result<()> {
         ensure!(
             self.precondition.is_none(),
             "prepared write cannot replace its captured action"
         );
         action.validate()?;
+        let original: HashSet<_> = self.action.paths().into_iter().collect();
         ensure!(
-            action
-                .paths()
-                .iter()
-                .all(|path| self.action.paths().contains(path)),
+            action.paths().iter().all(|path| original.contains(path)),
             "replayed write broadened its selected paths"
         );
+        let action = match &self.action {
+            GitWriteAction::StageAll { .. } | GitWriteAction::UnstageAll { .. } => {
+                let updated = action.for_worktree_section()?;
+                ensure!(
+                    std::mem::discriminant(&updated) == std::mem::discriminant(&self.action),
+                    "replayed section changed write direction"
+                );
+                updated
+            }
+            _ => {
+                ensure!(
+                    !matches!(
+                        action,
+                        GitWriteAction::StageAll { .. } | GitWriteAction::UnstageAll { .. }
+                    ),
+                    "replayed write broadened its scope"
+                );
+                action
+            }
+        };
         self.store
             .writes
             .resize(self.operation(), action.retained_bytes()?)?;
@@ -724,6 +733,33 @@ impl GitWriteIntent {
 }
 
 impl GitWriteAction {
+    /// Promote a selection of whole files in one direction to a worktree section action.
+    pub fn for_worktree_section(self) -> Result<Self> {
+        match self {
+            Self::Stage { path } => return Ok(Self::StageAll { path }),
+            Self::Unstage { path } => return Ok(Self::UnstageAll { path }),
+            _ => {}
+        }
+        let parts = match &self {
+            Self::Batch { action } => action.as_slice(),
+            action => std::slice::from_ref(action),
+        };
+        let stage = matches!(parts.first(), Some(Self::Stage { .. }));
+        ensure!(
+            parts.iter().all(|part| matches!(
+                (stage, part),
+                (true, Self::Stage { .. }) | (false, Self::Unstage { .. })
+            )),
+            "worktree section requires whole-file targets in one direction"
+        );
+        let path = self.paths();
+        Ok(if stage {
+            Self::StageAll { path }
+        } else {
+            Self::UnstageAll { path }
+        })
+    }
+
     fn trace_kind(&self) -> &'static str {
         match self {
             Self::Batch { action } => {
@@ -735,6 +771,8 @@ impl GitWriteAction {
                 }
             }
             Self::Stage { .. } => "stage",
+            Self::StageAll { .. } => "stage_all",
+            Self::UnstageAll { .. } => "unstage_all",
             Self::Stash(_) => "stash",
             Self::Unstage { .. } => "unstage",
             Self::Discard { .. } => "discard",
@@ -751,21 +789,30 @@ impl GitWriteAction {
         }
     }
 
-    fn paths(&self) -> Vec<RepositoryPath> {
+    /// Borrow contiguous whole-file targets for admission and resource accounting.
+    fn path_slice(&self) -> std::borrow::Cow<'_, [RepositoryPath]> {
         match self {
-            Self::Stash(action) => action.paths(),
-            Self::Batch { action } => action.iter().flat_map(Self::paths).collect(),
-            Self::Stage { path } | Self::Unstage { path } | Self::Discard { path, .. } => {
-                path.clone()
+            Self::Stage { path }
+            | Self::Unstage { path }
+            | Self::StageAll { path }
+            | Self::UnstageAll { path }
+            | Self::Discard { path, .. } => std::borrow::Cow::Borrowed(path),
+            Self::Stash(action) => std::borrow::Cow::Owned(action.paths()),
+            Self::Batch { action } => {
+                std::borrow::Cow::Owned(action.iter().flat_map(Self::paths).collect())
             }
             Self::Patch { target, .. } | Self::DiscardCombined { staged: target, .. } => {
-                vec![target.path.clone()]
+                std::borrow::Cow::Borrowed(std::slice::from_ref(&target.path))
             }
             Self::UpdateRepositoryConfig { .. } => {
-                vec![RepositoryPath::project_config()]
+                std::borrow::Cow::Owned(vec![RepositoryPath::project_config()])
             }
-            _ => Vec::new(),
+            _ => std::borrow::Cow::Borrowed(&[]),
         }
+    }
+
+    fn paths(&self) -> Vec<RepositoryPath> {
+        self.path_slice().into_owned()
     }
 
     fn targets(&self) -> Vec<Option<RepositoryPath>> {
@@ -787,13 +834,13 @@ impl GitWriteAction {
                     pending.extend(action.iter().rev());
                     continue;
                 }
-                Self::Stage { path } => {
+                Self::Stage { path } | Self::StageAll { path } => {
                     for path in path {
                         append_bulk_group(&mut groups, BulkAction::Git(PathCommand::Stage), path);
                     }
                     continue;
                 }
-                Self::Unstage { path } => {
+                Self::Unstage { path } | Self::UnstageAll { path } => {
                     for path in path {
                         append_bulk_group(&mut groups, BulkAction::Git(PathCommand::Unstage), path);
                     }
@@ -894,15 +941,19 @@ impl GitWriteAction {
                 action.validate()?;
             }
         }
-        let paths = self.paths();
+        let paths = self.path_slice();
         if matches!(
             self,
-            Self::Stage { .. } | Self::Unstage { .. } | Self::Discard { .. }
+            Self::Stage { .. }
+                | Self::Unstage { .. }
+                | Self::StageAll { .. }
+                | Self::UnstageAll { .. }
+                | Self::Discard { .. }
         ) {
             ensure!(!paths.is_empty(), "write requires explicit targets");
         }
         let mut unique = HashSet::new();
-        for path in &paths {
+        for path in paths.iter() {
             resolve_argument(path)?;
             ensure!(unique.insert(path), "duplicate write target");
         }
@@ -952,7 +1003,7 @@ impl GitWriteAction {
     }
 
     fn retained_bytes(&self) -> Result<usize> {
-        let path = self.paths();
+        let path = self.path_slice();
         let path_bytes: usize = path.iter().map(RepositoryPath::retained_bytes).sum();
         let retained = self
             .source_bytes()?
@@ -1018,18 +1069,17 @@ impl GitWriteAction {
             .clone()
             .context("write requires worktree")?;
         let mut scopes = vec![MutationScope::Index(worktree.clone())];
-        if !matches!(self, Self::Unstage { .. })
-            && !matches!(
-                self,
-                Self::Unstage { .. }
-                    | Self::Patch {
-                        direction: PatchDirection::Unstage,
-                        ..
-                    }
-                    | Self::Push
-                    | Self::PublishBranch { .. }
-            )
-        {
+        if !matches!(
+            self,
+            Self::Unstage { .. }
+                | Self::UnstageAll { .. }
+                | Self::Patch {
+                    direction: PatchDirection::Unstage,
+                    ..
+                }
+                | Self::Push
+                | Self::PublishBranch { .. }
+        ) {
             scopes.push(MutationScope::WorktreeFiles(worktree));
         }
         if self.shared_refs() {
@@ -1101,7 +1151,11 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
                 format!("write precondition rejected: {error:#}"),
             );
             if !outcome.affected.is_empty() {
-                match settle_paths(&intent.repository, &outcome.affected) {
+                match settle_paths(
+                    &intent.repository,
+                    SettlementScope::Paths(&outcome.affected),
+                    &mut BTreeMap::new(),
+                ) {
                     Ok(path) => outcome.settled = Some(path),
                     Err(error) => {
                         outcome.settlement_diagnostic =
@@ -1135,6 +1189,9 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
     };
     intent.store.writes.phase(intent.operation(), "executing");
     let mut stopped = false;
+    let mut group_validation_us = 0;
+    let mut group_execution_us = 0;
+    let mut bulk = BulkExecution::default();
     for group in intent.action.write_groups(intent.precondition()) {
         let chunk: Vec<_> = match &group {
             WriteGroup::Bulk { target, .. } => target.iter().cloned().map(Some).collect(),
@@ -1156,6 +1213,7 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
             continue;
         }
         let path: Vec<_> = chunk.iter().flatten().cloned().collect();
+        let validating = Instant::now();
         let validated = match &group {
             WriteGroup::Bulk { .. } | WriteGroup::Patch { .. } => intent
                 .precondition()
@@ -1169,6 +1227,7 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
                 None => Ok(()),
             },
         };
+        group_validation_us += validating.elapsed().as_micros();
         if let Err(error) = validated {
             outcome
                 .target
@@ -1188,15 +1247,17 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
             stopped = true;
             continue;
         }
-        let result = match &group {
+        let executing = Instant::now();
+        let result = match group {
             WriteGroup::Bulk { action, target } => {
-                run_path_chunk(&intent, *action, target, &mut check)
+                run_path_group(&intent, action, target, &mut check, &mut bulk)
             }
             WriteGroup::Patch { direction, target } => {
-                run_patch_group(&intent, *direction, target, &mut check)
+                run_patch_group(&intent, direction, &target, &mut check)
             }
-            WriteGroup::Single(action) => run_single_write(&intent, action, &mut check),
+            WriteGroup::Single(action) => run_single_write(&intent, &action, &mut check),
         };
+        group_execution_us += executing.elapsed().as_micros();
         let exit_code = result.as_ref().ok().and_then(|output| output.status.code());
         let (completion, diagnostic) = match result {
             Ok(output) if output.status.success() => (TargetCompletion::Completed, None),
@@ -1226,10 +1287,15 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
             }));
     }
 
-    intent
-        .store
-        .writes
-        .phase(intent.operation(), "settling_paths");
+    intent.store.writes.timed_phase(
+        intent.operation(),
+        "settling_paths",
+        BTreeMap::from([
+            ("group_validation", group_validation_us),
+            ("group_execution", group_execution_us),
+            ("bulk_git_command", bulk.command_us),
+        ]),
+    );
     // Invalidate every possibly changed repository before releasing cooperative writer scopes.
     let invalidated = if intent.action.shared_refs() {
         intent
@@ -1242,13 +1308,25 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
     if let Err(error) = invalidated {
         outcome.settlement_diagnostic = Some(format!("invalidation failed: {error:#}"));
     } else if !outcome.affected.is_empty() {
-        match settle_paths(&intent.repository, &outcome.affected) {
+        let observing = Instant::now();
+        let mut timing = BTreeMap::new();
+        let scope = match (bulk.used_root, stopped) {
+            (true, false) => SettlementScope::ConfirmIndex,
+            (true, true) => SettlementScope::Worktree,
+            (false, _) => SettlementScope::Paths(&outcome.affected),
+        };
+        match settle_paths(&intent.repository, scope, &mut timing) {
             Ok(path) => outcome.settled = Some(path),
             Err(error) => {
                 outcome.settlement_diagnostic =
                     Some(format!("affected-path settlement failed: {error:#}"))
             }
         }
+        timing.insert("settlement_read", observing.elapsed().as_micros());
+        intent
+            .store
+            .writes
+            .timed_phase(intent.operation(), "paths_observed", timing);
     }
     if let Some(handler) = &intent.settlement {
         intent
@@ -1342,15 +1420,16 @@ fn completed_without_command() -> std::process::Output {
     }
 }
 
-fn run_path_chunk(
+fn run_path_group(
     intent: &WriteExecution<'_>,
     action: BulkAction,
-    path: &PathBatch,
+    path: Vec<RepositoryPath>,
     check: &mut dyn FnMut() -> Result<()>,
+    bulk: &mut BulkExecution,
 ) -> Result<std::process::Output> {
     let action = match action {
         BulkAction::DeleteUntracked => {
-            for path in path.iter() {
+            for path in &path {
                 check()?;
                 let destination = crate::validate_path(
                     intent
@@ -1367,11 +1446,31 @@ fn run_path_chunk(
         }
         BulkAction::Git(action) => action,
     };
-    let selected: Vec<_> = path.iter().cloned().collect();
-    let selected = if action == PathCommand::Stage {
-        precondition::stageable_paths(&intent.repository, &selected, check)?
+    let whole = matches!(
+        intent.action,
+        GitWriteAction::StageAll { .. } | GitWriteAction::UnstageAll { .. }
+    ) && !intent.precondition().unborn()
+        && {
+            let selected: HashSet<_> = path.iter().collect();
+            let current = crate::reader::StatusReader::worktree_paths(
+                &intent.repository.local_repository()?,
+                check,
+            )?;
+            current.path.iter().all(|record| {
+                !matches!(record.state, crate::snapshot::PathState::Conflict { .. })
+                    && (selected.contains(&record.path)
+                        || if action == PathCommand::Stage {
+                            !matches!(record.state, crate::snapshot::PathState::Untracked)
+                                && record.unstaged == crate::snapshot::ChangeKind::Unchanged
+                        } else {
+                            record.staged == crate::snapshot::ChangeKind::Unchanged
+                        })
+            })
+        };
+    let selected = if !whole && action == PathCommand::Stage {
+        precondition::stageable_paths(&intent.repository, &path, check)?
     } else {
-        selected
+        path
     };
     if selected.is_empty() {
         return Ok(completed_without_command());
@@ -1397,29 +1496,44 @@ fn run_path_chunk(
             command.args(["restore", "--source=HEAD", "--staged", "--worktree"]);
         }
     }
-    command.args(["--pathspec-from-file=-", "--pathspec-file-nul"]);
     let mut input = Vec::new();
-    for path in &selected {
-        input.extend_from_slice(path.raw());
-        input.push(0);
+    if whole {
+        bulk.used_root = true;
+        if action == PathCommand::Stage {
+            command.arg("-A");
+        }
+        command.args(["--", "."]);
+        intent
+            .store
+            .writes
+            .phase(intent.operation(), "root_pathspec");
+    } else {
+        command.args(["--pathspec-from-file=-", "--pathspec-file-nul"]);
+        for path in &selected {
+            input.extend_from_slice(path.raw());
+            input.push(0);
+        }
     }
     intent.store.writes.command_started(intent.operation());
-    progress_command(
+    let started = Instant::now();
+    let result = progress_command(
         &mut command,
         CommandLimits {
             stderr_bytes: 64 * 1024,
             timeout: Duration::from_secs(120),
         },
-        Some(&input),
+        (!whole).then_some(input.as_slice()),
         intent.progress.as_ref(),
         check,
-    )
+    );
+    bulk.command_us += started.elapsed().as_micros();
+    result
 }
 
 fn run_patch_group(
     intent: &WriteExecution<'_>,
     direction: GroupPatchDirection,
-    target: &PatchBatch<'_>,
+    target: &[PatchCapture<'_>],
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<std::process::Output> {
     let mut input = Vec::new();
@@ -1733,7 +1847,11 @@ fn write_path(prefix: &[u8], path: &[u8], output: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
-fn settle_paths(repository: &RepositoryState, paths: &[RepositoryPath]) -> Result<WriteSettlement> {
+fn settle_paths(
+    repository: &RepositoryState,
+    scope: SettlementScope<'_>,
+    timing: &mut BTreeMap<&'static str, u128>,
+) -> Result<WriteSettlement> {
     let started = Instant::now();
     let generation = repository.generation();
     let mut check = || {
@@ -1746,24 +1864,38 @@ fn settle_paths(repository: &RepositoryState, paths: &[RepositoryPath]) -> Resul
     let local = repository.local_repository()?;
     let head = crate::snapshot::read_head(&local)?;
     let index = crate::snapshot::read_index_stamp(&repository.identity.index, &mut check)?;
-    let mut settled = Vec::new();
-    for chunk in paths.chunks(256) {
-        let collected =
-            crate::snapshot::collect_affected(&local, &repository.identity, chunk, &mut check)
-                .or_else(|_| {
-                    crate::snapshot::collect_affected(
-                        &local,
-                        &repository.identity,
-                        chunk,
-                        &mut check,
-                    )
-                })?;
-        ensure!(
-            collected.head == head && collected.index == index,
-            "repository changed between settlement chunks"
+    let mut observe =
+        || crate::snapshot::collect_affected(&local, &repository.identity, scope, &mut check);
+    let attempt = Instant::now();
+    let collected = observe().or_else(|_| {
+        timing.insert(
+            "settlement_first_failed_attempt",
+            attempt.elapsed().as_micros(),
         );
-        settled.extend(collected.path);
+        observe()
+    })?;
+    for (phase, ms) in [
+        ("initial_status", collected.timing.initial_status_ms),
+        ("initial_metadata", collected.timing.initial_metadata_ms),
+        (
+            "verification_status",
+            collected.timing.verification_status_ms,
+        ),
+        (
+            "verification_metadata",
+            collected.timing.verification_metadata_ms,
+        ),
+        (
+            "identity_verification",
+            collected.timing.identity_verification_ms,
+        ),
+    ] {
+        timing.insert(phase, ms * 1000);
     }
+    ensure!(
+        collected.head == head && collected.index == index,
+        "repository changed during settlement"
+    );
     ensure!(
         generation == repository.generation(),
         "affected-path settlement was invalidated"
@@ -1771,7 +1903,7 @@ fn settle_paths(repository: &RepositoryState, paths: &[RepositoryPath]) -> Resul
     Ok(WriteSettlement {
         generation,
         head,
-        path: settled,
+        path: collected.path,
     })
 }
 

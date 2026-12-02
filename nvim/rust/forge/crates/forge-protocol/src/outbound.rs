@@ -5,6 +5,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
+use std::time::Instant;
 
 use crate::message::{Message, RequestEvent, Response, SessionEvent};
 use serde::Serialize;
@@ -21,6 +22,23 @@ struct Budget {
 }
 
 type ResponseObserver = Arc<dyn Fn(&Response) -> io::Result<()> + Send + Sync>;
+
+/// Aggregate framing and capacity waits across the frames of one logical message.
+#[derive(Default, Serialize)]
+pub struct SendTiming {
+    wire_bytes: usize,
+    frames: usize,
+    frame_encode_us: u128,
+    capacity_wait_us: u128,
+}
+
+/// Outcome of attempting to send a message as one bounded frame.
+pub enum InlineDelivery {
+    /// Bytes published on the ordinary lane, including the terminating newline.
+    Sent { bytes: usize },
+    /// No bytes published. The caller can send the message as a multipart transfer.
+    NeedsTransfer { probe_us: u128 },
+}
 
 #[derive(Clone)]
 pub struct MessageSender {
@@ -83,7 +101,7 @@ pub fn encode(message: &impl Serialize, limit: usize) -> io::Result<Vec<u8>> {
         bytes: Vec::new(),
         limit,
     };
-    serde_json::to_writer(&mut output, message).map_err(io::Error::other)?;
+    serde_json::to_writer(&mut output, message).map_err(io::Error::from)?;
     output.write_all(b"\n")?;
     Ok(output.bytes)
 }
@@ -237,22 +255,45 @@ impl MessageSender {
     ///
     /// Saturation does not poison the connection. Cancellation before admission sends nothing.
     pub async fn send_wait(&self, message: impl Serialize) -> io::Result<()> {
-        let mut capacity = self.capacity.subscribe();
-        loop {
-            match self.try_admit(&message, false, false) {
-                Ok(()) => return Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                Err(error) => {
-                    self.record_failure(&error);
-                    return Err(error);
-                }
+        self.send_wait_with_timing(message, None).await
+    }
+
+    /// Wait for ordinary capacity, encode once, and publish those bytes if they fit.
+    /// Only a frame-size overflow requests a transfer. Other errors propagate to the caller.
+    pub async fn send_inline(
+        &self,
+        message: &impl Serialize,
+        mut timing: Option<&mut SendTiming>,
+    ) -> io::Result<InlineDelivery> {
+        let frame = self
+            .reserve_frame_wait(false, timing.as_deref_mut())
+            .await?;
+        let started = Instant::now();
+        match self.encode_and_publish(frame, message, timing) {
+            Ok(bytes) => Ok(InlineDelivery::Sent { bytes }),
+            Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+                Ok(InlineDelivery::NeedsTransfer {
+                    probe_us: started.elapsed().as_micros(),
+                })
             }
-            tokio::select! {
-                _ = capacity.changed() => {},
-                error = self.failed() => return Err(error),
-                _ = self.sender.closed() => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "output receiver closed")),
-            }
+            Err(error) => Err(error),
         }
+    }
+
+    /// Send under the usual admission policy and optionally accumulate successful frame sizes and timings.
+    pub async fn send_wait_with_timing(
+        &self,
+        message: impl Serialize,
+        mut timing: Option<&mut SendTiming>,
+    ) -> io::Result<()> {
+        let frame = self
+            .reserve_frame_wait(false, timing.as_deref_mut())
+            .await?;
+        let result = self.encode_and_publish(frame, message, timing);
+        if let Err(error) = &result {
+            self.record_failure(error);
+        }
+        result.map(|_| ())
     }
 
     /// Admit one ordinary frame, or return `WouldBlock` without closing the transport.
@@ -332,20 +373,32 @@ impl MessageSender {
 
     /// Wait for a lane reservation while retaining the single successful encoding.
     async fn send_encoded_wait(&self, bytes: Vec<u8>, control: bool) -> io::Result<()> {
+        let mut frame = self.reserve_frame_wait(control, None).await?;
+        self.set_frame_bytes(&mut frame, bytes);
+        self.publish_frame(frame)
+    }
+
+    /// Wait for a reservation before allocating the frame or running its serializer.
+    async fn reserve_frame_wait(
+        &self,
+        control: bool,
+        mut timing: Option<&mut SendTiming>,
+    ) -> io::Result<EncodedFrame> {
         let mut capacity = self.capacity.subscribe();
         loop {
             match self.reserve_frame(control, false) {
-                Ok(mut frame) => {
-                    self.set_frame_bytes(&mut frame, bytes);
-                    return self.publish_frame(frame);
-                }
+                Ok(frame) => return Ok(frame),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => return Err(error),
             }
+            let waiting = timing.as_ref().map(|_| Instant::now());
             tokio::select! {
                 _ = capacity.changed() => {},
                 error = self.failed() => return Err(error),
                 _ = self.sender.closed() => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "output receiver closed")),
+            }
+            if let (Some(timing), Some(started)) = (timing.as_deref_mut(), waiting) {
+                timing.capacity_wait_us += started.elapsed().as_micros();
             }
         }
     }
@@ -406,10 +459,27 @@ impl MessageSender {
 
     /// Encode only after queue admission succeeds, and release failed reservations by drop.
     fn try_admit(&self, message: impl Serialize, control: bool, terminal: bool) -> io::Result<()> {
-        let mut frame = self.reserve_frame(control, terminal)?;
+        let frame = self.reserve_frame(control, terminal)?;
+        self.encode_and_publish(frame, message, None).map(|_| ())
+    }
+
+    fn encode_and_publish(
+        &self,
+        mut frame: EncodedFrame,
+        message: impl Serialize,
+        timing: Option<&mut SendTiming>,
+    ) -> io::Result<usize> {
+        let started = timing.as_ref().map(|_| Instant::now());
         let bytes = encode(&message, MAX_FRAME_BYTES)?;
+        if let (Some(timing), Some(started)) = (timing, started) {
+            timing.frame_encode_us += started.elapsed().as_micros();
+            timing.wire_bytes += bytes.len();
+            timing.frames += 1;
+        }
+        let len = bytes.len();
         self.set_frame_bytes(&mut frame, bytes);
-        self.publish_frame(frame)
+        self.publish_frame(frame)?;
+        Ok(len)
     }
 }
 
@@ -502,7 +572,7 @@ impl Write for LimitedWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() > self.limit - self.bytes.len() {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+                io::ErrorKind::FileTooLarge,
                 format!(
                     "protocol frame encoding requires at least {} bytes, frame budget is {} bytes",
                     self.bytes.len() + bytes.len(),
@@ -521,8 +591,76 @@ impl Write for LimitedWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::future::{Future, poll_fn};
     use std::task::Poll;
+
+    /// Encode nothing while waiting for capacity and publish the bytes of the first successful encoding.
+    #[tokio::test]
+    async fn inline_delivery_encodes_once_after_admission() {
+        struct Counted(Cell<usize>);
+        impl Serialize for Counted {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                self.0.set(self.0.get() + 1);
+                serializer.serialize_u64(42)
+            }
+        }
+        let (sender, mut receiver) = channel();
+        let ordinary_capacity = MAX_PENDING_FRAMES - RESERVED_CONTROL_RECORDS;
+        for _ in 0..ordinary_capacity {
+            sender.send(0).unwrap();
+        }
+        let message = Counted(Cell::new(0));
+        let mut timing = SendTiming::default();
+        {
+            let send = sender.send_inline(&message, Some(&mut timing));
+            tokio::pin!(send);
+            assert!(
+                poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+            assert_eq!(message.0.get(), 0);
+            for _ in 0..ordinary_capacity {
+                drop(receiver.try_recv().unwrap());
+            }
+            assert!(matches!(
+                send.await.unwrap(),
+                InlineDelivery::Sent { bytes: 3 }
+            ));
+        }
+        assert_eq!(message.0.get(), 1);
+        assert_eq!(receiver.try_recv().unwrap().bytes(), b"42\n");
+        assert_eq!((timing.frames, timing.wire_bytes), (1, 3));
+    }
+
+    /// Include the newline in the size limit and leave the lane usable for multipart delivery.
+    #[tokio::test]
+    async fn inline_overflow_publishes_no_partial_frame() {
+        let (sender, mut receiver) = channel();
+        let mut timing = SendTiming::default();
+        let mut text = "a".repeat(MAX_FRAME_BYTES - 3);
+        assert!(matches!(
+            sender.send_inline(&text, None).await.unwrap(),
+            InlineDelivery::Sent {
+                bytes: MAX_FRAME_BYTES
+            }
+        ));
+        drop(receiver.try_recv().unwrap());
+        for _ in 0..2 {
+            text.push('a');
+            assert!(matches!(
+                sender.send_inline(&text, Some(&mut timing)).await.unwrap(),
+                InlineDelivery::NeedsTransfer { .. }
+            ));
+            assert!(
+                matches!(receiver.try_recv(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            );
+        }
+        assert_eq!((timing.frames, timing.wire_bytes), (0, 0));
+        sender.send_wait(42).await.unwrap();
+        assert_eq!(receiver.try_recv().unwrap().bytes(), b"42\n");
+    }
 
     /// Large control records retain reserved progress when ordinary events fill their lane.
     #[tokio::test]

@@ -80,6 +80,24 @@ async fn writes_to_large_sections_emit_only_affected_handles() {
             1
         );
         ticket.finish().await.unwrap();
+        let trace = serde_json::to_value(service.store.writes.trace(None)).unwrap();
+        for (phase, metric) in [
+            ("status_prediction", "admission_before_prediction"),
+            ("accepted", "reconcile_paths"),
+            ("settling_paths", "group_validation"),
+            ("settling_paths", "bulk_git_command"),
+            ("paths_observed", "settlement_read"),
+            ("settled", "projection"),
+        ] {
+            assert!(
+                trace["events"].as_array().unwrap().iter().any(|entry| {
+                    entry["operation_id"] == accepted.operation_id
+                        && entry["phase"] == phase
+                        && entry["timing_us"][metric].is_number()
+                }),
+                "missing {phase}:{metric}"
+            );
+        }
         loop {
             let event = events.try_recv().expect("missing settlement");
             if event.phase == "settled" && event.operation_id == accepted.operation_id {
@@ -131,9 +149,339 @@ async fn writes_to_large_sections_emit_only_affected_handles() {
     assert_eq!(std::fs::read(root.join("sample.txt")).unwrap(), b"old\n");
 }
 
-/// Render a hydrated LFS worktree as plain text without authorizing mutations.
+/// Apply contiguous dense splices in their base section coordinates and preserve neighboring rows.
 #[tokio::test]
-async fn text_lfs_diff_is_plain_and_read_only() {
+async fn dense_section_moves_publish_contiguous_splices() {
+    let (directory, service, _, _) = fixture().await;
+    for i in 0..128 {
+        std::fs::write(directory.path().join(format!("{i:03}.txt")), "change\n").unwrap();
+    }
+    let id = DocumentId("dense-move".into());
+    let mut snapshot = service
+        .open(id.clone(), directory.path().to_owned())
+        .await
+        .unwrap();
+    for (sequence, section, action) in [
+        (1, StatusSection::Unstaged, "stage"),
+        (2, StatusSection::Staged, "unstage"),
+    ] {
+        let crate::service::StatusAction::Accepted(accepted, ticket) = service
+            .act(
+                captured(
+                    &snapshot,
+                    StatusLocation::Section { section },
+                    sequence,
+                    action,
+                ),
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("missing prediction")
+        };
+        let next = service.snapshot(&id).await.unwrap();
+        assert!(accepted.update.delta.file.is_empty());
+        assert_eq!(accepted.update.delta.moved.len(), snapshot.file.len());
+        for &(old, new, to) in &accepted.update.delta.moved {
+            let previous = snapshot.file.iter().find(|f| f.id == old).unwrap();
+            let current = next.file.iter().find(|f| f.id == new).unwrap();
+            assert_eq!(previous.path, current.path);
+            assert_eq!((current.generation, current.section), (1, to));
+        }
+        let mut membership: std::collections::HashMap<_, _> = snapshot
+            .section
+            .iter()
+            .map(|s| (s.kind, s.file.clone()))
+            .collect();
+        for edit in accepted.update.delta.section_edit.iter().rev() {
+            membership.entry(edit.kind).or_default().splice(
+                edit.start..edit.start + edit.removed,
+                edit.file.iter().copied(),
+            );
+        }
+        assert_eq!(accepted.update.delta.section_edit.len(), 2);
+        membership.retain(|_, ids| !ids.is_empty());
+        assert_eq!(
+            membership,
+            next.section
+                .iter()
+                .map(|s| (s.kind, s.file.clone()))
+                .collect()
+        );
+        let outcome = ticket.finish().await.unwrap();
+        assert!(outcome.settlement_diagnostic.is_none());
+        snapshot = service.snapshot(&id).await.unwrap();
+    }
+}
+
+/// Move a mixed section in both directions with a pointer-only checkout.
+#[tokio::test]
+async fn mixed_lfs_section_unstages_and_stages_whole_files() {
+    use forge_git::test_support::git;
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    let asset = "asset.ts";
+    let (old, _) = lfs_pointer(&root.join(".git/lfs"), b"old payload\n");
+    let payload = b"changed payload\n";
+    let (new, object) = lfs_pointer(&root.join(".git/lfs"), payload);
+    std::fs::remove_file(object).unwrap();
+    std::fs::write(root.join(".gitattributes"), "*.ts filter=lfs -text\n").unwrap();
+    std::fs::write(root.join(asset), &old).unwrap();
+    stage_and_commit(root, &[".gitattributes", asset], "LFS baseline");
+    std::fs::write(root.join(asset), &new).unwrap();
+    stage(root, &[asset, "sample.txt"]);
+    set_config(root, "lfs", "storage", "lfs");
+
+    let id = DocumentId("lfs-section".into());
+    let mut snapshot = service.open(id.clone(), root.to_owned()).await.unwrap();
+    for (sequence, section, action, expected_pointer, expected_text) in [
+        (1, StatusSection::Staged, "unstage", &old, b"old\n"),
+        (2, StatusSection::Unstaged, "stage", &new, b"new\n"),
+    ] {
+        let _ = file(&snapshot, asset, Some(section));
+        let _ = file(&snapshot, "sample.txt", Some(section));
+        let outcome = service
+            .input(captured(
+                &snapshot,
+                StatusLocation::Section { section },
+                sequence,
+                action,
+            ))
+            .await
+            .unwrap()
+            .finish()
+            .await
+            .unwrap();
+        assert!(outcome.settlement_diagnostic.is_none(), "{outcome:?}");
+        let trace = serde_json::to_value(service.store.writes.trace(None)).unwrap();
+        assert!(
+            trace["events"].as_array().unwrap().iter().any(|entry| {
+                entry["operation_id"] == outcome.operation.value()
+                    && entry["phase"] == "root_pathspec"
+            }),
+            "{trace}"
+        );
+        assert!(
+            outcome.target.len() == 2
+                && outcome
+                    .target
+                    .iter()
+                    .all(|target| target.completion
+                        == forge_git::writer::TargetCompletion::Completed),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            git(root, &["show", ":asset.ts"]),
+            expected_pointer.as_bytes()
+        );
+        assert_eq!(git(root, &["show", ":sample.txt"]), expected_text);
+        assert_eq!(std::fs::read(root.join(asset)).unwrap(), new.as_bytes());
+        snapshot = service.snapshot(&id).await.unwrap();
+    }
+}
+
+/// Keep an original section literal if a new untracked file appears before the write.
+#[tokio::test]
+async fn changed_section_membership_keeps_new_files_out_of_stage() {
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    let snapshot = service
+        .open(DocumentId("growing-section".into()), root.to_owned())
+        .await
+        .unwrap();
+    std::fs::write(root.join("late.txt"), "not selected\n").unwrap();
+    let outcome = service
+        .input(captured(
+            &snapshot,
+            StatusLocation::Section {
+                section: StatusSection::Unstaged,
+            },
+            1,
+            "stage",
+        ))
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert!(outcome.settlement_diagnostic.is_none());
+    assert_eq!(
+        forge_git::test_support::git(root, &["diff", "--cached", "--name-only"]),
+        b"sample.txt\n"
+    );
+    let trace = serde_json::to_value(service.store.writes.trace(None)).unwrap();
+    assert!(
+        !trace["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["phase"] == "root_pathspec")
+    );
+}
+
+/// Preserve Unstage All across replay, narrowing the Git command if the index gained a neighbor.
+#[tokio::test]
+async fn queued_unstage_all_checks_root_coverage_at_execution() {
+    use forge_git::{RepositoryPath, test_support::git, writer::GitWriteAction};
+    for late_file in [false, true] {
+        let (directory, service, _, writer) = fixture().await;
+        let root = directory.path();
+        let id = DocumentId("queued-all".into());
+        let initial = service.open(id.clone(), root.to_owned()).await.unwrap();
+        let repository = service.store.open(root.to_owned()).await.unwrap().unwrap();
+        // Hold queue order until both keystrokes have been accepted against the prediction.
+        let blocker = writer
+            .reserve(
+                repository,
+                GitWriteAction::Stage {
+                    path: vec![RepositoryPath::new(b"sample.txt".to_vec()).unwrap()],
+                },
+            )
+            .unwrap();
+        let stage_ticket = service
+            .input(captured(
+                &initial,
+                StatusLocation::Section {
+                    section: StatusSection::Unstaged,
+                },
+                1,
+                "stage",
+            ))
+            .await
+            .unwrap();
+        let predicted = service.snapshot(&id).await.unwrap();
+        assert_eq!(predicted.pending.len(), 1);
+        let unstage_ticket = service
+            .input(captured(
+                &predicted,
+                StatusLocation::Section {
+                    section: StatusSection::Staged,
+                },
+                2,
+                "unstage",
+            ))
+            .await
+            .unwrap();
+        if late_file {
+            std::fs::write(root.join("late.txt"), "staged separately\n").unwrap();
+            stage(root, &["late.txt"]);
+        }
+        drop(blocker);
+        stage_ticket.finish().await.unwrap();
+        let outcome = unstage_ticket.finish().await.unwrap();
+        assert!(outcome.settlement_diagnostic.is_none(), "{outcome:?}");
+        assert_eq!(outcome.target.len(), 1);
+        assert_eq!(
+            outcome.target[0].completion,
+            forge_git::writer::TargetCompletion::Completed
+        );
+        let trace = serde_json::to_value(service.store.writes.trace(None)).unwrap();
+        let events: Vec<_> = trace["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["operation_id"] == outcome.operation.value())
+            .collect();
+        assert!(
+            events
+                .iter()
+                .any(|entry| entry["operation"] == "unstage_all")
+        );
+        assert_eq!(
+            events.iter().any(|entry| entry["phase"] == "root_pathspec"),
+            !late_file
+        );
+        assert_eq!(
+            git(root, &["diff", "--cached", "--name-only"]),
+            if late_file { "late.txt\n" } else { "" }.as_bytes()
+        );
+    }
+}
+
+/// Stage one new LFS file and unstage only that file, without altering either worktree file.
+#[tokio::test]
+async fn individual_lfs_file_stages_and_unstages_without_touching_its_neighbor() {
+    use forge_git::test_support::git;
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    let storage = root.join(".git/lfs");
+    let payload = b"hydrated\0asset\n";
+    let (pointer, object) = lfs_pointer(&storage, payload);
+    std::fs::remove_file(object).unwrap();
+    std::fs::write(root.join(".gitattributes"), "*.bin filter=lfs -text\n").unwrap();
+    stage_and_commit(root, &[".gitattributes"], "track LFS assets");
+    // Exercise the real clean filter when installed. Pointer-only checkouts need no driver.
+    let has_driver = std::process::Command::new("git-lfs")
+        .arg("version")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    let worktree = if has_driver {
+        set_config(root, "lfs", "storage", "lfs");
+        set_config(
+            root,
+            "filter \"lfs\"",
+            "process",
+            "git-lfs filter-process --skip",
+        );
+        set_config(root, "filter \"lfs\"", "required", "true");
+        payload.as_slice()
+    } else {
+        pointer.as_bytes()
+    };
+    std::fs::write(root.join("selected.bin"), worktree).unwrap();
+    std::fs::write(root.join("neighbor.bin"), &pointer).unwrap();
+    stage(root, &["neighbor.bin"]);
+    let id = DocumentId("individual-lfs".into());
+    let mut snapshot = service.open(id.clone(), root.to_owned()).await.unwrap();
+    for (sequence, action, section, expected) in [
+        (
+            1,
+            "stage",
+            StatusSection::Untracked,
+            "neighbor.bin\nselected.bin\n",
+        ),
+        (2, "unstage", StatusSection::Staged, "neighbor.bin\n"),
+    ] {
+        let selected = file(&snapshot, "selected.bin", Some(section));
+        let outcome = service
+            .input(captured(
+                &snapshot,
+                StatusLocation::File { id: selected.id },
+                sequence,
+                action,
+            ))
+            .await
+            .unwrap()
+            .finish()
+            .await
+            .unwrap();
+        assert!(
+            outcome.settlement_diagnostic.is_none()
+                && outcome.target.len() == 1
+                && outcome.target[0].completion == forge_git::writer::TargetCompletion::Completed,
+            "{outcome:?}"
+        );
+        assert_eq!(
+            git(root, &["diff", "--cached", "--name-only"]),
+            expected.as_bytes()
+        );
+        if action == "stage" {
+            assert_eq!(git(root, &["show", ":selected.bin"]), pointer.as_bytes());
+        }
+        assert_eq!(git(root, &["show", ":neighbor.bin"]), pointer.as_bytes());
+        assert_eq!(std::fs::read(root.join("selected.bin")).unwrap(), worktree);
+        assert_eq!(
+            std::fs::read(root.join("neighbor.bin")).unwrap(),
+            pointer.as_bytes()
+        );
+        snapshot = service.snapshot(&id).await.unwrap();
+    }
+}
+
+/// Keep hydrated LFS payloads out of the body and reject discard and body-row writes.
+#[tokio::test]
+async fn hydrated_lfs_has_no_diff_or_line_actions() {
     let (directory, service, _, _) = fixture().await;
     let root = directory.path();
     let (old, _) = lfs_pointer(&root.join(".git/lfs"), b"export const value = 1;\n");
@@ -157,105 +505,41 @@ async fn text_lfs_diff_is_plain_and_read_only() {
             "forge-test-filter-must-not-run",
         );
         let index = std::fs::read(root.join(".git/index")).unwrap();
-        let collapsed_error = service
-            .act(input(&snapshot, "sample.spec.ts", 1, "stage"), None)
-            .await
-            .err()
-            .expect("collapsed LFS files must remain read-only");
-        assert!(
-            collapsed_error.to_string().contains("LFS"),
-            "{collapsed_error:#}"
-        );
         let delivery = service
             .demand(input(&snapshot, "sample.spec.ts", 2, "demand"))
             .await
             .unwrap();
-        assert_eq!(delivery.state, BodyState::Ready);
-        let text = rows(delivery.snapshot.as_ref().unwrap()).join("\n");
         assert!(
-            text.contains("export const value = 1;") && text.contains("export const value = 2;"),
-            "{text}"
+            matches!(&delivery.state, BodyState::Unavailable(reason) if reason.contains("Git LFS"))
         );
-        assert!(!text.contains("oid sha256:"));
-        let owner = service.get(&snapshot.document).unwrap();
-        {
-            let document = owner.lock().await;
-            let file = document
-                .file
-                .values()
-                .find(|file| file.record.path.display_label() == "sample.spec.ts")
-                .unwrap();
-            assert!(file.old_syntax.is_none() && file.new_syntax.is_none());
-            assert_eq!(
-                file.projection
-                    .analysis()
-                    .unwrap()
-                    .source()
-                    .old
-                    .identity()
-                    .representation,
-                forge_diff::source::Representation::DisplayOnly
-            );
-        }
+        assert!(!delivery.more && delivery.file_record.is_none());
         let loaded = delivery.snapshot.as_ref().unwrap();
-        let (block, row) = loaded
-            .block
-            .iter()
-            .find_map(|block| {
-                block
-                    .text
-                    .wire_rows()
-                    .iter()
-                    .position(|row| *row == "export const value = 2;")
-                    .map(|row| (block, row))
-            })
-            .unwrap();
+        assert_eq!(rows(loaded), ["Git LFS file: no diff or line counts"]);
         let mut hunk = input(&snapshot, "sample.spec.ts", 3, "stage");
-        hunk.location = body_location(file(&snapshot, "sample.spec.ts", None), loaded, block, row);
-        let hunk_error = service
-            .act(hunk, None)
+        hunk.location = body_location(
+            file(&snapshot, "sample.spec.ts", None),
+            loaded,
+            &loaded.block[0],
+            0,
+        );
+        assert!(service.act(hunk, None).await.is_err());
+        let error = service
+            .act(input(&snapshot, "sample.spec.ts", 4, "discard"), None)
             .await
             .err()
-            .expect("LFS hunks must remain read-only");
-        assert!(hunk_error.to_string().contains("LFS"), "{hunk_error:#}");
-        for (sequence, action) in [(4, "stage"), (5, "discard")] {
-            let error = service
-                .act(input(&snapshot, "sample.spec.ts", sequence, action), None)
-                .await
-                .err()
-                .expect("LFS actions must be read-only");
-            assert!(error.to_string().contains("LFS"), "{error:#}");
-        }
+            .expect("discard must still reject LFS files");
+        assert!(error.to_string().contains("LFS"), "{error:#}");
         assert_eq!(
             std::fs::read_to_string(root.join("sample.spec.ts")).unwrap(),
             content
         );
         assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index);
-        service
-            .change_diff_views(
-                input(&snapshot, "sample.spec.ts", 6, "toggle_presentation"),
-                vec![],
-            )
-            .await
-            .unwrap();
-        let current = service.snapshot(&snapshot.document).await.unwrap();
-        let displayed = body(&service, &current, file(&current, "sample.spec.ts", None)).await;
-        assert!(rows(&displayed).contains(&"export const value = 2;"));
-        let document = owner.lock().await;
-        let source = document
-            .file
-            .values()
-            .find(|file| file.record.path.display_label() == "sample.spec.ts")
-            .unwrap();
-        assert!(source.old_syntax.is_none() && source.new_syntax.is_none());
-        drop(document);
-        service.close(&snapshot.document);
     }
 }
 
-/// Bypass cached pointer comparisons for staged LFS content and reject collapsed unstaging.
+/// Skip staged pointers and hydrated worktree content without suppressing ordinary counts.
 #[tokio::test]
-async fn staged_lfs_diff_uses_payloads_instead_of_cached_pointers() {
+async fn lfs_count_page_keeps_both_sides_unknown() {
     let (directory, service, _, _) = fixture().await;
     let root = directory.path();
     let (old, _) = lfs_pointer(&root.join(".git/lfs"), b"old text\n");
@@ -277,38 +561,30 @@ async fn staged_lfs_diff_uses_payloads_instead_of_cached_pointers() {
         .open(DocumentId("staged-lfs".into()), root.to_owned())
         .await
         .unwrap();
-    let selected = file(&snapshot, "source.ts", Some(StatusSection::Staged));
-    let index = std::fs::read(root.join(".git/index")).unwrap();
-    let error = service
-        .act(
-            captured(
-                &snapshot,
-                StatusLocation::File { id: selected.id },
-                1,
-                "unstage",
-            ),
-            None,
-        )
-        .await
-        .err()
-        .expect("LFS unstaging must remain read-only");
-    assert!(error.to_string().contains("LFS"), "{error:#}");
-    let delivery = service
-        .demand(captured(
-            &snapshot,
-            StatusLocation::File { id: selected.id },
-            2,
-            "demand",
-        ))
+    let targets = [
+        file(&snapshot, "source.ts", Some(StatusSection::Staged)),
+        file(&snapshot, "source.ts", Some(StatusSection::Unstaged)),
+        file(&snapshot, "sample.txt", Some(StatusSection::Unstaged)),
+    ]
+    .map(|file| crate::protocol::CountTarget {
+        id: file.id,
+        generation: file.generation,
+    });
+    let page = service
+        .line_counts(&snapshot.document, targets.to_vec())
         .await
         .unwrap();
-    assert_eq!(delivery.state, BodyState::Ready);
-    let text = rows(delivery.snapshot.as_ref().unwrap());
-    assert!(
-        text.contains(&"old text") && text.contains(&"new text"),
-        "{text:?}"
+    assert_eq!(
+        page.iter().map(|count| &count.stats).collect::<Vec<_>>(),
+        [
+            &StatusStatistics::Unknown,
+            &StatusStatistics::Unknown,
+            &StatusStatistics::Exact {
+                added: 1,
+                deleted: 1
+            },
+        ]
     );
-    assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index);
 }
 
 fn file<'a>(

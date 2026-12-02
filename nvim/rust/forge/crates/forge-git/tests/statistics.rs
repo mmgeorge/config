@@ -128,6 +128,37 @@ async fn counts_only_changed_sides_reuses_index_and_retains_display_analysis() {
     );
 }
 
+/// Skip LFS before source acquisition, even if a previous count cached the same objects.
+#[tokio::test]
+async fn lfs_attributes_skip_cached_counts_and_all_source_reads() {
+    let directory = fixture();
+    let root = directory.path();
+    std::fs::write(root.join("both"), "staged change\n").unwrap();
+    stage(root, &["both"]);
+    std::fs::write(root.join("both"), "hydrated worktree edit\n").unwrap();
+    std::fs::write(root.join("untracked"), b"\0binary asset").unwrap();
+    let store = RepositoryStore::default();
+    let repository = store.open(root.to_owned()).await.unwrap().unwrap();
+    let (_, before) = repository.observe_with_timing(&store).await.unwrap();
+    assert!(before.line_stats_detail.source_reads > 0);
+
+    std::fs::create_dir_all(root.join(".git/info")).unwrap();
+    std::fs::write(
+        root.join(".git/info/attributes"),
+        "both filter=lfs -text\nuntracked filter=lfs -text\n",
+    )
+    .unwrap();
+    let (observed, timing) = repository.observe_with_timing(&store).await.unwrap();
+    assert_eq!(observed.path.len(), 2);
+    assert_eq!(timing.line_stats_detail.source_reads, 0);
+    assert_eq!(timing.line_stats_detail.skipped_pairs, 3);
+    assert!(observed.path.iter().all(|file| {
+        file.change.staged_stats == LineStats::Unknown
+            && file.change.unstaged_stats == LineStats::Unknown
+            && file.analysis.iter().all(Option::is_none)
+    }));
+}
+
 #[tokio::test]
 async fn retained_worktree_analysis_rejects_changed_configuration_attributes_and_index() {
     for change in ["configuration", "attributes", "index"] {

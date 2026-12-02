@@ -18,6 +18,8 @@ pub struct MutationTrace {
     phase: &'static str,
     elapsed_us: u64,
     phase_us: u64,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    timing_us: BTreeMap<&'static str, u128>,
     file_count: usize,
     command_count: usize,
     blocker_id: Option<u64>,
@@ -73,6 +75,16 @@ struct CoordinatorState {
 
 impl CoordinatorState {
     fn record(&mut self, id: OperationId, phase: &'static str, blocker: Option<OperationId>) {
+        self.record_timed(id, phase, blocker, BTreeMap::new());
+    }
+
+    fn record_timed(
+        &mut self,
+        id: OperationId,
+        phase: &'static str,
+        blocker: Option<OperationId>,
+        timing_us: BTreeMap<&'static str, u128>,
+    ) {
         let Some(operation) = self.operations.get(&id) else {
             return;
         };
@@ -86,6 +98,7 @@ impl CoordinatorState {
             phase,
             elapsed_us: now.duration_since(operation.admitted).as_micros() as u64,
             phase_us: now.duration_since(operation.phase_started).as_micros() as u64,
+            timing_us,
             file_count: operation.file_count,
             command_count: operation.command_count,
             blocker_id: blocker.map(OperationId::value),
@@ -223,6 +236,19 @@ impl MutationCoordinator {
         {
             operation.command_count += 1;
         }
+    }
+
+    /// Record aggregate subphase durations without emitting an event per path or command.
+    pub fn timed_phase(
+        &self,
+        id: OperationId,
+        phase: &'static str,
+        timing_us: BTreeMap<&'static str, u128>,
+    ) {
+        self.state
+            .lock()
+            .expect("mutation coordinator lock")
+            .record_timed(id, phase, None, timing_us);
     }
 
     /// Returns at most 128 records after a host-local cursor without consuming other readers' logs.

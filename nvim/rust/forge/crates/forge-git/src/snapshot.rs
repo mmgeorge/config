@@ -12,8 +12,8 @@ pub use collect::{
     HeadState, IndexFileStamp, IndexStamp, MetadataStamp, ObservedPath, WorktreeStamp,
 };
 pub(crate) use collect::{
-    collect_affected, collect_comparison, collect_observation, metadata_stamp, read_head,
-    read_index_stamp, read_worktree_stamp, worktree_stamp_at,
+    SettlementScope, collect_affected, collect_comparison, collect_observation, metadata_stamp,
+    read_head, read_index_stamp, read_worktree_stamp, worktree_stamp_at,
 };
 pub(crate) use count_cache::LineStatsCache;
 pub(crate) use stats::collect as collect_line_stats;
@@ -153,6 +153,18 @@ pub struct PathRecord {
 }
 
 impl PathRecord {
+    /// Visit both attribute paths when a comparison spans a rename or copy.
+    pub fn source_paths(&self) -> impl Iterator<Item = &RepositoryPath> {
+        let origin = match &self.state {
+            PathState::Tracked {
+                relocation: Some(relocation),
+                ..
+            } => Some(&relocation.origin),
+            _ => None,
+        };
+        std::iter::once(&self.path).chain(origin)
+    }
+
     /// Includes a rename's removed origin, while a copy leaves its origin unaffected.
     pub fn affects(&self, path: &RepositoryPath) -> bool {
         self.path == *path

@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 
@@ -30,14 +31,14 @@ pub struct RepositoryIdentity {
 /// Preserves Git's relative path bytes independently of a lossy display label.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct RepositoryPath {
-    raw: Vec<u8>,
+    raw: Arc<[u8]>,
 }
 
 impl RepositoryPath {
     /// Returns the fixed repository-relative Forge project configuration path.
     pub fn project_config() -> Self {
         Self {
-            raw: b".forge.json".to_vec(),
+            raw: Arc::from(b".forge.json".as_slice()),
         }
     }
 
@@ -51,7 +52,7 @@ impl RepositoryPath {
                 .all(|component| !component.is_empty() && component != b"." && component != b".."),
             "repository path must contain only relative normal components"
         );
-        Ok(Self { raw })
+        Ok(Self { raw: raw.into() })
     }
 
     pub fn raw(&self) -> &[u8] {
@@ -59,7 +60,7 @@ impl RepositoryPath {
     }
 
     pub fn retained_bytes(&self) -> usize {
-        self.raw.capacity()
+        self.raw.len() + 2 * size_of::<usize>()
     }
 
     pub fn display_label(&self) -> String {
@@ -121,7 +122,7 @@ pub fn resolve_argument(path: &RepositoryPath) -> Result<OsString> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
-        Ok(OsString::from_vec(path.raw.clone()))
+        Ok(OsString::from_vec(path.raw.to_vec()))
     }
     #[cfg(windows)]
     {

@@ -172,6 +172,7 @@ function M.apply(session, prepared, source, entries, cache, regions, plan)
     end
     for id in pairs(plan.removed) do session.file[id] = nil end
     for id in pairs(plan.changed) do session.file[id] = prepared.file[id] end
+    require("forge.status_inventory").confirm(session, plan.confirmed)
     for _, child in ipairs(plan.previous_children or {}) do
       for _, id in ipairs(child) do session.file[id] = nil end
     end

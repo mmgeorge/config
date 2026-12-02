@@ -25,7 +25,44 @@ pub struct StatusEnumeration {
 
 pub struct StatusReader;
 
+/// Prefer literal arguments for small reads. Larger selections scan once and filter raw paths.
+pub(crate) fn prefer_literal_paths(paths: &[RepositoryPath]) -> bool {
+    const MAX_LITERAL_PATHS: usize = 100;
+    const MAX_LITERAL_ARGUMENT_BYTES: usize = 8 * 1024;
+    paths.len() <= MAX_LITERAL_PATHS
+        && paths.iter().map(|path| path.raw().len() + 1).sum::<usize>()
+            <= MAX_LITERAL_ARGUMENT_BYTES
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_strategy_accounts_for_both_count_and_argument_bytes() {
+        let short = RepositoryPath::new(b"file".to_vec()).unwrap();
+        assert!(prefer_literal_paths(&vec![short.clone(); 100]));
+        assert!(!prefer_literal_paths(&vec![short; 101]));
+        let long = RepositoryPath::new(vec![b'x'; 127]).unwrap();
+        assert!(prefer_literal_paths(&vec![long.clone(); 64]));
+        assert!(!prefer_literal_paths(&vec![long; 65]));
+    }
+}
+
 impl StatusReader {
+    /// Enumerate uncoalesced changes across the worktree so each rename endpoint keeps its own path.
+    pub(crate) fn worktree_paths(
+        repository: &gix::Repository,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<StatusEnumeration> {
+        Self::status_selected(
+            repository,
+            Vec::new(),
+            gix::status::tree_index::TrackRenames::Disabled,
+            check,
+        )
+    }
+
     pub async fn status(
         store: &RepositoryStore,
         repository: Arc<RepositoryState>,
@@ -54,10 +91,7 @@ impl StatusReader {
         paths: &[RepositoryPath],
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<StatusEnumeration> {
-        ensure!(
-            !paths.is_empty() && paths.len() <= 256,
-            "status requires 1 to 256 selected paths"
-        );
+        ensure!(!paths.is_empty(), "status requires selected paths");
         // Forge records paths from the worktree root. gix resolves pathspecs from its cwd.
         let prefix = if repository.pathspec_defaults()?.literal {
             // Literal pathspec mode also disables the :(top) marker.

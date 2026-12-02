@@ -172,6 +172,66 @@ async fn literal_pathspec_does_not_stage_neighbors() {
     );
 }
 
+/// Keep a large literal selection in one Git command and reconcile every selected path.
+#[tokio::test]
+async fn large_stage_and_unstage_use_one_command_per_selection() {
+    let (directory, store, repository, service) = fixture().await;
+    let mut names: Vec<_> = (0..512).map(|id| format!("file-{id}")).collect();
+    names.push("[x].txt".into());
+    for name in &names {
+        std::fs::write(directory.path().join(name), "selected\n").unwrap();
+    }
+    std::fs::write(directory.path().join("x.txt"), "not selected\n").unwrap();
+    let selected: Vec<_> = names.iter().map(|name| path(name)).collect();
+    let expected: HashSet<_> = selected.iter().collect();
+    for action in [
+        GitWriteAction::Stage {
+            path: selected.clone(),
+        },
+        GitWriteAction::Unstage {
+            path: selected.clone(),
+        },
+    ] {
+        let stage = matches!(action, GitWriteAction::Stage { .. });
+        let outcome = run(&service, &repository, action).await;
+        assert_eq!(outcome.target.len(), selected.len());
+        assert!(
+            outcome
+                .target
+                .iter()
+                .all(|target| target.completion == TargetCompletion::Completed)
+        );
+        let observed = &outcome.settled.as_ref().unwrap().path;
+        assert_eq!(
+            observed
+                .iter()
+                .map(|entry| &entry.change.path)
+                .collect::<HashSet<_>>(),
+            expected
+        );
+        let staged = git(directory.path(), &["diff", "--cached", "--name-only", "-z"]);
+        let staged: HashSet<_> = staged
+            .split(|b| *b == 0)
+            .filter(|name| !name.is_empty())
+            .collect();
+        if stage {
+            assert_eq!(staged, selected.iter().map(RepositoryPath::raw).collect());
+        } else {
+            assert!(staged.is_empty());
+        }
+        let trace = serde_json::to_value(store.writes.trace(None)).unwrap();
+        let completed = trace["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| {
+                event["operation_id"] == outcome.operation.value() && event["phase"] == "completed"
+            })
+            .unwrap();
+        assert_eq!(completed["command_count"], 1);
+    }
+}
+
 #[tokio::test]
 async fn whole_file_stage_completes_when_deletion_was_staged_after_preparation() {
     let (directory, _, repository, service) = fixture().await;

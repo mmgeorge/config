@@ -111,6 +111,13 @@ Source: [nvim/rust/forge/crates/forge-status/src/protocol.rs](../../../rust/forg
 the specified order. Splices for a section are ordered and disjoint. A delta
 cannot both replace and splice the same section. File handles are not offsets.
 
+`moved` contains `[retired_id, new_id, destination_section]` tuples. Look up the
+retired handle at `base`. Copy its path, origin, change and statistics into the
+new generation-one heading. The destination determines the untracked flag and
+the trailing ` new` marker for unknown counts. The old ID must appear in
+`removed` and the new ID in destination membership, not in `file`. Never copy
+cached counts, bodies or demand results to the new handle.
+
 ```rust
 #[derive(Clone, Debug, Serialize)]
 /// Contiguous inventory change. Body revisions advance independently of this revision.
@@ -121,6 +128,8 @@ pub struct StatusDelta {
     pub base: DocumentRevision,
     pub next: DocumentRevision,
     pub removed: Vec<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub moved: Vec<(u64, u64, StatusSection)>,
     pub file: Vec<StatusFile>,
     pub section: Vec<StatusSectionRecord>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -136,6 +145,12 @@ pub struct StatusDelta {
 ## StatusInput
 
 Source: [nvim/rust/forge/crates/forge-status/src/protocol.rs](../../../rust/forge/crates/forge-status/src/protocol.rs).
+
+A caller subscribed to `status.update` can set `accepted_via_event: true` on
+the `input` request. For a published prediction the reply contains
+`operation_id`, `accepted_revision`, and `native_us` instead of a second
+copy of the update. The versioned event owns publication, regardless of which
+message arrives first. No-op and recovery replies still carry the inline update.
 
 ```rust
 #[derive(Clone, Debug, Serialize, Deserialize)]

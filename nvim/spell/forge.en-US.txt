@@ -108,3 +108,11 @@ num
 nvim's
 
 LFS
+
+bufs
+
+rc
+
+rcs
+
+fileurl

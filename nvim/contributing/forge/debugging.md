@@ -96,6 +96,52 @@ number of text edits can hide thousands of metadata edits. The
 and checks the actual edited block IDs. Its `status.fixture.discard_section`
 timings measure editor publication, not Git write or redraw latency.
 
+For bulk stage and unstage, match `operation_id` in `diff-perf.log` with the
+operation in `:ForgeStartupLog`. With diff logging enabled, Status drains the
+native writer trace on acceptance and settlement. `git.write.native.*` names
+the phase being entered: `phase_ms` measures the time since the preceding
+boundary. In particular, `status_queued` to `execution_wait` measures time in
+the Status journal, and `settling_paths` to completion includes the post-write
+repository read. `git.write.timing.group_validation` and `group_execution`
+sum per-group precondition checks and write execution separately. Within
+execution, `bulk_git_command` times the Git processes for whole-file actions.
+`git.write.native.root_pathspec` identifies a write using `-- .`. `settlement_read`
+includes `initial_status`, `initial_metadata`, `verification_status`, and
+`verification_metadata`. Those four metrics describe the successful attempt.
+For successful root stage and unstage, the second status and metadata passes
+are skipped. For subscribed inputs the response is an acknowledgement, so use
+the action redraw, not the response time, for keypress-to-display latency.
+`settlement_first_failed_attempt` is present when the first read was retried.
+`projection` includes
+`reconcile_paths`, so do not add them together. `router_serialization_us`
+in the startup log's `status.action.response`
+measures conversion to the router's JSON value, not encoding, transport or
+Lua decoding.
+
+For keypress-to-first-predicted-redraw latency, open `:ForgeStartupLog` with
+`diff_logging` enabled before host startup. Match `document`, `operation`,
+`phase` (`accepted` versus `settled`), and `revision` across these records:
+
+- `status.delivery.host`: `message_bytes` is the encoded logical update including its newline.
+  `wire_bytes` and `frames` include any multipart wrappers and completion frame.
+  `subscription_wait_us` precedes `enqueue_total_us`. Within the latter, `value_us` builds the
+  JSON value. A single-frame update is encoded once under `frame_encode_us` and has
+  `size_probe_us: 0`. Only an oversized update records a failed bounded encoding in
+  `size_probe_us`. `transfer_encode_us` prepares its transfer, `frame_encode_us` serializes the admitted frames,
+  and `capacity_wait_us` waits for queue space. Enqueue completion does not mean stdout has flushed.
+- `status.delivery.received`: `receive_span_us` runs from the first observed stdout chunk
+  to the last complete frame in Neovim. `max_queue_us` is the longest wait for a scheduled decode.
+  `json_us` and `normalize_us` separate parsing from the walk that removes JSON nulls.
+  Both are included in `frame_decode_us` and, for multipart updates, `inner_decode_us`.
+  `assembly_us` measures joining the parts. Receive and decode can overlap across frames.
+- `status.delivery.apply`: `callback_wait_us` measures the handoff from the document subscriber,
+  `generations_us` captures prior file generations, and `buffer_apply_us` measures editor
+  publication. A queued diff-view batch reports one duration for the batch, keyed to its last
+  revision. Use `status.action.redraw` for the end-to-end measurement.
+
+Host and editor durations use separate monotonic clocks. Do not subtract their timestamps
+or sum overlapping phases. The advisory host record can arrive after the update has painted.
+
 For a slow file expansion, compare the `demand` request and response with
 `status.file.applied` and `status.body.first_redraw` in the same startup log.
 `status.file.applied` reports the number of blocks in the selected file region,

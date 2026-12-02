@@ -40,7 +40,7 @@ Worktree requests select `Raw` or `GitCanonical` bytes. Canonical reads run the 
 
 `RepositoryState::lfs_diff_sources` is a separate display-only path for files whose resolved filter is `lfs`. It reads hydrated worktree text directly and resolves v1 pointers from local LFS storage, verifying the advertised size and SHA-256 before accepting UTF-8 content without NUL bytes. Storage defaults to `lfs` beneath the common Git directory, including linked worktrees; `lfs.storage` can select an absolute path or a path relative to that directory. The read checks repository generation, cancellation, its deadline, and conversion configuration and attributes before publishing both sides. It does not execute filters or download objects. Missing objects, unsupported pointer extensions, corrupt payloads, and unsupported text produce explicit diagnostics.
 
-LFS display sources carry `Representation::DisplayOnly`, so their analysis identities differ from canonical Git pointers. Ordinary content acquisition, checkpoint exclusion, and canonical mutation inputs remain unchanged. Status checks LFS attributes and retained display identities before admitting stage, unstage, or discard.
+LFS display sources carry `Representation::DisplayOnly`, so their analysis identities differ from canonical Git pointers. ForgeStatus does not request these sources. Its body loader and the count collector check filter attributes before opening content, including the origin of a rename or copy. Whole-file stage and unstage use Git's path-based writer rather than constructing edits from a pointer or payload.
 
 ## Statistics and caches
 

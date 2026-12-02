@@ -13,6 +13,10 @@ cargo build --profile dev --locked --bin forge
 
 `:ForgeBuild` performs the same build. Restart Neovim after rebuilding because a running host retains its executable.
 
+The development profile optimizes `forge-status` because the interactive host
+runs prediction and projection once per affected heading. Other workspace
+crates keep the workspace's development settings.
+
 For an explicit release build, use `rust-build-release` or `:ForgeBuildRelease`. Set `vim.g.forge_build_profile = "release"` before Forge loads to select `target/release`; the default is `dev`.
 
 ## Tests

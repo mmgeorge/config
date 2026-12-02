@@ -16,7 +16,7 @@ use tokio::task::{Id, JoinError, JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout};
 use tracing::Instrument;
 
-use crate::router::{HostRouter, validate_initialize};
+use crate::router::HostRouter;
 use crate::runtime::{ForgeRuntime, SHUTDOWN_DEADLINE};
 const WRITER_STOP_DEADLINE: Duration = Duration::from_millis(100);
 /// Bounds the wait for cancelled requests and the terminal response after the connection deadline,
@@ -252,7 +252,7 @@ impl ConnectionHost {
             .params
             .get("status_ignored_directory")
             .cloned();
-        let mut response = handshake_response(initialize)?;
+        let mut response = handshake_response(initialize, &self.router)?;
         if response.error().is_none()
             && let Some(directory) = recovery_directory.filter(|value| !value.is_null())
         {
@@ -735,7 +735,7 @@ pub(crate) async fn run_nvim(runtime: Arc<ForgeRuntime>) -> NvimRunOutcome {
     )
 }
 
-fn handshake_response(envelope: RoutedRequestEnvelope) -> Result<Response> {
+fn handshake_response(envelope: RoutedRequestEnvelope, router: &HostRouter) -> Result<Response> {
     if let Err(error) = envelope.validate_context() {
         return Ok(Response::failure(
             envelope.request.id,
@@ -757,7 +757,7 @@ fn handshake_response(envelope: RoutedRequestEnvelope) -> Result<Response> {
             json!({"expected_version":forge_protocol::WIRE_VERSION}),
         ));
     }
-    if let Err(error) = validate_initialize(&request.params) {
+    if let Err(error) = router.configure_status_events(&request.params) {
         return Ok(Response::failure(
             request.id,
             "invalid_request",

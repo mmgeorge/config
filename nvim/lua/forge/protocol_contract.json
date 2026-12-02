@@ -1,5 +1,5 @@
 {
-  "version": 52,
+  "version": 54,
   "node": {
     "kind": [
       "exchange",
@@ -407,6 +407,10 @@
     "status.update": {
       "route": "handle",
       "required": {}
+    },
+    "status.delivery_timing": {
+      "route": "transport",
+      "required": { "operation_id": "integer", "phase": "string", "revision": "integer", "framing": "object" }
     },
     "status.resync": {
       "route": "handle",

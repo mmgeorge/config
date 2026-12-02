@@ -405,11 +405,22 @@ local function host_ensure_shutdown_autocmd()
   })
 end
 
+local function account_frame(delivery, timing)
+  delivery.wire_bytes = delivery.wire_bytes + timing.bytes
+  delivery.frames = delivery.frames + 1
+  delivery.frame_decode_us = delivery.frame_decode_us + timing.decode_us
+  delivery.json_us = delivery.json_us + (timing.json_us or 0)
+  delivery.normalize_us = delivery.normalize_us + (timing.normalize_us or 0)
+  delivery.max_queue_us = math.max(delivery.max_queue_us, timing.queue_wait_us)
+end
+
 ---@param client ForgeClient
 ---@param message table
+---@param timing? table
 ---@return table? response
 ---@return string? failure
-local function host_receive_transfer(client, message)
+---@return table? delivery
+local function host_receive_transfer(client, message, timing)
   local document = message.document
   local session_id = message.session_id
   local envelope = message.payload
@@ -436,10 +447,15 @@ local function host_receive_transfer(client, message)
       transfer = json_transfer.new()
       transfer.started_at = vim.uv.hrtime()
       transfer.accept_us = 0
+      if document and timing and perf.enabled("diff") then
+        transfer.delivery = { first_byte_at = timing.first_byte_at, wire_bytes = 0, frames = 0,
+          frame_decode_us = 0, json_us = 0, normalize_us = 0, max_queue_us = 0 }
+      end
       client.transfer[request_id] = transfer
       client.transfer_bytes = client.transfer_bytes + part.total_bytes
     end
     local started_at = vim.uv.hrtime()
+    if transfer.delivery and timing then account_frame(transfer.delivery, timing) end
     local failure = json_transfer.accept(transfer, part)
     transfer.accept_us = transfer.accept_us + math.floor((vim.uv.hrtime() - started_at) / 1000)
     return nil, failure
@@ -457,15 +473,26 @@ local function host_receive_transfer(client, message)
   client.transfer[request_id] = nil
   client.transfer_bytes = client.transfer_bytes - transfer.total_bytes
   local decode_started = vim.uv.hrtime()
-  local response, decode_failure = protocol.decode_message(encoded)
+  local details = transfer.delivery and {} or nil
+  local response, decode_failure = protocol.decode_message(encoded, details)
+  local decode_us = math.floor((vim.uv.hrtime() - decode_started) / 1000)
   require("forge.startup_log").write("host.result.decoded", { id = request_id, bytes = #encoded,
     parts = transfer.part_count, accept_us = transfer.accept_us, assembly_us = assembly_us,
-    decode_us = math.floor((vim.uv.hrtime() - decode_started) / 1000),
+    decode_us = decode_us,
     transfer_elapsed_us = math.floor((vim.uv.hrtime() - transfer.started_at) / 1000) })
   if not response then return nil, decode_failure end
   if document then
     if not response or response.document ~= document or response.event ~= "status.update" then
       return nil, decode_failure or "invalid assembled document update"
+    end
+    if transfer.delivery and timing and details then
+      local d = transfer.delivery
+      account_frame(d, timing)
+      d.json_us = d.json_us + details.json_us
+      d.normalize_us = d.normalize_us + details.normalize_us
+      d.accept_us, d.assembly_us, d.inner_decode_us = transfer.accept_us, assembly_us, decode_us
+      d.message_bytes = #encoded
+      return response, nil, d
     end
     return response, nil
   end
@@ -575,8 +602,25 @@ local function host_dispatch_message(message, timing)
     message = assembled
   end
   if message.document ~= nil then
+    if message.event == "status.delivery_timing" then
+      local t = message.payload
+      if perf.enabled("diff") then
+        require("forge.startup_log").write("status.delivery.host", {
+          document = message.document, operation = t.operation_id, phase = t.phase, revision = t.revision,
+          message_bytes = t.message_bytes, wire_bytes = t.framing.wire_bytes, frames = t.framing.frames,
+          file_count = t.file_count, moved_count = t.moved_count, removed_count = t.removed_count, splice_count = t.splice_count,
+          subscription_wait_us = t.subscription_wait_us, value_us = t.value_us, size_probe_us = t.size_probe_us,
+          transfer_wait_us = t.transfer_wait_us, transfer_encode_us = t.transfer_encode_us,
+          frame_encode_us = t.framing.frame_encode_us, capacity_wait_us = t.framing.capacity_wait_us,
+          enqueue_total_us = t.enqueue_total_us,
+        })
+      end
+      return
+    end
+    local delivery
     if message.event == "document.part" or message.event == "document.complete" then
-      local assembled, failure = host_receive_transfer(client, message)
+      local assembled, failure
+      assembled, failure, delivery = host_receive_transfer(client, message, timing)
       if failure then
         local key = "document:" .. message.document
         local transfer = client.transfer[key]
@@ -587,6 +631,17 @@ local function host_dispatch_message(message, timing)
       else return end
     end
     local update = message.payload
+    if message.event == "status.update" and timing and perf.enabled("diff") and
+      (update.phase == "accepted" or update.phase == "settled") then
+      local d = delivery or { first_byte_at = timing.first_byte_at, wire_bytes = timing.bytes, frames = 1,
+        message_bytes = timing.bytes, frame_decode_us = timing.decode_us, json_us = timing.json_us,
+        normalize_us = timing.normalize_us, max_queue_us = timing.queue_wait_us }
+      d.first_byte_us = math.floor(d.first_byte_at / 1000)
+      d.receive_span_us = math.floor((timing.received_at - d.first_byte_at) / 1000)
+      d.first_byte_at = nil
+      d.operation, d.phase, d.document, d.revision = update.operation_id, update.phase, message.document, update.delta and update.delta.next
+      require("forge.startup_log").write("status.delivery.received", d)
+    end
     if message.event == "status.update" and (update.phase == "settled" or update.phase == "failed") then
       local key = tostring(client.generation) .. ":" .. tostring(update.operation_id)
       if not client.completed_status_operation[key] then
@@ -833,6 +888,7 @@ local function host_send_initialize(callback)
     recovery_directory = vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "recovery", "github", "v1"),
     status_ignored_directory = vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "status-ignored"),
     git_config_cache_path = require("forge.git_config_cache").path(),
+    status_delivery_timing = perf.enabled("diff") or nil,
   }))
   if not ok then
     client.pending[id] = nil
@@ -925,6 +981,7 @@ local function host_spawn(binary, callback, launch_token, lease)
   receiver = receive.new({
     active = function() return generation == host_state().generation end,
     decode = protocol.decode_message,
+    measure_decode = function() return perf.enabled("diff") end,
     dispatch = host_dispatch_message,
     consumed = function(bytes, frames)
       consumed_bytes, consumed_frames = consumed_bytes + bytes, consumed_frames + frames

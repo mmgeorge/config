@@ -78,7 +78,7 @@ pub(crate) struct FileTarget {
     pub source_view: Option<forge_diff::source_projection::SourceDiffProjection>,
     pub old_syntax: Option<SyntaxHandle>,
     pub new_syntax: Option<SyntaxHandle>,
-    pub projected: Option<crate::mutation::ProjectedIndex>,
+    pub projected: Option<Arc<crate::mutation::ProjectedIndex>>,
     pub context_requested: bool,
 }
 
@@ -150,11 +150,22 @@ impl FileTarget {
     }
 
     pub fn semantic(&self) -> StatusFile {
-        let record = &self.record;
+        StatusFile::from_record(self.id, self.generation, self.section, &self.record)
+    }
+}
+
+impl StatusFile {
+    /// Build a wire heading from the current file or a captured before-image.
+    pub(crate) fn from_record(
+        id: u64,
+        generation: u64,
+        section: StatusSection,
+        record: &PathRecord,
+    ) -> Self {
         let untracked = matches!(record.state, PathState::Untracked);
         let kind = if untracked {
             ChangeKind::Added
-        } else if self.section == StatusSection::Staged {
+        } else if section == StatusSection::Staged {
             record.staged
         } else {
             record.unstaged
@@ -168,7 +179,7 @@ impl FileTarget {
             ChangeKind::Unmerged => FileChange::Conflicted,
             _ => FileChange::Modified,
         };
-        let stats = if self.section == StatusSection::Staged {
+        let stats = if section == StatusSection::Staged {
             record.staged_stats
         } else {
             record.unstaged_stats
@@ -193,19 +204,38 @@ impl FileTarget {
         };
         StatusFile {
             header: change.header(&path, counts, untracked),
-            id: self.id,
-            section: self.section,
+            id,
+            section,
             change: change.name(),
             path,
             origin,
             untracked,
             stats,
-            generation: self.generation,
+            generation,
         }
     }
 }
 
 impl StatusDocument {
+    /// Gather both sides of each affected path, scanning the ordered inventory for dense selections.
+    pub(crate) fn affected_targets<P>(&self, paths: &std::collections::HashSet<P>) -> Vec<TargetId>
+    where
+        P: std::borrow::Borrow<forge_git::RepositoryPath> + Eq + std::hash::Hash,
+    {
+        if paths.len() >= self.order.len().div_ceil(8) {
+            return self
+                .order
+                .iter()
+                .filter(|id| paths.contains(&self.file[*id].record.path))
+                .cloned()
+                .collect();
+        }
+        paths
+            .iter()
+            .flat_map(|path| self.path_targets(path.borrow()))
+            .collect()
+    }
+
     /// Locate a displayed path on both sides without enumerating unrelated files.
     pub(crate) fn path_targets(&self, path: &forge_git::RepositoryPath) -> Vec<TargetId> {
         let mut result = Vec::new();
@@ -375,6 +405,7 @@ impl StatusDocument {
             base: self.revision,
             next: self.revision,
             removed: Vec::new(),
+            moved: Vec::new(),
             file: Vec::new(),
             section: Vec::new(),
             section_edit: Vec::new(),
