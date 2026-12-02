@@ -1,5 +1,5 @@
 {
-  "version": 49,
+  "version": 50,
   "node": {
     "kind": [
       "exchange",
@@ -1157,7 +1157,7 @@
       "recovery": "session_command"
     },
     "session.preview": {
-      "session_context": "required",
+      "session_context": "none",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"

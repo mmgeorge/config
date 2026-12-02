@@ -757,7 +757,6 @@ impl BrokerObserver {
                 serde_json::to_value(self.snapshot()?.session.active_task)?
             }
             RuntimeMethod::SessionList => self.list_session(params)?.0,
-            RuntimeMethod::SessionPreview => self.preview_session(params)?.0,
             RuntimeMethod::SessionRename => self.rename_session(params)?.0,
             RuntimeMethod::SessionDelete => self.delete_session(params)?.0,
             RuntimeMethod::SessionExchangeCommentSave => self.save_exchange_comment(params)?.0,
@@ -861,71 +860,6 @@ impl BrokerObserver {
             store.list_user_session(Some(&workspace))?
         };
         Ok((serde_json::to_value(session)?, Vec::new()))
-    }
-
-    pub(super) fn preview_session(&self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
-        let store = crate::storage::HistoryReader::current(&self.data_root)?;
-        let session_id = required_text(&params, "session_id")?;
-        let preview_session =
-            super::SessionNotFound::require(store.load_session(&session_id)?, &session_id)?;
-        let mut interaction = store.list_exchange_metadata(&session_id)?;
-        let plan_list = store.list_plan(&session_id)?;
-        let agent_run_list = store
-            .list_agent_run(&session_id)?
-            .into_iter()
-            .filter(|agent| !agent.is_primary())
-            .collect::<Vec<_>>();
-        let mut agent_exchange_list =
-            store.list_session_agent_exchange_metadata(&session_id, &agent_run_list)?;
-        // A session nobody owns keeps the running exchange its killed owner left in storage.
-        // Show what resuming will show, not a clock that runs to the preview instant.
-        if !store.session_owner_live(&session_id)? {
-            let primary_agent_id = crate::session::HarnessSession::primary_agent_id(&session_id);
-            for exchange in interaction.iter_mut().chain(agent_exchange_list.iter_mut()) {
-                crate::storage::interrupt_detached_exchange(
-                    exchange,
-                    &primary_agent_id,
-                    crate::storage::DetachedSettlement::Outcome,
-                )?;
-            }
-        }
-        let timeline = TimelineProjector::build(TimelineProjection {
-            interaction_list: interaction.clone(),
-            plan_list: &plan_list,
-            lifecycle_list: store.list_plan_lifecycle(&session_id)?,
-            execution_list: store.list_plan_execution(&session_id)?,
-            deviation_list: store.list_plan_deviation(&session_id)?,
-            audit_list: store.list_plan_audit(&session_id)?,
-            resolution_list: store.list_plan_resolution(&session_id)?,
-            agent_run_list: agent_run_list.clone(),
-            agent_exchange_list: agent_exchange_list.clone(),
-            session_event_list: store.list_session_event(&session_id)?,
-            plan_file: &self.plan_file,
-        })?;
-        let timeline = TimelineProjector::with_history(
-            timeline,
-            crate::checks::CheckSupervisor::saved_history(
-                &crate::storage::state::directory(&self.data_root)
-                    .join(&session_id)
-                    .join("checks"),
-            )?,
-            interaction.iter().chain(&agent_exchange_list),
-        )?;
-        let timeline = store.with_fork_history(&session_id, timeline, &self.plan_file)?;
-        let preview = SessionPreview {
-            lines: preview_lines(&timeline, Clock::now_ms(&SystemClock))?,
-            session: preview_session,
-            exchange: interaction,
-            timeline,
-            agent: AgentSnapshot {
-                revision: 0,
-                runtime_epoch: self.runtime_epoch.clone(),
-                summary: agent_summaries(&agent_run_list, &agent_exchange_list),
-                run: agent_run_list,
-                exchange: agent_exchange_list,
-            },
-        };
-        Ok((serde_json::to_value(preview)?, Vec::new()))
     }
 
     /// Read inline links for one worktree and base.

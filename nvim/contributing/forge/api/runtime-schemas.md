@@ -114,16 +114,11 @@ pub struct AgentSnapshot {
 Source: [broker/mod.rs](../../../rust/forge/crates/forge-harness/src/broker/mod.rs).
 
 ```rust
-/// Represents a stored session timeline projected without acquiring its lease.
+/// Saved timeline rows for the session picker.
 #[derive(Clone, Debug, Serialize)]
 pub struct SessionPreview {
+    /// The tail of the projected timeline in display order.
     pub lines: Vec<String>,
-    pub session: HarnessSession,
-    #[serde(skip)]
-    pub exchange: Vec<Exchange>,
-    #[serde(skip)]
-    pub timeline: Vec<TimelineEntry>,
-    pub agent: AgentSnapshot,
 }
 ```
 

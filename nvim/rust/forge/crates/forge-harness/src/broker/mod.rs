@@ -332,16 +332,66 @@ pub struct AgentSnapshot {
     pub exchange: Vec<Exchange>,
 }
 
-/// Represents a stored session timeline projected without acquiring its lease.
+/// Saved timeline rows for the session picker.
 #[derive(Clone, Debug, Serialize)]
 pub struct SessionPreview {
+    /// The tail of the projected timeline in display order.
     pub lines: Vec<String>,
-    pub session: HarnessSession,
-    #[serde(skip)]
-    pub exchange: Vec<Exchange>,
-    #[serde(skip)]
-    pub timeline: Vec<TimelineEntry>,
-    pub agent: AgentSnapshot,
+}
+
+impl SessionPreview {
+    /// Read a saved timeline without opening a session controller or acquiring its lease.
+    pub(crate) fn read(data_root: &Path, session_id: &str) -> Result<Self> {
+        let store = crate::storage::HistoryReader::current(data_root)?;
+        let session = SessionNotFound::require(store.load_session(session_id)?, session_id)?;
+        let plans = PlanFileStore::new(data_root, session.workspace)?;
+        let mut interaction = store.list_exchange_metadata(session_id)?;
+        let plan_list = store.list_plan(session_id)?;
+        let agent_run_list = store
+            .list_agent_run(session_id)?
+            .into_iter()
+            .filter(|agent| !agent.is_primary())
+            .collect::<Vec<_>>();
+        let mut agent_exchange_list =
+            store.list_session_agent_exchange_metadata(session_id, &agent_run_list)?;
+        // Show an abandoned exchange as resuming would, without writing the interruption.
+        if !store.session_owner_live(session_id)? {
+            let primary_agent_id = HarnessSession::primary_agent_id(session_id);
+            for exchange in interaction.iter_mut().chain(agent_exchange_list.iter_mut()) {
+                crate::storage::interrupt_detached_exchange(
+                    exchange,
+                    &primary_agent_id,
+                    crate::storage::DetachedSettlement::Outcome,
+                )?;
+            }
+        }
+        let timeline = TimelineProjector::build(TimelineProjection {
+            interaction_list: interaction.clone(),
+            plan_list: &plan_list,
+            lifecycle_list: store.list_plan_lifecycle(session_id)?,
+            execution_list: store.list_plan_execution(session_id)?,
+            deviation_list: store.list_plan_deviation(session_id)?,
+            audit_list: store.list_plan_audit(session_id)?,
+            resolution_list: store.list_plan_resolution(session_id)?,
+            agent_run_list,
+            agent_exchange_list: agent_exchange_list.clone(),
+            session_event_list: store.list_session_event(session_id)?,
+            plan_file: &plans,
+        })?;
+        let timeline = TimelineProjector::with_history(
+            timeline,
+            crate::checks::CheckSupervisor::saved_history(
+                &crate::storage::state::directory(data_root)
+                    .join(session_id)
+                    .join("checks"),
+            )?,
+            interaction.iter().chain(&agent_exchange_list),
+        )?;
+        let timeline = store.with_fork_history(session_id, timeline, &plans)?;
+        Ok(Self {
+            lines: preview_lines(&timeline, Clock::now_ms(&SystemClock))?,
+        })
+    }
 }
 
 /// Represents the durable owner and question state presented by the Harness question UI.
@@ -3898,7 +3948,13 @@ impl HarnessBroker {
             )),
             RuntimeMethod::SessionNew => self.new_session(params).await,
             RuntimeMethod::SessionList => self.observer.list_session(params),
-            RuntimeMethod::SessionPreview => self.observer.preview_session(params),
+            RuntimeMethod::SessionPreview => Ok((
+                serde_json::to_value(SessionPreview::read(
+                    &self.data_root,
+                    &required_text(&params, "session_id")?,
+                )?)?,
+                Vec::new(),
+            )),
             RuntimeMethod::SessionRename => {
                 let renamed = self.observer.rename_session(params)?;
                 self.session.name = required_text(&renamed.0, "name")?;

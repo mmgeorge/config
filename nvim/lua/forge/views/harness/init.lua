@@ -88,8 +88,10 @@ local function finish_start(state, result, start_error, error_detail, callback)
           }, {
             provider = config.options.harness.provider,
             workspace = vim.fn.getcwd(),
-            on_select = function(entry)
-              client.session_resolve_lease_conflict("retry", { session_id = entry.id }, function(next_result, failure, detail)
+            leased_id = conflict.session_id,
+            native_fork = conflict.native_fork,
+            on_select = function(entry, action)
+              client.session_resolve_lease_conflict(action or "retry", { session_id = entry.id }, function(next_result, failure, detail)
                 finish_start(state, next_result, failure, detail, callback)
               end)
             end,

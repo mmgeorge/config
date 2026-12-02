@@ -915,6 +915,27 @@ impl HarnessService {
         if shared::handles(method) {
             return shared::dispatch(registry, session_id, request, sink).await;
         }
+        if method == RuntimeMethod::SessionPreview {
+            let root = PathBuf::from(&registry.initialize.data_root);
+            let target = request.params["session_id"]
+                .as_str()
+                .context("session_id is required")?
+                .to_owned();
+            let result = self
+                .repositories
+                .reads
+                .submit_wait(root.as_os_str().len() + target.len(), move |cancellation| {
+                    cancellation.check()?;
+                    let preview = crate::broker::SessionPreview::read(&root, &target)?;
+                    Ok(serde_json::to_value(preview)?)
+                })
+                .await?
+                .finish()
+                .await?;
+            sink.send_response(Response::success(request.id, result)?)
+                .await?;
+            return Ok(());
+        }
         let session_id = session_id.context("an explicit session_id is required")?;
         if method == RuntimeMethod::SessionAttachmentImport {
             registry.resolve(&session_id).await?;

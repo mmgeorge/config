@@ -1002,19 +1002,19 @@ Requires `plan_id`, current review `digest`, `expected_version`, and a nonempty 
 
 ## `session.preview`
 
-Read a saved session preview.
+Read the tail of a saved session's timeline.
 
-- **Context:** Lifecycle: explicit target/source where applicable.
-- **Input:** The selected session_id in the method payload.
-- **Result and effects:** Returns preview data for that saved session.
-- **Boundary:** Previewing does not by itself resume execution.
+- **Context:** Shared host services. No calling session is needed.
+- **Input:** `params.session_id` identifies the saved timeline.
+- **Result and effects:** [SessionPreview](runtime-schemas.md#sessionpreview) contains display lines in timeline order.
+- **Boundary:** The read does not acquire the target's lease, resume it, or invoke its provider.
 - **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/service.rs`](../../../rust/forge/crates/forge-harness/src/service.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Session ID forbidden. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
 
 ### Contract
 
-Requires parameter `session_id` (string) identifying the saved session to preview. This target is distinct from the required calling-session envelope. Returns [SessionPreview](runtime-schemas.md#sessionpreview): rendered `lines`, saved `session`, and child-agent state. Its skipped native exchange/timeline collections are not serialized. Missing saved sessions fail. Reading the preview does not acquire the target's lease, select it, resume it, or invoke a provider. It emits no progress. `lines` hold the final 200 rows of the session's last 20 timeline entries, so they always end at the session's latest row. The editor shows the end of `lines`, resting the final row on the last row its session picker leaves uncovered.
+The host reads the last 20 timeline entries and returns up to their final 200 display rows in `lines`. A missing target fails the request. The editor aligns the final row with the bottom of the area the session picker leaves uncovered.
 
 ## `session.prompt.history.record`
 

@@ -780,16 +780,33 @@ T["effort_selection"] = function()
       command_id .. " must be mapped in " .. mode .. " mode")
     keymap.invoke(key, { buffer = composer, mode = mode })
   end
+  local timers = {}
+  local original_defer = vim.defer_fn
+  dofile("nvim/lua/forge/tests/support/stub.lua")(vim, "defer_fn", function(callback, delay)
+    if delay ~= 200 then return original_defer(callback, delay) end
+    timers[#timers + 1] = callback
+  end)
   for _, mode in ipairs({ "i", "n" }) do
     press_effort("effort_up", mode)
+    eq(#transition, 0)
+    assert(header:find("test high*", 1, true), header)
+    timers[#timers]()
     assert(#transition == 1 and transition[1].params.effort == "high", vim.inspect(transition))
     acknowledge(1)
     press_effort("effort_down", mode)
+    timers[#timers]()
     assert(#transition == 2 and transition[2].params.effort == "medium", vim.inspect(transition))
     acknowledge(2)
     transition = {}
   end
+  state.session.effort = "high"
   press_effort("effort_down", "n")
+  local superseded = timers[#timers]
+  press_effort("effort_down", "n")
+  assert(header:find("test low*", 1, true), header)
+  superseded()
+  eq(#transition, 0)
+  timers[#timers]()
   assert(#transition == 1 and transition[1].params.effort == "low")
   assert(header:find("test low", 1, true) and not header:find("*", 1, true), "idle effort change: " .. header)
   acknowledge(1)

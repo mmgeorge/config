@@ -63,6 +63,11 @@ local function pending_configuration_list(state)
       pending_list[#pending_list + 1] = { change = request.change, waiting = request.waiting == true }
     end
   end
+  local preview = state.effort_preview
+  if preview and state.session and preview.session_id == state.session.id
+    and preview.generation == client.host_get_generation() then
+    pending_list[#pending_list + 1] = { change = { effort = preview.effort }, waiting = true }
+  end
   for _, group in ipairs({ state.pending_handoff, state.pending_submit, state.queue }) do
     for _, entry in ipairs(group or {}) do
       if type(entry.config) == "table" then pending_list[#pending_list + 1] = { change = entry.config, waiting = true } end
@@ -2906,16 +2911,35 @@ end
 ---@param direction integer
 function M.change_effort(direction)
   local state = harness_state()
-  local current = selected_setting(state, "effort")
   local session_id = state.session and state.session.id
+  local generation = client.host_get_generation()
   require("forge.views.harness.provider_catalog").models(false, function(model_list, failure)
     if failure then notifications.error(failure, "Harness effort") return end
-    if harness_state() ~= state or not state.session or state.session.id ~= session_id then return end
+    if harness_state() ~= state or not state.session or state.session.id ~= session_id
+      or client.host_get_generation() ~= generation then return end
     local model_id = selected_setting(state, "model")
     if model_id == "default" then model_id = state.session.resolved_model or model_id end
     local options = require("forge.views.harness.model_options")
-    local effort = options.step_thinking(options.find(model_list, model_id), current, direction)
-    if effort then M.configure({ effort = effort }) end
+    local model = options.find(model_list, model_id)
+    local current = options.thinking(model, selected_setting(state, "effort"))
+    local effort = options.step_thinking(model, current, direction)
+    if not effort or effort == current then return end
+    local previous = state.effort_preview
+    local base = previous and previous.session_id == session_id and previous.generation == generation
+      and previous.model == model_id and previous.base or current
+    local preview = { effort = effort, base = base, session_id = session_id, generation = generation, model = model_id }
+    state.effort_preview = effort ~= base and preview or nil
+    M.refresh_winbar()
+    if not state.effort_preview then return end
+    vim.defer_fn(function()
+      if state.effort_preview ~= preview then return end
+      state.effort_preview = nil
+      if not state.session or state.session.id ~= session_id or client.host_get_generation() ~= generation then return end
+      local selected_model = selected_setting(state, "model")
+      if selected_model == "default" then selected_model = state.session.resolved_model or selected_model end
+      if selected_model ~= model_id then M.refresh_winbar() return end
+      M.with_state(state, function() M.configure({ effort = effort }) end)
+    end, 200)
   end)
 end
 
@@ -3194,6 +3218,7 @@ end
 ---@param completed? fun(applied: boolean)
 configure_now = function(next_config, completed)
   local state = harness_state()
+  if next_config.model or next_config.effort then state.effort_preview = nil end
   local session_id, generation = state.session.id, client.host_get_generation()
   -- The host answers once the change is applied, after any running turn stopped and restarted on
   -- it. Until then the winbar shows the change, with the waiting marker when a turn holds it back.

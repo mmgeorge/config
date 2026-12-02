@@ -2483,7 +2483,7 @@ T["transcript_message_guides"] = function()
       return { parent, child }
     end
     local blocks = {
-      block("prompt", { "First prompt", "", "End of prompt" }, "●", "ForgeHarnessPrompt"),
+      block("expanded:prompt", { "First prompt", "", "End of prompt" }, "●", "ForgeHarnessPrompt"),
       block("steer", { "Short prompt" }, "●", "ForgeHarnessPrompt"),
       block("response", { "First response", "This last line wraps onto a second screen row." }, "▸", "ForgeHarnessResponse"),
       block("nested", { "Nested response", "No top-level gutter" }, "●", "ForgeHarnessResponse", 4),
@@ -2519,6 +2519,12 @@ T["transcript_message_guides"] = function()
       local cell = vim.api.nvim__inspect_cell(1, row - 1, 0)
       guide[#guide + 1] = cell[1]
       styles[#guide] = cell[2]
+    end
+    local edge_column = vim.api.nvim_win_get_width(window) - 1
+    local steering = vim.api.nvim__inspect_cell(1, first + 2, edge_column)
+    for row = first, first + 2 do
+      local edge = vim.api.nvim__inspect_cell(1, row - 1, edge_column)
+      assert(edge[2].background == steering[2].background, "opening prompt must use the transcript background")
     end
     local state = { session = { id = "message-guides" }, transcript_buf = transcript.buffer }
     local snapshot = require("forge.views.harness.snapshot")
@@ -3958,8 +3964,7 @@ client.request = function(request_specification, callback)
   local params = request_specification.params or {}
 
   if method == 'session.preview' then
-    assert(request_specification.session_id == 'source',
-      'preview must use the captured calling provider session, not the candidate')
+    assert(request_specification.session_id == nil, 'preview should only identify the saved timeline in params')
     preview_request_list[#preview_request_list + 1] = vim.deepcopy(request_specification)
     if defer_preview then
       deferred_preview_list[#deferred_preview_list + 1] = function() callback({ preview = params.session_id }) end
@@ -4044,11 +4049,12 @@ state.session = nil
 session_picker.open({})
 local preview_request_count = #preview_request_list
 previewed, notifications = nil, nil
-spec.on_change({ page = spec.page_list[1], option = spec.page_list[1].option_list[1] })
-assert(#preview_request_list == preview_request_count,
-  'an uninitialized caller must not route preview through the candidate')
-assert(previewed == nil and notifications ==
-  'Wait for the calling session to initialize before previewing saved sessions.')
+for _, candidate in ipairs(spec.page_list[1].option_list) do
+  spec.on_change({ page = spec.page_list[1], option = candidate })
+  assert(previewed and previewed.preview == candidate.id, 'hover must preview saved history without a caller')
+end
+assert(#preview_request_list == preview_request_count + #spec.page_list[1].option_list)
+assert(notifications == nil and state.session == nil, 'preview must not warn or initialize a caller')
 session_picker.close()
 state.session = source_session
 state.pending_steer = { { prompt = 'pending' } }

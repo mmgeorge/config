@@ -13,7 +13,9 @@ local active = nil
 ---@class ForgeHarnessSessionPickerOptions
 ---@field provider? string
 ---@field workspace? string Workspace for session selection before a session is attached.
----@field on_select? fun(entry: table)
+---@field leased_id? string Session known to be controlled by another editor.
+---@field native_fork? boolean Whether startup reported native fork support.
+---@field on_select? fun(entry: table, action?: string)
 ---@field on_cancel? fun()
 
 ---@param entry table
@@ -59,11 +61,7 @@ local function request_preview(instance, entry, visible_height)
     session_preview.hide()
     return
   end
-  if not instance.owner_session_id then
-    notifications.warn("Wait for the calling session to initialize before previewing saved sessions.", "ForgeSessions")
-    return
-  end
-  client.request({ session_id = instance.owner_session_id, method = "session.preview", params = { session_id = entry.id } }, function(result, request_error)
+  client.request({ method = "session.preview", params = { session_id = entry.id } }, function(result, request_error)
     if active ~= instance or generation ~= instance.preview_generation then return end
     if request_error then
       notifications.error(request_error, "Session preview")
@@ -119,6 +117,53 @@ end
 
 local build_spec
 local load_session_list
+
+local function fork_session(instance, entry)
+  if not entry or instance.fork_pending then return end
+  if not same_workspace(entry.workspace, instance.workspace) then
+    notifications.warn("Open Harness in the session's worktree to fork it.", "ForgeSessions")
+    return
+  end
+  if entry.provider ~= (instance.provider or (session.harness.session or {}).provider) then
+    notifications.warn("Switch to the session's provider before forking it.", "ForgeSessions")
+    return
+  end
+  if instance.native_fork == false then
+    notifications.warn("This provider does not support session fork.", "ForgeSessions")
+    return
+  end
+  if instance.leased_id and instance.on_select then
+    dismiss(instance)
+    instance.on_select(entry, "fork")
+    return
+  end
+  instance.fork_pending = true
+  local source = session.harness
+  client.request({ session_id = entry.id, method = "session.fork", params = { session_id = entry.id } }, function(result, failure)
+    instance.fork_pending = false
+    if failure then notifications.error(failure, "Harness fork") return end
+    if active == instance then dismiss(instance) end
+    session_navigation.open_fork(result, source)
+  end)
+end
+
+local function select_session(instance, entry)
+  if not entry.active and entry.id ~= instance.leased_id then return resume_session(instance, entry) end
+  picker.close(false)
+  local choices = {}
+  if instance.native_fork ~= false then choices[1] = { value = "fork", label = "Fork session" } end
+  choices[#choices + 1] = { value = "retry", label = "Retry session" }
+  picker.open({ owner = "active-session", host = instance.host,
+    page_list = { { id = "active", title = "Session in Use", subtitle = entry.name, option_list = choices } },
+    on_confirm = function(result)
+      if result.option.value == "fork" then fork_session(instance, entry) else resume_session(instance, entry) end
+      return false
+    end,
+    on_close = function()
+      if active == instance then vim.schedule(function() if active == instance then load_session_list(instance) end end) end
+    end,
+  })
+end
 
 ---@param instance table
 ---@param entry table
@@ -182,6 +227,8 @@ build_spec = function(instance)
       column_headers = column_headers,
       header_right = instance.provider,
       option_list = option_list,
+      action_list = { { id = "fork", key = "f", desc = "Fork selected session",
+        callback = function(context) fork_session(instance, context.option and context.option.value) end } },
       selected_index = current_index,
       wrap_selection = false,
       empty_text = instance.entry_list_by_scope[scope] and "No matching Harness sessions." or "Loading sessions...",
@@ -239,7 +286,7 @@ build_spec = function(instance)
       request_preview(instance, context.option and context.option.value, context.preview_height)
     end,
     on_confirm = function(result)
-      resume_session(instance, result.option.value)
+      select_session(instance, result.option.value)
       return false
     end,
     on_close = function()
@@ -266,6 +313,7 @@ load_session_list = function(instance)
       return
     end
     instance.entry_list_by_scope[instance.scope] = vim.tbl_filter(function(entry)
+      if entry.id == instance.leased_id then entry.active = true end
       if instance.deleting[entry.id] then return false end
       return not instance.provider or (entry.provider == instance.provider and same_workspace(entry.workspace, instance.workspace))
     end, result or {})
@@ -296,6 +344,8 @@ function SessionPicker.open(host, options)
     list_generation = 0,
     preview_generation = 0,
     provider = options.provider,
+    native_fork = options.native_fork,
+    leased_id = options.leased_id,
     workspace = options.workspace or (session.harness.session and session.harness.session.workspace) or vim.fn.getcwd(),
     on_select = options.on_select,
     on_cancel = options.on_cancel,

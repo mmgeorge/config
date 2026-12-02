@@ -40,7 +40,7 @@ async fn session_list_reports_live_ownership() -> Result<()> {
         (6, "session.list", json!({"scope":"all"}), true),
     ] {
         host.dispatch(
-            Some(source.clone()),
+            (method == "session.resume").then(|| source.clone()),
             Request {
                 id: request_id,
                 method: method.into(),
@@ -433,8 +433,34 @@ async fn session_start_captures_the_closing_checkpoint_of_a_host_interrupted_exc
     )?;
 
     let restarted = service();
+    restarted.initialize_services(1, request(None)).await?;
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    restarted
+        .dispatch(
+            None,
+            Request {
+                id: 2,
+                method: "session.preview".into(),
+                params: json!({"session_id":session_id}),
+            },
+            &sink,
+        )
+        .await?;
+    let response = response_for(&mut output, 2).await?;
+    let lines = response["result"]["lines"]
+        .as_array()
+        .context("saved preview missing before session startup")?;
+    assert!(
+        lines
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .any(|line| line.contains("Interrupted"))
+    );
+    let registry = restarted.registry().await?;
+    assert!(registry.initial_session_id.get().is_none());
+    assert!(registry.controller_by_id.read().await.is_empty());
     let reopened = restarted
-        .open_session(2, request(Some(session_id.clone())))
+        .open_session(3, request(Some(session_id.clone())))
         .await?;
     assert!(reopened.error().is_none(), "{:?}", reopened.error());
     let restored = SqliteStore::open(data.path())?

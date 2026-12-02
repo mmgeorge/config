@@ -72,9 +72,9 @@ T["ask_about_a_choice_without_answering_then_confirm_with_instructions"] = funct
   plan_question.open(offered, options)
   local instance = picker._state_for_test()
   local choices = instance.spec.page_list[1].option_list
-  eq({ choices[1].columns[1], choices[2].label, choices[3].label }, { "Recommended Small", "Large", "Other…" })
+  eq({ choices[1].columns[1], choices[2].label, choices[3].label }, { "Recommended. Small", "Large", "Other…" })
   local first = instance.frame.primary_range[1].first
-  eq(vim.trim(instance.frame.lines[first]), "Recommended Small")
+  eq(vim.trim(instance.frame.lines[first]), "Recommended. Small")
   eq(vim.trim(instance.frame.lines[first + 1]), "Limit the scope.")
   eq(vim.trim(instance.frame.lines[first + 2]), "Large")
   eq(vim.trim(instance.frame.lines[first + 3]), "Other…")

@@ -55,6 +55,24 @@ local function open_session_picker(current_session, entry_list)
   }
 end
 
+T["active_session_offers_fork_or_retry_and_f_targets_the_highlighted_row"] = function()
+  local workspace = vim.fn.getcwd()
+  local fixture = open_session_picker({ id = "current", provider = "mock", workspace = workspace }, {
+    { id = "current", provider = "mock", workspace = workspace, active = true },
+    { id = "saved", provider = "mock", workspace = workspace },
+  })
+  local list = fixture.spec()
+  local saved = fixture.option("saved")
+  list.on_confirm({ option = fixture.option("current") })
+  eq(vim.tbl_map(function(choice) return choice.value end, fixture.spec().page_list[1].option_list), { "fork", "retry" })
+  local request
+  stub(require("forge.client"), "request", function(spec) request = spec end)
+  local shortcut = assert(vim.iter(list.page_list[1].action_list):find(function(action) return action.key == "f" end))
+  shortcut.callback({ option = saved })
+  eq(request.method, "session.fork")
+  eq(request.params.session_id, "saved")
+end
+
 T["session_picker"] = function()
   local forge = require("forge")
   local controller = require("forge.views.harness.controller")
@@ -168,8 +186,8 @@ T["session_picker"] = function()
     end,
     ["session.preview"] = function(request_specification, callback)
       local params = request_specification.params or {}
-      eq(request_specification.session_id, "active",
-        { fail_reason = "preview transport must use the captured picker owner, not the candidate or current view" })
+      eq(request_specification.session_id, nil,
+        { fail_reason = "preview reads saved history without routing through a session" })
       local entry = find_entry(params.session_id)
       if defer_preview then
         preview_callback_by_session[params.session_id] = function()

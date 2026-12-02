@@ -16,12 +16,14 @@ function M.ordered_options(options)
   local recommended, remaining = {}, {}
   for _, option in ipairs(options) do
     option.columns = { option.label }
-    if option.detail and option.detail ~= "" then option.child_line_list = { option.detail } end
+    if option.detail and option.detail ~= "" then
+      option.child_content_list = { { text = option.detail, group = "ForgePickerHint" } }
+    end
     if option.recommended then
       local legacy_suffix = option.label:lower():find("%s*%(recommended%)$")
       local name = legacy_suffix and option.label:sub(1, legacy_suffix - 1) or option.label
-      option.columns[1] = "Recommended " .. name
-      option.column_segments = { { { "Recommended", "ForgePickerRecommended" } } }
+      option.columns[1] = "Recommended. " .. name
+      option.column_segments = { { { "Recommended.", "ForgePickerRecommended" } } }
       recommended[#recommended + 1] = option
     else
       remaining[#remaining + 1] = option

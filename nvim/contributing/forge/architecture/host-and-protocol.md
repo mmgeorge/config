@@ -22,8 +22,8 @@ The client sends `protocol_version` during initialization, and the host requires
 
 `HarnessMethod` enumerates every accepted Harness wire name. The router decodes the method before resolving a session, so an unknown name fails without touching Harness state.
 
-Wire version 49 adds `session.exchange.answer.get`, which reads committed
-progress and response text for the exchange opened by a queued input.
+Wire version 50 makes `session.preview` a runtime read with no session envelope.
+The host projects the named session's saved timeline on a read worker and returns its display lines.
 
 ## Wire records
 

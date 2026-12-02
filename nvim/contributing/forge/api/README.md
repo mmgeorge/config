@@ -134,7 +134,7 @@ The [GitHub request and result schemas](github-schemas.md) define remote reads, 
 | `session.plan.list` | [session](session.md#sessionplanlist) | Required explicit session ID |
 | `session.plan.question.answer` | [session](session.md#sessionplanquestionanswer) | Required explicit session ID |
 | `session.plan.test.delete` | [session](session.md#sessionplantestdelete) | Required explicit session ID |
-| `session.preview` | [session](session.md#sessionpreview) | Required explicit session ID |
+| `session.preview` | [session](session.md#sessionpreview) | Session ID forbidden |
 | `session.prompt.history.record` | [session](session.md#sessionprompthistoryrecord) | Required explicit session ID |
 | `session.prompt.submit` | [session](session.md#sessionpromptsubmit) | Required explicit session ID |
 | `session.provider.capabilities.get` | [session](session.md#sessionprovidercapabilitiesget) | Required explicit session ID |

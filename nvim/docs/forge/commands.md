@@ -324,9 +324,15 @@ file list but have no excerpts, including license files with Markdown or text ex
 
 ## Harness and permissions
 
+`Alt+,` and `Alt+.` preview each thinking-level step immediately in the winbar.
+Harness applies the final level after 200 ms without another step, so stepping
+through an intermediate level does not restart a running turn twice.
+
 If another editor controls the session you open with `oa`, choose **Select other
 session** to browse sessions for the current workspace and provider. Cancelling
 the selection returns to **Session in Use**.
+In the session list, Enter on an active session offers **Fork session** or
+**Retry session**. In Normal mode, `f` forks the highlighted session directly.
 
 **Transcript guides** under `/config` → **System** → **Display** is on by default.
 Guides run beside continuation lines and visible section content. The last gutter
@@ -733,7 +739,9 @@ does when its rows do not fit. The picker opens with the
 current session highlighted. Choosing a session that another tab already shows moves it into the
 current tab and closes its former tab; the session you left stays under **Active**.
 The transcript area previews the highlighted session in a layer drawn over the transcript,
-below its winbar. The preview shows the session's saved text without the transcript's
+below its winbar. You can preview saved timelines before opening a session, including
+from **Select other session** when another editor owns the session. Hovering does not
+resume the highlighted session or switch providers. The preview shows the session's saved text without the transcript's
 rendering, and a session without exchanges says so; the rendered transcript replaces the
 preview when you choose the session. The preview ends at the session's latest exchange, on the last row above
 the picker. Highlighting the current session removes the preview and shows its own
@@ -1301,8 +1309,8 @@ with `/plan cancel` ends its questions with it and adds no such row. Open questi
 `oe` or `/questions`; Tab and Shift-Tab switch questions, including answered drafts.
 The picker title shows the current question and whether it is required or
 optional. The right edge shows its position, such as `2/3`.
-Each answer has its description directly below it. A recommended answer appears
-first, with ***Recommended*** before its name. You still choose whether to accept it.
+Each answer has a gray description aligned directly below it. A recommended answer appears
+first, with **Recommended.** before its name. You still choose whether to accept it.
 Use Up and Down to select an answer. Enter records a draft and advances to the
 next unanswered question. Confirming the last pending question submits all
 answers together. Ignoring an optional question counts toward completing that
