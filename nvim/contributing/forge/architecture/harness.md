@@ -333,12 +333,15 @@ active session. It shares the timeline's draft append path, which adds a quote
 after the existing composer text without submitting or replacing attachment
 marks. Buffer-local view mappings take precedence.
 
-Harness file completion leaves candidate filtering and insertion with Blink.
-`completion/file_rank.lua` creates a query-scoped comparator for `@` searches in
-the composer, ranking full workspace-relative paths before Blink's generic score.
-It caches each candidate's rank for that sorting pass. Accepted file selections
-are recorded per workspace for the editor lifetime. Shortened labels remain a
-separate presentation concern, and other buffers retain Blink's default sorting.
+Harness `@` completion walks the directory Neovim started in once per Blink
+completion context. The editor captures that directory before plugin setup,
+so changing directories or switching Harness sessions does not retarget it.
+The fzf walker needs terminal input, so a Nushell job runs it on a private PTY
+and redirects its NUL-separated paths to a temporary file. The source reads the
+snapshot on a worker and removes the file. A new query filters the snapshot
+asynchronously with fzf. Extending a query can filter its previous full match
+set instead. Only the current request publishes items, up to Blink's menu limit.
+Blink retains insertion and label rendering but honors the source order.
 
 Accepted input must survive a closed window or a crash without ever being sent twice. `SessionCoordinator` owns accepted messages through `SessionInputQueue`, and the `session.input.*` methods work without the provider execution lock. Ctrl-S sends input that steers an active turn as soon as the provider allows, and Ctrl-Q queues an explicit follow-up. Each group stays in FIFO order. Steering never bypasses uncertain delivery, pending configuration, or a pause.
 

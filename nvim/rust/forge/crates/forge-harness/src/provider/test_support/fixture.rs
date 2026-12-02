@@ -240,7 +240,10 @@ impl forge_providers::testing::NativeTurnDriver for FixtureDriver {
             }
             if let Some(hook) = &self.pre_dispatch {
                 tokio::select! {
-                    result = hook(request.clone()) => result.map_err(|cause| ProviderError::PreparationFailed(Box::new(cause)))?,
+                    result = hook(request.clone()) => result.map_err(|cause| match cause {
+                        prepared @ ProviderError::PreparationFailed(_) => prepared,
+                        cause => ProviderError::PreparationFailed(Box::new(cause)),
+                    })?,
                     changed = cancelled.changed() => { let _ = changed; return Err(ProviderError::NotConsumed); }
                     reason = self.context.interrupted() => return Err(reason.failure(ProviderOperation::TurnStart, ProviderPhase::Preparation, FailureDisposition::Unchanged)),
                 }

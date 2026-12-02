@@ -2,6 +2,7 @@
   "$schema": "https://github.com/dyoshikawa/rulesync/releases/latest/download/permissions-schema.json",
   "permission": {
     "bash": {
+      "= rustup target list --installed": "allow",
       "Compare-Object": "allow",
       "Compare-Object *": "allow",
       "ConvertFrom-Csv": "allow",
@@ -190,6 +191,7 @@
       "fgrep *": "allow",
       "file": "allow",
       "file *": "allow",
+      "fzf *": "allow",
       "gh": "deny",
       "gh *": "deny",
       "git --no-pager blame": "allow",

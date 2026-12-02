@@ -139,7 +139,13 @@ return {
     ---@type blink.cmp.Config
     opts = {
       fuzzy = {
-        sorts = require("forge.views.harness.completion.file_rank").sorts,
+        sorts = function()
+          if vim.bo.filetype == "ForgeHarnessInput"
+            and vim.api.nvim_get_current_line():sub(1, vim.api.nvim_win_get_cursor(0)[2]):match("@[^%s@]*$") then
+            return { "sort_text", "score" }
+          end
+          return { "score", "sort_text" }
+        end,
         -- use_frecency = true,
         -- use_proximity = true,
         -- max_typos = function(str)
@@ -345,6 +351,7 @@ return {
             async = true,
             min_keyword_length = 0,
             module = "forge.views.harness.completion.file_source",
+            opts = { walker_skip = { "target", "dist" } },
           },
           github_issues = {
             name = "Issues",

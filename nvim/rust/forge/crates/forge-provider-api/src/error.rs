@@ -472,15 +472,14 @@ pub enum ProviderError {
     Retryable(Box<retry::RetryableFailure>),
     /// Normalized event delivery failed and its typed transport/observation cause is retained.
     Delivery(events::EventDeliveryError),
-    /// The native runtime refused the operation and stated why in its own words.
+    /// The host or native runtime refused the operation with an actionable diagnostic.
     ///
-    /// The cause keeps every normalized classification; the explanation is the runtime's
-    /// sanitized diagnostic, which the user needs to act on a refusal the classification cannot
-    /// describe, such as a resume point the runtime cannot find.
+    /// The cause keeps every normalized classification. The sanitized explanation adds
+    /// context that the classification cannot express, such as which admission barrier timed out.
     Explained {
         /// Normalized cause, classified as if no explanation existed.
         cause: Box<ProviderError>,
-        /// The runtime's own statement of the refusal.
+        /// The producer's sanitized statement of the refusal.
         explanation: crate::diagnostic::SanitizedMessage,
     },
 }

@@ -1,15 +1,14 @@
 local M = {}
 
----Shorten workspace file labels with Snacks while retaining other Blink labels.
+---Shorten path labels with Snacks while retaining other Blink labels.
 ---@param context blink.cmp.DrawItemContext
 ---@return string
 function M.text(context)
   local default = require("blink.cmp.config.completion.menu").default.draw.components.label
   if context.source_id ~= "harness_files" then return default.text(context) end
 
-  local harness = require("forge.session").harness
-  local root = harness.session and harness.session.workspace or vim.fn.getcwd()
-  local path = vim.fs.joinpath(root, context.item.label:sub(2))
+  local root = context.item.data.root
+  local path = vim.fs.joinpath(root, context.item.data.path)
   local maximum = context.self.components.label.width.max or 60
   -- Reserve the menu padding, file icon, column gap, and scrollbar.
   local width = math.max(1, math.min(maximum, vim.api.nvim_win_get_width(0) - 6, vim.o.columns - 6))

@@ -92,3 +92,9 @@ xhigh
 ack
 
 magit
+
+pnpm
+
+webgis
+
+Gl

@@ -1025,7 +1025,21 @@ impl TurnControl for HostInvocation {
                             exchange_id = scope.exchange_id.as_str(), turn_id = scope.turn_id.as_str(),
                             stage = "checkpoint_wait", kind = ?cause,
                             elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-                        rejected()
+                        match cause {
+                            crate::checkpoint::CheckpointGateError::TimedOut => {
+                                ProviderError::PreparationFailed(Box::new(ProviderError::Explained {
+                                    cause: Box::new(ProviderFailure::new(
+                                        ProviderOperation::TurnStart,
+                                        ProviderFailureKind::Timeout,
+                                    ).into()),
+                                    explanation: forge_provider_api::SanitizedMessage::new(
+                                        "Workspace checkpoint timed out after 25 seconds. Your prompt was not sent, and Forge made no edits.",
+                                    ).expect("static checkpoint diagnostic is nonempty"),
+                                }))
+                            }
+                            crate::checkpoint::CheckpointGateError::Persistence
+                            | crate::checkpoint::CheckpointGateError::OwnerEnded => rejected(),
+                        }
                     }),
                     _ = changed => {}
                 }

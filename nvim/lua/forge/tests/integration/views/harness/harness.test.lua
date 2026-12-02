@@ -14,6 +14,97 @@ local check_tool_path = vim.fs.normalize(vim.fn.fnamemodify("nvim/lua/forge/test
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["at_completion_searches_files_and_directories_without_git"] = function()
+  local errors = notify.capture({ min_level = vim.log.levels.ERROR })
+  local root = temp.directory("completion")
+  vim.fn.mkdir(root .. "/source/empty", "p")
+  vim.fn.mkdir(root .. "/node_modules", "p")
+  vim.fn.mkdir(root .. "/generated", "p")
+  vim.fn.writefile({}, root .. "/source/café menu.lua")
+  vim.fn.writefile({}, root .. "/node_modules/dependency")
+  vim.fn.writefile({}, root .. "/generated/output")
+  local other = temp.directory("other-completion")
+  vim.fn.writefile({}, other .. "/outside-launch-root")
+  local previous = vim.fn.getcwd()
+  MiniTest.finally(function() pcall(vim.api.nvim_set_current_dir, previous) end)
+  vim.api.nvim_set_current_dir(root)
+  local FileSource = require("forge.views.harness.completion.file_source")
+  vim.api.nvim_set_current_dir(previous)
+  local harness = require("forge.session").harness
+  harness.session = { workspace = other }
+  local source = FileSource.new({ walker_skip = { "generated" }, menu_limit = 5 })
+  local composer = buffer.scratch({}, { filetype = "ForgeHarnessInput" })
+  vim.api.nvim_set_current_buf(composer)
+  local function matches(query, context_id)
+    local line = "Look at @" .. query
+    buffer.set(composer, line .. " here")
+    vim.api.nvim_win_set_cursor(0, { 1, #line })
+    local result
+    source:get_completions({ line = line .. " here", cursor = { 1, #line }, bufnr = composer, id = context_id or 1 },
+      function(response) result = response end)
+    wait_until(function() return result end, "workspace completion did not finish")
+    assert(#errors == 0, table.concat(errors:messages(), " "):gsub("%s+", " "))
+    return result
+  end
+  local all = matches("")
+  assert(#all.items == 3, "Expected three walked paths, got " .. #all.items)
+  local fuzzy = matches("s/cfm")
+  eq(#fuzzy.items, 1)
+  eq(fuzzy.items[1].textEdit, {
+    newText = "@source/café menu.lua",
+    range = { start = { line = 0, character = 8 }, ["end"] = { line = 0, character = 14 } },
+  })
+  local directory = matches("s/emt")
+  eq(directory.items[1].kind, vim.lsp.protocol.CompletionItemKind.Folder)
+  eq(directory.items[1].textEdit.newText, "@source/empty/")
+  eq(directory.is_incomplete_forward and directory.is_incomplete_backward, true)
+  eq(matches("nomatch").items, {})
+  harness.session = { workspace = temp.directory("empty-completion") }
+  eq(#matches("", 2).items, 3)
+end
+
+T["at_completion_pages_large_workspaces_without_losing_matches"] = function()
+  local search = require("forge.views.harness.completion.file_search")
+  local walks, pending = 0, nil
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  stub(search, "walk", function(index)
+    walks, pending = walks + 1, index
+    index.stop = function() end
+  end)
+  local source = require("forge.views.harness.completion.file_source").new({ menu_limit = 3 })
+  local composer = buffer.scratch({}, { filetype = "ForgeHarnessInput" })
+  vim.api.nvim_set_current_buf(composer)
+  local function request(query, callback)
+    local token = "@" .. query
+    buffer.set(composer, token .. " ")
+    vim.api.nvim_win_set_cursor(0, { 1, #token })
+    return source:get_completions({ cursor = { 1, #token }, line = token .. " ", bufnr = composer, id = 1 }, callback)
+  end
+  local stale, initial = false, nil
+  request("old", function() stale = true end)
+  request("", function(response) initial = response.items end)
+  eq(walks, 1)
+  local paths = {}
+  for i = 1, 4096 do paths[i] = ("src/nested/file-%d"):format(i) end
+  paths[#paths + 1] = "pkg/src/needle.lua"
+  pending.paths = table.concat(paths, "\0") .. "\0"
+  pending.ready(pending.paths)
+  wait_until(function() return initial end, "bare @ never published")
+  eq(stale, false)
+  eq(#initial, 3)
+  local function matches(query)
+    local items
+    request(query, function(response) items = response.items end)
+    wait_until(function() return items end, "filtered @ never published")
+    return items
+  end
+  eq(matches("src/")[1].label, "@pkg/src/needle.lua")
+  eq(matches("src/ndl")[1].label, "@pkg/src/needle.lua")
+  eq(#matches("file"), 3)
+  eq(matches("file-4096")[1].label, "@src/nested/file-4096")
+  eq(walks, 1)
+end
+
 T["editor_ask_key_appends_to_the_active_draft_without_submitting"] = function()
   local session = require("forge.session")
   local layout = require("forge.views.harness.layout")

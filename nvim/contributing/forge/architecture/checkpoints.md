@@ -16,7 +16,7 @@ Capture classifies filesystem entries before reading content. Symlinks retain th
 
 An edit made before the baseline exists cannot be undone, so tools wait for capture. The broker persists the baseline before releasing the exchange's tool barrier. Codex waits on a temporary PreToolUse command that runs `forge checkpoint-wait`, Copilot uses its pre-tool hook, and providers without a hook wait before the model request. A resumed Codex thread with background terminals also waits before inference, because terminal stdin bypasses its hook.
 
-Acquisition failure or the 25-second barrier deadline denies tool execution. If initial acquisition fails, finalization can retry, and because the closed barrier prevented edits, recovery records the current workspace as both boundaries. Capture runs on the shared read pool during provider reasoning, but it waits for intersecting mutation scopes first.
+Acquisition failure or the 25-second barrier deadline denies tool execution. If the deadline expires in the pre-send barrier, Harness reports that the prompt was not sent and that Forge made no edits. It treats this as a preparation failure, not uncertain delivery. If initial acquisition fails, finalization can retry, and because the closed barrier prevented edits, recovery records the current workspace as both boundaries. Capture runs on the shared read pool during provider reasoning, but it waits for intersecting mutation scopes first.
 
 ## Change attribution
 

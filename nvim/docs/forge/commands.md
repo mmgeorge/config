@@ -400,18 +400,17 @@ Type `$` anywhere in the composer to complete an enabled, user-invocable skill.
 Forge sends a `$skill` at the start of the prompt as a structured skill invocation.
 An inline `$skill` travels as prompt text.
 
-`@` file completion shows paths relative to the Harness session's workspace.
-Long menu labels use Snacks middle shortening, retaining the first directory and
-the trailing path components that fit. Extremely long filenames can shorten too.
-Matching and insertion always use the complete workspace-relative path.
-Queries without `/` search both filenames and directories. Exact filenames and
-stems rank first, followed by filename prefixes, exact directory components, and
-weaker substring or fuzzy matches. A query such as `@rust/skill` favors a trailing
-`rust/SKILL.md` match at any depth. A trailing `/` favors direct children of the
-matching directory. Matching ignores case, with exact case breaking ties.
-Recent file selections within the current editor and workspace, open buffers,
-shorter paths, and alphabetical order break remaining ties. Bare `@` uses that
-contextual ordering without a filename preference.
+`@` uses fzf to find files and directories under the directory you started
+Neovim from, including hidden paths and empty directories. Later `:cd` commands
+and Harness session changes do not change that root. It doesn't require a Git repository or
+read `.gitignore`. The walker skips `.git` and `node_modules`. The `harness_files`
+Blink provider in `nvim/lua/plugins/blink.lua` adds `target` and `dist` through
+`opts.walker_skip`. Add directory names there to exclude more trees.
+
+Bare `@` favors recent selections and open buffers. Type `@rust/skill` to fuzzy
+match the full path without regard to case, or `@src/` to favor direct children
+of directories named `src`. The menu shortens long labels, but selecting a match
+inserts its full path relative to Neovim's launch directory. Directory paths end in `/`.
 
 Ctrl-Q queues `/model <model> [effort]` without changing the active turn, even
 when the command contains no follow-up prompt. The model change applies when its
@@ -580,6 +579,9 @@ instruction can amend or cancel that earlier context. If delivery is uncertain,
 Forge checks provider history before sending again. When acceptance cannot be
 confirmed, Forge keeps both prompts saved and displays the failure instead of
 risking duplicate execution. This also applies to live steering.
+
+If the workspace checkpoint times out before a prompt can be sent, Forge reports
+that it did not send the prompt or make any edits. This is not uncertain delivery.
 
 A reported write while writing is off is rejected without a mode-switch popup.
 Use `/write` explicitly to enable workspace writes. Plan, Execute, Goal, and task

@@ -541,6 +541,110 @@ async fn checkpoint_does_not_delay_prompt_admission_but_blocks_first_tool() -> R
     Ok(())
 }
 
+/// Hold repository admission past the pre-send deadline and verify the saved failure.
+#[tokio::test]
+async fn checkpoint_timeout_reports_prompt_not_sent() -> Result<()> {
+    let repository = git_repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(repository.path(), data.path(), false);
+    let repositories = broker.repositories.clone();
+    let handle = repositories
+        .open(repository.path().to_owned())
+        .await?
+        .context("fixture repository")?;
+    let operation = repositories.writes.admit(
+        vec![forge_git::mutation::MutationScope::WorktreeFiles(
+            handle
+                .identity
+                .worktree
+                .clone()
+                .context("fixture worktree")?,
+        )],
+        0,
+    )?;
+    let held = repositories
+        .writes
+        .start(operation)?
+        .context("fixture mutation admission")?;
+
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    let fixture = crate::provider::test_support::EventFixtureProvider::new(
+        crate::provider::ProviderDescriptor {
+            kind: forge_providers::registry::nonselectable_id()
+                .expect("registry supplies a nonselectable fixture identity"),
+            label: "Checkpoint timeout fixture".into(),
+            capability: crate::provider::test_support::fixture_capability(),
+        },
+        |_, _, _, _| async { panic!("prompt reached native execution without a checkpoint") },
+    )
+    .with_pre_dispatch({
+        let waiting = waiting.clone();
+        move |request| {
+            let waiting = waiting.clone();
+            async move {
+                waiting.notify_one();
+                request.turn_control.before_send(&request.scope).await
+            }
+        }
+    });
+    let provider = crate::provider::test_support::ProviderTestSession::from_native(fixture)?;
+    broker.provider = provider.provider_handle();
+
+    let prompt = "Wait for the workspace checkpoint";
+    let (result, ()) = tokio::join!(
+        broker.run_interaction(
+            prompt.into(),
+            PromptMode::Chat,
+            Some(ExchangeAdmission::chat(prompt.into())),
+        ),
+        async {
+            waiting.notified().await;
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(26)).await;
+            tokio::time::resume();
+        }
+    );
+    held.finish(forge_git::mutation::OperationCompletion::Completed)?;
+    repositories.writes.take_receipt(operation);
+    let error = result.expect_err("checkpoint timeout should fail the turn");
+    let diagnostic = format!("{error:#}");
+    let expected = "Workspace checkpoint timed out after 25 seconds. Your prompt was not sent, and Forge made no edits.";
+    assert!(diagnostic.contains(expected), "{diagnostic}");
+    assert!(
+        !diagnostic.contains("delivery is uncertain"),
+        "{diagnostic}"
+    );
+    let exchange = broker
+        .store
+        .list_exchange(&broker.session.id)?
+        .pop()
+        .context("failed fixture exchange")?;
+    assert_eq!(exchange.state(), ExchangeState::Failed);
+    assert!(
+        exchange
+            .finalization_error
+            .as_deref()
+            .is_some_and(|error| error.contains(expected))
+    );
+    let query = broker.provider_request(ProviderInput::from_user_text(prompt), PromptMode::Chat)?;
+    let pending = broker.submission_store.pending(
+        &query,
+        forge_providers::registry::nonselectable_id()
+            .expect("registry supplies a nonselectable fixture identity"),
+        None,
+    )?;
+    assert_eq!(pending.len(), 1);
+    assert!(matches!(
+        pending[0].delivery,
+        crate::provider::submission::SubmissionState::Prepared
+    ));
+    assert_eq!(
+        std::fs::read_to_string(repository.path().join("seed.txt"))?,
+        "seed\n"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn manual_child_admission_streams_and_followup_reuses_only_child_history() -> Result<()> {
     let repository = repository();
