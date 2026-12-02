@@ -4,17 +4,17 @@ This plan covers three connected changes to Forge's native syntax layer in `nvim
 
 1. Delete every query file and code path that nothing reads.
 2. Move per-language knowledge out of Rust and into per-language query files, so the Rust code handles declarations, imports, and visibility through one generic vocabulary.
-3. Use the resulting declaration list to divide a file before diffing it, so a diff hunk cannot cut across a declaration that exists in both versions. This applies only to languages that ship a declaration query.
+3. In Status, local walkthroughs, and saved source diffs, cut each comparison at the boundaries of declarations the matcher pairs. Pull request review keeps its existing line matcher.
 
 Paths are relative to the repository root unless they start with `query/`, `src/`, or `tests/`, which are relative to `nvim/rust/forge/crates/forge-diff/`. Line numbers describe the tree at commit `d553d697`.
 
-Every question raised while preparing this plan is closed. The [Decisions](#decisions) section records each answer and its basis.
+The [Decisions](#decisions) section records the scope and the fixtures that verify it.
 
 ## Problem
 
 ### Most bundled query files are never loaded
 
-`forge-diff` embeds 153 `.scm` files. The Rust loader requests four query kinds per language, at `src/syntax/tree.rs:284-290`: `highlights`, `locals`, `diff_context`, and `injections`. `src/syntax/declaration.rs:220-245` separately includes three `design.scm` files. Everything else is compiled into the binary and never read.
+`forge-diff/query/` contains 153 `.scm` files. The Rust loader requests `highlights`, `locals`, `diff_context`, and `injections` for each grammar at `src/syntax/tree.rs:284-290`. The declaration projector separately includes three `design.scm` files at `src/syntax/declaration.rs:220-245`.
 
 The table shows where the 153 files stand.
 
@@ -28,7 +28,7 @@ The table shows where the 153 files stand.
 | `parent`, `aerial`, `textobjects`, `diff_inventory` | 13 | Never loaded |
 | `hlsl/highlights`, `hlsl/injections`, `html_tags/injections`, `wesl/highlights` | 4 | Unreachable through `inherits:` or any language |
 
-That leaves 66 files doing useful work and 87 that can go. The 20 `locals.scm` files also cost a query pass on every parse for captures nobody reads.
+Following the loader from all 26 registered grammars reaches 63 highlight, injection, and diff-context files. The three directly included design files bring the total to 66 useful assets, leaving 87 to remove. The 20 `locals.scm` files also cost a query pass on every parse for captures nobody reads.
 
 A second copy of nine queries lives in `nvim/lua/forge/queries/`. Its only consumer is `compute_hunk_context_async` in `nvim/lua/forge/git/git_data.lua:347`. Two paths reach that function, and neither is live. The first starts at `require("forge").get` (`nvim/lua/forge/init.lua:241`), a Trouble-style source entry point that no Trouble mode in `nvim/lua/plugins/trouble.lua` registers and nothing else calls. The second starts at `diff_render.build_fancy_diff_rows`, whose one live caller, `nvim/lua/forge/views/harness/check_review.lua:52`, passes no filename, which disables the context lookup at `nvim/lua/forge/render/diff_render.lua:320`.
 
@@ -94,10 +94,10 @@ Plan review already avoids the problem. `FileDiff::new` (`crates/forge-harness/s
 
 Goals:
 
-- No `.scm` file remains in the repository that no code loads, and a test fails when one is added.
+- Every `.scm` file under `forge-diff/query/` is reachable from a production query consumer. A test reports the path of an unreachable asset.
 - A language's syntax knowledge lives in `query/forge/<language>/`. The declaration modules stop matching node-kind strings and stop branching on `SyntaxLanguage`.
-- Each capability a language supports follows from which query files it ships. One function answers "does this language support X".
-- For a language with a declaration query, no raw hunk crosses the start or end of a declaration that is paired across the two versions.
+- Each syntax capability follows from the query files a language ships. Complete configuration documents keep their own admission and validation through `ConfigurationFormat`.
+- In a partitioned comparison, every raw hunk stays between consecutive paired boundaries on each side. A declaration present on one side only can share unchanged lines with another construct.
 - Output for Rust, TypeScript, TSX, JavaScript, and Lua stays identical through the declaration migration, except for the changes listed under [Deliberate behavior changes](#deliberate-behavior-changes). Recorded outputs prove it.
 
 Non-goals:
@@ -133,7 +133,9 @@ The design takes the capture-plus-property shape from aerial and Zed, and the di
 
 A scratch program outside the repository linked the crate versions pinned in `nvim/rust/forge/Cargo.lock` and checked the two claims this plan rests on. It is not part of the change.
 
-The first check compiled the draft queries in this plan with `tree-sitter` 0.27.0 against `tree-sitter-rust` 0.24.2, `tree-sitter-typescript` 0.23.2, and `tree-sitter-lua` at revision `db16e765`, then ran them over small samples. All four compiled and captured the expected nodes: the Rust declaration query (19 patterns), the Lua declaration query (10), the TypeScript declaration query (14), and the Rust import query (6). `#set!` with a bare key, `#not-any-of?`, optional captures, and negated fields all work in this version. `#has-parent?` and `#not-has-parent?` are Forge's own predicates, which `CompiledQuery::accepts` (`src/syntax/query.rs:116`) evaluates.
+The first check used `tree-sitter` 0.27.0 with `tree-sitter-rust` 0.24.2, `tree-sitter-typescript` 0.23.2, and `tree-sitter-lua` at revision `db16e765`. The Rust, Lua, and TypeScript declaration drafts and the original six-pattern Rust import draft compiled and captured the expected nodes on small samples. The probe exercised `#set!` with a bare key, `#not-any-of?`, optional captures, and negated fields. Forge evaluates its own `#has-parent?` and `#not-has-parent?` predicates in `CompiledQuery::accepts` (`src/syntax/query.rs:116`).
+
+The Tree-sitter CLI also compiled the expanded Rust import draft against the pinned Rust 0.24.2 grammar. It captured the direct path in `use root::Direct`, both ordinary leaves in `use a::{b, c}`, and the group prefixes, aliased name, `self`, and glob in `use a::{b, c::{d as e, self}, *}`. Phase 5 verifies the composed paths and metadata against the existing index.
 
 The second check ran `Diff::compute(Algorithm::Histogram)` with `postprocess_lines` from `gix-imara-diff` 0.2.5, once over whole files and once over the ranges between paired declaration boundaries.
 
@@ -146,7 +148,7 @@ The second check ran `Diff::compute(Algorithm::Histogram)` with `postprocess_lin
 | Insert a function whose body has a blank line into a gap holding one blank line | Not applicable | One hunk holding the whole function |
 | Insert a Lua function beside an equal top-level `if` block | Not applicable | One hunk holding the whole function |
 
-Three conclusions follow. Cutting at paired declarations fixes the cases where a line diff attributes moved lines to the wrong declaration. The indentation heuristic already handles plain insertions. Within a range between paired declarations, an inserted declaration came out whole in every case tried, so the design needs no separate step for unpaired declarations.
+The cuts correct attribution in the two extraction examples. The inserted declarations also came out whole in these samples. A different Lua edit illustrates the limit. Between two unchanged functions, replace only the opening `do` of a top-level block with `local function helper()`. The body and closing `end` are byte-identical, so the matcher can pair them as context. Phase 3 exercises this case through scoped staging.
 
 ## Design
 
@@ -164,7 +166,7 @@ query/
   forge/<language>/language.toml          constants no query can express
   forge/<language>/declarations.scm       named things and their structure
   forge/<language>/imports.scm            import statements and their parts
-  forge/<language>/references.scm         type and value references
+  forge/<language>/references.scm         plan index bindings, scopes, namespaces, and references
   forge/<language>/diff_context.scm       hunk scope labels (unchanged)
   forge/<language>/design.scm             plan-projection bodies and values
 ```
@@ -188,6 +190,8 @@ A new module `src/syntax/language.rs` owns the lookup.
 - `LanguageSpec::of(language: SyntaxLanguage) -> Option<&'static LanguageSpec>` returns the parsed constants.
 - `LanguageQueries::of(language) -> &'static LanguageQueries` returns the compiled `declarations`, `imports`, `references`, and `design` queries, each `Option`. It compiles through `CompiledQuery`, so Forge's predicates work in every Forge query. `design.scm` bypasses them today.
 - `SyntaxLanguage::supports(capability: LanguageCapability) -> bool` replaces the five hard-coded language lists. `LanguageCapability` has the variants `Declarations`, `Imports`, `References`, and `PlanProjection`. A capability holds when its query file exists and compiles.
+
+`DeclarationOverview::supports(path)` admits a path when `ConfigurationFormat::for_path(path)` succeeds or its source language supports `PlanProjection`. The configuration branch validates the complete document, projects the original text verbatim, and supplies `ConfigurationFormat::name` as the inspection filetype. Keep the existing highlighting map for admitted configurations, including the JSON grammar for JSONC. XML project files and `.gitignore` have an inspection filetype even without a native grammar. JavaScript can supply declarations to Status and the agent LSP tool while remaining outside declaration planning.
 
 The declaration queries compile on first use, apart from the highlight queries. Today a query that fails to compile is cached as an error and fails every parse for that language for the life of the process (`tree.rs:544-555`, propagated at `tree.rs:290`). A declaration query that fails to compile logs its error once and turns its capability off, and highlighting keeps working. The test `every_registered_query_compiles` keeps such a query from shipping.
 
@@ -473,19 +477,25 @@ Import handling exists in four places that this plan migrates: `visibility.rs:25
 | `@import` | The whole import statement |
 | `@import.tree` | The root of a nested import, as in a Rust `use` argument |
 | `@import.source` | The module path or string |
-| `@import.name` | One imported name |
+| `@import.name` | One ordinary leaf path or the path bound by an alias |
 | `@import.alias` | The local name bound to it |
 | `@import.namespace` | A namespace binding, as in `import * as x` |
 | `@import.glob` | A wildcard |
 | `@import.group`, `@import.path` | A nested group and its prefix, for Rust `use a::{b, c::{d}}` |
 | `@module`, `@module.name` | A module declaration that selects another file, as in `mod child;` |
 
-The Rust draft compiles against the pinned grammar and captures each group with its prefix.
+The Rust draft captures ordinary leaves directly under a `use_declaration` or a `use_list`. An alias supplies its own leaf, and a group supplies a prefix for its descendants.
 
 ```scm
 ; query/forge/rust/imports.scm
 
 (use_declaration argument: (_) @import.tree) @import
+
+(use_declaration
+  argument: [(identifier) (scoped_identifier) (crate) (self) (super) (metavariable)] @import.name)
+
+(use_list
+  [(identifier) (scoped_identifier) (crate) (self) (super) (metavariable)] @import.name)
 
 (scoped_use_list
   path: (_)? @import.path
@@ -505,7 +515,13 @@ The Rust draft compiles against the pinned grammar and captures each group with 
   !body) @module
 ```
 
-A Rust `use` tree nests to any depth, and a query cannot concatenate captured text. The generic code composes each leaf's full path by walking the `@import.group` captures that contain it, outermost first, and joining their `@import.path` texts with `spec.path_separator`. This is the one algorithm the import query needs beyond reading captures.
+Within each `@import.tree`, emit one import per ordinary name, aliased name, or glob, in source order. Compose its path from enclosing group prefixes, outermost first, and the leaf text. Preserve the walker's handling of a terminal `self`, explicit aliases, glob prefixes, and the position of the complete leaf. For `use a::{b, c::{d as e, self}, *}`, the index must contain `a::b`, `a::c::d` bound as `e`, `a::c` bound as `c`, and a glob rooted at `a`.
+
+### Captures for the plan reference index
+
+`DeclarationIndex` includes bindings that plan validation needs and Status never presents as declarations. In `references.scm`, capture an index binding with `@symbol` and its name token with `@symbol.name`. Use these patterns for generic type parameters, TypeScript mapped-type bindings, and other index-only symbols. The index merges facts for an existing declaration by node identity. Only `declarations.scm` contributes records to `SyntaxHandle::declarations`.
+
+Use independent `type_namespace`, `value_namespace`, and `macro_namespace` properties so a symbol can occupy several namespaces. Mark parameter bindings with `parameter`. Capture scope owners with `@scope` and references with `@reference.type`, `@reference.value`, or `@reference.macro`. Preserve the existing synthetic scope ordinals, visibility, conditionality, source order, and positions. Phase 5 compares complete index records, including module and member-owner evidence, before retiring the walker.
 
 ### Rules the extractor reproduces
 
@@ -628,7 +644,7 @@ The migration changes these outputs on purpose. Each shows up as a reviewed diff
 - **Lua fields of a private table.** The walker reports `unknown` for a field of a table that is neither exported nor public (`structure.rs:612-626`). `inherit` reports `private`. `DeclarationInventory` already treats such a field as private through its parent (`semantic_view.rs:339-342`), so only the agent LSP tool's text changes.
 - **Documentation prefixes per language.** The walker applies one prefix list to every language (`structure.rs:428-434`), so a Rust declaration absorbs a preceding line that starts with `---`. Each `language.toml` lists only its own prefixes.
 - **One leading-trivia rule.** `declaration_contract.rs`, `visibility.rs`, and `declaration.rs` each decide which preceding comments and attributes belong to a declaration. They adopt the extractor's `start_line`. Their recordings are regenerated in the commit that moves each one.
-- **Hunk boundaries and counts.** Phase 3 changes both for files whose line diff crossed a paired declaration.
+- **Hunk boundaries and counts.** Phase 3 changes both where a consumer uses the partitioned matcher and the line diff crossed a paired boundary.
 
 Two behaviors that look inconsistent are kept, because each is a different consumer of the same data. The Public filter keeps showing `internal` declarations along with `public` ones, which is what `visibility.rs:307` does today. Rust enums keep folding closed and TypeScript enums open, now through the `fold` property.
 
@@ -645,9 +661,9 @@ Some logic cannot move to a query, and the plan isolates it.
 
 ### Declaration-anchored diff
 
-For a language with a declaration query, the diff pairs declarations across the two versions and cuts the file at the paired boundaries. Every other language, and every file that does not parse, keeps `compute_hunks`.
+Consumers listed under [Call sites](#call-sites) request declaration matching when both source versions have matching syntax handles. The worker partitions on valid, ordered declaration pairs and uses `compute_hunks` when it finds no usable boundary.
 
-The result satisfies one guarantee: no raw hunk crosses the start or end of a declaration that is paired across the two versions. Lines that move between two paired declarations become a removal in one and an addition in the other. A declaration that exists on one side only lies in the range between its paired neighbours, and the line diff of that range handles it as it does today.
+Each raw hunk lies between two consecutive cut points on both sides. Lines moved across those cuts become removals and additions. Inside a gap the histogram matcher can reuse lines from an unpaired construct. In the Lua block-to-function case, selecting only `helper` must return `EditError::AmbiguousScope` before publishing a staged edit. The removed `do` has no declaration owner and the incoming function shares its body with that block. Selecting the complete raw hunk can still apply the transformation. The Rust extract-function fixture covers the successful scoped case where the entire helper is available as an addition.
 
 #### Pairing
 
@@ -656,28 +672,29 @@ The result satisfies one guarantee: no raw hunk crosses the start or end of a de
 The partition runs the same function over one sibling group at a time and recurses into each pair.
 
 ```text
-Algorithm DeclarationPartition::between(old_syntax, new_syntax)
+Algorithm DeclarationPartition::between(old_syntax, new_syntax, budget)
 
 language ← language(old_syntax)
 if language(new_syntax) ≠ language or not supports(language, Declarations)
     return none
-old ← semantic_boundaries(old_syntax)
-new ← semantic_boundaries(new_syntax)
+old ← semantic_boundaries(old_syntax, budget)
+new ← semantic_boundaries(new_syntax, budget)
 anchor ← []
-pair_children(anchor, old_parent = none, new_parent = none, old, new)
+pair_children(anchor, old_parent = none, new_parent = none, old, new, budget)
 if anchor is empty
     return none
 return DeclarationPartition(language = language, anchor = anchor)
 
-Algorithm pair_children(anchor, old_parent, new_parent, old, new)
+Algorithm pair_children(anchor, old_parent, new_parent, old, new, budget)
 
+check(budget)
 old_children ← children_of(old, old_parent)
 new_children ← children_of(new, new_parent)
 for each pair in ordered_declarations(old_children, new_children)
     before ← clamp(old_children[pair.old_index].lines, within = lines(old_parent))
     after ← clamp(new_children[pair.new_index].lines, within = lines(new_parent))
     append(anchor, LineAnchor(old = before.start, new = after.start))
-    pair_children(anchor, old_children[pair.old_index], new_children[pair.new_index], old, new)
+    pair_children(anchor, old_children[pair.old_index], new_children[pair.new_index], old, new, budget)
     append(anchor, LineAnchor(old = before.end, new = after.end))
 ```
 
@@ -691,31 +708,39 @@ The anchors come out non-decreasing on both sides, which is the precondition `co
 
 `compute_anchored_hunks` already diffs each range between consecutive anchors separately and reports hunks in whole-file coordinates. It gains one fast path: when a range's old and new bytes are equal, it emits nothing without tokenizing. In a large file with a local edit, most paired declarations are unchanged and skip the matcher.
 
-`compute_partitioned_hunks(source, partition)` is the entry point. It returns the `SourceError::InconsistentMetadata` that `compute_anchored_hunks` raises for a decreasing or out-of-range anchor, and never falls back to the plain matcher on its own.
+`compute_partitioned_hunks(source, partition, budget)` checks the work budget between ranges and preserves the cause of a decreasing or out-of-range anchor (`SourceError::InconsistentMetadata`). Plan review continues to use its existing `compute_anchored_hunks` entry point.
 
 #### Engine and cache
 
 `DiffEngine` (`src/engine.rs:54`) holds one matcher, `compute: Arc<dyn Fn(SourcePair) -> RawDiff>`, and `AnalysisKey` (`src/cache.rs:10`) identifies a result by the two source identities. A partitioned result for the same two sources is a different answer, so the key has to say which matcher produced it.
 
-- `DiffRequest` gains `matcher: DiffMatcher`, with variants `Lines` and `Declarations(Arc<DeclarationPartition>)`.
-- `AnalysisKey` gains `matcher: MatcherKey`, with variants `Lines` and `Declarations(SyntaxLanguage)`. The partition is a pure function of the two sources and the language, so the language completes the key. The same bytes under `a.ts` and `a.js` produce different partitions.
-- `compute` becomes `Arc<dyn Fn(SourcePair, &DiffMatcher) -> Result<RawDiff, SourceError>>`. A rejected partition surfaces as a new `EngineError::Partition`, which each consumer already reports through its existing diff-failure message.
-- `DiffEngine::compare_with_syntax(source, old: Option<&SyntaxHandle>, new: Option<&SyntaxHandle>, priority)` chooses the matcher so every call site chooses the same way.
+- `DiffRequest` gains `matcher: DiffMatcher`. `Lines` carries no syntax. `Declarations` carries the two immutable syntax handles for the admitted worker.
+- `AnalysisKey` gains `MatcherKey::Lines` or `MatcherKey::Declarations(language)`. The key identifies the requested comparison strategy. Exact source identities and grammar determine the result, including the empty-partition fallback. Identical bytes parsed as TypeScript and JavaScript have different declaration keys.
+- `DiffEngine::compare_with_syntax` selects the request from the source identities, grammar, and presence of a registered declaration query. This metadata is available before query compilation or extraction. `compare_admitted` checks the completed cache, joins an existing job, or reserves a worker for that key.
 
 ```text
 Algorithm DiffEngine::compare_with_syntax(source, old, new, priority)
 
 matcher ← DiffMatcher::Lines
-if old ≠ none and new ≠ none
-    if source_identity(old) = identity(source.old) and source_identity(new) = identity(source.new)
-        partition ← DeclarationPartition::between(old, new)
-        if partition ≠ none
-            matcher ← DiffMatcher::Declarations(partition)
+if handles_match_sources(old, new, source) and language(old) = language(new)
+    if has_registered_query(language(old), "declarations")
+        matcher ← DiffMatcher::Declarations(old = old, new = new)
 request ← DiffRequest(source = source, priority = priority, matcher = matcher)
 return compare(request)
+
+Algorithm compute_admitted_comparison(source, matcher, budget)
+
+check(budget)
+if matcher = DiffMatcher::Lines
+    return compute_hunks(source)
+partition ← DeclarationPartition::between(matcher.old, matcher.new, budget)
+check(budget)
+if partition = none
+    return compute_hunks(source)
+return compute_partitioned_hunks(source, partition, budget)
 ```
 
-A consumer therefore gets `Lines` whenever the language ships no `declarations.scm`, syntax analysis failed or was skipped, either side has no declarations, or nothing pairs. LFS display sources never reach syntax (`crates/forge-status/src/source.rs:179`), so they stay on `Lines` too.
+Only the admitted worker performs first-use query compilation, declaration extraction, and pairing for the comparison. Use the existing `WorkBudget` during query traversal, between sibling groups and diff ranges, and before publication. Publish only complete declaration lists into the syntax handle's cache. Propagate cancellation and deadlines through the existing engine errors. An invalid anchor returns `EngineError::Partition`. Missing or incompatible handles select `Lines` directly. If the worker finds no usable pair or the declaration query is unavailable, it computes the ordinary diff in the same job and caches it under the requested declaration key.
 
 A `RawHunkId` digests the two source identities and the hunk's byte ranges (`raw.rs:257-298`). A hunk that both matchers produce has the same identity under both.
 
@@ -728,8 +753,8 @@ The table assigns a matcher to every place that computes a diff. Each assignment
 | `StatusService::load`, `crates/forge-status/src/service.rs:1426` | `compare_with_syntax` | Status file bodies, where staging happens |
 | Optimistic re-render, `crates/forge-status/src/mutation.rs:1232` | `compare_with_syntax` with cached handles | Body shown after a staged edit |
 | `queue_context` task, `crates/forge-status/src/mutation.rs:1334` | `compare_with_syntax` | Body once syntax for a predicted source arrives |
-| `crates/forge-review/src/service/file.rs:518` | `compare_with_syntax` | Pull request bodies share the semantic view |
-| `crates/forge-review/src/walkthrough/review.rs:432` | `compare_with_syntax` | Walkthrough excerpts share it too |
+| `crates/forge-review/src/service/file.rs:518` | `Lines` | PR review derives inline comment targets from the displayed line diff |
+| `crates/forge-review/src/walkthrough/review.rs:432` | `compare_with_syntax` | Local worktree walkthrough excerpts have no GitHub comment targets |
 | `src/saved_projection.rs:357` | `compare_with_syntax` | Saved diffs hold sources in memory and offer declaration targets |
 | `crates/forge-status/src/source.rs:91` | `Lines` | LFS display content has no syntax |
 | `crates/forge-status/src/mutation.rs:1127` | `Lines` | Projected line counts for files that may not be loaded |
@@ -745,32 +770,31 @@ The table assigns a matcher to every place that computes a diff. Each assignment
 
 Wherever a call site selects every hunk of its result, any valid diff yields the same patch, so the cheaper matcher is correct.
 
+`inline_anchor` turns a displayed removal into a left-side PR comment target. When GitHub retains a moved line as context, it only accepts that context on the right side within its patch. Phase 3 keeps the existing PR matcher and tests that declaration-only removals introduce no new left-side targets. A future switch requires validating each candidate side and line against GitHub's patch for the reviewed revision. [GitHub review comment parameters](https://docs.github.com/en/rest/pulls/comments#create-a-review-comment-for-a-pull-request)
+
 #### Status flow
 
 `StatusService::load` acquires the two sources, parses both, and then requests one diff.
 
 ```text
-Algorithm StatusService::load(record, section, prepared, projected)
+Algorithm StatusService::load(repository, record, section, prepared, projected)
 
+generation ← repository.generation()
 if projected ≠ none
     source ← projected_sources(projected, section)
 else
-    display ← lfs_diff_sources(record, section)
-    if display ≠ none
-        request ← DiffRequest(source = display, priority = Visible, matcher = DiffMatcher::Lines)
-        return (compare(request), none, none, none)
-    cached ← load_prepared(prepared)
-    if cached ≠ none
-        source ← source_of(cached)
-    else
-        source ← sources(record, section)
+    source ← lfs_diff_sources(record, section)
+    if source = none
+        source ← verified_prepared_or_current_sources(repository, record, section, prepared)
 language ← diff_language(record.path, source)
 (old_syntax, new_syntax, diagnostic) ← analyze_both(source, language)
 analysis ← compare_with_syntax(source, old_syntax, new_syntax, Visible)
+if projected = none and repository.generation() ≠ generation
+    fail("status body source generation changed")
 return (analysis, old_syntax, new_syntax, diagnostic)
 ```
 
-When no partition applies, `compare_with_syntax` requests `Lines` and hits the entry the statistics pass cached through `PreparedAnalysis`. The statistics pass does not change. `source::analysis` (`source.rs:76`) has no other caller and goes away, and `diff_language` takes the `SourcePair`.
+Load a prepared source through `PreparedAnalysis::load` so repository verification still applies. A direct `Lines` request can reuse the statistics cache entry. A declaration request that discovers an empty partition inside the worker can produce an equal result under a separate key. For an LFS display pair, `diff_language` returns no language and `analyze_both` skips syntax. The final generation check covers LFS, prepared, and freshly acquired sources alike. Projected sources retain their existing admission path.
 
 Status already waits for syntax before the first body chunk, so the user-visible ordering of an expansion does not change.
 
@@ -782,7 +806,7 @@ A staged edit takes a different path, because Status publishes its predicted bod
 
 Between steps 1 and 3 the body shows the plain diff, which is what it shows today. Hunks that both matchers produce keep their identities across the swap. A hunk that changes shape loses its cursor and selection continuity, because `preserve_identity` (`mutation.rs:1816`) maps only equal edits.
 
-The projected-count request at `mutation.rs:1127` stays on `Lines` and no longer doubles as the body's analysis (`mutation.rs:1146-1148,1228`). The body always goes through `compare_with_syntax`, which returns the same cached result when no partition applies.
+The projected-count request at `mutation.rs:1127` stays on `Lines`. The body goes through `compare_with_syntax` and shares the count result when it requests the same line-matcher key.
 
 #### Counts and stored links
 
@@ -807,14 +831,15 @@ Each row closes a question raised while preparing this plan.
 | Does `design.scm` merge into `declarations.scm`? | No. It moves to the shared loader. | It marks `arrow_function` and `function_expression`, which are not declarations |
 | Do Python and Slang get declaration queries? | No | The walker does not support them, so no parity baseline exists |
 | Does `outline.rs` migrate? | No | Migrating it would drop commit-excerpt scopes for languages without a declaration query |
-| Is a separate step for unpaired declarations needed? | No | Every probe case kept an inserted declaration whole |
+| What can Status stage for an unpaired declaration? | A scoped edit with unambiguous ownership. The Lua block-to-function fixture rejects a helper-only selection with `AmbiguousScope`. | The gap matcher can retain lines shared with the old block as context |
+| Which matcher do PR files use? | Keep `Lines` in phase 3 | Inline comments address a line and side of GitHub's patch |
 | Does a staged edit wait for a parse? | No. The body swaps matchers when syntax arrives. | `adopt_context` already rebuilds the body at that point |
 | Does the statistics pass change? | No | `Lines` results stay shared through `PreparedAnalysis` |
 | Does plan review move to the hierarchical partition? | No | Its diff runs over body-free plan text and works today |
 | Which matcher do saved diffs use? | `compare_with_syntax` | `SavedDiffProjection` holds its sources and projections in memory only |
 | Which declarations produce cut points? | The ones `DeclarationInventory` treats as semantic | Cut points then match Status's declaration targets |
 | Does Forge consume upstream `tags.scm`? | No. It is a reference when writing queries. | No body, wrapper, or visibility captures, and the JavaScript file uses predicates `CompiledQuery` rejects |
-| Is the registry generated by `build.rs`? | No. A test compares the table with the directory. | Keeps the table readable and the build free of generated code |
+| What proves a bundled query is used? | Traverse the production loader from supported grammars and consumer kinds, then compare the reached paths with the directory | A registered HLSL highlight can have no reachable root |
 
 ## Phases
 
@@ -871,7 +896,8 @@ Change in the migration inventory:
 
 Add:
 
-- A test `syntax::assets::tests::registry_matches_query_directory` that lists `query/**/*.scm` on disk and asserts each file is registered with a kind the loader requests, with `design` as the one named exception until phase 2. It reads a directory and launches no process. This is the guard against future dead files.
+- Refactor `query::source` to assemble text from the ordered assets selected by its existing resolver. Give each asset its bundled relative path. The test `bundled_queries_are_reachable` starts at each member of `SyntaxLanguage::ALL` with the kinds requested by the production consumers. It collects the paths selected by that same resolver, including inherited assets and repository replacement or extension rules. Compare that set with every `query/**/*.scm` file on disk and report the path differences. In phase 1 only, include the three exact directly consumed design paths for Rust, TypeScript, and Lua.
+- Exercise the reachability comparison with a registered HLSL highlight that has no root, a shadowed upstream asset, and an inherited base reached through a supported grammar. The first two must be reported as unreachable and the base must be counted. Run these cases in memory.
 
 Verification: `cargo nextest run --cargo-profile dev --locked -p forge-diff`, the same for `forge-harness` with the `plan::` filter, `nu .forge/checks/lua-tests.nu --affected` with the changed Lua paths, `lua-language-server --check nvim/lua/forge`, `nu nvim/tools/check_forge_migration.nu`, `rust-lint`, then `rust-build`. The syntax tests that pass through real queries are `tests/semantic_display.rs:502` for `diff_context` and `tests/saved_projection.rs:106` for highlights.
 
@@ -886,7 +912,8 @@ Add:
 - `query/forge/tsx/design.scm` containing `; inherits: typescript`, so TSX stops borrowing the TypeScript file through `include_str!`.
 - `QUERY_ASSET` entries for the 6 declaration files and the 4 design files, a `LANGUAGE_SPEC_ASSET` table for the 5 `language.toml` files, and 15 matching `query/manifest.json` entries.
 - `tests/fixtures/declarations/{rust,typescript,tsx,javascript,lua}/` holding source samples and their recorded declaration lists. Each sample includes one case per row of the walker-rule table.
-- Tests in `src/syntax/language.rs`: `every_registered_query_compiles`, which iterates every language and kind, and `capability_follows_query_files`.
+- `every_registered_query_compiles` compiles the resolved source for every supported grammar and reachable kind. `capability_follows_query_files` verifies the grammar capabilities, including JavaScript declarations without plan projection.
+- Test configuration admission through `DeclarationOverview::supports`, inspection through `filetype` and `language`, and projection through `extract`. Cover `.gitignore`, an XML project file, commented JSONC (including `tsconfig.json`), TOML, and YAML. Assert the filetype, optional grammar, and byte-for-byte output. Invalid configuration must still report the format's validation error.
 - Tests in `src/syntax/extract.rs`: `declarations_match_recording` per language, `later_pattern_overrides_property`, `annotation_without_declaration_is_ignored`, `widest_owner_wins`, `export_capture_makes_a_private_binding_public`, `plan_patterns_need_plan_signatures`.
 
 Parity procedure, before any consumer switches:
@@ -898,11 +925,11 @@ Parity procedure, before any consumer switches:
 Change:
 
 - `src/syntax/structure.rs`: `declarations` calls `extract_declarations`. `SyntaxHandle::declarations` returns the cached list as `Arc<[SourceDeclaration]>`, and its callers at `semantic_view.rs:311`, `structure.rs:107`, and `tools/lsp/service.rs` follow. `review_symbols` passes `plan_signatures = true`. The separator choices at lines 37 and 108 read `spec.path_separator`. The kind lists at lines 43-64 and 120-125 read `role` and `container`.
-- `src/syntax/declaration.rs`: `query()` (220-245) reads `LanguageQueries::of(language).design`. `filetype()` (145) reads `spec.filetype`. `language()` (153-164) and `supports` (140) delegate to `SyntaxLanguage::for_path` and `supports(PlanProjection)`.
+- `src/syntax/declaration.rs`: route `query()` through `LanguageQueries::of(language).design`. Preserve `ConfigurationFormat::for_path` admission, validation, inspection filetype, and the existing optional highlighting grammar. For source plans, select the grammar via `SyntaxLanguage::for_path`, require `PlanProjection`, and read `spec.filetype`.
 - `src/syntax/declaration_fold.rs`: replace the language gate (33-38) and the container lists (58-70, 100) with the `fold` property.
 - `src/semantic_view.rs:326-338`: use `role == "binding"` and the `entry` flag.
 - `crates/forge-harness/src/tools/lsp/service.rs:300-312`: replace the language list with `supports(LanguageCapability::Declarations)`.
-- `syntax::assets::tests::registry_matches_query_directory`: drop the `design` exception.
+- Extend `bundled_queries_are_reachable` to the declaration and design consumers. Resolve the four design roots through the production loader, including TSX inheritance, and remove the three direct-include paths from the test. Add roots for the import and reference consumers when they land in phases 4 and 5.
 
 Remove, as the last step:
 
@@ -924,18 +951,20 @@ Add:
   - `partitioned_diff_reproduces_the_new_source`, which applies all hunks to the old bytes for each fixture pair.
   - `decreasing_anchor_is_rejected`.
 - Tests in `src/declaration_change.rs`: `nested_pairs_produce_ordered_anchors`, `reordered_siblings_fall_out_of_the_chain`, `invalid_syntax_is_never_paired`, `repeated_identity_stays_unpaired`, `siblings_on_one_line_do_not_overlap`, `bindings_inside_callables_are_not_anchors`.
-- A test in `src/engine.rs`: `matchers_do_not_share_cache_entries`.
-- A test in `tests/semantic_display.rs`: `scoped_capture_of_an_extracted_function_applies_cleanly`. It selects the declaration `helper` from the extract-function pair through `EditSelection::capture_scoped` and asserts the applied result is the old source plus the whole of `helper`.
+- Engine tests cover distinct line and declaration keys, grammar-specific declaration keys, and the line result cached under a declaration key when nothing pairs. Using the existing worker boundary, verify that simultaneous requests for one key share one computation, a cache hit avoids it, and cancellation during partition work publishes no partial result.
+- In `tests/semantic_display.rs`, select `helper` through `EditSelection::capture_scoped` in both fixtures. The Rust extraction applies the whole helper and preserves the old `a`. For the Lua fixture, place the top-level `do` block between unchanged named functions, replace its opening line, and keep its body and `end` byte-identical. Assert a header-only raw change, `AmbiguousScope` for the helper alone, and exact new bytes when applying the complete raw change.
+- In Status, exercise the final generation check for LFS display, verified prepared, and freshly read sources. A changed generation rejects the result before body or count installation. Also cover the existing projected-source exception and the generation and source-identity checks in `adopt_context`.
+- In PR review, use the extract-function sources and a fixed remote patch that retains the moved lines as context. Assert through file projection that the old moved lines acquire no left-side comment targets and a genuine changed row keeps its expected target. The local walkthrough test can use the same sources to verify its declaration-aligned excerpt.
 
 Change:
 
 - `src/raw.rs`: `compute_anchored_hunks` gains the equal-bytes fast path.
-- `src/cache.rs`: `AnalysisKey` gains `matcher`. Every constructor follows: `engine.rs:157`, `crates/forge-git/src/snapshot/stats.rs:125`, and `crates/forge-harness/src/plan/review_diff.rs:165`, each with `MatcherKey::Lines`.
-- `src/engine.rs`: `DiffRequest` gains `matcher`, and `compute` receives it. Every `DiffRequest` literal in the call-site table sets `DiffMatcher::Lines` or moves to `compare_with_syntax`.
+- `src/cache.rs`: add the requested matcher to `AnalysisKey`. The engine derives it before lookup and admission. Snapshot statistics and the isolated plan-review cache retain their existing construction paths. Update the test constructors alongside them.
+- `src/engine.rs`: carry syntax handles in the declaration request and pass the matcher and the job's `WorkBudget` to worker computation. A cache hit or a joining caller never extracts declarations or constructs a partition.
 - `crates/forge-status/src/service.rs`: `load` follows the algorithm above, and the initial install at lines 758-770 calls `retain_statistics`.
 - `crates/forge-status/src/source.rs`: `diff_language` takes a `SourcePair`.
 - `crates/forge-status/src/mutation.rs`: the optimistic re-render and the `queue_context` task call `compare_with_syntax`, and the projected-count result stops serving as the body's analysis.
-- `crates/forge-review/src/service/file.rs`: the syntax block at lines 538-560 moves above the diff at line 517.
+- `crates/forge-review/src/service/file.rs`: select `DiffMatcher::Lines` for the existing PR file comparison and preserve its inline target projection.
 - `crates/forge-review/src/walkthrough/review.rs`: the syntax join at lines 445-459 moves above the diff at line 431.
 - `src/saved_projection.rs`: the syntax loop at lines 365-383 moves above the diff at line 356.
 - `examples/measure_raw.rs`: gains a partitioned mode, so both matchers can be timed on the same file.
@@ -950,7 +979,7 @@ Verification: the `forge-diff`, `forge-status`, `forge-review`, and `forge-git` 
 
 Add:
 
-- `query/forge/ecma/imports.scm` and `query/forge/{rust,typescript,tsx,javascript,lua}/imports.scm` (6 files), with their `QUERY_ASSET` and manifest entries.
+- `query/forge/ecma/imports.scm` and `query/forge/{rust,typescript,tsx,javascript,lua}/imports.scm` (6 files), with their `QUERY_ASSET` and manifest entries. Compile the resolved Rust query and assert leaf paths, aliases, glob flags, and positions for a direct path, `use a::{b, c}`, and the nested `self` and alias example in the import design.
 - `src/syntax/plan_surrogate.rs` with the `PlanSurrogate` trait and its Rust, TypeScript, and Lua implementations.
 - Recorded outputs for each module below, taken from the current code before that module changes: the Public and All filter rows from `DeclarationVisibility`, the contract differences from `DeclarationContract`, the counts from `ReviewDeclarationInventory`, the callable list from `DeclarationCalls`, and the projection text from `DeclarationOverview::extract`.
 
@@ -977,19 +1006,19 @@ Verification: the `forge-diff` suite and the `forge-harness` `plan::` filter aft
 
 Add:
 
-- `query/forge/{rust,typescript,tsx,lua}/references.scm` with `@reference.type`, `@reference.value`, and `@scope` captures, and their `QUERY_ASSET` and manifest entries.
-- Recorded `DeclarationIndex` outputs taken from the current code for one fixture per behavior that has no test today: Lua `require` aliases, TypeScript triple-slash `path` directives, `pub macro` projection, and `derive` references.
+- Register and record provenance for `query/forge/{rust,typescript,tsx,lua}/references.scm`. Use the [plan reference index captures](#captures-for-the-plan-reference-index) for scoped bindings, namespace membership, and references.
+- Record the complete post-phase-1 `DeclarationIndex` from the existing walker. Include a generic Rust declaration with a bound and a field using its type parameter, a TypeScript mapped type with a scoped binding, ordinary and nested grouped Rust imports with aliases, `self`, and globs, Lua `require` aliases, TypeScript triple-slash `path` directives, `pub macro`, and `derive` references.
 
 Change:
 
-- `src/syntax/declaration_index.rs`: `extract_timed` builds `DeclarationSymbol`, `DeclarationImport`, and `DeclarationReference` from the three queries. The nested-group composition and the `derive` token-tree parsing stay as generic code, and `project_public_macros` moves behind `PlanSurrogate`.
+- `src/syntax/declaration_index.rs`: build the new index alongside the existing walker. Compare every retained field on both outputs against the recordings, including symbol roles and namespace flags, parameter bindings, scopes, positions, imports, references, modules, member-owner evidence, and file-level flags. Preserve vector order. Verify that index-only bindings do not enter the Status or LSP declaration list. Switch `extract_timed` after parity passes. Keep nested-group composition and `derive` token-tree parsing in code, and move `project_public_macros` behind `PlanSurrogate`.
 - `crates/forge-harness/src/declaration/mod.rs`: the checks `path.ends_with(".rs")` and `file.package.is_empty()` become a resolver strategy chosen by `SyntaxLanguage`. This names what exists and moves nothing to queries.
 
 Remove, as the last step:
 
 - `declaration_index.rs`: the role table (490-519), the visibility rules (583-620), `rust_import` (1411-1478), `typescript_import` (1480-1591), `lua_imports` (249), `lua_symbols`, `lua_symbol_walk`, and the reference kinds (1170-1198).
 
-Verification: the `forge-harness` `plan::` filter and the plan review editor fixtures.
+Verification includes the full-index recordings in `forge-diff`, the `forge-harness` `plan::` filter, and the plan review editor fixtures.
 
 ### Phase 6: final removal
 
@@ -1006,8 +1035,8 @@ Remove:
 
 Then check the goals:
 
-- `registry_matches_query_directory` and `every_registered_query_compiles` pass.
-- A search for `SyntaxLanguage::` in `src/syntax/` finds matches only in `assets.rs`, `language.rs`, `plan_surrogate.rs`, `outline.rs`, `tree.rs`, and tests.
+- `bundled_queries_are_reachable` and `every_registered_query_compiles` pass with all production consumers as roots.
+- Inspect per-language dispatch in `src/syntax/`. Declaration consumers use registry lookups and captured properties. Grammar selection, configuration highlighting, and pre-parse surrogates keep the language choices described above. Calls to `SyntaxLanguage::for_path` are registry lookups.
 - A search for the node-kind literals `"function_item"`, `"impl_item"`, `"export_statement"`, `"variable_declarator"`, and `"function_declaration"` in `src/syntax/` finds matches only in `plan_surrogate.rs` and `outline.rs`.
 - `nu nvim/tools/check_forge_migration.nu` passes.
 
@@ -1021,7 +1050,7 @@ Verification: `nu .forge/checks/lua-tests.nu --affected` with the changed Lua pa
 
 **Slide hunks instead of partitioning.** A post-processing pass could shift each ambiguous hunk so its edges land on declaration boundaries. The indentation heuristic already does this well for insertions, as the probe shows. It cannot fix the extract-function case, where the matcher aligns lines that belong to two different declarations.
 
-**A whole-declaration step for unpaired declarations.** Removing an unpaired declaration's lines before matching and restoring them as one hunk would guarantee it is never split. Every probe case already kept such a declaration whole, and the step needs its own rule for joining insertions at one point. The plan leaves it out.
+**A whole-declaration step for unpaired declarations.** Forcing the new Lua function to become a whole insertion would also require deciding which old block bytes a helper-only selection owns. Phase 3 bounds matching at paired declarations and preserves the existing ambiguous-scope error for that selection. The user can apply the complete raw change.
 
 **Parse before publishing a staged edit.** Waiting for the predicted source to parse would avoid showing the plain diff first. It would put a parse on the path Status keeps instant, and `adopt_context` already rebuilds the body when syntax arrives.
 
@@ -1032,7 +1061,7 @@ Verification: `nu .forge/checks/lua-tests.nu --affected` with the changed Lua pa
 - **Parity regressions in the declaration migration.** Plan review, Status staging, and the agent LSP tool all read the declaration list. The walker and extractor run side by side until their outputs match on fixtures and on the crate's own source, and recorded outputs guard each later module.
 - **A query that does not compile.** Declaration queries compile apart from highlight queries, and `every_registered_query_compiles` runs for every language and kind.
 - **Pattern order changes meaning.** A reordered query file changes which property wins. Each query file states the rule in its header comment, and the recorded fixtures catch a reorder.
-- **Cache collisions between matchers.** `MatcherKey` separates them, and a test asserts it.
+- **Duplicate or stale analysis.** The request key coalesces work before partition construction. The worker checks its budget before publishing, and Status verifies the source generation after the last asynchronous read or comparison.
 - **A body that changes shape after a staged edit.** The swap in `adopt_context` can move hunk boundaries a moment after the optimistic body appears. It happens only where the two matchers disagree, and the same rebuild already replaces the body's syntax at that point.
 - **Larger diffs.** A partitioned diff reports more changed lines when code moves between declarations. Headers follow the loaded body, and `nvim/docs/forge/commands.md` states that an expanded file's counts describe Forge's diff.
 - **Untested Lua removal.** The legacy renderer has no unit tests of its own. Phase 6 records `CheckReview.diff_content` before removing its dead branches.
@@ -1043,14 +1072,15 @@ No persisted format changes. Declaration identities, plan text, and saved projec
 
 Phase 3 changes raw hunk boundaries for supported languages. Stored Status question links whose hunk changed shape stay in the timeline without drawing inline. No reader can misinterpret old state.
 
-Each phase is one or more independent commits and reverts on its own. Phase 3 has a single switch point: `DeclarationPartition::between` returning `none` restores the plain matcher everywhere without touching the engine changes.
+To roll back declaration matching in phase 3, have `compare_with_syntax` request `Lines` for every caller. This restores both ordinary hunk placement and reuse of the line-matcher cache key.
 
 ## Documentation
 
 Each document changes in the phase named beside it.
 
 - `nvim/contributing/forge/architecture/languages.md`: phase 1 removes the sentences about `nvim/lua/forge/queries/` and `query_runtime.lua`. Phase 2 replaces the capability table and the "Parsers and queries" section with the per-language directory, the capture vocabulary, and the list of what stays in Rust.
-- `nvim/contributing/forge/adding-language.md`: phase 2 rewrites the steps around `language.toml` and `declarations.scm`. Phases 4 and 5 add `imports.scm` and `references.scm`.
+- `nvim/contributing/forge/adding-language.md`: phase 2 describes source capabilities and complete configuration admission. Phases 4 and 5 add import-leaf capture and full-index parity requirements.
 - `nvim/contributing/forge/updating-tree-sitter.md`: phase 1 drops the Lua query directory from the asset table. Phase 2 changes step 4 to compare `node-types.json` with the query files.
-- `nvim/contributing/forge/architecture/diff-presentation.md` and `architecture/status.md`: phase 3 describes the partitioned matcher, its guarantee, the cases that use the plain matcher, the matcher swap after a staged edit, and the header-count rule.
+- `nvim/contributing/forge/architecture/diff-presentation.md` and `architecture/status.md`: phase 3 describes worker admission, paired boundaries, ambiguous scoped selections, matcher swaps, header counts, and the source-generation check.
+- `nvim/contributing/forge/architecture/pull-request-review.md`: phase 3 records why commentable PR files use the line matcher and what remote side-and-line validation a future switch requires.
 - `nvim/docs/forge/commands.md`: phase 3 notes that an expanded file's counts follow its loaded diff.

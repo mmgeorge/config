@@ -216,8 +216,8 @@ function M.open(options, callback)
     table.sort(range_list, function(left, right) return left.first0 < right.first0 end)
     table.sort(window_list)
     local changedtick = vim.api.nvim_buf_get_changedtick(options.transcript_buffer)
-    -- Rendering changes row heights without scrolling, so a window resting on the final row can
-    -- be left showing empty rows below it until the scroll boundary is applied again.
+    -- Overlay previews keep their tail inside the uncovered area after Markdown reflows.
+    -- Ordinary transcripts retain the whitespace that shrinking content leaves behind.
     local function clamp_after_render()
       markdown.after_render(options.transcript_buffer, guard(function()
         for _, window in ipairs(window_list) do layout.clamp_scroll(options.transcript_buffer, window) end
@@ -395,7 +395,7 @@ function M.open(options, callback)
     settle_rendered(false)
     callback(nil, message)
   end
-  owner.transcript = replica.open(identity, { buffer = options.transcript_buffer, generated = true, preserve_view = true, source_projected = true,
+  owner.transcript = replica.open(identity, { buffer = options.transcript_buffer, generated = true, preserve_view = true, preserve_topline = true, source_projected = true,
     expected_changedtick = transcript_tick, filetype = "ForgeHarness", notice = notice,
     before_commit = function()
       if not owner.save_timeline then return end

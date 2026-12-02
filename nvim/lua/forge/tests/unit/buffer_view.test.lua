@@ -5,6 +5,28 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["topline_anchor_survives_a_fold_above_the_cursor"] = function()
+  local buffer = require("forge.buffer")
+  local session = buffer.open("stable-topline", { preserve_view = true, preserve_topline = true })
+  MiniTest.finally(function() pcall(buffer.close, session) end)
+  local window = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(window, session.buffer)
+  local function snapshot(body, revision)
+    return { document = session.document, revision = revision, block = {
+      { id = "history", text = vim.tbl_map(tostring, vim.fn.range(1, 30)), metadata = { target = {}, decoration = {}, editable_region = {} } },
+      { id = "prompt", text = { "Keep this prompt still" }, metadata = { target = {}, decoration = {}, editable_region = {} } },
+      { id = "progress", text = body, metadata = { target = {}, decoration = {}, editable_region = {} } },
+      { id = "answer", text = { "Response" }, metadata = { target = {}, decoration = {}, editable_region = {} } },
+    } }
+  end
+  eq(buffer.apply_snapshot(session, snapshot({ "one", "two", "three", "four" }, 1)).kind, "Applied")
+  vim.fn.winrestview({ lnum = 36, topline = 29 })
+  local before = vim.fn.line("w0")
+  eq(buffer.apply_snapshot(session, snapshot({ "Thought" }, 2)).kind, "Applied")
+  eq(vim.fn.line("w0"), before)
+  eq(vim.api.nvim_win_get_cursor(window)[1], 33)
+end
+
 T["buffer_view"] = function()
   local buffer = require("forge.buffer")
   local session

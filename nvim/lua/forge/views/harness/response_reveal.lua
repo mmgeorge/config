@@ -106,10 +106,18 @@ function Reveal:publish(document, views, reset, handoff)
   end
   local function position_end(window)
     if finish == document.sequence:count() - 1 then
-      layout.position_tail(document.buffer, window)
+      layout.follow_tail(document.buffer, window)
     else
+      local top = vim.api.nvim_win_call(window, vim.fn.winsaveview)
       vim.api.nvim_win_set_cursor(window, { last_row + 1, 0 })
       vim.api.nvim_win_call(window, function() vim.cmd("normal! $zb") end)
+      vim.api.nvim_win_call(window, function()
+        local current = vim.fn.winsaveview()
+        if current.topline < top.topline then
+          current.topline, current.topfill, current.skipcol = top.topline, top.topfill, top.skipcol
+          vim.fn.winrestview(current)
+        end
+      end)
     end
   end
   local tabpage = vim.api.nvim_get_current_tabpage()

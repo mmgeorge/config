@@ -553,10 +553,23 @@ impl BrokerObserver {
         };
         let active_wait = metadata.active_wait.clone();
         let session_event_list = store.list_session_event(&source_session.id)?;
+        // Queued exchanges can be newer than the exchange that owns execution. Match the
+        // live-update path so a full refresh cannot briefly replace Working with Idle.
+        let status_exchange = interaction
+            .iter()
+            .rev()
+            .find(|exchange| exchange.state() == crate::exchange::ExchangeState::Running)
+            .or_else(|| {
+                interaction
+                    .iter()
+                    .rev()
+                    .find(|exchange| exchange.state() == crate::exchange::ExchangeState::Finalizing)
+            })
+            .or_else(|| interaction.last());
         let mut status = crate::session::state_machine::SessionPhase::resolve(
             active_plan.as_ref(),
             active_wait.as_ref(),
-            interaction.last(),
+            status_exchange,
         );
         let running_children = self.agent_coordinator.visible_active_count();
         if status == crate::session::state_machine::SessionPhase::Idle && running_children > 0 {
@@ -589,9 +602,7 @@ impl BrokerObserver {
         {
             status = crate::session::state_machine::SessionPhase::Compacting {
                 started_at_ms,
-                turn_waiting: interaction
-                    .last()
-                    .is_some_and(|exchange| !exchange.is_finished()),
+                turn_waiting: status_exchange.is_some_and(|exchange| !exchange.is_finished()),
             };
         }
         if questions.required_pending()
@@ -599,8 +610,7 @@ impl BrokerObserver {
                 status,
                 crate::session::state_machine::SessionPhase::Paused { .. }
             )
-            && !interaction
-                .last()
+            && !status_exchange
                 .is_some_and(|exchange| exchange.state() == crate::exchange::ExchangeState::Running)
         {
             status = crate::session::state_machine::SessionPhase::AwaitingInput {

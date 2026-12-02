@@ -325,6 +325,16 @@ function M.position_tail(transcript_buf, transcript_win, visible_height)
   end)
 end
 
+---Reveal newly overflowing content while retaining blank space left by a shrinking tail.
+---@param transcript_buf integer
+---@param transcript_win integer
+function M.follow_tail(transcript_buf, transcript_win)
+  local topline = vim.fn.line("w0", transcript_win)
+  if topline < M.maximum_content_topline(transcript_buf, transcript_win) then
+    M.position_tail(transcript_buf, transcript_win)
+  end
+end
+
 ---Find the topline that puts the final display row on the last text row of the window, or of the
 ---`visible_height` rows an overlay such as the session picker leaves uncovered.
 ---@param transcript_buf integer
@@ -367,9 +377,8 @@ function M.maximum_content_topline(transcript_buf, transcript_win, visible_heigh
   return first_fitting_row + 1
 end
 
----Pull a transcript window back when it shows empty rows below the final row.
----The boundary depends on rendered heights, so it must be applied again whenever those change
----without a scroll, such as when Markdown finishes rendering rows that entered the window.
+---Clamp overlay previews to their visible content. Ordinary transcripts retain empty space
+---after folding or shrinking, so their earlier rows stay at the same screen position.
 ---@param transcript_buf integer
 ---@param transcript_win integer
 ---@param visible_height? integer Rows from the window's top edge that an overlay leaves uncovered.
@@ -377,6 +386,7 @@ function M.clamp_scroll(transcript_buf, transcript_win, visible_height)
   if not vim.api.nvim_win_is_valid(transcript_win)
     or vim.api.nvim_win_get_buf(transcript_win) ~= transcript_buf then return end
   visible_height = visible_height or vim.w[transcript_win].forge_harness_preview_height
+  if not visible_height then return end
   local maximum_topline = M.maximum_content_topline(transcript_buf, transcript_win, visible_height)
   vim.api.nvim_win_call(transcript_win, function()
     local view = vim.fn.winsaveview()

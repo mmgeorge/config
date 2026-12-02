@@ -659,7 +659,8 @@ Subsequent tools and edits remain under that commentary until the assistant star
 one. Question answers and clarifications still start separate branches.
 
 Each exchange also displays **Edits** and a separate **Checks** summary outside
-its Thought fold. The Checks summary stays folded until expanded. The Edits summary
+its Thought fold. The Checks summary shows elapsed time, run count, passed checks,
+and passed test cases, and stays folded until expanded. The Edits summary
 compares the saved starting and final checkpoints,
 including captured formatter, command, child-agent, and external edits. Its file counts,
 line counts, hunks, and raw-diff action all use that saved comparison. Opening a file
@@ -862,8 +863,9 @@ title no longer shows that prompt, and the next prompt you send names it again; 
 chose with `/rename` stays.
 
 Live status occupies a non-focusable split immediately above the composer. It stays visible
-while the transcript scrolls through history, and disappears when no work, pending
-message, or local notice remains. The split keeps **Working** visible while handing
+while the transcript scrolls through history. When no work, pending message, or local
+notice remains, two empty status rows stay reserved so **Working** can return without
+shifting the transcript. The split keeps **Working** visible while handing
 off to the next queued message, and that message keeps its status row until its own
 turn shows it in the conversation. A prompt sent while nothing is running goes straight
 to the conversation and never appears as a queued message. If Harness cannot start it
@@ -984,7 +986,8 @@ Formatting checks show file counts only when the formatter supplies a total or r
 file outcomes. Otherwise, the running check shows its label and elapsed time.
 
 While the prompt buffer is focused, new activity in the current live exchange
-automatically scrolls the transcript to its end, exposing running tools and progress.
+scrolls the transcript only when new content needs more room. Folding progress or
+shrinking status leaves blank space below the transcript instead of moving earlier rows down.
 While the transcript is focused, updates preserve the cursor and reading position,
 including when the thought preview changes. Active selections retain both endpoints and their selection type.
 If selected text disappears, each endpoint moves to the nearest surviving position.
@@ -994,8 +997,8 @@ that margin, so Neovim advances the view as rows arrive below it to keep the mar
 visible; a cursor on an earlier line leaves the view where it is.
 Submitting a prompt positions the transcript at its tail once.
 When an exchange finishes, Harness reveals it if focus is outside that transcript.
-If the prompt and response fit in the visible transcript window, Harness aligns
-the exchange to the bottom. Otherwise, it places the prompt at the top so you can
+Completion is an explicit reveal: if the prompt and response fit in the visible
+transcript window, Harness aligns the exchange to the bottom. Otherwise, it places the prompt at the top so you can
 read the response from its beginning.
 This decision uses current focus, not previous scrolling or cursor movement.
 An exchange that hands off to a queued message is not revealed, because that

@@ -14,6 +14,34 @@ use test_support::{
 pub(crate) use test_support::{git_repository, save_host_interrupted_exchange};
 pub(super) use test_support::{planning_question_broker, repository};
 
+/// Keep full refreshes on the active exchange when a newer exchange is queued.
+#[test]
+fn queued_exchange_does_not_hide_active_status() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(root.path(), data.path(), false);
+    let (mut active, _, _, _) =
+        broker.stage_interaction_for_turn("active", "active", true, 100, None)?;
+    broker.store.save_exchange(&active)?;
+    let mut queued = active.clone();
+    queued.id = "newer-queued".into();
+    queued.ordinal += 1;
+    queued.phase = crate::exchange::ExchangePhase::Queued;
+    broker.store.save_exchange(&queued)?;
+    assert!(matches!(
+        broker.observer.snapshot()?.status,
+        SessionPhase::Working { .. }
+    ));
+
+    active.observe_blocker("question:pending".into(), true, 100);
+    broker.store.save_exchange(&active)?;
+    assert!(matches!(
+        broker.observer.snapshot()?.status,
+        SessionPhase::AwaitingInput { .. }
+    ));
+    Ok(())
+}
+
 /// Keep rejected command diagnostics on their tools without publishing error notifications.
 #[tokio::test]
 async fn command_rejections_retain_tool_reasons_without_notifications() -> Result<()> {

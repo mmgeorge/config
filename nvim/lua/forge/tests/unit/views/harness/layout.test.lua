@@ -68,9 +68,9 @@ T["tail_and_scroll_clamp_honor_the_rows_an_overlay_leaves_uncovered"] = function
   -- More uncovered rows than the window has change nothing.
   MiniTest.expect.equality(layout.maximum_content_topline(buffer, window, height + 10), 60 - height + 1)
 
-  -- Without an overlay the boundary is the window's last row again.
+  -- Ordinary transcripts retain the whitespace when an overlay disappears.
   layout.clamp_scroll(buffer, window)
-  MiniTest.expect.equality(topline(), 60 - height + 1)
+  MiniTest.expect.equality(topline(), 53)
 end
 
 T["composer_edit_notifies_geometry_only_on_height_change"] = function()

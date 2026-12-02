@@ -259,18 +259,15 @@ fn summarize_checks<'check>(
         .count();
     let qualifier = match labels {
         SummaryLabels::Compact => "passed",
-        SummaryLabels::Latest => "checks passed (latest)",
+        SummaryLabels::Latest => "checks passed",
     };
     let mut summary = format!("{passed}/{} {qualifier}", latest.len());
     if !tests.is_empty() {
         let passed = tests.values().filter(|passed| **passed).count();
-        summary.push_str(&format!(
-            " · {passed}/{} cases passed (latest)",
-            tests.len()
-        ));
+        summary.push_str(&format!(" · {passed}/{} cases passed", tests.len()));
     }
     Some(format!(
-        "{summary} · {runs} {}",
+        "{runs} {} · {summary}",
         if runs == 1 { "run" } else { "runs" }
     ))
 }
@@ -305,15 +302,15 @@ impl TimelineRenderer<'_> {
             } else {
                 format!(
                     "Checks · {} · {}",
-                    check_summary(run),
-                    duration_label(run.duration_ms())
+                    duration_label(run.duration_ms()),
+                    check_summary(run)
                 )
             }
         } else {
             format!(
                 "Checks · {} · {}",
-                check_summary(run),
-                duration_label(run.duration_ms())
+                duration_label(run.duration_ms()),
+                check_summary(run)
             )
         };
         self.literal(&format!("{}:checks", run.id), &heading, None)?;
@@ -382,6 +379,7 @@ impl TimelineRenderer<'_> {
                 &format!(
                     "{} · {} · {}",
                     category_label(category),
+                    duration_label(duration),
                     summarize_checks(
                         run.commands.iter().filter(|command| {
                             command
@@ -397,8 +395,7 @@ impl TimelineRenderer<'_> {
                         },
                     )
                     // Only selected checks that never started reach this fallback.
-                    .unwrap_or_else(|| "not started".into()),
-                    duration_label(duration)
+                    .unwrap_or_else(|| "not started".into())
                 ),
                 None,
             )?;
@@ -1219,7 +1216,7 @@ mod tests {
         }))?;
         assert_eq!(
             check_summary(&run),
-            "5/5 checks passed (latest) · 3/3 cases passed (latest) · 7 runs"
+            "7 runs · 5/5 checks passed · 3/3 cases passed"
         );
         let projected = project(
             &TimelineEntry::Checks {
@@ -1242,18 +1239,17 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            text.contains(
-                "Checks · 5/5 checks passed (latest) · 3/3 cases passed (latest) · 7 runs"
-            ),
+            text.contains("Checks · 700ms · 7 runs · 5/5 checks passed · 3/3 cases passed"),
             "{text}"
         );
         assert!(
-            text.contains(
-                "Tests · 1/1 checks passed (latest) · 3/3 cases passed (latest) · 2 runs"
-            ),
+            text.contains("Tests · 200ms · 2 runs · 1/1 checks passed · 3/3 cases passed"),
             "{text}"
         );
-        assert!(text.contains("Builds · 1/1 passed · 2 runs"), "{text}");
+        assert!(
+            text.contains("Builds · 200ms · 2 runs · 1/1 passed"),
+            "{text}"
+        );
         assert!(!text.contains("attempt"), "{text}");
         run.commands[5].state = CheckState::Failed;
         if let Some(crate::checks::adapter::AdapterResult::Tests(result)) =
@@ -1263,7 +1259,7 @@ mod tests {
         }
         assert_eq!(
             check_summary(&run),
-            "4/5 checks passed (latest) · 2/3 cases passed (latest) · 7 runs"
+            "7 runs · 4/5 checks passed · 2/3 cases passed"
         );
         Ok(())
     }
@@ -1469,10 +1465,7 @@ mod tests {
             summary.starts_with("failed · planned test modified_case"),
             "{summary}"
         );
-        assert!(
-            summary.ends_with("1/1 checks passed (latest) · 1 run"),
-            "{summary}"
-        );
+        assert!(summary.ends_with("1 run · 1/1 checks passed"), "{summary}");
         Ok(())
     }
 
@@ -1528,7 +1521,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         for expected in [
-            "Builds · 1/1 passed · 2 runs",
+            "Builds · 20ms · 2 runs · 1/1 passed",
             "Run 1 · Failed · 10ms · 3 errors · 1 warning",
             "Run 2 · Passed · 10ms · 1 warning",
             "Errors · 3",
@@ -1903,7 +1896,8 @@ mod tests {
         retry.result = None;
         retry.error = Some("runner could not start".into());
         run.commands.push(retry);
-        assert!(check_summary(&run).contains("1/3 cases passed (latest) · 2 runs"));
+        assert!(check_summary(&run).starts_with("2 runs · "));
+        assert!(check_summary(&run).contains("1/3 cases passed"));
         let retried = render(&run, &mut registry)?;
         let blocks = &retried.entry.block;
         let position = |needle: &str| {
@@ -1980,10 +1974,7 @@ mod tests {
             .flat_map(|block| block.text.wire_rows())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(
-            text.contains("3/4 checks passed (latest) · 5 runs"),
-            "{text}"
-        );
+        assert!(text.contains("5 runs · 3/4 checks passed"), "{text}");
         for category in ["Formatting", "Lint", "Tests", "Builds"] {
             assert!(text.contains(category));
         }
@@ -1995,11 +1986,11 @@ mod tests {
         assert!(text.contains("Run 1 · Passed · 100ms"), "{text}");
         assert!(text.contains("Run 2 · Failed · 200ms"), "{text}");
         assert!(
-            text.contains("Formatting · 0/1 passed · 2 runs · 300ms"),
+            text.contains("Formatting · 300ms · 2 runs · 0/1 passed"),
             "{text}"
         );
         assert!(
-            text.contains("Tests · 1/1 checks passed (latest) · 1 run · 300ms"),
+            text.contains("Tests · 300ms · 1 run · 1/1 checks passed"),
             "{text}"
         );
         assert!(!text.contains("format check"), "{text}");
@@ -2045,24 +2036,15 @@ mod tests {
         independent.id = "independent".into();
         independent.context.as_mut().unwrap().definition_id = "other-format".into();
         retried.commands.push(independent);
-        assert_eq!(
-            check_summary(&retried),
-            "5/5 checks passed (latest) · 9 runs"
-        );
+        assert_eq!(check_summary(&retried), "9 runs · 5/5 checks passed");
         let mut regression = run.commands[1].clone();
         regression.id = "regression".into();
         retried.commands.push(regression.clone());
-        assert_eq!(
-            check_summary(&retried),
-            "4/5 checks passed (latest) · 10 runs"
-        );
+        assert_eq!(check_summary(&retried), "10 runs · 4/5 checks passed");
         regression.id = "excluded".into();
         regression.state = CheckState::Skipped;
         retried.commands.push(regression);
-        assert_eq!(
-            check_summary(&retried),
-            "4/5 checks passed (latest) · 10 runs"
-        );
+        assert_eq!(check_summary(&retried), "10 runs · 4/5 checks passed");
 
         let mut failed_run = run;
         failed_run.commands[0].state = CheckState::Failed;

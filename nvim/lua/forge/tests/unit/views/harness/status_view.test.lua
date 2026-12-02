@@ -8,6 +8,36 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["status_transitions_preserve_transcript_rows_and_reserve_idle_space"] = function()
+  local layout = require("forge.views.harness.layout")
+  local buffer = require("forge.buffer")
+  local transcript_buffer, window, _, composer = layout.open("stable-status")
+  local transcript = buffer.open("stable-status", { buffer = transcript_buffer, generated = true,
+    expected_changedtick = vim.api.nvim_buf_get_changedtick(transcript_buffer),
+    preserve_view = true, preserve_topline = true })
+  eq(buffer.apply_snapshot(transcript, { document = transcript.document, revision = 1, block = {
+    { id = "rows", text = vim.tbl_map(tostring, vim.fn.range(1, 60)), metadata = { target = {}, decoration = {}, editable_region = {} } },
+  } }).kind, "Applied")
+  local status = require("forge.views.harness.status_view").new({
+    transcript = transcript, transcript_window = window, composer_window = composer,
+    alive = function() return true end, notice = error, recover = function() end,
+  })
+  MiniTest.finally(function() pcall(status.close, status) end)
+  local function publish(rows)
+    status.snapshot = { block = #rows > 0 and { { text = rows, metadata = {} } } or {} }
+    status:render()
+  end
+  publish({ "Working", "Check one", "Check two", "Check three" })
+  vim.api.nvim_win_call(window, function() vim.fn.winrestview({ lnum = 50, topline = 44 }) end)
+  local before = vim.fn.line("w0", window)
+  for _, rows in ipairs({ { "Working", "Check one" }, {}, { "Working" }, {}, { "Questions", "Choose a model" } }) do
+    publish(rows)
+    eq(vim.fn.line("w0", window), before)
+    eq(vim.api.nvim_win_get_height(status.window), 2)
+    eq(vim.api.nvim_get_current_win(), composer)
+  end
+end
+
 T["check_tree_spinners_share_clock_and_retire_completed_marks"] = function()
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   local current_time, tick = 0, nil
@@ -102,6 +132,7 @@ T["harness_status_view"] = function()
   local view = StatusView.new({ transcript = transcript, transcript_window = transcript_window,
     composer_window = composer_window, alive = function() return true end,
     notice = function(message) error(message) end, recover = function() error("unexpected recovery") end })
+  local separator = vim.wo[transcript_window].fillchars
   view:render({}, commands)
   local revision = 0
   local function publish(lines, animated)
@@ -115,13 +146,12 @@ T["harness_status_view"] = function()
     assert(applied)
   end
   publish({})
-  eq(view.window, nil)
+  eq(vim.api.nvim_win_get_height(view.window), 2)
   vim.api.nvim_set_current_win(transcript_window)
   vim.api.nvim_win_set_cursor(transcript_window, { 20, 0 })
   vim.api.nvim_win_call(transcript_window, function() vim.fn.winrestview({ topline = 10 }) end)
   local cursor = vim.api.nvim_win_get_cursor(transcript_window)
   vim.api.nvim_set_current_win(composer_window)
-  local separator = vim.wo[transcript_window].fillchars
   publish({ "Working · 3s", "Current thought" }, true)
   eq(vim.api.nvim_get_current_win(), composer_window)
   eq(cursor, vim.api.nvim_win_get_cursor(transcript_window))
@@ -147,7 +177,7 @@ T["harness_status_view"] = function()
   vim.wait(260, function() return false end, 20)
   assert(view.window == window and vim.api.nvim_win_get_height(window) == height)
   publish({ "Working · 4s" })
-  eq(vim.api.nvim_win_get_height(view.window), 1)
+  eq(vim.api.nvim_win_get_height(view.window), 2)
   vim.api.nvim_set_current_win(transcript_window)
   vim.cmd("normal! 20GV25G")
   local anchor, selected = vim.fn.getpos("v"), vim.api.nvim_win_get_cursor(transcript_window)
@@ -173,11 +203,12 @@ T["harness_status_view"] = function()
   view:suspend(false)
   assert(view.window ~= nil)
   publish({})
-  assert(view.window == nil and vim.wo[transcript_window].fillchars == separator)
+  eq(vim.api.nvim_win_get_height(view.window), 2)
+  local reserved_window = view.window
   view:render({ rename_status = "Renaming" }, commands)
   assert(view.window ~= nil)
   view:render({}, commands)
-  eq(view.window, nil)
+  eq(view.window, reserved_window)
   -- Question previews reflow in the real status window without stealing composer focus.
   local question_context = { questions = { revision = 1, questions = {
     { content = { question = ("Choose the function behavior "):rep(12) }, resolution = { kind = "pending" } },
@@ -212,7 +243,8 @@ T["harness_status_view"] = function()
   assert(vim.api.nvim_get_current_win() == composer_window, "question preview changed focus")
   assert(vim.deep_equal(preview_cursor, vim.api.nvim_win_get_cursor(transcript_window)), "question preview moved transcript cursor")
   view:render({}, commands)
-  assert(view.window == nil, "resolved questions left the status window open")
+  eq(vim.api.nvim_win_get_height(view.window), 2)
+  eq(view.content.lines, {})
   vim.api.nvim_win_close(preview_neighbor, true)
   vim.api.nvim_buf_delete(preview_buffer, { force = true })
   vim.api.nvim_buf_delete(view.buffer, { force = true })
@@ -407,9 +439,9 @@ T["status_caps_at_twelve_rows_and_shrinks_during_stop"] = function()
   publish({ "Stopped", children[2] }, true)
   eq(height(), 2)
   publish({ "Stopped" }, true)
-  eq(height(), 1)
+  eq(height(), 2)
   publish({}, false)
-  eq(status.window, nil)
+  eq(height(), 2)
 end
 
 
@@ -448,13 +480,13 @@ T["work_after_stop_uses_the_current_status_height"] = function()
   eq(working[2], 3)
   publish({ "Stopped" }, { animated = false, stopping = true })
   local stopping = placement()
-  eq(stopping[2], 1)
+  eq(stopping[2], 2)
   publish({ "Compacting · 0s" }, { animated = true })
   eq(placement(), stopping)
   publish({ "Compacting · 1s" }, { animated = true })
   eq(placement(), stopping)
   publish({ "Paused" }, { animated = false })
-  eq(vim.api.nvim_win_get_height(status.window), 1)
+  eq(vim.api.nvim_win_get_height(status.window), 2)
 end
 
 

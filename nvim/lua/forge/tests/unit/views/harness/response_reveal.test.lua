@@ -27,6 +27,48 @@ end
 
 -- An unconfirmed steering row carries its own marker capture, so the reveal of a completed
 -- exchange anchors on the original prompt instead of input no report showed the model read.
+T["shrinking_progress_preserves_the_view_and_growth_still_scrolls"] = function()
+  local layout = require("forge.views.harness.layout")
+  local transcript, window, _, composer = layout.open("stable-follow")
+  vim.bo[transcript].modifiable = true
+  local reveal = require("forge.views.harness.response_reveal").new(composer)
+  local blocks = {
+    { id = "history", node = {}, row_count = 40 },
+    { id = "prompt", node = { kind = "message" }, marker = "ForgeHarnessPrompt" },
+    { id = "exchange", node = { id = "exchange", kind = "exchange", lifecycle = "live" } },
+    { id = "progress", node = { kind = "thought" }, row_count = 10 },
+  }
+  vim.api.nvim_buf_set_lines(transcript, 0, -1, false, vim.tbl_map(tostring, vim.fn.range(1, 52)))
+  local function publish(revision)
+    local value = document(transcript, blocks)
+    value.revision = revision
+    reveal:publish(value, { [window] = {} })
+  end
+  publish(1)
+  local before = vim.api.nvim_win_call(window, vim.fn.winsaveview)
+  vim.api.nvim_buf_set_lines(transcript, 44, -1, false, {})
+  blocks[4].row_count = 2
+  vim.api.nvim_win_call(window, function()
+    before.lnum = 44
+    vim.fn.winrestview(before)
+  end)
+  publish(2)
+  eq(vim.fn.line("w0", window), before.topline)
+  layout.clamp_scroll(transcript, window)
+  eq(vim.fn.line("w0", window), before.topline)
+  vim.api.nvim_buf_set_lines(transcript, -1, -1, false, vim.tbl_map(tostring, vim.fn.range(45, 80)))
+  blocks[4].row_count = 38
+  publish(3)
+  assert(vim.fn.line("w0", window) > before.topline, "growth must reveal new content")
+  vim.api.nvim_buf_set_lines(transcript, 44, -1, false, {})
+  blocks[3].node.lifecycle = "settled"
+  blocks[4].row_count = 2
+  blocks[4].node = { kind = "message", display = "full" }
+  blocks[4].marker = "ForgeHarnessResponse"
+  publish(4)
+  eq(vim.fn.line("w0", window), layout.maximum_content_topline(transcript, window))
+end
+
 T["unconfirmed_steering_never_anchors_the_reveal"] = function()
   local Reveal = require("forge.views.harness.response_reveal")
   local transcript = vim.api.nvim_create_buf(false, true)

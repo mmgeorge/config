@@ -1839,8 +1839,8 @@ impl TimelineRenderer<'_> {
             .collect();
         let heading = format!(
             "Checks · {} · {}",
-            checks::check_summary(&combined),
-            super::duration::duration_label(runs.iter().map(|run| run.duration_ms()).sum())
+            super::duration::duration_label(runs.iter().map(|run| run.duration_ms()).sum()),
+            checks::check_summary(&combined)
         );
         self.checks(&combined, false, Some(&heading))
     }

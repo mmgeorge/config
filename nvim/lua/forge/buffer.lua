@@ -181,7 +181,7 @@ end
 --- after preparation. after_commit runs after view restoration. Both callbacks run without yielding
 --- inside the same publication and must not schedule work.
 ---@param document string
----@param options? {buffer?: integer, physical?: boolean, generated?: boolean, source_projected?: boolean, expected_changedtick?: integer, filetype?: string, preserve_view?: boolean, retain_removed_position?: boolean, before_commit?: fun(), after_commit?: fun(), editable?: table, recover?: fun(), notice?: fun(message: string)}
+---@param options? {buffer?: integer, physical?: boolean, generated?: boolean, source_projected?: boolean, expected_changedtick?: integer, filetype?: string, preserve_view?: boolean, preserve_topline?: boolean, retain_removed_position?: boolean, before_commit?: fun(), after_commit?: fun(), editable?: table, recover?: fun(), notice?: fun(message: string)}
 function M.open(document, options)
   options = options or {}
   identity(document)
@@ -208,6 +208,7 @@ function M.open(document, options)
     source_projected = options.source_projected == true,
     physical = physical, generated = generated, previous_native = previous_native,
     preserve_view = options.preserve_view == true,
+    preserve_topline = options.preserve_topline == true,
     retain_removed_position = options.retain_removed_position == true,
     before_commit = options.before_commit,
     after_commit = options.after_commit,

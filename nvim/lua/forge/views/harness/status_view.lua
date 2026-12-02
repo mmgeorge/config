@@ -212,7 +212,9 @@ function StatusView:resize()
     self:update_animation()
     return
   end
-  if self.content_width ~= vim.api.nvim_win_get_width(self.window or options.transcript_window) then
+  local measurement_window = self.window and vim.api.nvim_win_is_valid(self.window)
+    and self.window or options.transcript_window
+  if not self.suspended and self.content_width ~= vim.api.nvim_win_get_width(measurement_window) then
     self:render()
     return
   end
@@ -220,7 +222,7 @@ function StatusView:resize()
   -- A notice about the view's own host, such as a provider switch that replaced it, stays on screen
   -- after that host is gone, because it is how the view says what happened and how to come back.
   local host_notice = self.context and self.context.status_notice and self.context.status_notice.outlives_host
-  local visible = not self.suspended and (options.alive() or host_notice) and self.content and #self.content.lines > 0
+  local visible = not self.suspended and (options.alive() or host_notice) and self.content
     and composer and vim.api.nvim_win_is_valid(composer)
     and vim.api.nvim_win_get_tabpage(options.transcript_window) == vim.api.nvim_get_current_tabpage()
     and vim.api.nvim_win_get_buf(options.transcript_window) == options.transcript.buffer
@@ -268,7 +270,7 @@ function StatusView:resize()
     end
     local wanted = vim.api.nvim_win_text_height(self.window, { start_row = 0 }).all
     local available = vim.api.nvim_win_get_height(options.transcript_window) + vim.api.nvim_win_get_height(self.window) - 1
-    local height = math.max(1, math.min(wanted, available, maximum_height))
+    local height = math.max(1, math.min(math.max(2, wanted), available, maximum_height))
     if vim.api.nvim_win_get_height(self.window) ~= height then vim.api.nvim_win_set_height(self.window, height) end
     self:pin_view()
   end, debug.traceback)

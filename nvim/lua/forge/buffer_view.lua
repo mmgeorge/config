@@ -130,6 +130,7 @@ end
 ---@class ForgeRetainedView: ForgeRetainedPosition
 ---@field window integer
 ---@field view table Native winsaveview state.
+---@field top? ForgeRetainedPosition Top row retained independently of the cursor.
 ---@field selection? {mode: string, anchor: ForgeRetainedPosition}
 
 ---@param session table Native buffer replica.
@@ -147,6 +148,9 @@ function M.capture(session, retained)
       window = window,
       view = vim.api.nvim_win_call(window, vim.fn.winsaveview),
     })
+    if session.preserve_topline then
+      saved.top = capture_position(session, { saved.view.topline, 0 }, retained)
+    end
     if window == active_window and selecting then
       local position = vim.fn.getpos("v")
       local anchor = capture_position(session, { position[2], position[3] - 1 }, retained)
@@ -247,6 +251,7 @@ function M.restore(session, retained)
         if column ~= saved.column then view.coladd = 0 end
         view.topline = math.max(1, math.min(row_count,
           saved.view.topline + row - saved.original_row))
+        if saved.top then view.topline = resolve_position(session, saved.top, false) + 1 end
         vim.fn.winrestview(view)
         if select_mode then vim.cmd.normal({ args = { "\7" }, bang = true }) end
       end)

@@ -2500,6 +2500,62 @@ T["transcript_guide_continues_to_compaction"] = function()
   eq(guide("Last paragraph."), "│")
 end
 
+T["transcript_screen_rows_stay_stable_through_content_and_status_shrinkage"] = function()
+  local child = MiniTest.new_child_neovim()
+  child.start({ "-u", "NONE", "-i", "NONE", "--noplugin" })
+  MiniTest.finally(function() pcall(child.stop) end)
+  child.api.nvim_ui_attach(100, 30, { rgb = true })
+  child.lua([[
+    vim.opt.rtp:prepend(...)
+    local layout = require("forge.views.harness.layout")
+    local buffer = require("forge.buffer")
+    local transcript, window, _, composer = layout.open("stable-screen")
+    local document = buffer.open("stable-screen", { buffer = transcript, generated = true,
+      expected_changedtick = vim.api.nvim_buf_get_changedtick(transcript),
+      preserve_view = true, preserve_topline = true })
+    local status = require("forge.views.harness.status_view").new({
+      transcript = document, transcript_window = window, composer_window = composer,
+      alive = function() return true end, notice = error, recover = function() end,
+    })
+    function _G.screen_status(rows)
+      status.snapshot = { block = #rows > 0 and { { text = rows, metadata = {} } } or {} }
+      status:render()
+      vim.cmd("redraw!")
+    end
+    function _G.screen_content(count)
+      local body = {}
+      for index = 1, count do body[index] = "Progress " .. index end
+      assert(buffer.apply_snapshot(document, { document = document.document, revision = (document.revision or 0) + 1,
+        block = {
+          { id = "history", text = vim.tbl_map(tostring, vim.fn.range(1, 40)), metadata = { target = {}, decoration = {}, editable_region = {} } },
+          { id = "prompt", text = { "Keep this prompt still" }, metadata = { target = {}, decoration = {}, editable_region = {} } },
+          { id = "progress", text = body, metadata = { target = {}, decoration = {}, editable_region = {} } },
+          { id = "response", text = { "Response" }, metadata = { target = {}, decoration = {}, editable_region = {} } },
+        } }).kind == "Applied")
+      layout.follow_tail(transcript, window)
+      vim.cmd("redraw!")
+    end
+    function _G.screen_position()
+      return { prompt = vim.fn.screenpos(window, 41, 1).row, top = vim.fn.line("w0", window),
+        focused = vim.api.nvim_get_current_win() == composer }
+    end
+    screen_status({ "Working", "First check", "Second check", "Third check" })
+    screen_content(10)
+  ]], { vim.fn.getcwd() .. "/nvim" })
+  local before = child.lua_get("screen_position()")
+  assert(before.prompt > 0, "the prompt must be visible before folding")
+  child.lua("screen_content(1)")
+  eq(child.lua_get("screen_position()"), before)
+  for _, rows in ipairs({ { "Working" }, {}, { "Working", "Question" }, {}, { "Questions", "Choose a model" } }) do
+    child.lua("screen_status(...)", { rows })
+    eq(child.lua_get("screen_position()"), before)
+  end
+  child.lua("screen_content(40)")
+  local grown = child.lua_get("screen_position()")
+  assert(grown.top > before.top, "new content must scroll into view")
+  eq(grown.focused, true)
+end
+
 T["transcript_message_guides"] = function()
   local child = MiniTest.new_child_neovim()
   child.start({ "-u", "NONE", "-i", "NONE", "--noplugin" })
@@ -5379,6 +5435,76 @@ T["first_reply_never_drops_a_tail_row_between_revisions"] = function()
     return state.status.kind == "idle" and not require("forge.views.harness.activity").busy(state)
   end, "the reply turn did not settle")
   diagnostics:assert_none()
+  eq(host.stop(), true)
+end
+
+-- requires-forge-host
+T["completion_reveals_exchange_after_progress_folds"] = function()
+  local workspace = temp.directory("stable-transcript")
+  vim.fn.writefile({ vim.json.encode({ checks = vim.empty_dict() }) }, workspace .. "/.forge.json")
+  host.start({ config = true })
+  vim.fn.chdir(workspace)
+  require("forge").setup({ diff_logging = false, harness = { provider = "mock" } })
+  require("forge.views.harness").open()
+  local state = require("forge.session").harness
+  MiniTest.finally(function()
+    pcall(require("forge.views.harness.workspace").release, state)
+    if state.presentation then pcall(state.presentation.close) end
+  end)
+  wait_until(function() return state.ready and state.presentation and state.presentation.ready and state.input end,
+    "Harness did not start")
+  local function mock(params)
+    local done, failure
+    require("forge.client").request({ session_id = state.session.id, method = "session.provider.mock_response",
+      params = params }, function(_, diagnostic) done, failure = true, diagnostic end)
+    wait_until(function() return done end, "mock " .. params.operation)
+    eq(failure, nil)
+  end
+  local function settled()
+    return not state.presentation.syncing and not state.presentation.pending and not state.presentation.applying
+  end
+  mock({ operation = "script", script = { steps = {
+    { kind = "message", content = "response", text = ("Earlier history.\n\n"):rep(20) .. "History end." },
+  }, terminal = "completed" } })
+  buffer.set(state.composer_buf, { "Previous exchange" })
+  vim.api.nvim_set_current_win(state.composer_win)
+  require("forge.views.harness.controller").submit()
+  wait_until(function() return buffer.text(state.transcript_buf):find("History end.", 1, true)
+    and settled() and state.presentation.status_view.content and #state.presentation.status_view.content.lines == 0 end,
+    "history did not settle")
+  mock({ operation = "script", script = { steps = {
+    { kind = "message", content = "commentary", text = ("Progress paragraph.\n\n"):rep(4) .. "Progress end." },
+    { kind = "barrier", id = "expanded" },
+    { kind = "message", content = "response", text = "Finished response." },
+  }, terminal = "completed" } })
+  buffer.set(state.composer_buf, { "Keep this prompt still" })
+  vim.api.nvim_set_current_win(state.composer_win)
+  require("forge.views.harness.controller").submit()
+  mock({ operation = "wait", id = "expanded" })
+  wait_until(function() return buffer.text(state.transcript_buf):find("Progress end.", 1, true) and settled() end,
+    "expanded progress did not render")
+  local function prompt_screen_row()
+    for row, line in ipairs(buffer.lines(state.transcript_buf)) do
+      if line:find("Keep this prompt still", 1, true) then
+        local top = vim.fn.line("w0", state.transcript_win)
+        if row < top then return 0 end
+        return vim.api.nvim_win_text_height(state.transcript_win, { start_row = top - 1, end_row = row - 1 }).all
+      end
+    end
+  end
+  local before = prompt_screen_row()
+  assert(before and before > 0, "prompt must be visible before folding")
+  local height = vim.api.nvim_win_get_height(state.transcript_win)
+  mock({ operation = "release", id = "expanded" })
+  wait_until(function()
+    return buffer.text(state.transcript_buf):find("Finished response.", 1, true)
+      and not buffer.text(state.transcript_buf):find("Progress end.", 1, true)
+      and state.status.kind == "idle" and settled()
+  end, "progress did not fold")
+  assert(prompt_screen_row() > before, "completion must bottom-align the shortened exchange")
+  eq(vim.fn.line("w0", state.transcript_win),
+    require("forge.views.harness.layout").maximum_content_topline(state.transcript_buf, state.transcript_win))
+  eq(vim.api.nvim_win_get_height(state.transcript_win), height)
   eq(host.stop(), true)
 end
 
