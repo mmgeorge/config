@@ -4,6 +4,18 @@ A generated message is only as accurate as the context it receives, and a raw di
 
 ## Context selection
 
+When the worktree's private Git directory contains `MERGE_HEAD`, Status
+publishes the first non-comment line of `MERGE_MSG` with its inventory.
+About shows that subject on first paint, or `Merge in progress` if the draft
+has no subject. Entering a merge releases this view's generation request and
+invalidates late results. Refocus does not build a diff excerpt or start
+automatic generation while the merge is pending.
+
+The Git editor bridge checks for `MERGE_HEAD` beside the actual `COMMIT_EDITMSG`
+after Git runs `prepare-commit-msg`. It leaves the editor buffer as Git prepared
+it rather than reconstructing it from the preview or applying a cached draft.
+Explicit regeneration remains available.
+
 HEAD generation includes tracked changes and untracked files, staged generation compares the index with HEAD, and amend generation reads the latest commit's old and new objects. All three, and PR descriptions, use one native diff and excerpt formatter. Ignored paths and `filter=lfs` paths are excluded before any content is read. Other binary and unsupported sources keep an inventory entry without an excerpt.
 
 Status chooses staged changes when any exist and otherwise uses the HEAD comparison.

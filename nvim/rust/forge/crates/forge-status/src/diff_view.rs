@@ -725,6 +725,7 @@ impl SourcePreparation {
         let first = self.base.is_none() || self.base == Some(DocumentRevision(0));
         let more = projection.more();
         let delivery = BodyDelivery {
+            file_record: None,
             document,
             file,
             generation: self.generation,
@@ -780,7 +781,7 @@ impl PreparedSource {
         delivery
     }
 
-    fn adopt_file(self, document: &mut StatusDocument, file: &mut FileTarget) -> BodyDelivery {
+    fn adopt_file(mut self, document: &mut StatusDocument, file: &mut FileTarget) -> BodyDelivery {
         document.retained_bytes =
             document.retained_bytes.saturating_sub(file.retained_bytes) + self.retained;
         file.retained_bytes = self.retained;
@@ -793,8 +794,20 @@ impl PreparedSource {
         if let crate::document::SourceProjection::Loaded { complete, .. } = &mut file.projection {
             *complete = !self.delivery.more;
         }
-        document.hunk.retain(|_, hunk| hunk.file != self.target);
+        for id in file.published_targets.drain(..) {
+            if document
+                .hunk
+                .get(&id)
+                .is_some_and(|hunk| hunk.file == self.target)
+            {
+                document.hunk.remove(&id);
+            }
+        }
+        file.published_targets.extend(self.hunk.keys().cloned());
         document.hunk.extend(self.hunk);
+        if self.delivery.snapshot.is_some() && file.source_statistics.is_some() {
+            self.delivery.file_record = Some(file.semantic());
+        }
         self.delivery
     }
 }

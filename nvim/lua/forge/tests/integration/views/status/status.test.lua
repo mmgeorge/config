@@ -10,6 +10,209 @@ local git_repository = dofile("nvim/lua/forge/tests/support/git_repository.lua")
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["large_inventory_cursor_and_sidebar_updates"] = function()
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local render = require("forge.status_render")
+  local replica = render.open("large-status", {})
+  MiniTest.finally(function() pcall(render.close, replica) end)
+  vim.api.nvim_set_current_buf(replica.buffer)
+  local value = fixture.snapshot(replica.document, { context = { workspace = vim.fn.getcwd(),
+    branch = "main", recent = {}, issues = {} } })
+  for id = 1, 15941 do
+    value.file[id] = fixture.file("file-" .. id, id)
+    value.section[1].file[id] = id
+  end
+  local start = vim.uv.hrtime()
+  MiniTest.expect.equality(render.apply_snapshot(replica, value).kind, "Applied")
+  local opened = vim.uv.hrtime()
+  local _, row = replica.sequence:position("file:1200")
+  vim.api.nvim_win_set_cursor(0, { row + 1, 0 })
+  local visits = replica.sequence.visits
+  local cursor_started = vim.uv.hrtime()
+  for offset = 0, 49 do
+    local record = require("forge.nodes").at(replica, row + offset)
+    assert(record and record.fold.id == "file:" .. (1200 + offset))
+  end
+  local lookup_ms = (vim.uv.hrtime() - cursor_started) / 1e6
+  assert(replica.sequence.visits - visits < 10000, "viewport lookup visited off-screen file folds")
+  local held = replica.block["file:1200"]
+  -- The context changed at the top and the stash section appeared after the files.
+  replica.presentation.pr = { state = "ready", text = "new PR" }
+  replica.stash = { { key = "stash:1", message = "saved work", target = { object = string.rep("a", 40), position = 0 } } }
+  local refresh_started = vim.uv.hrtime()
+  MiniTest.expect.equality(render.present_sidebar(replica).kind, "Applied")
+  local sidebar_ms = (vim.uv.hrtime() - refresh_started) / 1e6
+  local log = require("forge.startup_log")
+  log.write("status.fixture.large_inventory", { files = #value.file, open_ms = (opened - start) / 1e6,
+    lookup_50_ms = lookup_ms, sidebar_ms = sidebar_ms })
+  wait_until(function()
+    local last = vim.fn.filereadable(log.path()) == 1 and vim.fn.readfile(log.path(), "", -1)[1]
+    return last and last:find("status.fixture.large_inventory", 1, true)
+  end, "fixture timing log did not flush")
+  assert(held == replica.block["file:1200"], "unrelated changes replaced the middle file metadata")
+  MiniTest.expect.equality(vim.api.nvim_win_get_cursor(0), { row + 1, 0 })
+  assert(buffer.find_row(replica.buffer, "new PR") and buffer.find_row(replica.buffer, "Stashes (1)"))
+  assert(require("forge.nodes").set_open(replica, 0, "status:stashes", true))
+  assert(buffer.find_row(replica.buffer, "saved work"))
+  replica.stash = {}
+  MiniTest.expect.equality(render.present_sidebar(replica).kind, "Applied")
+  assert(not buffer.find_row(replica.buffer, "Stashes (") and not buffer.find_row(replica.buffer, "saved work"))
+end
+
+T["initial_status_prepares_folds_before_atomic_publication"] = function()
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local render = require("forge.status_render")
+  local decorations = require("forge.decorations")
+  local replica = render.open("sliced-status", {})
+  MiniTest.finally(function() pcall(render.close, replica) end)
+  local value = fixture.snapshot(replica.document)
+  for i = 1, 2000 do
+    value.file[i] = fixture.file("source-" .. i, i)
+    value.section[1].file[i] = i
+  end
+  local original, queued, yielded, done = decorations.prepare, false, false, nil
+  decorations.prepare = function(...)
+    if not queued then
+      queued = true
+      vim.schedule(function() yielded = replica.inventory == nil and replica.revision == nil end)
+    end
+    return original(...)
+  end
+  MiniTest.finally(function() decorations.prepare = original end)
+  render.apply_snapshot(replica, value, function(result) done = result.kind end)
+  wait_until(function() return done end, "initial publication did not complete", 5000)
+  MiniTest.expect.equality(done, "Applied")
+  assert(yielded, "fold and decoration preparation blocked until the inventory was committed")
+end
+
+T["collapsed_inventory_opens_without_building_file_bodies"] = function()
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local render = require("forge.status_render")
+  local replica = render.open("collapsed-inventory", {})
+  MiniTest.finally(function() pcall(render.close, replica) end)
+  vim.api.nvim_set_current_buf(replica.buffer)
+  local snapshot = fixture.snapshot(replica.document)
+  for index = 1, 2000 do
+    snapshot.file[index] = fixture.file("searchable-" .. index, index)
+    snapshot.section[1].file[index] = index
+  end
+  local done
+  render.apply_snapshot(replica, snapshot, function(result) done = result end)
+  wait_until(function() return done end, "collapsed list did not open")
+  assert(done.kind == "Applied", done.diagnostic)
+  assert(not replica.projection.source.block["file:1999:placeholder"], "allocated an unloaded file body before first paint")
+  local row = vim.fn.search("searchable-1999$", "w")
+  assert(row > 0 and render.locate(replica, row - 1, 0).location.id == 1999)
+  local delivery = fixture.body(replica.document, { "inside 1999" })
+  delivery.file, delivery.snapshot.document = 1999, "body:1999:1"
+  assert(render.apply_body(replica, delivery, true).kind == "Applied")
+  MiniTest.expect.equality(vim.api.nvim_buf_get_lines(replica.buffer, row, row + 2, true),
+    { "inside 1999", "Modified searchable-2000" })
+end
+
+local function measure_file_expansion_visits(size)
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local render = require("forge.status_render")
+  local buffer_api = require("forge.buffer")
+  local replica = render.open("local-expansion-" .. size, {})
+  MiniTest.finally(function() pcall(render.close, replica) end)
+  vim.api.nvim_set_current_buf(replica.buffer)
+  local inventory = fixture.snapshot(replica.document)
+  for index = 1, size do
+    inventory.file[index] = fixture.file("source-" .. index, index)
+    inventory.section[1].file[index] = index
+  end
+  assert(render.apply_snapshot(replica, inventory).kind == "Applied")
+  local root, source = replica.root, replica.projection.source
+  local function visits() return root.visits + source.sequence.visits + replica.sequence.visits end
+  local first_visit = visits()
+  for _, file in ipairs({ 1, math.floor(size / 2), size }) do
+    local delivery = fixture.body(replica.document, { "before", "after" }, { block = "hunk:" .. file })
+    delivery.file, delivery.snapshot.document = file, "body:" .. file .. ":1"
+    local record = fixture.file("source-" .. file, file)
+    record.stats, record.header = { state = "exact", added = 1, deleted = 1 }, fixture.header(record.path, 1, 1)
+    delivery.file_record = record
+    assert(render.apply_body(replica, delivery, true).kind == "Applied")
+    assert(root == replica.root and source == replica.projection.source, "body delivery rebuilt the inventory")
+    local _, row = replica.sequence:position("file:" .. file)
+    MiniTest.expect.equality(vim.api.nvim_buf_get_lines(replica.buffer, row, row + 3, true),
+      { "Modified source-" .. file .. " +1 -1", "before", "after" })
+    for _, expanded in ipairs({ false, true, false }) do
+      assert(buffer_api.set_expansion(replica, "file:" .. file, expanded))
+      MiniTest.expect.equality(replica.sequence.node["hunk:" .. file] ~= nil, expanded)
+    end
+  end
+  local file_visits = visits() - first_visit
+  assert(buffer_api.set_expansion(replica, "section:unstaged", false))
+  assert(not replica.sequence.node["file:" .. size])
+  assert(buffer_api.set_expansion(replica, "section:unstaged", true))
+  assert(replica.sequence.node["file:" .. size] and not replica.sequence.node["hunk:" .. size])
+  return file_visits
+end
+
+T["file_body_and_header_updates_keep_the_inventory_index"] = function()
+  local small = measure_file_expansion_visits(32)
+  local large = measure_file_expansion_visits(2000)
+  assert(large < 4 * small, "file expansion work grew with the whole inventory")
+end
+
+T["cursor_gates_count_pages"] = function()
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local status = require("forge.status")
+  local requests, state = {}, nil
+  status._set_runner_for_test(function(_, params, callback)
+    if params.operation == "open" then
+      local snapshot = fixture.snapshot(params.document)
+      snapshot.cursor_counts = true
+      for id = 1, 420 do
+        snapshot.file[id] = fixture.file("path-" .. id, id)
+        snapshot.section[1].file[id] = id
+      end
+      callback(snapshot)
+    elseif params.operation == "line_counts" then
+      requests[#requests + 1] = { params = params, finish = callback }
+    else callback(nil) end
+  end)
+  state = status.open({ workspace = vim.fn.getcwd() })
+  MiniTest.finally(function() pcall(status.close, state) end)
+  wait_until(function() return state.ready end, "file list waited for counts")
+  wait_until(function() return requests[1] end, "first count page never requested")
+  MiniTest.expect.equality(#requests[1].params.files, 100)
+  MiniTest.expect.equality(requests[1].params.files[1].id, 1)
+  local function move(id)
+    local _, row = state.replica.sequence:position("file:" .. id)
+    vim.api.nvim_win_set_cursor(0, { row + 1, 0 })
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = state.replica.buffer })
+  end
+  -- Jump over a page while the first read is still outstanding.
+  move(300)
+  MiniTest.expect.equality(#requests, 1)
+  local tick = vim.api.nvim_buf_get_changedtick(state.replica.buffer)
+  requests[1].finish({ { id = 1, generation = 1, stats = { state = "exact", added = 3, deleted = 2 } } })
+  wait_until(function() return requests[2] end, "jump did not prioritize the cursor page")
+  MiniTest.expect.equality(requests[2].params.files[1].id, 201)
+  MiniTest.expect.equality(state.replica.file[1].count, { { " +3", "ForgeAddRange" }, { " -2", "ForgeDeleteRange" } })
+  MiniTest.expect.equality(vim.api.nvim_buf_get_changedtick(state.replica.buffer), tick)
+  requests[2].finish({})
+  wait_until(function() return requests[3] end, "nearby page did not prefetch")
+  MiniTest.expect.equality(requests[3].params.files[1].id, 301)
+  requests[3].finish({})
+  wait_until(function() return not state.count_pending and not state.scheduled end, "count reads did not settle")
+  MiniTest.expect.equality(#requests, 3) -- Page 401 is still 101 physical lines away.
+  move(301)
+  wait_until(function() return requests[4] end, "page exactly 100 lines ahead was not prefetched")
+  MiniTest.expect.equality(requests[4].params.files[1].id, 401)
+  MiniTest.expect.equality(#requests[4].params.files, 20)
+end
+
+-- Keep the cold executable handshake outside the deadline for opening a warm Status view.
+local function await_status_host(client)
+  local ready, failure
+  client.host_start(function(_, err) ready, failure = true, err end)
+  wait_until(function() return ready end, "Status host did not initialize", { timeout_ms = 10000 })
+  MiniTest.expect.equality(failure, nil)
+end
+
 local function stage_from_subdirectory(literal_pathspec)
   local original_directory = vim.fn.getcwd()
   vim.opt.runtimepath:prepend(original_directory .. "/nvim")
@@ -23,9 +226,14 @@ local function stage_from_subdirectory(literal_pathspec)
   require("forge").setup({ harness = { provider = "mock" }, about_auto_generate = false })
   local status = require("forge.status")
   local errors = notify.capture({ min_level = vim.log.levels.ERROR })
+  await_status_host(started.client)
   local state = status.open()
   MiniTest.finally(function() pcall(status.close, state) end)
   wait_until(function() return state.ready end, "Status did not open", { errors = errors })
+  wait_until(function() return state.replica.file[state.replica.inventory.file[1].id].count end,
+    "native count page did not reach the status header", { errors = errors })
+  MiniTest.expect.equality(state.replica.file[state.replica.inventory.file[1].id].count,
+    { { " +1", "ForgeAddRange" }, { " -1", "ForgeDeleteRange" } })
   local settled_revision
   local unsubscribe = started.client.document_events_subscribe(state.document, function(event, update)
     if event == "status.update" and update.phase == "settled" then settled_revision = update.delta.next end
@@ -68,6 +276,7 @@ T["visual_stage_and_unstage_select_lines_within_a_hunk"] = function()
   require("forge").setup({ harness = { provider = "mock" }, about_auto_generate = false })
   local status = require("forge.status")
   local errors = notify.capture({ min_level = vim.log.levels.ERROR })
+  await_status_host(started.client)
   local state = status.open()
   MiniTest.finally(function() pcall(status.close, state) end)
   wait_until(function() return state.ready end, "Status did not open", { errors = errors })
@@ -158,7 +367,7 @@ T["stash_visual_selection_updates_the_selected_existing_entry"] = function()
   local before = state.replica.stash[2].target.object
   local row = assert(buffer.find_row(buf, "older destination"))
   vim.api.nvim_win_set_cursor(0, { row, 0 })
-  keymap.feed("a")
+  keymap.feed("<CR>")
   MiniTest.expect.equality(buffer.line(buf, row):find("[active]", 1, true) ~= nil, true)
   vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(buf, "Modified source.txt")), 0 })
   keymap.feed("<Tab>")
@@ -194,7 +403,7 @@ T["stash_unfold_and_pop_preserve_the_saved_index_split"] = function()
   MiniTest.expect.equality(buffer.find_row(buf, "Staged changes (1):") ~= nil, true)
   MiniTest.expect.equality(buffer.find_row(buf, "New%s+new%.txt", { pattern = true }) ~= nil, true)
   vim.api.nvim_win_set_cursor(0, { stash_row(), 0 })
-  keymap.feed("a")
+  keymap.feed("<CR>")
   keymap.feed("P")
   wait_until(function() return #state.replica.stash == 0 end,
     "P did not remove the popped stash", { errors = errors, timeout_ms = 3000 })
@@ -217,7 +426,7 @@ T["stash_drop_confirms_and_removes_the_stash_under_the_cursor"] = function()
   local buf = state.replica.buffer
   local kept = state.replica.stash[1].target.object
   vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(buf, "keep this stash")), 0 })
-  keymap.feed("a")
+  keymap.feed("<CR>")
   vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(buf, "drop this stash")), 0 })
   keymap.feed("J")
   MiniTest.expect.equality(vim.bo.filetype, "ForgeConfirm")
@@ -242,7 +451,7 @@ T["stash_drop_confirms_and_removes_only_highlighted_stashes"] = function()
   local kept = state.replica.stash[1].target.object
   local oldest = assert(buffer.find_row(buf, "oldest selection"))
   vim.api.nvim_win_set_cursor(0, { oldest, 0 })
-  keymap.feed("a")
+  keymap.feed("<CR>")
   keymap.feed("VgkJ")
   MiniTest.expect.equality(vim.bo.filetype, "ForgeConfirm")
   MiniTest.expect.equality(buffer.find_row(0, "middle selection") ~= nil, true)
@@ -657,6 +866,94 @@ T["diff_question_uses_active_timeline_and_follows_change"] = function()
   wait_until(change_row, "Status did not show the post-commit change", { errors = diagnostics })
   MiniTest.expect.equality(buffer.find_row(buf, "Why is this line needed?"), nil)
   MiniTest.expect.equality(#request("session.status.question.list", scope), 2)
+end
+
+T["merge_about_and_commit_editor_use_git_message"] = function()
+  local ai = require("forge.integrations.ai_commit")
+  local context = require("forge.views.status.status_context")
+  local renderer = require("forge.status_render")
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local workspace = temp.directory("merge-message")
+  local subject = "Merge branch 'main' into topic"
+  local info = { workspace = workspace, merge = { subject = subject }, issues = {}, recent = {} }
+  local replica = renderer.open("merge-message", {})
+  MiniTest.finally(function() pcall(renderer.close, replica) end)
+  assert(renderer.apply_snapshot(replica, fixture.snapshot(replica.document, { context = info })).kind == "Applied")
+  assert(buffer.find_row(replica.buffer, subject), "first frame omitted Git's merge subject")
+  local calls = 0
+  ai.ensure = function() calls = calls + 1 end
+  require("forge.integrations.gh").current_pr_async = function() end
+  local owner = context.attach({ document_id = replica.document, workspace = workspace, get_info = function() return info end,
+    is_alive = function() return true end, capture_input = function() end, is_input_current = function() return true end,
+    get_about_source = function() assert(not info.merge, "scanned merge inventory for About") return { file = {} } end,
+    present = function(value) renderer.present_context(replica, value) end })
+  MiniTest.finally(function() owner.close() end)
+  owner.refresh()
+  owner.refocus()
+  MiniTest.expect.equality(calls, 0)
+  MiniTest.expect.equality(owner.about.message, subject)
+
+  local commit = require("forge.integrations.commit")
+  local gitdir = temp.directory("private-worktree-gitdir")
+  vim.fn.writefile({ string.rep("a", 40) }, gitdir .. "/MERGE_HEAD")
+  local target = gitdir .. "/COMMIT_EDITMSG"
+  local prepared = { "", "Hook-authored message", "", "Body from prepare-commit-msg.", "", "# Conflicts:", "#\tfile" }
+  vim.fn.writefile(prepared, target)
+  local populated = {}
+  ai.populate_commit_buffer_when_ready = function(_, _, explicit) populated[#populated + 1] = explicit == true end
+  commit._active = { win = vim.api.nvim_get_current_win(), root = workspace, trace = { started = vim.uv.hrtime() } }
+  MiniTest.finally(function() commit._active = nil end)
+  commit.editor(target, "", true)
+  MiniTest.expect.equality(populated, {})
+  MiniTest.expect.equality(buffer.lines(vim.api.nvim_get_current_buf()), prepared)
+  keymap.invoke("<C-a>")
+  MiniTest.expect.equality(populated, { true })
+  info.merge = nil
+  owner.refresh()
+  MiniTest.expect.equality(calls, 1)
+end
+
+-- requires-forge-host
+T["linked_merge_shows_the_git_draft_and_preserves_the_hook_message"] = function()
+  local root = vim.fn.getcwd()
+  vim.opt.runtimepath:prepend(root .. "/nvim")
+  local started = host.start({ config = true })
+  local repository = git_repository.create({ files = { ["base.txt"] = { "base" } } })
+  local linked = temp.directory("linked-merge")
+  repository.run({ "worktree", "add", "-b", "topic", linked })
+  vim.fn.writefile({ "incoming" }, repository.path .. "/incoming.txt")
+  repository.run({ "add", "incoming.txt" })
+  repository.run({ "commit", "-m", "incoming" })
+  git_repository.run(linked, { "merge", "--no-ff", "--no-commit", "main" })
+  local hook = repository.path .. "/.git/hooks/prepare-commit-msg"
+  vim.fn.writefile({ "#!/bin/sh", [[printf '\nHook-authored message\n\nBody from the hook.\n' > "$1"]] }, hook)
+  assert(vim.uv.fs_chmod(hook, 493))
+  MiniTest.finally(function() vim.fn.chdir(root) end)
+  vim.fn.chdir(linked)
+  require("forge").setup({ harness = { provider = "mock" }, about_auto_generate = true, pr_lookup_mode = "mock-delay" })
+  local ai = require("forge.integrations.ai_commit")
+  local requests = 0
+  ai.ensure = function() requests = requests + 1 end
+  local diagnostics = notify.capture({ min_level = vim.log.levels.ERROR })
+  await_status_host(started.client)
+  local status = require("forge.status")
+  local state = status.open()
+  MiniTest.finally(function()
+    if vim.b.forge_commit_buffer then pcall(keymap.invoke, "<C-q>") end
+    pcall(status.close, state)
+  end)
+  wait_until(function() return state.ready and state.context.about end, "merge context did not open", { errors = diagnostics })
+  local subject = state.replica.inventory.context.merge.subject
+  assert(subject:match("^Merge") and buffer.find_row(state.replica.buffer, subject))
+  keymap.invoke("cc")
+  wait_until(function() return vim.b.forge_commit_buffer end, "Git did not request the merge editor", { errors = diagnostics, timeout_ms = 4000 })
+  assert(not vim.b.ai_commit_generated and not vim.b.forge_ai_commit_populate_started)
+  local lines = buffer.lines(vim.api.nvim_get_current_buf())
+  MiniTest.expect.equality(lines, vim.fn.readfile(vim.api.nvim_buf_get_name(0)))
+  assert(lines[1] == "" and lines[2] == "Hook-authored message" and lines[4] == "Body from the hook.")
+  keymap.invoke("<C-q>")
+  wait_until(function() return require("forge.integrations.commit")._active == nil end, "merge editor did not abort", 4000)
+  MiniTest.expect.equality(requests, 0)
 end
 
 T["commit"] = function()
@@ -1281,7 +1578,7 @@ T["file_revision"] = function()
   local forge = require("forge")
   local status = require("forge.status")
 
-  local root = "D:/diffreview-file-revision-root"
+  local root = temp.directory("diffreview-file-revision-root")
 
   local function command_key(command)
     return table.concat(command, "\t")
@@ -1527,7 +1824,8 @@ T["file_revision"] = function()
   keymap.invoke("<CR>", { buffer = status_buf })
   wait_until(function()
     return vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf()):find("ForgeFileRevision", 1, true) ~= nil
-  end, "open on unstaged deleted line did not open a revision buffer")
+  end, "open on unstaged deleted line did not open a revision buffer",
+    { context = function() return table.concat(captured_notifications:messages(), "\n") end })
   local index_buf = assert_revision_buffer("ForgeFileRevision://a.txt@abc1234", "old a.txt")
   assert(
     vim.wo.winbar:find("a.txt @ abc1234", 1, true) ~= nil,
@@ -1752,6 +2050,7 @@ T["diff_controls"] = function()
     if params.operation == "open" then
       fixture = replace_document(fixture, params.document)
       callback(fixture.initial)
+    elseif params.operation == "line_counts" then callback({})
     elseif params.operation == "demand" then
       for _, delivery in ipairs(fixture.full) do
         if delivery.document == params.input.document and delivery.file == params.input.location.id then

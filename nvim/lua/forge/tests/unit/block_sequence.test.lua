@@ -85,4 +85,29 @@ T["block_sequence"] = function()
   assert(sequence.visits < 64, "local range lookup traversed unrelated blocks")
 end
 
+T["compact_runs_keep_identifiers_and_order_across_local_edits"] = function()
+  local Sequence = require("forge.block_sequence")
+  local entries = {}
+  for i = 1, 2000 do entries[i] = { id = "file:" .. i, entry = { row_count = 1, compact = true } } end
+  local sequence = Sequence.from(entries, nil, true)
+  assert(vim.tbl_count(sequence.node) < 200, "materialized all row nodes before first use")
+  for _, index in ipairs({ 1, 1000, 1999, 2000 }) do
+    eq({ sequence:position("file:" .. index) }, { index - 1, index - 1 })
+  end
+  sequence:begin()
+  sequence:splice(999, 1, { { id = "body", entry = { row_count = 17 } } })
+  assert(not sequence.node["file:1000"])
+  eq({ sequence:position("file:1750") }, { 1749, 1765 })
+  sequence:rollback()
+  eq({ sequence:position("file:1750") }, { 1749, 1749 })
+  assert(not sequence.node.body and sequence:locate(999).id == "file:1000")
+  sequence:splice(496, 40, { { id = "replacement", entry = { row_count = 3 } } })
+  for i = 497, 536 do assert(not sequence.node["file:" .. i]) end
+  for i = 537, 2000 do
+    local offset = i - 1 - 37
+    eq(sequence:locate(offset).id, "file:" .. i)
+    eq({ sequence:position("file:" .. i) }, { i - 1 - 39, offset })
+  end
+end
+
 return T

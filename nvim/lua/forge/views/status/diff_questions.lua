@@ -338,7 +338,7 @@ function M.attach(replica)
       require("forge.draft_source").attach(replica, state, source)
     end
     replica.render_folded, replica.source_projected, replica.projection_owns_row_marks = render_folded, true, true
-    local snapshot = { document = replica.document, revision = replica.revision, block = replica.projection.blocks }
+    local snapshot = { document = replica.document, revision = replica.revision, block = require("forge.node_projection").committed_blocks(replica) }
     local result = require("forge.buffer").apply_projected_snapshot(replica, snapshot, function() render_folded(snapshot) end)
     return result.kind == "Applied"
   end

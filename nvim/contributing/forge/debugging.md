@@ -75,7 +75,24 @@ The general startup stream also includes host stderr excerpts. Rotation happens
 between write batches and preserves complete records, so a large batch can exceed
 the threshold.
 
-Setting `vim.g.forge_skip_line_stats = true` before the host starts leaves display counts unknown, which is useful for comparison runs.
+For a slow `:ForgeStatus`, compare `status.first_redraw` with `status.native.timing`
+and `status.semantic.applied` in `:ForgeStartupLog`. The main inventory reports
+zero `line_stats_source_reads` on open. The separate `status.line_counts` events
+in `diff-perf.log` measure each requested page from dispatch to editor callback
+and report its file count. Setting `vim.g.forge_skip_line_stats = true` before
+the host starts skips count computation for comparison runs.
+
+After first paint, `status.sidebar.applied` measures local context and stash
+publication in the startup log. The `large_inventory_cursor_and_sidebar_updates`
+editor fixture records `status.fixture.large_inventory` with timings for the
+15,941-file render, 50 heading lookups, and a disjoint PR and stash update.
+The fixture excludes repository I/O and terminal input latency.
+
+For a slow file expansion, compare the `demand` request and response with
+`status.file.applied` and `status.body.first_redraw` in the same startup log.
+`status.file.applied` reports the number of blocks in the selected file region,
+not the number of files in the inventory. A cached toggle does not request the
+diff again.
 
 ## Performance logs
 

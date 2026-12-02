@@ -15,9 +15,32 @@ its buffer and pin, so picker teardown cannot remove the Status mount. A failed
 initial load closes its new tab only while it still contains the untouched opening
 buffer in its sole window.
 
+For the first inventory, Lua writes every file heading as actual buffer text.
+It prepares context, history and section endpoints with the ordinary fold
+renderer. The remaining collapsed files each contribute one row, without a
+placeholder body. Their row indexes keep contiguous one-line runs of at most
+64 entries and materialize the relevant subtree when a file is addressed.
+The first redraw therefore supports native search and expansion anywhere in
+the list. File highlights are computed when displayed.
+
+Lua prepares the candidate in scheduled slices. Closing the view, changing its
+text, or publishing a newer inventory prevents a late candidate from overwriting
+it. The final buffer write and cursor restoration run together on the editor thread.
+
 Expanding a file sends its handle through `StatusInput`. Rust acquires the source lazily and returns `BodyDelivery`, with a first body snapshot followed by patches under the body's own document identity. Initial demand gets the two verified sources, parses them, and requests a declaration comparison when their syntax handles support it. A parse failure returns a line diff with a diagnostic. After comparing, the service checks the repository generation for freshly read, prepared, and LFS sources. Projected index sources keep their own admission path.
 
-Collapsed file headers start with line counts from the Git statistics pass. Loading an editable file body updates the header from its actual comparison. When staging publishes a predicted index before its syntax is ready, the immediate body can use the line matcher. The background syntax task computes the supported declaration comparison before adopting the new body and counts under the document lock. Adoption verifies the file generation and both source identities. A hunk keeps its identity when both matchers produce the same edit.
+Opening or refreshing the main Status inventory does not read file contents for line counts. Lua displays the paths first and requests counts from the Git worker in pages of 100 file headers. It prioritizes the cursor's page and starts prefetching another page when its first displayed header is within 100 buffer lines ahead. A jump skips intervening pages. Only one count request runs per view document, and its completion checks the file generation before painting a suffix. Count delivery does not rewrite the buffer, advance the document revision, or create a body. While building the folds, Lua records each file's last body or placeholder block and resolves fold ends directly from that index.
+
+Loading an editable file body delivers its header counts beside the body. This
+does not advance the inventory revision or capture a repository-wide selection
+history. The host replaces only action targets owned by the selected file. In
+the ordinary folded buffer, Lua replaces the file region by identity and
+repairs enclosing fold ends through their reverse index. A requested unfold
+becomes visible in the same commit. A later fold toggle reuses the retained
+file source. Views with mounted inline discussion cards still use their
+annotation-aware document renderer.
+
+When staging publishes a predicted index before its syntax is ready, the immediate body can use the line matcher. The background syntax task computes the supported declaration comparison before adopting the new body and counts under the document lock. Adoption verifies the file generation and both source identities. A hunk keeps its identity when both matchers produce the same edit.
 
 LFS-marked files use locally resolved text payloads rather than canonical pointers. Status bypasses cached pointer comparisons, skips syntax parsing and semantic declaration grouping, and keeps those diffs read-only. Stage, unstage, and discard reject LFS selections before publishing predicted edits, including collapsed files and selections spanning ordinary and LFS files. Missing or invalid payloads remain visible diagnostics; loading a diff never downloads content.
 
@@ -68,6 +91,13 @@ draws the card only when the exact anchor row is visible. Questions without a
 raw change anchor are not restored on reopen.
 
 ## Refresh
+
+Cursor movement looks up file headings through the fold owner of each nearby block.
+It does not scan every file fold for each row in the viewport. In the ordinary folded
+view, the leading context and the trailing stash and history rows are independent
+regions. A change to either region patches its source and visible rows without
+reconstructing the file inventory. Views with inline comment cards retain their
+source-aware publication path.
 
 Refresh returns `StatusDelta` with changed records, retired handles, and changed sections. A changed source increments the file generation and retires that body's targets, and Lua rejects late deliveries from an older generation. An inventory revision mismatch requests a full snapshot, and a body revision mismatch requests only that body. Read-only demand accepts an older inventory revision for a live handle, so unrelated updates cannot fail a visible read. Requests coalesce into one active and one pending refresh.
 
@@ -135,4 +165,4 @@ Cancelling a running operation sets a flag without releasing scopes, and the pro
 
 ## Status during concurrent edits
 
-Display observations use one complete status enumeration. Files created or changed afterward appear on refresh; opening the view does not require two identical worktree scans. Line statistics record worktree metadata for the files whose text they read, and the observation samples metadata directly for the remaining worktree-side paths, such as deletions, binary files, and submodules. Reconciliation treats a path without sampled metadata as changed, so every path needs it for an unchanged refresh to keep its file generation. HEAD and index consistency, cancellation, and repository generation checks remain enforced. Verified observations and comparison snapshots still reject changed status or worktree metadata, and mutations acquire their own exact preconditions rather than treating displayed inventory as write authorization.
+Display observations use one complete status enumeration. Files created or changed afterward appear on refresh. Inventory samples metadata directly for worktree-side paths, including deletions, binary files, and submodules. Reconciliation treats a path without sampled metadata as changed, so every worktree-side path needs it for an unchanged refresh to keep its file generation. A batched worktree count must match the stamp of the displayed file. HEAD and index consistency, cancellation, and repository generation checks remain enforced. Verified observations and comparison snapshots still reject changed status or worktree metadata, and mutations acquire their own exact preconditions rather than treating displayed inventory as write authorization.

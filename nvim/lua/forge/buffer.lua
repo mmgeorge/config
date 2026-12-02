@@ -659,21 +659,8 @@ function M.apply_projected_patch(session, patch)
   return commit_patch(session, patch)
 end
 
----@param render_source? fun() Synchronously renders projected text after snapshot validation.
----@param mark_phase? fun(field: string) Record completed phases of a timed snapshot.
----@param displaced? fun(id: string, before: ForgeBlockSequence, after: ForgeBlockSequence): boolean Whether a retained block left its original section.
-function M.apply_projected_snapshot(session, snapshot, render_source, mark_phase, displaced)
-  assert(not render_source or session.source_projected, "source rendering requires a projected document")
-  if session.status == "Closed" then return { kind = "Closed" } end
-  if session.expected_changedtick ~= nil and vim.api.nvim_buf_is_valid(session.buffer)
-    and vim.api.nvim_buf_get_changedtick(session.buffer) ~= session.expected_changedtick
-  then
-    return { kind = "SourceChanged", changedtick = vim.api.nvim_buf_get_changedtick(session.buffer) }
-  end
-  if editable.suspend_generated_text(session.editable) then
-    return { kind = "Deferred", edit_sequence = session.editable.sequence }
-  end
-  local ok, prepared = pcall(function()
+---Validate and index a projected snapshot without publishing it into the editor.
+function M.prepare_projected_snapshot(session, snapshot)
     assert(vim.api.nvim_buf_is_valid(session.buffer), "native buffer is invalid")
     assert(session.status ~= "Closed", "document is closed")
     assert(snapshot.document == session.document, "snapshot document differs")
@@ -694,20 +681,38 @@ function M.apply_projected_snapshot(session, snapshot, render_source, mark_phase
       assert(vim.deep_equal(native, #text == 0 and { "" } or text), "physical buffer differs from projected source")
       assert(next(region) == nil, "physical buffer edits retain file ownership")
     end
-    local sequence, changed, position, region_owner = BlockSequence.new(), {}, {}, {}
+    local entries, changed, position, region_owner = {}, {}, {}, {}
     for _, id in ipairs(order) do
       local entry = block[id]
-      sequence:splice(sequence:count(), 0, { { id = id, entry = entry } })
+      entries[#entries + 1] = { id = id, entry = entry }
       changed[id], position[id] = true, entry.start_row
       decorations.prepare(entry, function(row) return text[entry.start_row + row + 1] end)
       for _, editable_region in ipairs(entry.metadata.editable_region) do region_owner[editable_region.id] = id end
       cooperative.checkpoint()
     end
+    local sequence = BlockSequence.from(entries, cooperative.checkpoint)
     nodes.validate(sequence, changed, {}, nil, function(row) return text[row + 1] end)
     node_contract.validate(sequence, changed, {})
     return { sequence = sequence, block = block, text = text, region = region, changed = changed,
       position = position, region_owner = region_owner, retired = {} }
-  end)
+end
+
+---@param render_source? fun() Synchronously renders projected text after snapshot validation.
+---@param mark_phase? fun(field: string) Record completed phases of a timed snapshot.
+---@param displaced? fun(id: string, before: ForgeBlockSequence, after: ForgeBlockSequence): boolean Whether a retained block left its original section.
+function M.apply_projected_snapshot(session, snapshot, render_source, mark_phase, displaced, candidate)
+  assert(not render_source or session.source_projected, "source rendering requires a projected document")
+  if session.status == "Closed" then return { kind = "Closed" } end
+  if session.expected_changedtick ~= nil and vim.api.nvim_buf_is_valid(session.buffer)
+    and vim.api.nvim_buf_get_changedtick(session.buffer) ~= session.expected_changedtick
+  then
+    return { kind = "SourceChanged", changedtick = vim.api.nvim_buf_get_changedtick(session.buffer) }
+  end
+  if editable.suspend_generated_text(session.editable) then
+    return { kind = "Deferred", edit_sequence = session.editable.sequence }
+  end
+  local ok, prepared = true, candidate
+  if not prepared then ok, prepared = pcall(M.prepare_projected_snapshot, session, snapshot) end
   if not ok then return M.fail_apply(session, prepared) end
   if mark_phase then mark_phase("preflight_ms") end
   return cooperative.atomic(function()
@@ -744,6 +749,16 @@ function M.apply_projected_snapshot(session, snapshot, render_source, mark_phase
       end
       prepared.source_projected = render_source ~= nil
       install_metadata(session, prepared, true)
+      if prepared.collapsed_signs then
+        local options = { sign_text = "▸", sign_hl_group = "Normal", priority = 200, right_gravity = true, strict = true }
+        for row = 1, #prepared.text do
+          local id = prepared.collapsed_signs[row]
+          if id then
+            local mark = vim.api.nvim_buf_set_extmark(session.buffer, session.namespace, row - 1, 0, options)
+            session.marks[id], session.layout_marks[id] = { mark }, { mark }
+          end
+        end
+      end
       if not session.physical then vim.bo[session.buffer].modifiable = false end
       attach_regions(session, prepared)
       if mark_phase then mark_phase("metadata_ms") end
@@ -1010,6 +1025,7 @@ end
 
 local function publish_projection(session)
   local projection = require("forge.node_projection")
+  projection.committed_blocks(session)
   local snapshot, mapping = projection.render(session.projection)
   local owner = session.projection
   session.next_projection_mapping = mapping
@@ -1084,6 +1100,10 @@ end
 
 function M.set_expansion(session, id, expanded)
   if not session.projection then return false end
+  if session.expand_region then
+    local applied = session.expand_region(id, expanded)
+    if applied ~= nil then return applied end
+  end
   local owner = session.projection
   local previous = vim.tbl_extend("force", {}, owner.choice)
   owner.choice[id] = not expanded
@@ -1134,6 +1154,7 @@ function M.prepare_fragment_patch(fragment, patch)
     local node = fragment.sequence:at(index)
     local _, start = fragment.sequence:position(node.id)
     original[#original + 1] = { start = start, entry = node.entry }
+    if index % 64 == 0 then cooperative.checkpoint(64) end
   end
   local function retained_row(row)
     local low, high = 1, #original
@@ -1161,7 +1182,10 @@ function M.prepare_fragment_patch(fragment, patch)
   assert(fragment.editable_source or next(prepared.region) == nil, "status bodies cannot contain editable regions")
   for id, entry in pairs(prepared.block) do
     entry.text = {}
-    for row = 0, entry.row_count - 1 do entry.text[row + 1] = read_row(prepared.position[id] + row) end
+    for row = 0, entry.row_count - 1 do
+      entry.text[row + 1] = read_row(prepared.position[id] + row)
+      if row % 64 == 63 then cooperative.checkpoint(64) end
+    end
   end
   return prepared
 end

@@ -73,6 +73,7 @@ local host_unavailable_message = "Forge host stopped or restarted; refresh or re
 ---@field unsubscribe_document? fun()
 ---@field applied_operation? table<integer, integer>
 ---@field diff_questions? ForgeStatusDiffQuestions
+---@field count_pending? boolean Whether a cursor-driven count read is in flight.
 
 ---@param message string
 local function notice(message)
@@ -433,6 +434,10 @@ function M.demand(state)
     if state.request_active then return end
     local demand = visible_demand(state)
     if not demand then
+      require("forge.views.status.line_counts").demand(state, function(params, receive)
+        if runner_for_test then runner_for_test("repository.status.document", params, receive)
+        else require("forge.client").request({ method = "repository.status.document", params = params }, receive) end
+      end, function() return state.active and host_current(state) end, function() M.demand(state) end, notice)
       local fold_open = state.fold_open
       state.fold_open = nil
       if fold_open then
@@ -489,7 +494,8 @@ function M.demand(state)
       end
       local owner = history.owner(state.replica, result.document)
       result = history.delivery(state.replica, result)
-      local applied = buffer.apply_body(state.replica, result)
+      local opening = state.pending_expansion and state.pending_expansion[result.file] == result.generation
+      local applied = buffer.apply_body(state.replica, result, opening or nil)
       if applied.kind == "Desynchronized" or applied.kind == "Recovering" then return end
       if applied.kind == "Discarded" then
         state.done[result.file] = true
@@ -790,7 +796,10 @@ function M.action(state, action, visual)
   if action == "open" and not visual then
     local cursor = vim.api.nvim_win_get_cursor(window)
     local located = buffer.locate(state.replica, cursor[1] - 1, cursor[2])
-    if located and located.location and located.location.kind == "stash" then return end
+    if located and located.location and located.location.kind == "stash" then
+      M.stash_action(state, "stash_activate", false)
+      return
+    end
     local destination = require("forge.draft_comments").link_at_cursor(window)
     if destination then
       local context = state.replica.inventory and state.replica.inventory.context
@@ -1104,6 +1113,8 @@ function M.open(options)
         else
           state.done[location.id] = nil
           state.pending_expansion[location.id] = model.record.generation
+          state.body_started = state.body_started or {}
+          state.body_started[location.id] = vim.uv.hrtime()
           M.demand(state)
         end
         return true
@@ -1203,7 +1214,7 @@ function M.open(options)
       state.stashes = stashes.attach(state.replica, {
         request = function(params, callback) request(state, params, callback) end,
         refresh = function() M.refresh(state) end,
-        redraw = function() buffer.apply_snapshot(state.replica, state.replica.inventory) end,
+        redraw = function() buffer.present_sidebar(state.replica) end,
         notice = notice,
         is_alive = function() return state.active and host_current(state) end,
       })

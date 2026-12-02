@@ -1000,6 +1000,7 @@
   ],
   "child_initial": {
     "context": null,
+    "cursor_counts": false,
     "diff_view": {
       "presentation": "full",
       "visibility": "all"
@@ -2095,6 +2096,45 @@
     {
       "document": "semantic-status-false",
       "file": 1,
+      "file_record": {
+        "change": "modified",
+        "generation": 1,
+        "header": [
+          {
+            "capture": "ForgeStatusFileModified",
+            "text": "Modified"
+          },
+          {
+            "capture": "ForgeStatusPath",
+            "text": " sample.rs"
+          },
+          {
+            "capture": "ForgeStatusPath",
+            "text": " "
+          },
+          {
+            "capture": "ForgeAddRange",
+            "text": "+2"
+          },
+          {
+            "capture": "ForgeStatusPath",
+            "text": " "
+          },
+          {
+            "capture": "ForgeDeleteRange",
+            "text": "-2"
+          }
+        ],
+        "id": 1,
+        "path": "sample.rs",
+        "section": "unstaged",
+        "stats": {
+          "added": 2,
+          "deleted": 2,
+          "state": "exact"
+        },
+        "untracked": false
+      },
       "generation": 1,
       "more": false,
       "patch": null,
@@ -3464,6 +3504,45 @@
     {
       "document": "semantic-status-false:commit:907f658e076f4d6120934f86ccef98042d63148f",
       "file": 1,
+      "file_record": {
+        "change": "added",
+        "generation": 1,
+        "header": [
+          {
+            "capture": "ForgeStatusFileNew",
+            "text": "New"
+          },
+          {
+            "capture": "ForgeStatusPath",
+            "text": "      sample.rs"
+          },
+          {
+            "capture": "ForgeStatusPath",
+            "text": " "
+          },
+          {
+            "capture": "ForgeAddRange",
+            "text": "+2"
+          },
+          {
+            "capture": "ForgeStatusPath",
+            "text": " "
+          },
+          {
+            "capture": "ForgeDeleteRange",
+            "text": "-0"
+          }
+        ],
+        "id": 1,
+        "path": "sample.rs",
+        "section": "staged",
+        "stats": {
+          "added": 2,
+          "deleted": 0,
+          "state": "exact"
+        },
+        "untracked": false
+      },
       "generation": 1,
       "more": false,
       "patch": null,
@@ -4162,6 +4241,7 @@
       "upstream": null,
       "workspace": "<workspace>"
     },
+    "cursor_counts": true,
     "diff_view": {
       "presentation": "full",
       "visibility": "all"
@@ -4179,31 +4259,13 @@
           {
             "capture": "ForgeStatusPath",
             "text": " sample.rs"
-          },
-          {
-            "capture": "ForgeStatusPath",
-            "text": " "
-          },
-          {
-            "capture": "ForgeAddRange",
-            "text": "+2"
-          },
-          {
-            "capture": "ForgeStatusPath",
-            "text": " "
-          },
-          {
-            "capture": "ForgeDeleteRange",
-            "text": "-2"
           }
         ],
         "id": 1,
         "path": "sample.rs",
         "section": "unstaged",
         "stats": {
-          "added": 2,
-          "deleted": 2,
-          "state": "exact"
+          "state": "unknown"
         },
         "untracked": false
       },
@@ -4218,31 +4280,13 @@
           {
             "capture": "ForgeStatusPath",
             "text": " sample.txt"
-          },
-          {
-            "capture": "ForgeStatusPath",
-            "text": " "
-          },
-          {
-            "capture": "ForgeAddRange",
-            "text": "+1"
-          },
-          {
-            "capture": "ForgeStatusPath",
-            "text": " "
-          },
-          {
-            "capture": "ForgeDeleteRange",
-            "text": "-1"
           }
         ],
         "id": 2,
         "path": "sample.txt",
         "section": "unstaged",
         "stats": {
-          "added": 1,
-          "deleted": 1,
-          "state": "exact"
+          "state": "unknown"
         },
         "untracked": false
       }

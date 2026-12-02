@@ -17,8 +17,10 @@ use crate::{
 
 const OBSERVATION_ATTEMPTS: usize = 3;
 
+#[derive(Clone, Copy)]
 enum SnapshotKind {
     Display,
+    Inventory,
     Comparison,
 }
 
@@ -182,6 +184,22 @@ impl RepositoryState {
         self: &Arc<Self>,
         store: &RepositoryStore,
     ) -> Result<(Arc<RepositoryObservation>, ObservationTiming)> {
+        self.observe_for(store, SnapshotKind::Display).await
+    }
+
+    /// Enumerate status paths and sample metadata without reading blobs for header counts.
+    pub async fn observe_inventory(
+        self: &Arc<Self>,
+        store: &RepositoryStore,
+    ) -> Result<(Arc<RepositoryObservation>, ObservationTiming)> {
+        self.observe_for(store, SnapshotKind::Inventory).await
+    }
+
+    async fn observe_for(
+        self: &Arc<Self>,
+        store: &RepositoryStore,
+        kind: SnapshotKind,
+    ) -> Result<(Arc<RepositoryObservation>, ObservationTiming)> {
         let started = Instant::now();
         let _collection = self.observation_collection.lock().await;
         let queue_wait_ms = started.elapsed().as_millis();
@@ -191,7 +209,7 @@ impl RepositoryState {
             let attempt_started = Instant::now();
             let result = async {
                 let request = self.begin_observation()?;
-                let snapshot = self.snapshot(store).await?;
+                let snapshot = self.snapshot_for(store, kind).await?;
                 ensure!(
                     snapshot.generation == request.generation,
                     "observation was invalidated"
@@ -245,6 +263,58 @@ impl RepositoryState {
         self.snapshot_for(store, SnapshotKind::Display).await
     }
 
+    /// Count only the requested changed sides on a shared blocking worker. Worktree counts
+    /// carry the sampled stamp so the caller can reject a replacement since inventory.
+    pub async fn count_headers(
+        self: &Arc<Self>,
+        store: &RepositoryStore,
+        mut paths: Vec<crate::snapshot::ObservedPath>,
+    ) -> Result<RepositoryRead<Vec<crate::snapshot::ObservedPath>>> {
+        use crate::snapshot::{ChangeKind, WorktreeStamp, collect_line_stats, read_worktree_stamp};
+        ensure!(paths.len() <= 100, "line count page exceeds 100 files");
+        let worker = Arc::clone(self);
+        let generation = self.generation();
+        let skip = store.diagnostic_skip_line_stats.load(Ordering::Relaxed);
+        store
+            .read(
+                Arc::clone(self),
+                std::mem::size_of_val(paths.as_slice()),
+                move |local, cancellation| {
+                    let mut check = || {
+                        cancellation.check()?;
+                        ensure!(
+                            worker.generation() == generation,
+                            "snapshot was invalidated"
+                        );
+                        Ok(())
+                    };
+                    let root = worker
+                        .identity
+                        .worktree_root
+                        .as_ref()
+                        .context("missing worktree")?;
+                    collect_line_stats(
+                        &local,
+                        &worker.identity,
+                        &mut paths,
+                        None,
+                        Some(&worker.line_stats),
+                        skip,
+                        &mut check,
+                    )?;
+                    for path in &mut paths {
+                        if path.change.unstaged != ChangeKind::Unchanged
+                            && path.worktree == WorktreeStamp::Unobserved
+                        {
+                            path.worktree = read_worktree_stamp(root, &path.change.path)?;
+                        }
+                    }
+                    Ok(paths)
+                },
+            )
+            .await
+    }
+
     /// Collects a detached per-path comparison without rename coalescing or line statistics.
     ///
     /// Preserves the current display observation and rejects concurrent invalidation or
@@ -288,12 +358,12 @@ impl RepositoryState {
                         Ok(())
                     };
                     let mut collected = match kind {
-                        SnapshotKind::Display => collect_observation(
+                        SnapshotKind::Display | SnapshotKind::Inventory => collect_observation(
                             &local,
                             &worker.identity,
                             &analysis,
                             &worker.line_stats,
-                            skip_line_stats,
+                            skip_line_stats || matches!(kind, SnapshotKind::Inventory),
                             &mut check,
                         )?,
                         SnapshotKind::Comparison => crate::snapshot::collect_comparison(

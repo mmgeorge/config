@@ -68,6 +68,8 @@ pub(crate) struct FileTarget {
     pub source_statistics: Option<forge_git::snapshot::LineStats>,
     pub section: StatusSection,
     pub hunk: HashMap<RawHunkId, TargetId>,
+    /// Entries this file owns in the document's action target index.
+    pub published_targets: Vec<TargetId>,
     pub group: HashMap<usize, DisplayGroupTarget>,
     pub source_row: HashMap<BlockId, Vec<Option<forge_diff::source::SourceCoordinate>>>,
     /// Canonical changed rows in the published body.
@@ -387,6 +389,7 @@ impl StatusDocument {
         }
         section.extend(current);
         StatusSnapshot {
+            cursor_counts: matches!(view, StatusView::Status),
             document: self.id.clone(),
             revision: self.revision,
             view,
@@ -416,6 +419,11 @@ fn next_handle(previous: u64) -> Result<u64> {
 pub(crate) fn context_cost(context: Option<&crate::context::StatusContext>) -> usize {
     context.map_or(0, |context| {
         context.config_source.as_ref().map_or(0, Vec::capacity)
+            + context
+                .merge
+                .as_ref()
+                .and_then(|merge| merge.subject.as_ref())
+                .map_or(0, String::capacity)
             + context
                 .recent
                 .iter()
@@ -514,6 +522,7 @@ pub(crate) fn inventory(
                     origin_stamp: observed.origin.clone(),
                     retained_bytes: 0,
                     source_statistics: None,
+                    published_targets: Vec::new(),
                     notice_delivered: false,
                     source_row: HashMap::new(),
                     changed_row: HashMap::new(),

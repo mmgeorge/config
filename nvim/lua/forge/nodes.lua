@@ -81,7 +81,7 @@ end
 ---@param prepared table
 ---@param replace_all boolean
 function M.update(session, prepared, replace_all)
-  if replace_all or not session.fold then session.fold = { record = {}, owner = {}, endpoint = {} } end
+  if replace_all or not session.fold then session.fold = { record = {}, owner = {}, endpoint = {}, wide_heading = {} } end
   local state, affected = session.fold, {}
   local retained = {}
   for owner in pairs(prepared.changed) do
@@ -121,6 +121,7 @@ function M.update(session, prepared, replace_all)
         if not next(state.endpoint[endpoint]) then state.endpoint[endpoint] = nil end
       end
       if not next(state.owner[record.owner]) then state.owner[record.owner] = nil end
+      if state.wide_heading then state.wide_heading[id] = nil end
       state.record[id] = nil
     end
   end
@@ -131,6 +132,10 @@ function M.update(session, prepared, replace_all)
         state.record[fold.id] = { owner = owner, fold = fold }
         state.owner[owner] = state.owner[owner] or {}
         state.owner[owner][fold.id] = true
+        if state.wide_heading and (fold.heading_start and fold.heading_start.block ~= owner
+          or fold.start.row == prepared.block[owner].row_count) then
+          state.wide_heading[fold.id] = true
+        end
         if fold.heading_start then
           local heading = fold.heading_start.block
           state.endpoint[heading] = state.endpoint[heading] or {}
@@ -143,9 +148,13 @@ function M.update(session, prepared, replace_all)
     end
     cooperative.checkpoint()
   end
-  for id in pairs(affected) do
-    if state.record[id] then add_boundary(session, state.record[id]) end
-    cooperative.checkpoint()
+  if replace_all and not session.sequence.compact_runs then
+    session.sequence:initialize_folds(state.record)
+  else
+    for id in pairs(affected) do
+      if state.record[id] then add_boundary(session, state.record[id]) end
+      cooperative.checkpoint()
+    end
   end
   state.changed = affected
   if not session.fragment then sessions[session.buffer] = session end
@@ -273,13 +282,28 @@ function M.closed(session, id)
   local choice = session.projection and session.projection.choice[id]
   if choice ~= nil then return choice end
   local record = session.fold and session.fold.record[id]
-  if not record then return false end
+  if not record then
+    local header = session.source_entry and session.source_entry[id]
+    return header ~= nil and header.compact == true
+  end
   return record.fold.closed
 end
 
 function M.at(session, row, include_body)
   local selected, extent
-  for _, record in pairs(session.fold and session.fold.record or {}) do
+  local state = session.fold
+  if not state then return end
+  if session.source_entry then
+    local position = session.decoration_location and session.decoration_location(row)
+    local node = position and session.sequence.node[position.block]
+      or not session.decoration_location and session.sequence:locate(row)
+    local header = node and session.source_entry[node.id]
+    if header and header.compact then
+      return { owner = node.id, fold = { id = node.id, start = { row = 0, column = 0 },
+        ["end"] = { block = node.id, position = { row = 1, column = 0 } }, closed = true } }
+    end
+  end
+  local function consider(record)
     local body = include_body == true or type(include_body) == "function" and include_body(record.fold.id)
     local visible = not session.project_source or require("forge.node_projection").contains(
       session.projection, record.owner, record.fold.start.row)
@@ -300,6 +324,16 @@ function M.at(session, row, include_body)
         selected, extent = record, finish - start
       end
     end
+  end
+  if not include_body and state.wide_heading and not session.physical_row then
+    local node = session.sequence:locate(row)
+    if node then
+      for id in pairs(state.owner[node.id] or {}) do consider(state.record[id]) end
+    end
+    -- Multi-block headings and starts at an exclusive block boundary can cover another owner.
+    for id in pairs(state.wide_heading) do consider(state.record[id]) end
+  else
+    for _, record in pairs(state.record) do consider(record) end
   end
   return selected
 end

@@ -203,6 +203,20 @@ function M.attach(options)
     if alive() then options.present(vim.deepcopy(owner.presentation)) end
   end
 
+  local function adopt_merge(merge)
+    if vim.deep_equal(merge, owner.merge) then return false end
+    owner.merge = merge
+    owner.about_revision = (owner.about_revision or 0) + 1
+    if owner.stop_about_request then owner.stop_about_request() owner.stop_about_request = nil end
+    if owner.stop_about_progress then owner.stop_about_progress() owner.stop_about_progress = nil end
+    owner.about_source = nil
+    owner.about_started = merge ~= nil
+    local subject = merge and (merge.subject or "Merge in progress")
+    owner.about = subject and { state = "ready", message = subject } or nil
+    owner.presentation.about = { state = subject and "ready" or "none", text = subject or "", merge = merge }
+    return true
+  end
+
   ---@param action? {action: "push"|"pull", status: string}
   function owner.set_remote_action(action)
     if not alive() then return end
@@ -212,6 +226,7 @@ function M.attach(options)
 
   function owner.generate_about(force)
     if not alive() then return end
+    if owner.merge and not force then return end
     if owner.stop_about_progress then owner.stop_about_progress() owner.stop_about_progress = nil end
     owner.about_started = true
     owner.about_source = options.get_about_source()
@@ -222,7 +237,8 @@ function M.attach(options)
       if owner.stop_about_progress then owner.stop_about_progress() owner.stop_about_progress = nil end
       owner.about = result
       local function present_about(progress_text)
-        owner.presentation.about = { state = result.state, text = progress_text or result.message or "", model = result.model }
+        owner.presentation.about = { state = result.state, text = progress_text or result.message or "", model = result.model,
+          merge = owner.merge }
         publish()
       end
       if result.state == "generating" then
@@ -247,7 +263,7 @@ function M.attach(options)
   end
 
   function owner.refocus()
-    if not alive() or not owner.about_started then return end
+    if not alive() or not owner.about_started or owner.merge then return end
     local config = require("forge.infra.config")
     local settings = config.options or config.defaults
     if settings.about_auto_generate == false then return end
@@ -338,6 +354,7 @@ function M.attach(options)
     owner.revision = owner.revision + 1
     local revision = owner.revision
     owner.info = assert(options.get_info(), "Missing native status context")
+    local merge_changed = adopt_merge(owner.info.merge)
     local lookup_started = vim.uv.hrtime()
     refresh.branch = type(owner.info.branch) == "string" and owner.info.branch or nil
     local key = cache_key(options.workspace, owner.info)
@@ -389,8 +406,8 @@ function M.attach(options)
     else
       gh.current_pr_async(options.workspace, accept_pr)
     end
-    if settings.about_auto_generate ~= false and not owner.about_started then
-      owner.generate_about(refresh.force)
+    if settings.about_auto_generate ~= false and not owner.about_started and not owner.merge then
+      owner.generate_about(merge_changed or refresh.force)
     end
   end
 
@@ -447,6 +464,8 @@ function M.attach(options)
     owner.closed = true
     owner.revision = owner.revision + 1
   end
+  local initial_info = options.get_info and options.get_info()
+  if initial_info then adopt_merge(initial_info.merge) end
   return owner
 end
 

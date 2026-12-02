@@ -26,9 +26,14 @@ local section_label = { unstaged = "Unstaged changes", staged = "Staged changes"
 ---@field record ForgeStatusFileRecord
 ---@field display_path string
 ---@field header table
+---@field ordinal? integer Index in the live inventory.
+---@field count? string[][] Display-only suffix for this generation, empty for an unavailable count.
+---@field count_retry_epoch? integer Last refresh at which this file's count read was discarded.
 ---@field body? ForgeBufferFragment
 ---@field recovering? boolean
 ---@field owner? ForgeStatusCommitComparison
+---@field comparison_ordinal? integer Offset in a history document's file inventory.
+---@field region? { blocks: table[], source: ForgeBufferFragment } Source for toggling a retained body.
 
 ---@class ForgeStatusInput
 ---@field document string
@@ -40,8 +45,12 @@ local section_label = { unstaged = "Unstaged changes", staged = "Staged changes"
 
 ---@class ForgeStatusReplica
 ---@field source_entry table<string, table>
+---@field decoration_location? fun(row: integer): ForgeDraftSourceIdentity?
 ---@field source_fold table
 ---@field projection? table
+---@field presentation_regions? {head: table[], tail: table[], prefix_count?: integer, tail_count?: integer, tail_stale?: boolean}
+---@field expand_region? fun(identity: string, expanded: boolean): boolean?
+---@field source_block_cache? table<string, table>
 ---@field document string
 ---@field buffer integer
 ---@field display_cwd? string
@@ -104,6 +113,7 @@ local function relative_file_path(session, snapshot, path)
   local context = optional(snapshot.context)
   local workspace = context and context.workspace or session.workspace
   if type(workspace) ~= "string" or type(session.display_cwd) ~= "string" then return path end
+  if workspace == session.display_cwd then return path end
   local absolute = vim.fs.normalize(vim.fs.joinpath(workspace, path), { expand_env = false })
   local base, parents = vim.fs.normalize(session.display_cwd, { expand_env = false }), 0
   local windows = vim.fn.has("win32") == 1
@@ -124,13 +134,13 @@ local function relative_file_path(session, snapshot, path)
   end
 end
 
-local function file_header(record, body, key, display_path)
+local function header_text(record, display_path, chunks)
   counter(record.id)
   counter(record.generation)
   assert(type(record.path) == "string" and not record.path:find("[\n\r%z]"), "invalid status display path")
   assert(section_label[record.section] or record.section == "untracked", "unknown status section")
   assert(type(record.header) == "table" and #record.header > 0, "missing native file header")
-  local chunk, path_segment_seen = {}, false
+  local line, path_segment_seen = "", false
   for _, segment in ipairs(record.header) do
     assert(type(segment.text) == "string" and not segment.text:find("[\n\r%z]"), "invalid file header text")
     assert(type(segment.capture) == "string", "invalid file header highlight")
@@ -141,11 +151,16 @@ local function file_header(record, body, key, display_path)
       local start = text:find(record.path, 1, true)
       if start then text = text:sub(1, start - 1) .. display_path .. text:sub(start + #record.path) end
     end
-    chunk[#chunk + 1] = { text, segment.capture }
+    if chunks then chunks[#chunks + 1] = { text, segment.capture } end
+    line = line .. text
   end
-  local parts = {}
-  for index = 1, #chunk do parts[index] = chunk[index][1] end
-  local header = entry({ table.concat(parts) }, { chunk }, { kind = "file", id = key or record.id }, "file")
+  return line
+end
+
+local function file_header(record, body, key, display_path)
+  local chunk = {}
+  local line = header_text(record, display_path, chunk)
+  local header = entry({ line }, { chunk }, { kind = "file", id = key or record.id }, "file")
   header.file = key or record.id
   header.row_count = body and body.row_count > 0 and 1 + body.row_count or 2
   return header
@@ -221,7 +236,13 @@ local function context_entries(session, context)
     elseif commit then append(leading, role, role == "upstream" and "Merge" or "Push", commit_chunks(commit, role, reference_width)) end
   end
   append(leading, "pr", "PR", summary_chunks(session.presentation.pr, "none"))
-  append(leading, "about", "About", summary_chunks(session.presentation.about))
+  local about = session.presentation.about
+  if context.merge and not vim.deep_equal(context.merge, about and about.merge) then
+    about = { state = "ready", text = context.merge.subject or "Merge in progress" }
+  elseif not context.merge and about and about.merge then
+    about = nil
+  end
+  append(leading, "about", "About", summary_chunks(about))
   local issues = {}
   for _, number in ipairs(context.issues) do issues[#issues + 1] = "#" .. number end
   append(leading, "issues", "Issues", { { #issues > 0 and table.concat(issues, " ") or "none",
@@ -237,7 +258,7 @@ local function context_entries(session, context)
   return leading, recent
 end
 
-local function prepare(session, snapshot, checkpoint)
+local function prepare(session, snapshot, checkpoint, totals)
   local publication_revision = session.publication_revision
   assert(snapshot.document == session.document, "status document differs")
   counter(snapshot.revision)
@@ -273,14 +294,18 @@ local function prepare(session, snapshot, checkpoint)
       push("comparison:path", entry({ "File:   " .. path }, { { { "File:   ", "Title" }, { path, "ForgeStatusBranch" } } }, nil, "label"))
     end
   end
+  local prefix_count = #entries
   for index, value in ipairs(snapshot.file) do
     assert(not file[value.id], "duplicate status file")
     local previous = session.file[value.id]
     local body = previous and previous.record.generation == value.generation and previous.body or nil
     local display_path = relative_file_path(session, snapshot, value.path)
-    local same_header = previous and previous.record == value and previous.display_path == display_path
+    local same_header = previous and previous.header and not previous.header.compact
+      and previous.record == value and previous.display_path == display_path
     local header = same_header and previous.header or file_header(value, body, nil, display_path)
-    file[value.id] = { record = value, display_path = display_path, header = header, body = body,
+    file[value.id] = { record = value, display_path = display_path, header = header, body = body, ordinal = index,
+      count = previous and previous.record.generation == value.generation and previous.count or nil,
+      count_retry_epoch = previous and previous.record.generation == value.generation and previous.count_retry_epoch or nil,
       recovering = previous and previous.record.generation == value.generation and previous.recovering or nil }
     if checkpoint and index % 64 == 0 then checkpoint() end
   end
@@ -294,12 +319,12 @@ local function prepare(session, snapshot, checkpoint)
     end
     return node
   end
-  local function push_comparison_file(owner, value)
+  local function push_comparison_file(owner, value, ordinal)
     local key = history.file_key(owner, value.id)
     local previous = session.file[key]
     local body = previous and previous.record.generation == value.generation and previous.body or nil
     local display_path = relative_file_path(session, snapshot, value.path)
-    local model = { record = value, display_path = display_path, body = body, owner = owner,
+    local model = { record = value, display_path = display_path, body = body, owner = owner, comparison_ordinal = ordinal,
       header = file_header(value, body, key, display_path),
       recovering = previous and previous.record.generation == value.generation and previous.recovering or nil }
     file[key] = model
@@ -308,7 +333,7 @@ local function prepare(session, snapshot, checkpoint)
   for _, section in ipairs(snapshot.section) do
     assert(section_label[section.kind] and not seen[section.kind] and #section.file > 0, "invalid status section")
     seen[section.kind] = true
-    local text = section_label[section.kind] .. " (" .. #section.file .. "):"
+    local text = section_label[section.kind] .. " (" .. (totals and totals[section.kind] or #section.file) .. "):"
     if snapshot.view.kind == "comparison" then
       text = (snapshot.view.worktree and "Changes vs " or "Commit ") .. snapshot.view.title .. " (" .. #section.file .. "):"
     end
@@ -327,6 +352,7 @@ local function prepare(session, snapshot, checkpoint)
   if snapshot.view.kind == "comparison" and #snapshot.file == 0 then
     push("comparison:empty", entry({ "", "No changes" }, { {}, { { "No changes", "ForgeStatusHeader" } } }, nil, "label"))
   end
+  local tail_start = #entries + 1
   local stashes = session.stash or {}
   if snapshot.view.kind == "status" and #stashes > 0 then
     local text = ("Stashes (%d):"):format(#stashes)
@@ -356,7 +382,7 @@ local function prepare(session, snapshot, checkpoint)
         local title = ("%s (%d):"):format(section_label[name], count)
         local section = push(stash.key .. ":" .. name, entry({ title }, { { { title, "ForgeStatusHeader" } } }, nil, "label"))
         for _, owner in ipairs(sources) do
-          for _, value in ipairs(owner.snapshot.file) do endpoint = push_comparison_file(owner, value) end
+          for index, value in ipairs(owner.snapshot.file) do endpoint = push_comparison_file(owner, value, index) end
         end
         fold(section.id, section, 0, endpoint, endpoint.entry.row_count, false)
       end
@@ -386,8 +412,8 @@ local function prepare(session, snapshot, checkpoint)
       local owner = session.commit[value.entry.location.role:sub(8)]
       endpoint = commit
       if owner and owner.snapshot and #owner.snapshot.file > 0 then
-        for _, record_value in ipairs(owner.snapshot.file) do
-          endpoint = push_comparison_file(owner, record_value)
+        for index, record_value in ipairs(owner.snapshot.file) do
+          endpoint = push_comparison_file(owner, record_value, index)
         end
       else
         local text = owner and owner.failure and ("Unable to load commit: " .. owner.failure:gsub("[\r\n]", " "))
@@ -402,17 +428,12 @@ local function prepare(session, snapshot, checkpoint)
   local root = Sequence.from(entries, checkpoint)
   return { root = root, entries = entries, file = file, block = block, body_owner = body_owner,
     fold = { record = record, changed = changed }, inventory = snapshot, index_us = elapsed(built),
-    publication_revision = publication_revision }
+    publication_revision = publication_revision, prefix_count = prefix_count, tail_start = tail_start }
 end
 
-local function adopt(session, prepared)
-  if session.status == "Closed" then return { kind = "Closed" } end
-  if prepared.publication_revision ~= session.publication_revision
-    or session.inventory and prepared.inventory.revision < session.inventory.revision then
-    return { kind = "Superseded" }
-  end
+local function source_blocks(session, prepared)
   local source = { document = session.document, revision = prepared.inventory.revision, block = {} }
-  local starts, source_entry, rows = {}, {}, 0
+  local source_entry = {}
   local previous = session.source_block_cache or {}
   local cache = {}
   local function append(id, entry, text)
@@ -420,11 +441,16 @@ local function adopt(session, prepared)
     local metadata = retained and retained.entry == entry and retained.base or vim.deepcopy(entry.metadata)
     metadata.fold = metadata.fold or {}
     local column
+    local spans = metadata.decoration
+    if entry.kind == "file" then
+      metadata.visible_decoration = metadata.visible_decoration or {}
+      spans = metadata.visible_decoration
+    end
     for row, chunks in ipairs(not (retained and retained.entry == entry) and entry.chunk or {}) do
       column = 0
       for _, chunk in ipairs(chunks) do
         if #chunk[1] > 0 then
-          metadata.decoration[#metadata.decoration + 1] = { range = {
+          spans[#spans + 1] = { range = {
             start = { row = row - 1, column = column },
             ["end"] = { row = row - 1, column = column + #chunk[1] } }, capture = chunk[2], priority = 110 }
           column = column + #chunk[1]
@@ -434,13 +460,15 @@ local function adopt(session, prepared)
     local base = metadata
     metadata = vim.tbl_extend("force", {}, base)
     metadata.fold = vim.list_slice(base.fold or {})
-    starts[id], source_entry[id] = rows, entry
+    source_entry[id] = entry
     source.block[#source.block + 1] = { id = id, text = text, metadata = metadata }
     cache[id] = { entry = entry, base = base }
-    rows = rows + #text
   end
-  for index = 0, prepared.root:count() - 1 do
-    local node = prepared.root:at(index)
+  local last_block, regions = {}, { head = {}, tail = {} }
+  for index = 1, prepared.root:count() do
+    if index % 64 == 0 then cooperative.checkpoint(64) end
+    local node = prepared.entries and prepared.entries[index] or prepared.root:at(index - 1)
+    local first = #source.block + 1
     append(node.id, node.entry, node.entry.text)
     if node.entry.kind == "file" then
       local body = prepared.file[node.entry.file].body
@@ -452,28 +480,28 @@ local function adopt(session, prepared)
       else
         append(node.id .. ":placeholder", { metadata = {target={},decoration={},editable_region={}} }, {""})
       end
+      last_block[node.id] = source.block[#source.block]
+    end
+    local region = prepared.prefix_count and (index <= prepared.prefix_count and regions.head
+      or index >= prepared.tail_start and regions.tail)
+    if region then
+      for i = first, #source.block do region[#region + 1] = source.block[i] end
     end
   end
   local by_id = {}
   for _, block in ipairs(source.block) do by_id[block.id] = block end
-  local function endpoint(row)
-    for index = #source.block, 1, -1 do
-      local block = source.block[index]
-      if starts[block.id] < row then return { block=block.id, position={row=row-starts[block.id],column=0} } end
-    end
-    return {block=source.block[1].id,position={row=0,column=0}}
-  end
   for id, record in pairs(prepared.fold.record) do
+    cooperative.checkpoint()
     local owner = by_id[record.owner]
     if owner then
       local present = false
       for _, fold in ipairs(owner.metadata.fold) do if fold.id == id then present = true break end end
       if not present then
         local fold = vim.deepcopy(record.fold)
-        local end_node = prepared.root.node[fold["end"].block]
-        if end_node then
-          local _, start = prepared.root:position(end_node.id)
-          fold["end"] = endpoint(start + fold["end"].position.row)
+        local last = last_block[fold["end"].block]
+        if last then
+          -- Inventory folds end after their last logical entry, including any body or placeholder.
+          fold["end"] = { block = last.id, position = { row = #last.text, column = 0 } }
         end
         owner.metadata.fold[#owner.metadata.fold+1] = fold
       end
@@ -483,7 +511,6 @@ local function adopt(session, prepared)
       end
     end
   end
-  local started = vim.uv.hrtime()
   for _, block in ipairs(source.block) do
     local old = previous[block.id]
     if old and old.block and old.block.text == block.text and vim.deep_equal(old.block.metadata, block.metadata) then
@@ -491,14 +518,109 @@ local function adopt(session, prepared)
     end
     cache[block.id].block = block
   end
+  regions.prefix_count = prepared.prefix_count
+  regions.tail_count = prepared.tail_start and prepared.root:count() - prepared.tail_start + 1
+  return source, source_entry, cache, regions
+end
+
+local function file_local(session)
+  return session.projection and session.status == "Applied" and not session.render_folded
+end
+
+local function publish_file(session, key, model, expanded, fold_id)
+  local started = vim.uv.hrtime()
+  local id = file_key(key)
+  local owner, body = session.projection, model.body
+  if model.region and fold_id then
+    local retained = model.region
+    local previous = owner.choice[fold_id]
+    owner.choice[fold_id] = not expanded
+    local ok, failure = pcall(require("forge.projection_region").replace, session, retained.blocks,
+      retained.blocks, false, id, retained.source)
+    if not ok then owner.choice[fold_id] = previous error(failure, 0) end
+    session.publication_revision = session.publication_revision + 1
+    trace(session, "status.file.applied", { file = key, blocks = #retained.blocks, elapsed_us = elapsed(started), cached = true })
+    return { kind = "Applied", revision = session.revision }
+  end
+  local first = owner.source.sequence:position(id)
+  local previous_fold = owner.source.fold.record[id]
+  local last = previous_fold and owner.source.sequence:position(previous_fold.fold["end"].block) or first
+  local before = {}
+  for index = first, last do
+    before[#before + 1] = session.source_block_cache[owner.source.sequence:at(index).id].block
+  end
+  local header = model.header
+  if header.compact then
+    header = file_header(model.record, body, key, model.display_path)
+    model.header = header
+  end
+  local outer = { owner = id, fold = { id = id, start = { row = 0, column = 0 },
+    ["end"] = { block = id, position = { row = header.row_count, column = 0 } }, closed = true } }
+  local records = body and vim.tbl_extend("force", {}, body.fold.record) or {}
+  records[id] = outer
+  local entries = { { id = id, entry = header } }
+  local source, source_entry, cache = source_blocks(session, {
+    entries = entries, root = Sequence.from(entries), file = { [key] = model }, fold = { record = records },
+    inventory = session.inventory,
+  })
+  fold_id = fold_id or id
+  local previous_choice = owner.choice[fold_id]
+  if expanded ~= nil then owner.choice[fold_id] = not expanded end
+  local ok, fragment = pcall(require("forge.projection_region").replace, session, before, source.block, false, id)
+  if not ok then owner.choice[fold_id] = previous_choice error(fragment, 0) end
+  model.region = { source = fragment, blocks = source.block }
+  for _, block in ipairs(before) do
+    session.source_entry[block.id], session.source_block_cache[block.id], session.body_owner[block.id] = nil, nil, nil
+    for _, fold in ipairs(block.metadata.fold or {}) do session.source_fold.record[fold.id] = nil end
+  end
+  for _, block in ipairs(source.block) do
+    session.source_entry[block.id], session.source_block_cache[block.id] = source_entry[block.id], cache[block.id]
+    if body and body.block[block.id] then session.body_owner[block.id] = key end
+  end
+  for identity, record in pairs(records) do session.source_fold.record[identity] = record end
+  session.root:update(id, header)
+  for identity, point in pairs(session.root.node[id].boundary or {}) do
+    if point.delta < 0 then
+      session.root:fold_boundary(id, identity, header.row_count, -1)
+      session.source_fold.record[identity:sub(5)].fold["end"].position.row = header.row_count
+    end
+  end
+  session.file[key] = model
+  if model.owner and session.presentation_regions then session.presentation_regions.tail_stale = true end
+  session.publication_revision = session.publication_revision + 1
+  if session.issues_editor then session.issues_editor.sync() end
+  trace(session, "status.file.applied", { file = key, blocks = #source.block, elapsed_us = elapsed(started) })
+  return { kind = "Applied", revision = session.revision }
+end
+
+local function adopt(session, prepared, initial)
+  if session.status == "Closed" then return { kind = "Closed" } end
+  if prepared.publication_revision ~= session.publication_revision
+    or session.inventory and prepared.inventory.revision < session.inventory.revision then
+    return { kind = "Superseded" }
+  end
+  local source, source_entry, cache, regions
+  if initial then
+    source_entry, cache, regions = initial.entries, initial.cache, initial.regions
+  else
+    source, source_entry, cache, regions = source_blocks(session, prepared)
+  end
+  local started = vim.uv.hrtime()
   session.root, session.file, session.body_owner = prepared.root, prepared.file, prepared.body_owner
   session.source_fold = prepared.fold
   session.source_entry, session.inventory = source_entry, prepared.inventory
   session.context_width = session.width
-  local result = buffer.apply_snapshot(session, source)
+  local result
+  if initial then
+    session.projection = initial.owner
+    result = buffer.apply_projected_snapshot(session, initial.visible, nil, nil, nil, initial.validated)
+  else
+    result = buffer.apply_snapshot(session, source)
+  end
   assert(result.kind == "Applied", result.diagnostic or result.kind)
   session.publication_revision = session.publication_revision + 1
   session.source_block_cache = cache
+  session.presentation_regions = regions
   if session.issues_editor then session.issues_editor.sync() end
   return { kind = "Applied", revision = session.revision, buffer_us = elapsed(started), edits = {} }
 end
@@ -515,6 +637,18 @@ function M.open(document, options)
   session.publication_revision = 0
   session.locate = function(row, column) return M.locate(session, row, column) end
   session.capture = function(view, action) return M.capture(session, view, action) end
+  session.expand_region = function(identity, expanded)
+    local record = session.source_fold and session.source_fold.record[identity]
+    local heading = session.source_entry and session.source_entry[record and record.owner or identity]
+    local key = heading and (heading.file or session.body_owner[record.owner])
+    local model = key and session.file[key]
+    if not model or not file_local(session) or not record and not heading.compact
+      or record and (record.fold.expand_children or record.fold.collapse_children) then return nil end
+    if nodes.closed(session, identity) == (not expanded) then return true end
+    local ok, result = pcall(publish_file, session, key, model, expanded, identity)
+    if not ok then buffer.fail_apply(session, result) end
+    return ok
+  end
 
   return session
 end
@@ -525,6 +659,54 @@ end
 ---@return table?
 function M.apply_snapshot(session, snapshot, callback)
   local started = vim.uv.hrtime()
+  if callback and not session.inventory and not session.projection and session.revision == nil then
+    local tick = vim.api.nvim_buf_get_changedtick(session.buffer)
+    local revision = session.publication_revision
+    local prepared, initial, formatted, buffer_started
+    cooperative.run(function()
+      local seed, anchors, ordinal, totals = snapshot, nil, nil, nil
+      if snapshot.view.kind == "status" and #snapshot.file > 0 then
+        seed, anchors, ordinal = require("forge.status_collapsed").skeleton(snapshot)
+        totals = {}
+        for _, section in ipairs(snapshot.section) do totals[section.kind] = #section.file end
+      end
+      prepared = prepare(session, seed, cooperative.checkpoint, totals)
+      formatted = elapsed(started)
+      local source, entries, cache, regions = source_blocks(session, prepared)
+      buffer_started = vim.uv.hrtime()
+      local projection = require("forge.node_projection")
+      local owner = projection.new(buffer.fragment(source, true))
+      local visible, mapping = projection.render(owner)
+      owner.blocks, owner.mapping = visible.block, mapping
+      local validated = buffer.prepare_projected_snapshot(session, visible)
+      initial = { entries = entries, cache = cache, regions = regions, owner = owner,
+        visible = visible, validated = validated }
+      if anchors then
+        require("forge.status_collapsed").insert(snapshot, prepared, initial, anchors, ordinal, function(record, index)
+          local path = relative_file_path(session, snapshot, record.path)
+          return { record = record, display_path = path, ordinal = index }, header_text(record, path)
+        end, header_text)
+      end
+    end, function()
+      return session.status ~= "Closed" and session.publication_revision == revision
+        and vim.api.nvim_buf_is_valid(session.buffer) and vim.api.nvim_buf_get_changedtick(session.buffer) == tick
+    end, function(_, failure, timing)
+      if session.status == "Closed" then callback({ kind = "Closed" }) return end
+      if session.publication_revision ~= revision then callback({ kind = "Superseded" }) return end
+      if failure then callback(buffer.fail_apply(session, failure)) return end
+      local commit_started = vim.uv.hrtime()
+      local ok, result = pcall(adopt, session, prepared, initial)
+      if not ok then callback(buffer.fail_apply(session, result)) return end
+      local commit_us = elapsed(commit_started)
+      trace(session, "status.semantic.applied", { files = #snapshot.file, rows = session.row_count,
+        elapsed_us = elapsed(started), formatting_us = formatted - prepared.index_us, index_us = prepared.index_us,
+        buffer_us = elapsed(buffer_started), work_us = math.floor(timing.work_ms * 1000) + commit_us,
+        callback_count = timing.slices + 1, longest_callback_us =
+          math.max(commit_us, math.floor(timing.maximum_ms * 1000)), commit_us = commit_us })
+      callback(result)
+    end)
+    return
+  end
   local budget = started
   local timing = { files = #snapshot.file, callback_count = 0, longest_callback_us = 0, work_us = 0 }
   local function prepare_snapshot()
@@ -694,8 +876,9 @@ end
 
 ---@param session ForgeStatusReplica
 ---@param delivery table
+---@param expanded? boolean Reveal this generation in the same commit as its first body.
 ---@return table
-function M.apply_body(session, delivery)
+function M.apply_body(session, delivery, expanded)
   delivery = history.delivery(session, delivery)
   if delivery.document ~= session.document or session.status ~= "Applied"
     and not (session.status == "Desynchronized" and optional(delivery.snapshot)) then return { kind = "Discarded" } end
@@ -725,8 +908,22 @@ function M.apply_body(session, delivery)
       local prepared = buffer.prepare_fragment_patch(body, delivery.patch)
       buffer.apply_fragment_patch(body, delivery.patch, prepared)
     else return { kind = "Applied" } end
-    model.body = body
+    model = vim.tbl_extend("force", {}, model, { body = body })
+    local record = optional(delivery.file_record)
+    if record then
+      assert(record.id == model.record.id and record.generation == model.record.generation
+        and record.section == model.record.section and record.path == model.record.path, "body header identity differs")
+      model.record = record
+    end
     model.header = file_header(model.record, body, delivery.file, model.display_path)
+    if record and model.owner then model.owner.snapshot.file[model.comparison_ordinal] = record end
+    if file_local(session) then
+      local applied = publish_file(session, delivery.file, model, expanded)
+      if record and model.ordinal then session.inventory.file[model.ordinal] = record end
+      return applied
+    end
+    session.file[delivery.file] = model
+    if record and model.ordinal then session.inventory.file[model.ordinal] = record end
     return adopt(session, prepare(session, session.inventory))
   end)
   if not ok then
@@ -854,6 +1051,71 @@ function M.selection(session, first, last, action)
   return { target = selected }
 end
 
+---Publish local context and stash changes without visiting live file headers or bodies.
+---@param session ForgeStatusReplica
+function M.present_sidebar(session)
+  local old = session.presentation_regions
+  if not old or not old.prefix_count or not session.projection or session.render_folded
+    or session.status ~= "Applied" or session.inventory.view.kind ~= "status" then
+    return M.apply_snapshot(session, session.inventory)
+  end
+  local ok, failure = pcall(function()
+    local started = vim.uv.hrtime()
+    if old.tail_stale then
+      local sequence = session.projection.source.sequence
+      local first = session.root:at(session.root:count() - old.tail_count)
+      old.tail = {}
+      for i = sequence:position(first.id), sequence:count() - 1 do
+        old.tail[#old.tail + 1] = session.source_block_cache[sequence:at(i).id].block
+      end
+      old.tail_stale = nil
+    end
+    local subset = vim.tbl_extend("force", session.inventory, { file = {}, section = {} })
+    local prepared = prepare(session, subset)
+    local _, source_entry, cache, next_regions = source_blocks(session, prepared)
+    local changed = false
+    for _, band in ipairs({ "tail", "head" }) do
+      local before, after = old[band], next_regions[band]
+      if not vim.deep_equal(before, after) then
+        local tail = band == "tail"
+        require("forge.projection_region").replace(session, before, after, tail)
+        local count = tail and old.tail_count or old.prefix_count
+        local first = tail and session.root:count() - count or 0
+        local from = tail and prepared.tail_start or 1
+        local last = tail and #prepared.entries or prepared.prefix_count
+        local entries = {}
+        for i = from, last do entries[#entries + 1] = prepared.entries[i] end
+        session.root:splice(first, count, entries)
+        for _, block in ipairs(before) do
+          local entry = session.source_entry[block.id]
+          if entry.kind == "file" then session.file[entry.file] = nil end
+          session.source_entry[block.id], session.source_block_cache[block.id] = nil, nil
+          session.body_owner[block.id] = nil
+          for _, fold in ipairs(block.metadata.fold or {}) do session.source_fold.record[fold.id] = nil end
+        end
+        for _, block in ipairs(after) do
+          local entry = source_entry[block.id]
+          if entry.kind == "file" then session.file[entry.file] = prepared.file[entry.file] end
+          session.source_entry[block.id], session.source_block_cache[block.id] = entry, cache[block.id]
+          session.body_owner[block.id] = prepared.body_owner[block.id]
+          for _, fold in ipairs(block.metadata.fold or {}) do
+            session.source_fold.record[fold.id] = prepared.fold.record[fold.id]
+          end
+        end
+        changed = true
+      end
+    end
+    if changed then
+      session.presentation_regions = next_regions
+      session.publication_revision = session.publication_revision + 1
+      if session.issues_editor then session.issues_editor.sync() end
+      trace(session, "status.sidebar.applied", { elapsed_us = elapsed(started), rows = session.row_count })
+    end
+  end)
+  if not ok then return buffer.fail_apply(session, failure) end
+  return { kind = "Applied", revision = session.revision }
+end
+
 ---@param session ForgeStatusReplica
 ---@param presentation table
 function M.present_context(session, presentation)
@@ -862,6 +1124,11 @@ function M.present_context(session, presentation)
     local ok, failure = pcall(function()
       local context = optional(session.inventory.context)
       if not context then return end
+      if session.presentation_regions and session.presentation_regions.prefix_count
+        and not session.render_folded and session.inventory.view.kind == "status" then
+        M.present_sidebar(session)
+        return
+      end
       local leading = context_entries(session, context)
       local count = 0
       local changed = false

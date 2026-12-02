@@ -10,6 +10,8 @@ use crate::{StatusSection, context::StatusContext};
 #[derive(Clone, Debug, PartialEq, Serialize)]
 /// Complete status inventory. Lua projects headers independently of native diff bodies.
 pub struct StatusSnapshot {
+    /// Whether collapsed headers accept cursor-driven statistics requests.
+    pub cursor_counts: bool,
     pub document: DocumentId,
     pub revision: DocumentRevision,
     pub view: StatusView,
@@ -67,6 +69,24 @@ pub struct StatusFile {
 pub enum StatusStatistics {
     Unknown,
     Exact { added: u64, deleted: u64 },
+}
+
+/// Identify one displayed comparison, independently of unrelated inventory changes.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CountTarget {
+    /// Document-local file handle.
+    pub id: u64,
+    /// Source generation captured when the header was displayed.
+    pub generation: u64,
+}
+
+/// Display-only counts. Reading a page does not advance the inventory revision.
+#[derive(Debug, Serialize)]
+pub struct FileCount {
+    #[serde(flatten)]
+    pub target: CountTarget,
+    pub stats: StatusStatistics,
 }
 
 #[derive(Clone, Debug, Serialize)]

@@ -88,7 +88,10 @@ function M.client()
     assert(parent and parent ~= "", "parent nvim ($NVIM) not set")
 
     local client_addr = vim.fn.serverstart()
-    local code = ("lua require('forge.integrations.commit').editor(%q, %q)"):format(target, client_addr)
+    -- Git passes this worktree's COMMIT_EDITMSG after prepare-commit-msg has run.
+    local marker, failure, reason = vim.uv.fs_stat(vim.fs.joinpath(vim.fs.dirname(target), "MERGE_HEAD"))
+    assert(marker or reason == "ENOENT", failure)
+    local code = ("lua require('forge.integrations.commit').editor(%q, %q, %s)"):format(target, client_addr, tostring(marker ~= nil))
     local connected, chan = pcall(vim.fn.sockconnect, "pipe", parent, { rpc = true })
     assert(connected and chan ~= 0, "cannot reach parent nvim at " .. tostring(parent))
     vim.rpcrequest(chan, "nvim_command", code)
@@ -153,7 +156,8 @@ end
 --- the headless server to signal.
 ---@param target string COMMIT_EDITMSG path
 ---@param client_addr string headless client's server address
-function M.editor(target, client_addr)
+---@param merging boolean Whether the Git editor client observed MERGE_HEAD.
+function M.editor(target, client_addr, merging)
   local st = M._active
   local editor_started = perf.now()
   if st then record(st.trace, "editor.requested") end
@@ -178,7 +182,7 @@ function M.editor(target, client_addr)
 
   local buf = vim.fn.bufadd(target)
   vim.b[buf].forge_commit_buffer = true
-  vim.b[buf].ai_commit_generated = not st.amend
+  vim.b[buf].ai_commit_generated = not (st.amend or merging)
   vim.fn.bufload(buf)
   vim.bo[buf].buftype = ""
   vim.bo[buf].swapfile = false
@@ -242,7 +246,7 @@ function M.editor(target, client_addr)
   pcall(vim.api.nvim_win_set_cursor, st.win, { 1, 0 })
   st.trace.editor_opened = perf.now()
   record(st.trace, "editor.opened", { ms = perf.elapsed_ms(editor_started) })
-  if not st.amend then
+  if not st.amend and not merging then
     require("forge.integrations.ai_commit").populate_commit_buffer_when_ready(buf, st.root or vim.fn.getcwd())
   end
 end

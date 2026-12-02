@@ -1,5 +1,6 @@
 ---@class ForgeSequenceEntry
 ---@field row_count integer
+---@field compact? boolean A collapsed Status file has exactly one addressable row.
 ---@field text? string[]
 ---@field kind? string
 ---@field metadata table
@@ -23,6 +24,7 @@
 ---@field node table<string, ForgeSequenceNode>
 ---@field undo? {owner: table, key: string, value: any}[]
 ---@field visits integer
+---@field compact_runs? boolean One-line header runs are indexed before their child nodes are materialized.
 local Sequence = {}
 Sequence.__index = Sequence
 
@@ -124,26 +126,71 @@ end
 
 ---@param entries {id: string, entry: ForgeSequenceEntry, boundary?: table}[]
 ---@param checkpoint? fun() Cooperative preparation boundary called after each 64 nodes.
+---@param compact_runs? boolean Defer bounded subtrees of unexpanded, one-row Status headers.
 ---@return ForgeBlockSequence
-function Sequence.from(entries, checkpoint)
+function Sequence.from(entries, checkpoint, compact_runs)
   local sequence = Sequence.new()
+  local pending
+  if compact_runs then
+    pending = {}
+    sequence.compact_runs = true
+    setmetatable(sequence.node, { __index = function(map, id)
+      local hydrate = pending[id]
+      if hydrate then hydrate() return rawget(map, id) end
+    end })
+  end
   local visited = 0
-  local function build(first, last, parent)
+  local function build(list, first, last, parent, defer)
     if first > last then return nil end
     local middle = math.floor((first + last) / 2)
-    local value = entries[middle]
+    local value = list[middle]
+    local size = last - first + 1
     visited = visited + 1
-    if checkpoint and visited % 64 == 0 then checkpoint() end
-    assert(not sequence.node[value.id], "duplicate block identity")
-    local node = { id = value.id, entry = value.entry, parent = parent, boundary = value.boundary, fold_delta = 0 }
-    for _, boundary in pairs(value.boundary or {}) do node.fold_delta = node.fold_delta + boundary.delta end
+    if checkpoint and not (compact_runs and defer == false) and visited % 64 == 0 then checkpoint() end
+    assert(not rawget(sequence.node, value.id) and not (pending and pending[value.id]), "duplicate block identity")
+    local node = { id = value.id, entry = value.entry, parent = parent, boundary = value.boundary, fold_delta = 0,
+      count = size, rows = size, height = 1, fold_sum = 0 }
+    if defer and size >= 8 and size <= 64 then
+      local uniform = true
+      for i = first, last do
+        if not list[i].entry.compact or list[i].boundary then uniform = false break end
+      end
+      if uniform then
+        local members = {}
+        local mid = middle - first + 1
+        -- Both ID and positional lookup materialize the same bounded subtree.
+        -- Drop its lazy hooks before linking children so a rollback cannot resurrect a removed ID.
+        local function hydrate()
+          setmetatable(node, nil)
+          for i = 1, size do pending[members[i].id] = nil end
+          node.left = build(members, 1, mid - 1, node, false)
+          node.right = build(members, mid + 1, size, node, false)
+        end
+        for i = first, last do
+          local item = list[i]
+          assert(not rawget(sequence.node, item.id) and not pending[item.id], "duplicate block identity")
+          members[#members + 1] = item
+          pending[item.id] = hydrate
+        end
+        sequence.node[value.id] = node
+        node.height = select(2, math.frexp(size))
+        return setmetatable(node, { __index = function(_, key)
+          if key == "left" or key == "right" then hydrate() return rawget(node, key) end
+        end })
+      end
+    end
+    if value.boundary then
+      for _, boundary in pairs(value.boundary) do node.fold_delta = node.fold_delta + boundary.delta end
+    end
     sequence.node[value.id] = node
-    node.left = build(first, middle - 1, node)
-    node.right = build(middle + 1, last, node)
-    refresh(sequence, node)
+    node.left = build(list, first, middle - 1, node, defer)
+    node.right = build(list, middle + 1, last, node, defer)
+    node.rows = rows(node.left) + value.entry.row_count + rows(node.right)
+    node.height = math.max(height(node.left), height(node.right)) + 1
+    node.fold_sum = folds(node.left) + node.fold_delta + folds(node.right)
     return node
   end
-  sequence.root = build(1, #entries)
+  sequence.root = build(entries, 1, #entries, nil, compact_runs)
   return sequence
 end
 
@@ -229,6 +276,13 @@ end
 ---@param inserted {id: string, entry: ForgeSequenceEntry}[]
 function Sequence:splice(position, removed, inserted)
   assert(position >= 0 and removed >= 0 and position + removed <= self:count(), "invalid block splice")
+  if removed == self:count() and position == 0 then
+    -- Preflight can roll back a whole-document replacement by restoring two references.
+    local replacement = Sequence.from(inserted)
+    assign(self, self, "root", replacement.root)
+    assign(self, self, "node", replacement.node)
+    return
+  end
   for _ = 1, removed do
     assign(self, self, "root", remove(self, self.root, position))
     if self.root then assign(self, self.root, "parent", nil) end
@@ -268,6 +322,28 @@ function Sequence:fold_boundary(id, key, row, delta)
     refresh(self, node)
     node = node.parent
   end
+end
+
+---Populate fold boundaries on a freshly built sequence in a single traversal.
+function Sequence:initialize_folds(records)
+  local function boundary(id, key, row, delta)
+    local node = assert(self.node[id])
+    node.boundary = node.boundary or {}
+    node.boundary[key] = { row = row, delta = delta }
+    node.fold_delta = (node.fold_delta or 0) + delta
+  end
+  for id, record in pairs(records) do
+    local fold = record.fold
+    local finish = fold["end"].position
+    boundary(record.owner, "start:" .. id, fold.start.row, 1)
+    boundary(fold["end"].block, "end:" .. id, finish.row + (finish.column > 0 and 1 or 0), -1)
+  end
+  local function sum(node)
+    if not node then return 0 end
+    node.fold_sum = sum(node.left) + sum(node.right) + (node.fold_delta or 0)
+    return node.fold_sum
+  end
+  sum(self.root)
 end
 
 ---@param row integer

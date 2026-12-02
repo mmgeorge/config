@@ -160,8 +160,19 @@ local function project(owner)
     if start then
       local fold = vim.tbl_extend("force", {}, record.fold)
       fold.start = { row = start, column = record.fold.start.column }
-      fold["end"] = range.closed and { block = record.owner, position = { row = start + 1, column = 0 } }
-        or anchor(range.last)
+      -- Anchor the exclusive end to the final included row. A fold must not
+      -- depend on the identity of the next, unrelated section's first block.
+      if range.closed then
+        fold["end"] = { block = record.owner, position = { row = start + 1, column = 0 } }
+      else
+        local finish = anchor(range.last - 1)
+        if finish then
+          local last_span = by_id[finish.block].spans
+          last_span = last_span[#last_span]
+          finish.position.row = math.min(finish.position.row + 1, last_span.offset + last_span.last - last_span.first)
+        end
+        fold["end"] = finish
+      end
       fold.closed = range.closed
       if fold.heading_start then
         local _, heading = source.sequence:position(fold.heading_start.block)
@@ -240,36 +251,75 @@ function M.render(owner)
   return project(owner)
 end
 
--- The patch retains unchanged blocks and text. Expansion replaces only the affected visible span.
+---Flatten the committed row index only for consumers that need a whole snapshot.
+function M.committed_blocks(session)
+  local owner = session.projection
+  if owner.blocks then return owner.blocks end
+  local blocks = {}
+  session.sequence:visit_range(0, session.sequence:rows(), function(node)
+    blocks[#blocks + 1] = owner.cache[node.id].block
+  end)
+  owner.blocks = blocks
+  return blocks
+end
+
+-- Use unchanged identities as anchors, including those between disjoint edits.
 function M.patch(session, snapshot)
   local blocks, before = snapshot.block, session.projection.blocks
-  local prefix = 0
-  while prefix < #before and prefix < #blocks and vim.deep_equal(before[prefix + 1], blocks[prefix + 1]) do prefix = prefix + 1 end
-  local suffix = 0
-  while suffix < #before - prefix and suffix < #blocks - prefix
-    and vim.deep_equal(before[#before - suffix], blocks[#blocks - suffix]) do suffix = suffix + 1 end
-  local start, removed, inserted, metadata, retired, text, old_count, new_count = 0, 0, {}, {}, {}, {}, 0, 0
+  local index_by_id, starts, present = {}, {}, {}
+  local old_count, new_count = 0, 0
   for index, block in ipairs(before) do
+    index_by_id[block.id], starts[index] = index, old_count
     old_count = old_count + #block.text
-    if index <= prefix then start = start + #block.text end
-    if index > prefix and index <= #before - suffix then removed = removed + #block.text end
+    if index % 64 == 0 then cooperative.checkpoint(64) end
   end
-  local present = {}
-  for _, block in ipairs(blocks) do present[block.id] = true new_count = new_count + #block.text end
-  for index = prefix + 1, #before - suffix do
-    if not present[before[index].id] then retired[#retired + 1] = before[index].id end
+  starts[#before + 1] = old_count
+  for index, block in ipairs(blocks) do
+    present[block.id] = true
+    new_count = new_count + #block.text
+    if index % 64 == 0 then cooperative.checkpoint(64) end
   end
-  for index = prefix + 1, #blocks - suffix do
+  local block_edits, text_edits, metadata, retired = {}, {}, {}, {}
+  local old_end, new_end = #before + 1, #blocks + 1
+  local function gap(old_anchor, new_anchor)
+    local first, following = old_anchor + 1, new_anchor + 1
+    if first < old_end or following < new_end then
+      local inserted, text = {}, {}
+      for i = first, old_end - 1 do
+        if not present[before[i].id] then retired[#retired + 1] = before[i].id end
+      end
+      for i = following, new_end - 1 do
+        local block = blocks[i]
+        inserted[#inserted + 1] = block.id
+        metadata[#metadata + 1] = { block = block.id, row_count = #block.text, metadata = block.metadata }
+        vim.list_extend(text, block.text)
+      end
+      block_edits[#block_edits + 1] = { start_block = first - 1, removed_blocks = old_end - first, inserted = inserted }
+      local removed = starts[old_end] - starts[first]
+      if removed > 0 or #text > 0 then
+        local later = text_edits[#text_edits]
+        if later and starts[old_end] == later.start_row then
+          later.start_row, later.removed_rows = starts[first], later.removed_rows + removed
+          later.text = vim.list_extend(text, later.text)
+        else
+          text_edits[#text_edits + 1] = { start_row = starts[first], removed_rows = removed, text = text }
+        end
+      end
+    end
+    old_end, new_end = old_anchor, new_anchor
+  end
+  for index = #blocks, 1, -1 do
     local block = blocks[index]
-    inserted[#inserted + 1] = block.id
-    metadata[#metadata + 1] = { block = block.id, row_count = #block.text, metadata = block.metadata }
-    vim.list_extend(text, block.text)
+    local old = index_by_id[block.id]
+    if old and old < old_end and (before[old] == block or vim.deep_equal(before[old], block)) then
+      gap(old, index)
+    end
+    if index % 64 == 0 then cooperative.checkpoint(64) end
   end
+  gap(0, 0)
   return { document = snapshot.document, base = session.revision, next = snapshot.revision,
     base_rows = old_count, next_rows = new_count, base_blocks = #before, next_blocks = #blocks,
-    text_edit = (#metadata > 0 or removed > 0) and { { start_row = start, removed_rows = removed, text = text } } or {},
-    block_edit = { { start_block = prefix, removed_blocks = #before - prefix - suffix, inserted = inserted } },
-    metadata_edit = metadata, removed_block = retired }
+    text_edit = text_edits, block_edit = block_edits, metadata_edit = metadata, removed_block = retired }
 end
 
 return M

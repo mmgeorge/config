@@ -55,6 +55,9 @@ pub enum BodyState {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct BodyDelivery {
+    /// Header derived from this body, scoped to the same file generation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_record: Option<crate::protocol::StatusFile>,
     pub patch: Option<BufferPatch>,
     pub document: DocumentId,
     pub file: u64,
@@ -308,7 +311,7 @@ impl StatusService {
         let stage_started = Instant::now();
         let (observation, repository_observation) = timeout(
             OPEN_STAGE_DEADLINE,
-            repository.observe_with_timing(&self.store),
+            repository.observe_inventory(&self.store),
         )
         .await
         .context("status open timed out while observing repository state")??;
@@ -362,6 +365,88 @@ impl StatusService {
 
     pub async fn snapshot(&self, id: &DocumentId) -> Result<StatusSnapshot> {
         Ok(self.get(id)?.lock().await.snapshot())
+    }
+
+    /// Read counts for live file handles without publishing a new inventory or loading bodies.
+    pub async fn line_counts(
+        &self,
+        id: &DocumentId,
+        files: Vec<crate::protocol::CountTarget>,
+    ) -> Result<Vec<crate::protocol::FileCount>> {
+        use crate::protocol::{FileCount, StatusStatistics};
+        use forge_git::snapshot::{ChangeKind, ObservedPath, WorktreeStamp};
+        ensure!(files.len() <= 100, "line count page exceeds 100 files");
+        let owner = self.get(id)?;
+        let document = owner.lock().await;
+        ensure!(
+            document.comparison.is_none() && document.local_path.is_none(),
+            "counts require a status inventory"
+        );
+        let repository = Arc::clone(&document.repository);
+        let mut targets = Vec::new();
+        let mut paths = Vec::new();
+        for target in files {
+            let Some(file) = document.file.get(&file_target(target.id)) else {
+                continue;
+            };
+            if file.generation != target.generation || file.projected.is_some() {
+                continue;
+            }
+            let mut change = file.record.clone();
+            if file.section == StatusSection::Staged {
+                change.unstaged = ChangeKind::Unchanged;
+            } else {
+                change.staged = ChangeKind::Unchanged;
+            }
+            targets.push(target);
+            paths.push(ObservedPath {
+                change,
+                worktree: WorktreeStamp::Unobserved,
+                origin: None,
+                analysis: Default::default(),
+            });
+        }
+        drop(document);
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let read = match repository.count_headers(&self.store, paths).await {
+            Err(error) if forge_git::repository::transient_observation_failure(&error) => {
+                return Ok(Vec::new());
+            }
+            result => result?,
+        };
+        let document = owner.lock().await;
+        document._admission.check()?;
+        if repository.generation() != read.generation {
+            return Ok(Vec::new());
+        }
+        let mut result = Vec::new();
+        for (target, observed) in targets.into_iter().zip(read.value) {
+            let Some(file) = document.file.get(&file_target(target.id)) else {
+                continue;
+            };
+            if file.generation != target.generation || file.projected.is_some() {
+                continue;
+            }
+            let stats = if file.section == StatusSection::Staged {
+                observed.change.staged_stats
+            } else if observed.worktree == file.stamp {
+                observed.change.unstaged_stats
+            } else {
+                LineStats::Unknown
+            };
+            result.push(FileCount {
+                target,
+                stats: match stats {
+                    LineStats::Exact { added, deleted } => {
+                        StatusStatistics::Exact { added, deleted }
+                    }
+                    LineStats::Unknown => StatusStatistics::Unknown,
+                },
+            });
+        }
+        Ok(result)
     }
 
     pub async fn open_local(&self, id: DocumentId, filename: PathBuf) -> Result<StatusSnapshot> {
@@ -530,9 +615,13 @@ impl StatusService {
                 Default::default(),
             );
         }
-        let observation = repository.observe(&self.store).await?;
-        let ignored = self.load_ignored(&repository).await?;
         let local_path = owner.lock().await.local_path.clone();
+        let observation = if local_path.is_some() {
+            repository.observe(&self.store).await?
+        } else {
+            repository.observe_inventory(&self.store).await?.0
+        };
+        let ignored = self.load_ignored(&repository).await?;
         if let Some(path) = local_path {
             let journal = self.lock_mutations(&repository).await?;
             if journal.has_pending() {
@@ -703,6 +792,7 @@ impl StatusService {
                 .is_some_and(|active| active.load(Ordering::Acquire))
         {
             return Ok(BodyDelivery {
+                file_record: None,
                 patch: None,
                 document: input.document.clone(),
                 file: file.id,
@@ -731,7 +821,6 @@ impl StatusService {
             );
             let repository = Arc::clone(&document.repository);
             drop(document);
-            let started = Instant::now();
             let loaded = self
                 .load(
                     &repository,
@@ -759,22 +848,6 @@ impl StatusService {
                     added: counts.added,
                     deleted: counts.deleted,
                 })
-            });
-            let changed_statistics = statistics.is_some_and(|statistics| {
-                document.file.get(&file_id).is_some_and(|file| {
-                    let previous = if file.section == StatusSection::Staged {
-                        file.record.staged_stats
-                    } else {
-                        file.record.unstaged_stats
-                    };
-                    previous != statistics
-                })
-            });
-            let before_statistics = changed_statistics.then(|| {
-                (
-                    document.snapshot(),
-                    crate::mutation::SelectionVersion::capture(&document),
-                )
             });
             let file = document
                 .file
@@ -821,9 +894,6 @@ impl StatusService {
                     };
                 }
             }
-            if let Some((before, selection)) = before_statistics {
-                self.publish_body_statistics(&mut document, &before, selection, started)?;
-            }
             drop(lease);
         }
         if document.file[&file_id].projection.analysis().is_some() {
@@ -849,7 +919,6 @@ impl StatusService {
                 delivery
             });
         document.file.insert(file_id, file);
-        self.queue_context(&mut document);
         result
     }
 
@@ -1405,6 +1474,7 @@ impl StatusService {
             "status body generation changed"
         );
         Ok(BodyDelivery {
+            file_record: file.source_statistics.map(|_| file.semantic()),
             document: id.clone(),
             file: file.id,
             generation,
@@ -1561,6 +1631,7 @@ fn body_delivery(
         None
     };
     Ok(BodyDelivery {
+        file_record: None,
         document: document.id.clone(),
         file: file.id,
         generation: file.generation,

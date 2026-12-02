@@ -55,7 +55,7 @@ function M.attach(replica, save)
       replica.applying = true
       vim.bo[buffer].modifiable = true
       if replica.render_folded then
-        replica.render_folded({ block = replica.projection.blocks })
+        replica.render_folded({ block = require("forge.node_projection").committed_blocks(replica) })
       else
         local lines = {}
         for index = 0, replica.sequence:rows() - 1 do

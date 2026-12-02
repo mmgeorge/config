@@ -273,6 +273,10 @@ struct ReviewCommentParams {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum StatusRequest {
+    LineCounts {
+        document: DocumentId,
+        files: Vec<forge_status::protocol::CountTarget>,
+    },
     Local {
         document: DocumentId,
         filename: PathBuf,
@@ -850,6 +854,9 @@ impl HostRouter {
                             }),
                         }))?;
                         result
+                    }
+                    StatusRequest::LineCounts { document, files } => {
+                        serde_json::to_value(self.host.status.line_counts(&document, files).await?)?
                     }
                     StatusRequest::Snapshot { document } => {
                         serde_json::to_value(self.host.status.snapshot(&document).await?)?

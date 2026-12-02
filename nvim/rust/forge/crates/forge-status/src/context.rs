@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -20,9 +20,20 @@ pub struct ContextCommit {
     pub subject: String,
 }
 
+/// Worktree-local merge state for the Status About preview.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MergeContext {
+    /// First non-comment message line, absent when Git has no draft subject.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct StatusContext {
     pub workspace: PathBuf,
+    /// Pending merge in this worktree, independent of unresolved index entries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge: Option<MergeContext>,
     pub head: Option<ContextCommit>,
     pub branch: Option<String>,
     pub upstream: Option<ContextCommit>,
@@ -251,6 +262,7 @@ fn collect_native(
         .map(str::to_owned);
     Ok(StatusContext {
         workspace: workspace.to_owned(),
+        merge: merge_context(repository, cancellation)?,
         head,
         branch,
         upstream,
@@ -260,6 +272,60 @@ fn collect_native(
         branch_prefix,
         config_source,
     })
+}
+
+/// Read the preview from this worktree's private Git directory, not the common directory.
+fn merge_context(
+    repository: &gix::Repository,
+    cancellation: &ReadCancellation,
+) -> Result<Option<MergeContext>> {
+    let git_directory = repository.git_dir();
+    if !git_directory
+        .join("MERGE_HEAD")
+        .try_exists()
+        .context("inspect MERGE_HEAD")?
+    {
+        return Ok(None);
+    }
+    let path = git_directory.join("MERGE_MSG");
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => ensure!(metadata.is_file(), "MERGE_MSG must be a regular file"),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Ok(Some(MergeContext { subject: None }));
+        }
+        Err(error) => return Err(error).context("inspect MERGE_MSG"),
+    }
+    let mut reader = BufReader::new(File::open(path).context("open MERGE_MSG")?);
+    let config = repository.config_snapshot();
+    let prefix = config
+        .string("core.commentString")
+        .or_else(|| config.string("core.commentChar"));
+    let prefix: &[u8] = prefix
+        .as_deref()
+        .map(|value| value.as_ref())
+        .filter(|value: &&[u8]| !value.is_empty() && *value != b"auto")
+        .unwrap_or(b"#");
+    let mut line = Vec::new();
+    loop {
+        cancellation.check()?;
+        line.clear();
+        if reader
+            .read_until(b'\n', &mut line)
+            .context("read MERGE_MSG subject")?
+            == 0
+        {
+            return Ok(Some(MergeContext { subject: None }));
+        }
+        if line.starts_with(prefix) || line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let subject = String::from_utf8_lossy(&line)
+            .trim()
+            .replace(['\r', '\0'], " ");
+        return Ok(Some(MergeContext {
+            subject: Some(subject),
+        }));
+    }
 }
 
 fn tracking_commit(
@@ -346,9 +412,45 @@ fn read_config(workspace: &Path) -> Result<Option<Vec<u8>>> {
 
 #[cfg(test)]
 mod tests {
-    use forge_git::test_support::{commit_index, init_repository, set_identity};
+    use forge_git::test_support::{
+        add_detached_worktree, commit_index, init_repository, set_identity,
+    };
 
     use super::*;
+
+    #[tokio::test]
+    async fn merge_preview_belongs_to_the_linked_worktree_until_merge_head_disappears() -> Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        init_repository(root);
+        set_identity(root);
+        let commit = commit_index(root, "initial");
+        let linked = root.join("linked");
+        add_detached_worktree(root, &linked, commit);
+        let admin = gix::open(&linked)?.git_dir().to_owned();
+        std::fs::write(root.join(".git/MERGE_MSG"), "unrelated main-worktree draft")?;
+        std::fs::write(admin.join("MERGE_HEAD"), format!("{commit}\n"))?;
+        let service = StatusContextService::new(Arc::new(RepositoryStore::default()));
+        assert!(service.collect(root.to_owned()).await?.merge.is_none());
+        assert_eq!(
+            service.collect(linked.clone()).await?.merge,
+            Some(MergeContext { subject: None })
+        );
+        std::fs::write(
+            admin.join("MERGE_MSG"),
+            "\r\n# comment\r\nMerge topic\r\n\r\nBody\r\n# Conflicts:\r\n#\tfile\r\n",
+        )?;
+        assert_eq!(
+            service.collect(linked.clone()).await?.merge,
+            Some(MergeContext {
+                subject: Some("Merge topic".into())
+            })
+        );
+        std::fs::remove_file(admin.join("MERGE_HEAD"))?;
+        assert!(service.collect(linked).await?.merge.is_none());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn context_preserves_exact_commit_targets_and_repository_config() -> Result<()> {

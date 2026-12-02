@@ -318,12 +318,32 @@ async fn opening_publishes_all_headers_without_bodies_then_demand_adds_exact_row
     assert_eq!(diff.usage().active_jobs, 0);
     let record = file(&snapshot, "sample.txt", None);
     assert_eq!(record.change, "modified");
+    assert_eq!(record.stats, StatusStatistics::Unknown);
+    assert_eq!(timing.repository_observation.line_stats_source_reads, 0);
+    let target = crate::protocol::CountTarget {
+        id: record.id,
+        generation: record.generation,
+    };
+    let count = service
+        .line_counts(&snapshot.document, vec![target])
+        .await
+        .unwrap();
     assert_eq!(
-        record.stats,
+        count[0].stats,
         StatusStatistics::Exact {
             added: 1,
             deleted: 1
         }
+    );
+    assert!(
+        service
+            .line_counts(&snapshot.document, vec![target; 101])
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        service.snapshot(&snapshot.document).await.unwrap(),
+        snapshot
     );
     assert!(
         service
@@ -347,15 +367,70 @@ async fn opening_publishes_all_headers_without_bodies_then_demand_adds_exact_row
         rows(&delivery.snapshot.unwrap()),
         vec!["@@ +1 -1", "old", "new"]
     );
-    assert_eq!(
-        service.snapshot(&snapshot.document).await.unwrap(),
-        snapshot
-    );
+    let loaded = service.snapshot(&snapshot.document).await.unwrap();
+    assert_eq!(loaded.file[0].stats, count[0].stats);
+    assert_eq!(loaded.file[0].generation, record.generation);
     let warm = service
         .demand(input(&snapshot, "sample.txt", 2, "demand"))
         .await
         .unwrap();
     assert!(warm.patch.is_none() && warm.snapshot.is_none());
+}
+
+#[tokio::test]
+async fn count_pages_separate_staged_and_worktree_sources_and_reject_stale_handles() {
+    use crate::protocol::CountTarget;
+    let (directory, service, _, _) = fixture().await;
+    let path = directory.path().join("sample.txt");
+    std::fs::write(&path, "one\ntwo\n").unwrap();
+    stage(directory.path(), &["sample.txt"]);
+    std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+    let (inventory, timing) = service
+        .open_with_timing(DocumentId("counts".into()), directory.path().to_owned())
+        .await
+        .unwrap();
+    assert_eq!(timing.repository_observation.line_stats_source_reads, 0);
+    let target = |section| {
+        let file = file(&inventory, "sample.txt", Some(section));
+        CountTarget {
+            id: file.id,
+            generation: file.generation,
+        }
+    };
+    let staged = target(StatusSection::Staged);
+    let unstaged = target(StatusSection::Unstaged);
+    let page = service
+        .line_counts(&inventory.document, vec![staged, unstaged])
+        .await
+        .unwrap();
+    assert_eq!(
+        page[0].stats,
+        StatusStatistics::Exact {
+            added: 2,
+            deleted: 1
+        }
+    );
+    assert_eq!(
+        page[1].stats,
+        StatusStatistics::Exact {
+            added: 1,
+            deleted: 0
+        }
+    );
+
+    std::fs::write(&path, "replacement\n").unwrap();
+    let stale = service
+        .line_counts(&inventory.document, vec![unstaged])
+        .await
+        .unwrap();
+    assert_eq!(stale[0].stats, StatusStatistics::Unknown);
+    service.refresh(&inventory.document).await.unwrap();
+    let page = service
+        .line_counts(&inventory.document, vec![staged, unstaged])
+        .await
+        .unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].target.id, staged.id);
 }
 
 #[tokio::test]
@@ -440,10 +515,15 @@ fn invalidated_body_demand_remains_retryable_after_unchanged_refresh() {
     runtime.block_on(async {
         for cached_analysis in [true, false] {
             let (directory, service, _, _) = fixture().await;
-            let snapshot = service
-                .open(DocumentId("retry-body".into()), directory.path().to_owned())
-                .await
-                .unwrap();
+            let id = DocumentId("retry-body".into());
+            let snapshot = if cached_analysis {
+                service
+                    .open_local(id, directory.path().join("sample.txt"))
+                    .await
+                    .unwrap()
+            } else {
+                service.open(id, directory.path().to_owned()).await.unwrap()
+            };
             let owner = service.get(&snapshot.document).unwrap();
             let repository = Arc::clone(&owner.lock().await.repository);
             if !cached_analysis {
@@ -752,10 +832,19 @@ async fn linked_status_diff_controls_publish_matching_bodies_and_protocol_fixtur
         )
         .await
         .unwrap();
+    let mut updates = service.subscribe_updates();
     let parent_full = service
         .demand(input(&initial, "sample.rs", 1, "demand"))
         .await
         .unwrap();
+    assert!(matches!(
+        updates.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    assert_eq!(
+        parent_full.file_record.as_ref().unwrap().id,
+        parent_full.file
+    );
     let child_full = service
         .demand(input(&child_initial, "sample.rs", 1, "demand"))
         .await

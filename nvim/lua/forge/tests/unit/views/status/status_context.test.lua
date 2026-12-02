@@ -120,6 +120,40 @@ T["status_context"] = function()
   assert(owner.about == closed_about, "closed context adopted generation")
 end
 
+T["merge_refresh_releases_about_and_rejects_late_draft"] = function()
+  local info = { workspace = "fixture" }
+  local pending, presentation, releases = {}, nil, 0
+  local ai = require("forge.integrations.ai_commit")
+  ai.ensure = function(_, _, callback)
+    pending[#pending + 1] = callback
+    return function() releases = releases + 1 end
+  end
+  require("forge.integrations.gh").current_pr_async = function() end
+  local owner = require("forge.views.status.status_context").attach({
+    document_id = "merge-refresh", workspace = info.workspace,
+    is_alive = function() return true end, capture_input = function() end, is_input_current = function() return true end,
+    get_info = function() return info end, get_about_source = function() return { file = {} } end,
+    present = function(value) presentation = value end,
+  })
+  MiniTest.finally(function() owner.close() end)
+  owner.refresh()
+  info.merge = { subject = "Merge topic" }
+  owner.refresh()
+  pending[1]({ state = "ready", message = "old cached draft" })
+  owner.refocus()
+  eq({ #pending, releases, presentation.about.text }, { 1, 1, "Merge topic" })
+  owner.generate_about(true)
+  pending[2]({ state = "ready", message = "explicit rewrite" })
+  owner.refresh()
+  eq(presentation.about.text, "explicit rewrite")
+  info.merge = {}
+  owner.refresh()
+  eq(presentation.about.text, "Merge in progress")
+  info.merge = nil
+  owner.refresh()
+  eq(#pending, 3)
+end
+
 T["status_pr_cache"] = function()
   local context = require("forge.views.status.status_context")
   local gh = require("forge.integrations.gh")

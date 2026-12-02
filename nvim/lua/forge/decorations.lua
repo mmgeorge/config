@@ -121,6 +121,30 @@ vim.api.nvim_set_decoration_provider(namespace, {
     local node = location and session.sequence.node[location.block]
     if not location or not node then return end
     local relative = location.position.row
+    if relative == 0 and session.source_entry then
+      local header = session.source_entry[node.id]
+      if header and header.compact then
+        local column = 0
+        for _, chunk in ipairs(header.chunk[1]) do
+          local finish = column + #chunk[1]
+          if finish > column then
+            vim.api.nvim_buf_set_extmark(buffer, namespace, row, column, {
+              end_col = finish, hl_group = chunk[2], priority = 110, ephemeral = true,
+            })
+          end
+          column = finish
+        end
+      end
+    end
+    if relative == 0 and session.inventory and session.inventory.cursor_counts then
+      local header = session.source_entry[node.id]
+      local model = header and header.kind == "file" and session.file[header.file]
+      if model and model.count and #model.count > 0 and model.record.stats.state == "unknown" then
+        vim.api.nvim_buf_set_extmark(buffer, namespace, row, 0, {
+          virt_text = model.count, virt_text_pos = "eol", ephemeral = true,
+        })
+      end
+    end
     local prefix = location.display_indent or 0
     local row_layout = node.entry.row_layout[relative]
     local continuation = row_layout and row_layout.continuation

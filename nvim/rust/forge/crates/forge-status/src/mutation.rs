@@ -1464,29 +1464,6 @@ impl StatusService {
         Ok(updates)
     }
 
-    /// Publish revised counts as an inventory update without changing the file generation.
-    pub(crate) fn publish_body_statistics(
-        &self,
-        document: &mut StatusDocument,
-        before: &crate::StatusSnapshot,
-        selection: SelectionVersion,
-        started: Instant,
-    ) -> Result<()> {
-        document.revision = document.revision.next()?;
-        remember(document, selection);
-        let _ = self.mutation.event.send(Arc::new(StatusUpdate {
-            document: document.id.clone(),
-            delta: crate::reconcile::delta(before, &document.snapshot()),
-            body: Vec::new(),
-            operation_id: 0,
-            phase: "statistics",
-            diagnostic: Vec::new(),
-            elapsed_us: started.elapsed().as_micros(),
-            resync: false,
-        }));
-        Ok(())
-    }
-
     pub(crate) fn queue_context(&self, document: &mut StatusDocument) {
         for file in document.file.values_mut() {
             if file.context_requested
@@ -1803,8 +1780,8 @@ impl StatusService {
                         .into(),
                 );
                 if let Some(repository) = state.repository.clone() {
-                    match repository.observe(&self.store).await {
-                        Ok(observation) => {
+                    match repository.observe_inventory(&self.store).await {
+                        Ok((observation, _)) => {
                             let owner: Vec<_> = self
                                 .document
                                 .lock()
@@ -2051,6 +2028,7 @@ fn preserve_identity(
             correspondence.insert(raw.id, *next);
             if let Some(target) = previous.hunk.get(&raw.id) {
                 file.hunk.insert(*next, target.clone());
+                file.published_targets.push(target.clone());
                 document.hunk.insert(
                     target.clone(),
                     crate::document::HunkTarget {
@@ -2076,6 +2054,7 @@ fn preserve_identity(
                     && group.raw_ids.iter().all(|raw| mapped.contains(raw))
             }) {
                 file.group.insert(index, identity.clone());
+                file.published_targets.push(identity.target.clone());
                 document.hunk.insert(
                     identity.target.clone(),
                     crate::document::HunkTarget {
@@ -2103,6 +2082,7 @@ fn reset_body(document: &mut StatusDocument, file: &mut FileTarget) -> Result<()
     file.source_view = None;
     file.source_statistics = None;
     file.hunk.clear();
+    file.published_targets.clear();
     file.group.clear();
     file.source_row.clear();
     file.changed_row.clear();
@@ -2508,10 +2488,12 @@ mod tests {
             } else {
                 "sample.txt"
             };
-            let snapshot = service
-                .open(DocumentId("late-invalidation".into()), root.to_owned())
-                .await
-                .unwrap();
+            let id = DocumentId("late-invalidation".into());
+            let snapshot = if use_prepared {
+                service.open_local(id, root.join(path)).await.unwrap()
+            } else {
+                service.open(id, root.to_owned()).await.unwrap()
+            };
             let owner = service.get(&snapshot.document).unwrap();
             let (repository, record, section, prepared, projected) = {
                 let document = owner.lock().await;

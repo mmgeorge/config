@@ -121,6 +121,9 @@ matches on disk before editing an unsaved buffer.
 | `:ForgeDiffCompactPreview!` | Bang | Preview the compacted staged diff |
 
 `:ForgeStatus` opens in a new tab, preserving the invoking window and its buffer.
+It lists changed paths without waiting for line counts. The `+/-` suffixes fill in
+as you move the cursor, in batches of up to 100 files. Jumping to a distant file
+does not load counts for all the files in between.
 If its buffer is already displayed, the command focuses that tab.
 Press `?` to see commands sorted by key sequence.
 
@@ -140,11 +143,11 @@ diff. Saved new files appear under **Unstaged changes**.
 
 | Key | Action |
 | --- | --- |
-| `a` | Make the stash under the cursor active |
+| `<Enter>` | Make the stash under the cursor active |
 | `Z` | Move a file, hunk, or Visual selection of changed lines into the active stash |
 | `z n` | Name a new active stash |
 | `z a` | Apply the stash under the cursor and keep it |
-| `P` | Pop the stash under the cursor |
+| `zp` | Pop the stash under the cursor |
 | `J` | Confirm and drop the stash under the cursor or the highlighted stash headings |
 | `z u` | Move a file, hunk, or Visual selection from an unfolded stash into the checkout |
 
@@ -283,6 +286,12 @@ those changes. Saved timeline diffs use captured checkpoint sources, and opening
 their source view preserves that historical comparison after worktree edits.
 
 ## Generated commit messages
+
+During a merge, **About** shows the subject Git prepared for this worktree.
+Forge skips automatic AI generation, even after you resolve all conflicts.
+Opening the commit editor preserves Git's full message, including changes
+made by `prepare-commit-msg`. Press `Ctrl-A` in the editor only if you want
+an AI rewrite.
 
 Automatic About drafts use only staged changes when any exist. With no staged
 changes, they use unstaged tracked changes and untracked files, excluding ignored

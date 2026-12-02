@@ -7,6 +7,7 @@ local task_by_thread = setmetatable({}, { __mode = "k" })
 ---@field units integer
 ---@field slices integer
 ---@field maximum_ms number
+---@field work_ms number
 ---@field maximum_prepare_ms number
 ---@field maximum_commit_ms number
 ---@field atomic_ms number
@@ -51,7 +52,7 @@ end
 ---@param after_slice? fun() Records the owner's source identity after its own writes.
 function M.run(work, alive, done, after_slice)
   local thread = coroutine.create(work)
-  local task = { alive = alive, started = 0, units = 0, slices = 0, maximum_ms = 0,
+  local task = { alive = alive, started = 0, units = 0, slices = 0, maximum_ms = 0, work_ms = 0,
     atomic_ms = 0, maximum_prepare_ms = 0, maximum_commit_ms = 0 }
   task_by_thread[thread] = task
   local advance
@@ -65,6 +66,7 @@ function M.run(work, alive, done, after_slice)
     local accepted, result = coroutine.resume(thread)
     task.slices = task.slices + 1
     local elapsed = (vim.uv.hrtime() - task.started) / 1e6
+    task.work_ms = task.work_ms + elapsed
     task.maximum_ms = math.max(task.maximum_ms, elapsed)
     task.maximum_prepare_ms = math.max(task.maximum_prepare_ms, elapsed - task.atomic_ms)
     if after_slice then after_slice() end
