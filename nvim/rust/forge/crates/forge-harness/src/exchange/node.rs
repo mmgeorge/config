@@ -216,6 +216,9 @@ pub struct ExchangeInput {
     /// What the provider has reported about this input joining its running turn.
     #[serde(default, skip_serializing_if = "InputConsumption::is_consumed")]
     pub consumption: InputConsumption,
+    /// Observed read time when the provider had already completed its final response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) follow_up_at_ms: Option<i64>,
 }
 
 impl ExchangeInput {

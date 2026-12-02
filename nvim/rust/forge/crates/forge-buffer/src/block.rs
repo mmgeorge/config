@@ -247,7 +247,10 @@ impl BlockMetadata {
     fn allocated_bytes(&self) -> usize {
         use std::mem::size_of;
         self.prompt_input_id.as_ref().map_or(0, String::capacity)
-            + self.transcript_exchange.as_ref().map_or(0, String::capacity)
+            + self
+                .transcript_exchange
+                .as_ref()
+                .map_or(0, String::capacity)
             + self
                 .content_node
                 .as_ref()

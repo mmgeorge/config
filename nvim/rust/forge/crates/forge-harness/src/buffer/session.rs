@@ -827,7 +827,10 @@ impl SessionPresentation {
             open.sections.register(view.clone());
             open.input.entry(view).or_insert(InputSequence(0));
             return Ok(PresentationOpen {
-                exchange_speed: timeline_speed(self.timeline.entry_list(), open.agent_scope.as_deref()),
+                exchange_speed: timeline_speed(
+                    self.timeline.entry_list(),
+                    open.agent_scope.as_deref(),
+                ),
                 diff_view: open.diff.view.committed(),
                 status: open.status.snapshot(),
                 syntax_pending: syntax_pending(open),
@@ -999,7 +1002,8 @@ impl SessionPresentation {
             .map(|due_ms| due_ms.saturating_sub(now_ms).max(0) as u64);
         let open = self.document(document)?;
         let current = open.sections.document.document.revision();
-        let exchange_speed = timeline_speed(self.timeline.entry_list(), open.agent_scope.as_deref());
+        let exchange_speed =
+            timeline_speed(self.timeline.entry_list(), open.agent_scope.as_deref());
         ensure!(
             revision <= current,
             "transcript revision is ahead of its native owner"
@@ -3740,6 +3744,7 @@ mod tests {
             comment: Vec::new(),
             checklist: None,
             closed_input_consumption: Vec::new(),
+            follow_up_anchors: Default::default(),
 
             question: crate::exchange::ExchangeQuestion::None,
             clock: crate::exchange::ExchangeClock::Paused { elapsed_ms: 1 },

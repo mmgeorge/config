@@ -106,6 +106,7 @@ function HarnessSnapshot.apply(state, result)
   if buffer and vim.api.nvim_buf_is_valid(buffer)
     and (vim.b[buffer].forge_transcript_guides ~= false) ~= state.show_transcript_guides then
     vim.b[buffer].forge_transcript_guides = state.show_transcript_guides
+    require("forge.render.harness.markdown").refresh_guides(buffer)
     vim.api.nvim__redraw({ buf = buffer, valid = false, flush = false })
   end
   state.ask_model = result.ask_model or {}

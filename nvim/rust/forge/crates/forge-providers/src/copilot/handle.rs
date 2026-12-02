@@ -1489,7 +1489,10 @@ mod tests {
         assert_eq!(windows("partially-sized"), partial);
         assert_eq!(
             windows("missing-output"),
-            [("default", Some(168_000)), ("long_context", Some(1_068_000))]
+            [
+                ("default", Some(168_000)),
+                ("long_context", Some(1_068_000))
+            ]
         );
         client.stop().await.unwrap();
         peer.collected().await;

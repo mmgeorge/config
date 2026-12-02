@@ -676,11 +676,10 @@ impl SqliteStore {
                 SELECT 1 FROM json_each(exchange_record.payload, '$.turn') AS provider_turn \
                 WHERE json_extract(provider_turn.value, '$.provider.thread_id')=?2 \
                 AND json_extract(provider_turn.value, '$.provider.turn_id')=?3 \
-                AND json_extract(provider_turn.value, '$.provider.scope.invocation_id')=?6 \
-                AND json_extract(provider_turn.value, '$.provider.scope.thread_id')=?7) LIMIT 1",
+                AND json_extract(provider_turn.value, '$.provider.scope.thread_id')=?6) LIMIT 1",
                 params![session_id, address.thread_id.as_str(), address.turn_id.as_str(),
                     address.scope.exchange_id.as_str(), address.scope.owner().agent_id().as_str(),
-                    address.scope.invocation_id.as_str(), address.scope.thread_id.as_str()],
+                    address.scope.thread_id.as_str()],
             )?
             .pop())
     }
@@ -1591,6 +1590,7 @@ pub(crate) mod test {
             comment: Vec::new(),
             checklist: None,
             closed_input_consumption: Vec::new(),
+            follow_up_anchors: Default::default(),
 
             question: crate::exchange::ExchangeQuestion::None,
             clock: crate::exchange::ExchangeClock::Running {

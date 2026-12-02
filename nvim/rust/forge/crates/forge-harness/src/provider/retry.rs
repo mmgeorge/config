@@ -624,7 +624,7 @@ mod tests {
         InvocationScope {
             thread_id: forge_provider_api::ThreadId::from(ThreadOwner::root("retry-fixture")),
             exchange_id: "exchange".into(),
-            invocation_id: "invocation".into(),
+            turn_id: forge_provider_api::TurnId::new("invocation").unwrap(),
         }
     }
 
@@ -720,7 +720,7 @@ mod tests {
                 assert!(retry_updates[2].is_none());
                 assert_eq!(retry_scopes[0], scope());
                 assert_eq!(retry_scopes[1], scope());
-                assert_ne!(retry_scopes[2].invocation_id, scope().invocation_id);
+                assert_ne!(retry_scopes[2].turn_id, scope().turn_id);
                 assert_eq!(retry_scopes[2].owner(), scope().owner());
                 assert_eq!(retry_scopes[2].exchange_id, scope().exchange_id);
             }

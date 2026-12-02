@@ -31,27 +31,29 @@ macro_rules! execution_identity {
 pub use crate::agent::AgentId;
 execution_identity!(ExchangeId);
 execution_identity!(TaskId);
-execution_identity!(InvocationId);
+pub use crate::identity::TurnId;
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct InvocationScope {
     /// Identify the host conversation that owns this invocation.
     pub thread_id: crate::ThreadId,
     pub exchange_id: ExchangeId,
-    pub invocation_id: InvocationId,
+    /// Identify the host-admitted response cycle.
+    pub turn_id: TurnId,
 }
 
 impl InvocationScope {
     /// Resolve the host response-cycle identity independently of native turn numbering.
     pub fn turn_id(&self) -> Result<crate::TurnId, crate::identity::IdentityError> {
-        crate::TurnId::new(self.invocation_id.as_str())
+        crate::TurnId::new(self.turn_id.as_str())
     }
 
     pub fn new(thread_id: impl Into<crate::ThreadId>, exchange_id: impl Into<ExchangeId>) -> Self {
         Self {
             thread_id: thread_id.into(),
             exchange_id: exchange_id.into(),
-            invocation_id: uuid::Uuid::new_v4().to_string().into(),
+            turn_id: TurnId::new(uuid::Uuid::new_v4().to_string())
+                .expect("generated UUID is nonempty"),
         }
     }
 }

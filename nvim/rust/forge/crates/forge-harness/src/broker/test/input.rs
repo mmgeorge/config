@@ -557,6 +557,8 @@ async fn finalization_publishes_the_stopped_clock_before_the_settled_exchange() 
 enum ConsumptionReport {
     /// The provider echoes the input once its response begins, after acknowledgement.
     AfterAcknowledgement,
+    /// The provider finishes the original answer before reading the steer.
+    AfterAnswer,
     /// The provider echoes the input before it acknowledges receipt.
     BeforeAcknowledgement,
     /// The provider covers the input in its terminal result without ever echoing it.
@@ -647,7 +649,21 @@ async fn steered_publications(
                 }
                 crate::provider::test_support::wait_gate(&release).await?;
                 let covered = steered.lock().unwrap().clone().expect("steered input");
-                if report == ConsumptionReport::AfterAcknowledgement {
+                if report == ConsumptionReport::AfterAnswer {
+                    for event in completed_message(
+                        &address,
+                        "first-response",
+                        crate::provider::TestMessageContent::Response,
+                        "Original answer",
+                    ) {
+                        sink.send_wait(crate::provider::test_support::activity(event)?)
+                            .await?;
+                    }
+                }
+                if matches!(
+                    report,
+                    ConsumptionReport::AfterAcknowledgement | ConsumptionReport::AfterAnswer
+                ) {
                     // A repeated report under a new item must not publish the prompt twice.
                     for item in ["echo", "echo-again"] {
                         for event in echo(&address, item, &covered) {
@@ -752,6 +768,41 @@ async fn steered_publications(
     release.add_permits(1);
     let (broker, result) = running.await?;
     result?;
+    if report == ConsumptionReport::AfterAnswer {
+        let reader = crate::storage::inspection::SessionReader::open(data.path())?;
+        let mut history = Vec::new();
+        reader.exchanges(&broker.session, |exchange| {
+            history.push((exchange.id, exchange.prompt));
+            Ok(())
+        })?;
+        assert_eq!(
+            history
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>(),
+            ["initial request", "prefer the short form"]
+        );
+        assert_ne!(history[0].0, history[1].0);
+        for ((id, prompt), answer) in history.iter().zip(["Original answer", "Short form"]) {
+            let exchange = reader.exchange(&broker.session.id, id)?;
+            assert_eq!(&exchange.prompt, prompt);
+            assert_eq!(
+                exchange
+                    .turn
+                    .iter()
+                    .flat_map(|turn| turn.messages())
+                    .map(|message| message.text())
+                    .collect::<Vec<_>>(),
+                [answer]
+            );
+        }
+        assert!(
+            reader
+                .exchange(&broker.session.id, &history[1].0)?
+                .checkpoint_before
+                .is_none()
+        );
+    }
     let exchange = broker
         .store
         .list_exchange(&broker.session.id)?
@@ -794,6 +845,49 @@ async fn steering_consumption_publishes_its_prompt_once() -> Result<()> {
     assert_eq!(
         steered_row(&exchange),
         (crate::exchange::InputConsumption::Consumed, true)
+    );
+    Ok(())
+}
+
+/// Open a distinct history exchange when the same native turn reads a steer after its answer.
+#[tokio::test]
+async fn steering_consumed_after_an_answer_opens_a_history_exchange() -> Result<()> {
+    let (prompts, _, exchange) = steered_publications(ConsumptionReport::AfterAnswer).await?;
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(exchange.turn.len(), 1);
+    let projected = crate::buffer::projection::project(
+        crate::buffer::projection::ProjectionSource::Exchange(&exchange),
+        &forge_buffer::width::WidthProfile::default(),
+        100,
+        false,
+        &std::collections::HashMap::new(),
+        &std::collections::HashMap::new(),
+        &mut crate::buffer::identity::DisplayRegistry::default(),
+    )?;
+    let ids = projected
+        .entry
+        .block
+        .iter()
+        .map(|block| block.id.0.as_str())
+        .collect::<Vec<_>>();
+    for suffix in [":prompt", ":summary"] {
+        assert_eq!(
+            ids.iter().filter(|id| id.ends_with(suffix)).count(),
+            2,
+            "{ids:?}"
+        );
+    }
+    let prompt_owners = projected
+        .entry
+        .block
+        .iter()
+        .filter(|block| block.id.0.ends_with(":prompt"))
+        .map(|block| block.metadata.transcript_exchange.as_deref())
+        .collect::<Vec<_>>();
+    let follow_up = exchange.conversation_exchanges().last().unwrap();
+    assert_eq!(
+        prompt_owners,
+        [Some(exchange.id.as_str()), Some(follow_up.id.as_str())]
     );
     Ok(())
 }

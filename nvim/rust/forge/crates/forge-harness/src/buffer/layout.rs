@@ -138,7 +138,11 @@ impl<'exchange> ExchangeLayout<'exchange> {
             }
         }
         let mut continuation = activity.split_off(response_position);
+        let mut current_turn = response_turn;
         continuation.retain(|node| {
+            if let ExchangeNode::TurnContent { turn_id, .. } = node {
+                current_turn = Some(turn_id.as_str());
+            }
             let owned_activity = match node {
                 ExchangeNode::AgentReference { .. } | ExchangeNode::TimelineEvent { .. } => true,
                 ExchangeNode::SkillRead { turn_id, .. }
@@ -148,6 +152,20 @@ impl<'exchange> ExchangeLayout<'exchange> {
                     item: TurnItem::Tool { .. },
                     ..
                 } => Some(turn_id.as_str()) == response_turn,
+                ExchangeNode::ExchangeInput { prompt } => {
+                    // Streaming prose can start before a steer that the provider reads before
+                    // completing the answer. The steer stays in Thought in that case.
+                    current_turn == response_turn
+                        && prompt.submission_id.is_some()
+                        && prompt.consumption.is_consumed()
+                        && prompt.follow_up_at_ms.is_none()
+                        && matches!(
+                            &prompt.intent,
+                            crate::exchange::InputIntent::User {
+                                content: crate::input::UserInputContent::UserText { .. }
+                            }
+                        )
+                }
                 _ => false,
             };
             if owned_activity {
@@ -157,13 +175,12 @@ impl<'exchange> ExchangeLayout<'exchange> {
                 true
             }
         });
-        // A settled exchange folds its activity under its heading, and a stop or an abandoned
-        // draft can leave no response to end that activity, so a steer drawn inside the fold
-        // would vanish from the transcript. The user's own message is never folded away: once the
-        // exchange settles, steering that preceded the response is drawn below the heading.
+        // Keep confirmed native steers in Thought. An input without a confirmed read has no
+        // position in the provider's activity, so settling still exposes its text separately.
         let steering = if exchange.is_finished() {
             let (steering, remaining) = activity.into_iter().partition(|node| {
-                matches!(node, ExchangeNode::ExchangeInput { prompt } if matches!(
+                matches!(node, ExchangeNode::ExchangeInput { prompt } if (prompt.submission_id.is_none()
+                    || !prompt.consumption.is_consumed()) && matches!(
                     &prompt.intent,
                     crate::exchange::InputIntent::User {
                         content: crate::input::UserInputContent::UserText { .. }
@@ -403,14 +420,17 @@ mod test {
         Ok(())
     }
 
-    /// A steer consumed before the response stays visible once its exchange settles and the
-    /// heading folds the activity that preceded the response.
+    /// A steer consumed before the response stays in Thought after the exchange settles.
     #[test]
-    fn a_steer_consumed_before_the_response_stays_visible_after_settlement() -> anyhow::Result<()> {
+    fn a_steer_consumed_before_the_response_stays_in_thought() -> anyhow::Result<()> {
         let mut exchange = running_exchange()?;
         let turn = address(&exchange, "turn");
         exchange.start_turn(turn.clone(), 0)?;
         let text = "Also end your final answer with the word anchor.";
+        exchange.observe_event(
+            &message(&turn, "answer", Some(AgentMessageRole::Response), "Done."),
+            1,
+        )?;
         let submission = acknowledge_steer(&mut exchange, &turn, text)?;
         exchange.observe_event(
             &item_event(
@@ -439,15 +459,6 @@ mod test {
             4,
         )?;
         exchange.observe_event(
-            &message(
-                &turn,
-                "answer",
-                Some(AgentMessageRole::Response),
-                "Done. anchor",
-            ),
-            5,
-        )?;
-        exchange.observe_event(
             &crate::turn::test_support::message_completed(&turn, "answer", "Done. anchor"),
             5,
         )?;
@@ -463,14 +474,15 @@ mod test {
         )?;
         exchange.finish(ExchangeOutcome::Complete, 7)?;
         let rows = visible_rows(&exchange)?;
-        let steer = rows.iter().position(|row| row.contains(text));
-        let answer = rows.iter().position(|row| row.contains("Done. anchor"));
-        assert_eq!(
-            rows.iter().filter(|row| row.contains(text)).count(),
-            1,
+        assert!(
+            rows.iter().any(|row| row.contains("Done. anchor")),
             "{rows:#?}"
         );
-        assert!(steer < answer, "{rows:#?}");
+        assert!(!rows.iter().any(|row| row.contains(text)), "{rows:#?}");
+        let layout = super::ExchangeLayout::new(&exchange)?;
+        assert!(layout.activity.iter().any(|node| matches!(
+            node, crate::exchange::ExchangeNode::ExchangeInput { prompt } if prompt.text == text
+        )));
         Ok(())
     }
 }

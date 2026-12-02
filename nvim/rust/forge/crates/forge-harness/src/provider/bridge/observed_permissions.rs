@@ -40,7 +40,7 @@ impl ObservedPermissionAuthority {
             host.observed_authorities
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&scope.invocation_id)
+                .get(&scope.turn_id)
                 .is_some_and(|authority| authority.root == self.root)
         })
     }
@@ -65,7 +65,7 @@ impl ObservedPermissionAuthority {
         let mut seen = std::collections::HashSet::new();
         while chain.last().ok_or_else(rejected)?.parent() != &self.root {
             let parent = chain.last().ok_or_else(rejected)?.parent();
-            if !seen.insert(parent.invocation_id.clone()) {
+            if !seen.insert(parent.turn_id.clone()) {
                 return Err(rejected());
             }
             chain.push(ownership.observed_child(
@@ -144,7 +144,7 @@ impl ObservedPermissionAuthority {
                 .observed_authorities
                 .lock()
                 .map_err(|_| rejected())?
-                .get(&parent.invocation_id)
+                .get(&parent.turn_id)
                 .is_some_and(|authority| authority.root == self.root)
         {
             return Err(rejected());
@@ -169,7 +169,7 @@ impl ObservedPermissionAuthority {
         let mut authorities = host.observed_authorities.lock().map_err(|_| rejected())?;
         let context = template.fork_observed(association, sink)?;
         contexts.insert(turn_id, context.clone());
-        authorities.insert(scope.invocation_id.clone(), Arc::new(self.clone()));
+        authorities.insert(scope.turn_id.clone(), Arc::new(self.clone()));
         Ok(context)
     }
 }

@@ -243,14 +243,21 @@ async fn checkpoint_diff_preserves_empty_file_additions_and_deletions() -> Resul
     let objects = ObjectStore::open(data.path())?;
     let repositories = Arc::new(RepositoryStore::default());
     let checkpoint = GitCheckpoint::new(repository.path());
-    let before = checkpoint.capture(&objects, &repositories, "empty", 1).await?;
+    let before = checkpoint
+        .capture(&objects, &repositories, "empty", 1)
+        .await?;
     fs::write(repository.path().join("empty.txt"), "")?;
-    let after = checkpoint.capture(&objects, &repositories, "empty", 2).await?;
+    let after = checkpoint
+        .capture(&objects, &repositories, "empty", 2)
+        .await?;
     let engine = DiffEngine::new(Default::default(), 1);
     let addition = checkpoint_diff(&objects, &repositories.reads, &engine, &before, &after).await?;
     let deletion = checkpoint_diff(&objects, &repositories.reads, &engine, &after, &before).await?;
     assert!(addition.contains("new file mode 100644\n"), "{addition}");
-    assert!(deletion.contains("deleted file mode 100644\n"), "{deletion}");
+    assert!(
+        deletion.contains("deleted file mode 100644\n"),
+        "{deletion}"
+    );
     assert!(!addition.contains("@@") && !deletion.contains("@@"));
     Ok(())
 }
@@ -266,15 +273,22 @@ async fn checkpoint_diff_preserves_mode_only_changes() -> Result<()> {
     let objects = ObjectStore::open(data.path())?;
     let repositories = Arc::new(RepositoryStore::default());
     let checkpoint = GitCheckpoint::new(repository.path());
-    let before = checkpoint.capture(&objects, &repositories, "mode", 1).await?;
+    let before = checkpoint
+        .capture(&objects, &repositories, "mode", 1)
+        .await?;
     fs::set_permissions(
         repository.path().join("tracked.txt"),
         fs::Permissions::from_mode(0o755),
     )?;
-    let after = checkpoint.capture(&objects, &repositories, "mode", 2).await?;
+    let after = checkpoint
+        .capture(&objects, &repositories, "mode", 2)
+        .await?;
     let engine = DiffEngine::new(Default::default(), 1);
     let diff = checkpoint_diff(&objects, &repositories.reads, &engine, &before, &after).await?;
-    assert!(diff.contains("old mode 100644\nnew mode 100755\n"), "{diff}");
+    assert!(
+        diff.contains("old mode 100644\nnew mode 100755\n"),
+        "{diff}"
+    );
     assert!(!diff.contains("@@"));
     Ok(())
 }

@@ -22,7 +22,8 @@ pub(crate) fn address(exchange: &Exchange, turn_id: &str) -> TurnAddress {
             .expect("fixture owner is registered"),
         ),
         exchange_id: exchange.id.clone().into(),
-        invocation_id: format!("{}:invocation:{turn_id}", exchange.id).into(),
+        turn_id: forge_provider_api::TurnId::new(format!("{}:invocation:{turn_id}", exchange.id))
+            .unwrap(),
     };
     TurnAddress {
         thread_id: scope.owner().thread_id(),

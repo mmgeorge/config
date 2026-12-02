@@ -39,7 +39,7 @@ local METADATA_FIELD = {
   source_bytes = true, result_bytes = true, file_count = true, hunk_count = true, changed_lines = true,
   added = true, deleted = true, phase = true, source = true, operation = true, operation_id = true,
   request_id = true, session_id = true, provider = true, method = true, event_type = true,
-  command_id = true, binding_id = true, invocation_id = true, attempt_id = true,
+  command_id = true, binding_id = true, turn_id = true, attempt_id = true,
   consumed_sequence = true, event_sequence = true, outcome = true,
   status = true, code = true, enabled = true, cached = true, cancelled = true, generation = true,
   revision = true, queue_bytes = true, queue_count = true, active_jobs = true, retained_bytes = true,

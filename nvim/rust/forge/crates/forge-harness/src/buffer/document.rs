@@ -459,8 +459,8 @@ impl TranscriptDocument {
                 );
                 let exchange = &self
                     .document
-                    .block(&self.entry[index].first)
-                    .context("tool body entry lost its first block")?
+                    .block(&anchor)
+                    .context("tool body anchor is missing")?
                     .metadata
                     .transcript_exchange;
                 for block in &mut block {

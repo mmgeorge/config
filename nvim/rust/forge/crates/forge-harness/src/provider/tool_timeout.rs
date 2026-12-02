@@ -697,7 +697,7 @@ mod tests {
                 "session",
             )),
             exchange_id: "exchange".into(),
-            invocation_id: "invocation".into(),
+            turn_id: forge_provider_api::TurnId::new("invocation").unwrap(),
         };
         ToolAddress {
             turn: super::super::TurnAddress {

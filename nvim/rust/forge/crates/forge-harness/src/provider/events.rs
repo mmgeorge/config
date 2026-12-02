@@ -170,7 +170,7 @@ impl HarnessEventSink {
             .ok_or_else(|| self.mismatch(invocation.clone().into()))?;
         if original.owner() != invocation.owner()
             || original.exchange_id != invocation.exchange_id
-            || original.invocation_id == invocation.invocation_id
+            || original.turn_id == invocation.turn_id
         {
             return Err(self.mismatch(invocation.clone().into()));
         }

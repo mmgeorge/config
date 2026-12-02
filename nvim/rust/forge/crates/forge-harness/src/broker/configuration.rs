@@ -2071,7 +2071,11 @@ mod owned_tests {
         let broker =
             super::super::test::planning_question_broker(workspace.path(), data.path(), false);
         let mut exchange = crate::storage::test::running_exchange("original");
-        for (id, consumption) in [("first", "unconfirmed"), ("second", "unconfirmed"), ("read", "consumed")] {
+        for (id, consumption) in [
+            ("first", "unconfirmed"),
+            ("second", "unconfirmed"),
+            ("read", "consumed"),
+        ] {
             exchange.node_list.push(serde_json::from_value(json!({
                 "kind":"exchange_input","prompt":{"id":id,"text":"same text","created_at_ms":1,
                 "intent":{"user":{"content":{"kind":"user_text","text":"same text"}}},
@@ -2080,8 +2084,16 @@ mod owned_tests {
         }
         for _ in 0..2 {
             let input = broker.restarted_turn_input(&exchange, "Continue.".into())?;
-            assert_eq!(input.turn().restarted_steering_ids().collect::<Vec<_>>(), ["first", "second"]);
-            assert_eq!(forge_provider_api::forge::input_block(input.turn()).matches("<steering_message>").count(), 2);
+            assert_eq!(
+                input.turn().restarted_steering_ids().collect::<Vec<_>>(),
+                ["first", "second"]
+            );
+            assert_eq!(
+                forge_provider_api::forge::input_block(input.turn())
+                    .matches("<steering_message>")
+                    .count(),
+                2
+            );
         }
         Ok(())
     }

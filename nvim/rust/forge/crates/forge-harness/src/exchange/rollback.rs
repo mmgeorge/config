@@ -212,6 +212,9 @@ pub(crate) struct ExchangeRollbackReview {
     /// Why rolling back to this exchange cannot rewind the provider; absent when it can.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) rollback_unavailable: Option<String>,
+    /// Identify the stored record used to validate the latest history boundary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution_exchange_id: Option<String>,
     /// The command that started this exchange's task, which a rollback of the start returns to
     /// the composer; absent for every other exchange.
     ///
@@ -245,16 +248,41 @@ impl ExchangeRollbackReview {
                     .map(|failure| failure.to_string())
             })
             .collect::<Vec<_>>();
+        let mut extra = 0u64;
         exchanges
             .into_iter()
             .zip(unavailable)
-            .map(|(exchange, rollback_unavailable)| Self {
-                elapsed_ms: exchange.elapsed(now_ms),
-                edits: captured_edit_stats(&exchange),
-                task_command: task_command(&exchange, plan_list),
-                paused: exchange.is_parked(),
-                exchange,
-                rollback_unavailable,
+            .flat_map(|(exchange, rollback_unavailable)| {
+                let sections = if exchange.has_follow_up() {
+                    exchange.conversation_exchanges().collect::<Vec<_>>()
+                } else {
+                    vec![exchange]
+                };
+                sections
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(index, exchange)| {
+                        let unavailable = if index == 0 {
+                            rollback_unavailable.clone()
+                        } else {
+                            Some("No provider checkpoint separates these exchanges".into())
+                        };
+                        (index, exchange, unavailable)
+                    })
+            })
+            .map(|(index, mut exchange, rollback_unavailable)| {
+                extra += u64::from(index != 0);
+                exchange.ordinal += extra;
+                Self {
+                    elapsed_ms: exchange.elapsed(now_ms),
+                    edits: captured_edit_stats(&exchange),
+                    task_command: task_command(&exchange, plan_list),
+                    paused: exchange.is_parked(),
+                    execution_exchange_id: (index != 0)
+                        .then(|| exchange.execution_exchange_id().to_owned()),
+                    exchange,
+                    rollback_unavailable,
+                }
             })
             .collect()
     }

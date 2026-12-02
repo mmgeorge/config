@@ -435,6 +435,7 @@ mod tests {
             if identity == "color" {
                 exchange.node_list.push(ExchangeNode::ExchangeInput {
                     prompt: ExchangeInput {
+                        follow_up_at_ms: None,
                         id: "intervening-input".into(),
                         question: None,
                         intent: InputIntent::user_text("Keep researching".into()),

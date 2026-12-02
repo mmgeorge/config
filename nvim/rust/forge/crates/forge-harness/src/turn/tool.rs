@@ -413,6 +413,13 @@ impl ToolStore {
     pub(crate) fn iter(&self) -> impl Iterator<Item = &ToolCall> {
         self.order.iter().filter_map(|id| self.item.get(id))
     }
+
+    /// Restrict a history view to the tools requested in one conversational exchange.
+    pub(crate) fn retain_history_items(&mut self, keep: impl Fn(&str) -> bool) {
+        self.order.retain(|id| keep(id.as_str()));
+        self.item.retain(|id, _| keep(id.as_str()));
+        self.execution.retain(|id, _| keep(id.as_str()));
+    }
     /// Close unfinished foreground work without inventing tool success.
     pub(crate) fn finish(&mut self, outcome: super::TurnOutcome, now: ToolInstant) {
         for (id, execution) in &mut self.execution {

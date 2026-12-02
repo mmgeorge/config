@@ -70,6 +70,7 @@ mod settings;
 mod shutdown;
 pub(crate) use driver::ProviderObservationError;
 pub(crate) use owner::ExchangeOwner;
+mod history;
 mod record;
 mod thought;
 

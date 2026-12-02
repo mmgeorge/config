@@ -10078,6 +10078,7 @@ impl HarnessBroker {
                 comment: Vec::new(),
                 checklist: None,
                 closed_input_consumption: Vec::new(),
+                follow_up_anchors: Default::default(),
 
                 question: crate::exchange::ExchangeQuestion::None,
                 clock: crate::exchange::ExchangeClock::Running {

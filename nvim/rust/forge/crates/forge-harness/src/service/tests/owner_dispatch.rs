@@ -398,7 +398,13 @@ async fn stop_during_dispatch_acknowledges_before_the_send_releases() -> Result<
             Some("Second prompt")
         );
         // The next turn starts only once the Stop is collected, which settles the copy.
-        for message in fixture.controller.coordinator.submissions.snapshot()?.messages {
+        for message in fixture
+            .controller
+            .coordinator
+            .submissions
+            .snapshot()?
+            .messages
+        {
             assert!(serde_json::to_value(&message)?["resend_unsettled"].is_null());
         }
         assert_eq!(

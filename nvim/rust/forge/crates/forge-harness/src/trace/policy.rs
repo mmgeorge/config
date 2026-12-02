@@ -98,7 +98,6 @@ pub(super) fn diagnostic_field(key: &str) -> bool {
             | "operation_id"
             | "message_id"
             | "submission_id"
-            | "invocation_id"
             | "attempt_id"
             | "event_sequence"
             | "consumed_sequence"

@@ -117,9 +117,8 @@ struct HostSession {
     forced_termination: OnceCell<Option<BindingId>>,
     initialized: OnceCell<BoundSession>,
     endpoint: OnceCell<BindingEndpoint>,
-    observed_authorities: std::sync::Mutex<
-        HashMap<forge_provider_api::InvocationId, Arc<ObservedPermissionAuthority>>,
-    >,
+    observed_authorities:
+        std::sync::Mutex<HashMap<forge_provider_api::TurnId, Arc<ObservedPermissionAuthority>>>,
     observed_contexts: std::sync::Mutex<
         HashMap<
             forge_provider_api::TurnId,
@@ -136,9 +135,8 @@ struct HostSession {
     changed: tokio::sync::Notify,
     observers: std::sync::Mutex<usize>,
     receiver: Mutex<Option<HostEventStream>>,
-    invocations: Mutex<
-        HashMap<forge_provider_api::InvocationId, Arc<super::host_invocation::HostInvocation>>,
-    >,
+    invocations:
+        Mutex<HashMap<forge_provider_api::TurnId, Arc<super::host_invocation::HostInvocation>>>,
     request: Mutex<Option<ProviderRequest>>,
     /// Context sections this binding's native conversation already sees.
     context_delivery: std::sync::Mutex<super::context_delivery::ContextDelivery>,
@@ -977,12 +975,7 @@ impl ProviderBridge {
             ))
         })?;
 
-        let previous = host
-            .invocations
-            .lock()
-            .await
-            .get(&scope.invocation_id)
-            .cloned();
+        let previous = host.invocations.lock().await.get(&scope.turn_id).cloned();
         if let Some(previous) = previous {
             if previous.foreground_pending() {
                 return Err(failure(
@@ -1127,7 +1120,7 @@ impl ProviderBridge {
         host.observed_authorities
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(scope.invocation_id.clone(), authority.clone());
+            .insert(scope.turn_id.clone(), authority.clone());
         permissions
             .bind_observed_authority(authority.clone())
             .map_err(|error| {
@@ -1172,7 +1165,7 @@ impl ProviderBridge {
         host.invocations
             .lock()
             .await
-            .insert(scope.invocation_id.clone(), effects.clone());
+            .insert(scope.turn_id.clone(), effects.clone());
         let configuration = forge_provider_api::InvocationConfiguration {
             model: model_selection(&request),
             access: request.access.clone(),
@@ -1344,7 +1337,7 @@ impl ProviderBridge {
             .invocations
             .lock()
             .await
-            .get(&scope.invocation_id)
+            .get(&scope.turn_id)
             .cloned()
             .ok_or_else(|| failure(ProviderOperation::TurnSteer, ProviderFailureKind::Rejected))?;
         let request = invocation.request_snapshot(&scope)?;
@@ -2327,12 +2320,7 @@ impl ProviderBridge {
                 ProviderFailureKind::SessionMissing,
             )
         })?;
-        let invocation = host
-            .invocations
-            .lock()
-            .await
-            .get(&scope.invocation_id)
-            .cloned();
+        let invocation = host.invocations.lock().await.get(&scope.turn_id).cloned();
         if let Some(invocation) = &invocation {
             invocation.request_snapshot(&scope)?;
             if invocation.foreground_pending() {
@@ -2415,12 +2403,7 @@ impl ProviderBridge {
         let Some(host) = host else {
             return Ok(());
         };
-        let invocation = host
-            .invocations
-            .lock()
-            .await
-            .get(&scope.invocation_id)
-            .cloned();
+        let invocation = host.invocations.lock().await.get(&scope.turn_id).cloned();
         let native_input = if let Some(invocation) = invocation {
             invocation.request_snapshot(scope)?;
             invocation.cancel()
@@ -2491,12 +2474,7 @@ impl ProviderBridge {
         let Some(host) = self.sessions.lock().await.get(&scope.owner()).cloned() else {
             return Ok(());
         };
-        let invocation = host
-            .invocations
-            .lock()
-            .await
-            .get(&scope.invocation_id)
-            .cloned();
+        let invocation = host.invocations.lock().await.get(&scope.turn_id).cloned();
         if let Some(invocation) = &invocation {
             invocation.request_snapshot(scope)?;
         }
@@ -3344,7 +3322,7 @@ impl ProviderBridge {
             .invocations
             .lock()
             .await
-            .get(&scope.invocation_id)
+            .get(&scope.turn_id)
             .cloned()
             .ok_or_else(rejected)?;
         let binding = invocation.binding_for(scope)?;
@@ -3939,11 +3917,7 @@ async fn relay_events(
                     }
                 }
                 let invocation = if let Some(scope) = scope.invocation() {
-                    host.invocations
-                        .lock()
-                        .await
-                        .get(&scope.invocation_id)
-                        .cloned()
+                    host.invocations.lock().await.get(&scope.turn_id).cloned()
                 } else {
                     None
                 };
@@ -3970,7 +3944,7 @@ async fn relay_events(
                                 .observed_authorities
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .get(&association.parent().invocation_id)
+                                .get(&association.parent().turn_id)
                                 .cloned()
                                 .ok_or(EventDeliveryError::InvalidTransportData)?;
                             Some(authority.context_for(&host, &association)?)

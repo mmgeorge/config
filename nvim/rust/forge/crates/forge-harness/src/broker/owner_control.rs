@@ -180,7 +180,11 @@ impl HarnessBroker {
     }
 
     /// Carry outstanding steers in the next model request without readmitting user messages.
-    pub(super) fn with_restart_steering(&self, exchange: &Exchange, mut input: ProviderInput) -> Result<ProviderInput> {
+    pub(super) fn with_restart_steering(
+        &self,
+        exchange: &Exchange,
+        mut input: ProviderInput,
+    ) -> Result<ProviderInput> {
         let mut steering = Vec::new();
         let mut attachments = input.attachments().to_vec();
         for node in &exchange.node_list {
@@ -189,13 +193,19 @@ impl HarnessBroker {
             };
             if prompt.submission_id.is_none()
                 || prompt.consumption.is_consumed()
-                || !matches!(&prompt.intent, crate::exchange::InputIntent::User {
-                    content: crate::input::UserInputContent::UserText { .. }
-                })
+                || !matches!(
+                    &prompt.intent,
+                    crate::exchange::InputIntent::User {
+                        content: crate::input::UserInputContent::UserText { .. }
+                    }
+                )
             {
                 continue;
             }
-            if let Some(original) = self.submission_store.latest_input(&self.session.id, &prompt.id)? {
+            if let Some(original) = self
+                .submission_store
+                .latest_input(&self.session.id, &prompt.id)?
+            {
                 attachments.extend_from_slice(original.attachments());
             }
             steering.push((prompt.id.clone(), prompt.text.clone()));

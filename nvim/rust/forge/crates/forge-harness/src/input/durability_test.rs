@@ -260,7 +260,10 @@ fn an_acknowledgment_after_stop_withdraws_the_queued_resend() -> Result<()> {
     assert_eq!(queue.snapshot()?.messages[0].id, resend_id);
     // The Stop publishes the copy as unsettled, which keeps the editor from drawing it.
     let published = serde_json::to_value(&stopped)?;
-    assert_eq!(published["snapshot"]["messages"][0]["resend_unsettled"], true);
+    assert_eq!(
+        published["snapshot"]["messages"][0]["resend_unsettled"],
+        true
+    );
 
     submission.accepted(None)?;
     let record = submission.record()?;

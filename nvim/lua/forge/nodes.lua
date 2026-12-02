@@ -184,18 +184,47 @@ local function guide_capture(session, entry)
   end
 end
 
-local function guide_ends_exchange(session, window, block, position, screen_row)
+local function guide_is_last(session, block, position)
   local exchange = block.entry.metadata.transcript_exchange
   if type(exchange) ~= "string" or position.row ~= block.entry.row_count - 1 then return false end
-  local row = vim.v.lnum - 1
-  local height = vim.api.nvim_win_text_height(window, { start_row = row, end_row = row })
-  if screen_row ~= height.all - height.fill - 1 then return false end
-
   local index = session.sequence:position(block.id)
   for next_index = index + 1, session.sequence:count() - 1 do
     local entry = session.sequence:at(next_index).entry
     if entry.metadata.transcript_exchange ~= exchange then break end
     if entry.row_count > 0 and guide_capture(session, entry) then return false end
+  end
+  return true
+end
+
+local function guides_enabled(buffer)
+  return vim.bo[buffer].filetype == "ForgeHarness" and vim.b[buffer].forge_transcript_guides ~= false
+end
+
+---Get the guide for a Markdown table's source row, before its virtual lines are re-anchored.
+---@param buffer integer
+---@param row integer Zero-based source row.
+---@return string? capture, boolean? last
+function M.table_guide(buffer, row)
+  local session = sessions[buffer]
+  if not session or not guides_enabled(buffer) then return end
+  local location = require("forge.buffer").locate(session, row, 0)
+  local block = location and session.sequence.node[location.block]
+  local capture = block and guide_capture(session, block.entry)
+  if capture then return capture, guide_is_last(session, block, location.position) end
+end
+
+local function guide_ends_exchange(session, window, block, position, screen_row)
+  if not guide_is_last(session, block, position) then return false end
+  local row = vim.v.lnum - 1
+  local height = vim.api.nvim_win_text_height(window, { start_row = row, end_row = row })
+  if screen_row ~= height.all - height.fill - 1 then return false end
+  local markdown = package.loaded["render-markdown.core.ui"]
+  local namespace = markdown and markdown.ns
+  if not namespace then return true end
+  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(session.buffer, namespace, { row, 0 }, { row, -1 },
+    { type = "virt_lines", details = true })) do
+    local options = mark[4]
+    if options.virt_lines_leftcol and not options.virt_lines_above then return false end
   end
   return true
 end
@@ -225,7 +254,7 @@ function M.sign()
     local marker = require("forge.content_layout").marker(node.entry)
     if marker then return "%#" .. (selected and "Visual" or marker.capture) .. "#" .. marker.text .. " %*" end
   end
-  if vim.bo[buffer].filetype ~= "ForgeHarness" or vim.b[buffer].forge_transcript_guides == false then return blank end
+  if not guides_enabled(buffer) then return blank end
   local capture = guide_capture(session, node.entry)
   if not capture then return blank end
   local glyph = guide_ends_exchange(session, window, node, location.position, screen_row) and "╰" or "│"

@@ -794,7 +794,10 @@ mod tests {
                 "Checking version 2.4. Running tests next.",
                 "Checking version 2.4.",
             ),
-            ("Is the fixture ready? Checking logs.", "Is the fixture ready?"),
+            (
+                "Is the fixture ready? Checking logs.",
+                "Is the fixture ready?",
+            ),
             (
                 "**Wrapping up tests and docs** **Configuring test fixtures**",
                 "Wrapping up tests and docs",

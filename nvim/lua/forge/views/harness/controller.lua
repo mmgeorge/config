@@ -1730,6 +1730,7 @@ end
 ---@field elapsed_ms? integer
 ---@field edits? { file_count: integer, additions: integer, deletions: integer }
 ---@field rollback_unavailable? string Why the host cannot roll back starting with this interaction.
+---@field execution_exchange_id? string Stored record shared by a follow-up and its predecessor.
 ---@field task_command? string The `/goal` or `/plan` command a rollback of this task start returns.
 
 ---Put `text` in the composer and focus it for an immediate follow-up.
@@ -2055,7 +2056,8 @@ local function open_exchange_undo_picker(recovery, refused)
           if removed.rollback_unavailable then
             report_undo_failure(removed.rollback_unavailable)
           else
-            confirm_rollback(removed, interaction_list[#interaction_list].id, destination.retained_ordinal)
+            local latest = interaction_list[#interaction_list]
+            confirm_rollback(removed, latest.execution_exchange_id or latest.id, destination.retained_ordinal)
           end
         end
       end,

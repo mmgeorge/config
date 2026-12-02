@@ -48,8 +48,8 @@ pub use catalog::{
 };
 mod thread_owner;
 pub use execution::{
-    AgentId, EventScope, ExchangeId, InvocationId, InvocationScope, ScopeOwner, SessionId, TaskId,
-    ThreadOwner, ThreadOwnerError, ToolAddress, TurnAddress, TurnEvent,
+    AgentId, EventScope, ExchangeId, InvocationScope, ScopeOwner, SessionId, TaskId, ThreadOwner,
+    ThreadOwnerError, ToolAddress, TurnAddress, TurnEvent, TurnId,
 };
 pub use forge_provider_api::terminal;
 pub mod terminal_status;

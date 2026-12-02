@@ -398,21 +398,41 @@ T["wrapped_table_stays_rendered_under_the_cursor"] = function()
     vim.opt.runtimepath:append(vim.fn.stdpath("data") .. "/lazy/nvim-treesitter")
     require("render-markdown").setup({})
     vim.o.showtabline, vim.o.laststatus = 0, 0
-    vim.wo.wrap, vim.wo.linebreak = true, true
+    vim.o.messagesopt = "history:500,wait:0"
+    require("forge.infra.highlights").setup()
+    vim.api.nvim_set_hl(0, "@markup.heading.markdown", { fg = "#808080" })
     local lines = { "Prose before the table.", "", "| Area | Contract |", "| --- | --- |" }
     for row = 1, 4 do
       lines[#lines + 1] = "| Area " .. row .. " | " .. string.rep("Preserve the current invariant. ", 10) .. "|"
     end
     lines[#lines + 1] = ""
     lines[#lines + 1] = "Prose after the table."
-    vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)
-    vim.bo.filetype = "ForgeHarness"
-    require("forge.render.harness.markdown").render(vim.api.nvim_get_current_buf(), vim.api.nvim_get_current_win(), {
-      { first0 = 0, after0 = #lines, id = "message", version = 1 },
+    local replica = require("forge.buffer")
+    local transcript = replica.open("table-guides", { filetype = "ForgeHarness", source_projected = true })
+    local window = vim.api.nvim_get_current_win()
+    vim.api.nvim_win_set_buf(window, transcript.buffer)
+    assert(replica.apply_snapshot(transcript, { document = transcript.document, revision = 0, block = {
+      { id = "message", text = lines, metadata = {
+        target = {}, decoration = {}, editable_region = {}, markdown = true,
+        transcript_exchange = "exchange", layout = { indent = 2,
+          marker = { text = "●", capture = "ForgeHarnessResponse" } },
+      } },
+    } }).kind == "Applied")
+    require("forge.input").open(transcript, window, {
+      columns = { signcolumn = "yes:1" }, fold_markers = true,
+      wrapping = require("forge.views.harness.layout").transcript_wrapping,
+    })
+    local padding = vim.api.nvim_create_namespace("ForgeTableGuideFixture")
+    vim.api.nvim_buf_set_extmark(transcript.buffer, padding, 1, 0, {
+      virt_lines = { { { "Unrelated padding" } } }, virt_lines_above = true,
+    })
+    require("forge.render.harness.markdown").render(transcript.buffer, window, {
+      { first0 = 0, after0 = #lines, id = "message", version = 1, indent = 2 },
     })
   ]], { config_path })
   wait_until(function()
     return child.lua([[
+      assert(vim.v.errmsg == "", vim.api.nvim_exec2("messages", { output = true }).output)
       for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(0,
         vim.api.nvim_get_namespaces()["render-markdown.nvim"], 0, -1, { details = true })) do
         if mark[4].virt_lines then return true end
@@ -420,6 +440,25 @@ T["wrapped_table_stays_rendered_under_the_cursor"] = function()
       return false
     ]])
   end, "wrapped table did not render")
+  local divider_highlight = child.lua([[
+    local namespace = vim.api.nvim_get_namespaces()["render-markdown.nvim"]
+    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(0, namespace, { 3, 0 }, { 3, -1 }, { details = true })) do
+      for _, chunk in ipairs(mark[4].virt_text or {}) do
+        if chunk[1]:find("─", 1, true) then return chunk[2] end
+      end
+    end
+  ]])
+  MiniTest.expect.equality(divider_highlight, "RenderMarkdownTableRow")
+  local header_color = child.lua([[
+    vim.cmd("redraw!")
+    local row = vim.fn.screenpos(0, 3, 1).row
+    for column = 1, vim.api.nvim_win_get_width(0) do
+      if vim.fn.screenstring(row, column) == "A" then
+        return vim.api.nvim__inspect_cell(1, row - 1, column - 1)[2].foreground
+      end
+    end
+  ]])
+  MiniTest.expect.equality(header_color, 0x808080)
   -- Each cursor move makes render-markdown decide again which marks to draw, so counting those
   -- decisions tells the test when the move has taken effect.
   child.lua([[
@@ -450,6 +489,33 @@ T["wrapped_table_stays_rendered_under_the_cursor"] = function()
   -- would change the transcript's height with cursor moves and unsettle the scroll boundary.
   MiniTest.expect.equality(hidden_rows_with_cursor_on(6), hidden_rows)
   MiniTest.expect.equality(hidden_rows_with_cursor_on(8), hidden_rows)
+  local function check_guides(enabled)
+    local result = child.lua([[
+      vim.cmd("redraw!")
+      local first = vim.fn.screenpos(0, 1, 1).row
+      local last = vim.fn.screenpos(0, vim.api.nvim_buf_line_count(0), 1).row
+      local guides = {}
+      for row = first + 2, last - 1 do guides[#guides + 1] = vim.fn.screenstring(row, 1) end
+      return { guides = guides, marker = vim.fn.screenstring(first, 1),
+        ending = vim.fn.screenstring(last, 1),
+        padding = vim.fn.screenstring(first + 1, 1) .. vim.fn.screenstring(first + 1, 3) }
+    ]])
+    assert(#result.guides > 10, "fixture did not show wrapped table rows")
+    MiniTest.expect.equality(result, {
+      guides = vim.fn["repeat"]({ enabled and "│" or " " }, #result.guides),
+      marker = "●", ending = enabled and "╰" or " ", padding = " U",
+    })
+  end
+  check_guides(true)
+  local rendered = child.lua_get('require("render-markdown.core.ui").get(vim.api.nvim_get_current_buf()).n')
+  child.lua([[
+    local state = { session = { id = "table-guides" }, transcript_buf = vim.api.nvim_get_current_buf() }
+    assert(require("forge.views.harness.snapshot").apply(state, { session = state.session, show_transcript_guides = false }))
+  ]])
+  wait_until(function()
+    return child.lua_get('require("render-markdown.core.ui").get(vim.api.nvim_get_current_buf()).n') > rendered
+  end, "table guides were not refreshed")
+  check_guides(false)
 end
 
 return T

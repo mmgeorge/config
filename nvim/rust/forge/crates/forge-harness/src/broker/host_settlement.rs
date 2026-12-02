@@ -5,22 +5,22 @@ use std::collections::HashSet;
 use anyhow::{Context, Result};
 
 use super::HarnessBroker;
-use crate::provider::{InvocationId, InvocationScope};
+use crate::provider::{InvocationScope, TurnId};
 
 /// Serialize host checkpoint/finalization work under its exact original invocation.
 #[derive(Default)]
 pub(super) struct HostSettlementFence {
-    settling: HashSet<InvocationId>,
+    settling: HashSet<TurnId>,
     settled: std::sync::Arc<tokio::sync::Notify>,
 }
 impl HostSettlementFence {
     /// Mark an independently owned host prerequisite before releasing the broker lock.
     pub(super) fn begin_settlement(&mut self, scope: &InvocationScope) {
-        self.settling.insert(scope.invocation_id.clone());
+        self.settling.insert(scope.turn_id.clone());
     }
     /// Release the exact original host prerequisite and wake competing finalizers.
     pub(super) fn end_settlement(&mut self, scope: &InvocationScope) {
-        self.settling.remove(&scope.invocation_id);
+        self.settling.remove(&scope.turn_id);
         self.settled.notify_one();
     }
     /// Get the host-prerequisite completion notification.
@@ -29,7 +29,7 @@ impl HostSettlementFence {
     }
     /// Test whether this original invocation owns a pending host prerequisite.
     pub(super) fn is_settling(&self, scope: &InvocationScope) -> bool {
-        self.settling.contains(&scope.invocation_id)
+        self.settling.contains(&scope.turn_id)
     }
 }
 

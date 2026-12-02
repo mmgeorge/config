@@ -338,7 +338,7 @@ impl ProviderEventSink {
                 })?;
         if original.thread_id != invocation.thread_id
             || original.exchange_id != invocation.exchange_id
-            || original.invocation_id == invocation.invocation_id
+            || original.turn_id == invocation.turn_id
         {
             return Err(EventDeliveryError::OwnershipMismatch {
                 expected: Box::new(self.scope.clone()),

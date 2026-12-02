@@ -113,7 +113,7 @@ async fn deferred_followup_can_start_checks() -> Result<()> {
             .await
             .context("successor check result missing")?;
         assert_eq!(scope.exchange_id, initial.scope.exchange_id);
-        assert_ne!(scope.invocation_id, initial.scope.invocation_id);
+        assert_ne!(scope.turn_id, initial.scope.turn_id);
         let result = result?;
         assert!(
             result.to_string().contains("unknown discovery check"),

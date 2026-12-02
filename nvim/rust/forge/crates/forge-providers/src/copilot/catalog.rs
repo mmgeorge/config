@@ -64,7 +64,9 @@ pub fn model_descriptor(model: Model) -> ProviderModel {
 
 /// Get the context limit advertised for this tier.
 fn tier_limit(prompt_tokens: Option<i64>) -> Option<u64> {
-    u64::try_from(prompt_tokens?).ok().filter(|limit| *limit > 0)
+    u64::try_from(prompt_tokens?)
+        .ok()
+        .filter(|limit| *limit > 0)
 }
 
 /// Order this provider's native effort vocabulary before publishing its model catalog.

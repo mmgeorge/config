@@ -864,8 +864,8 @@ impl CodexNormalization {
                         tracing::error!(target: "forge::provider", event_name = "provider.turn.failed",
                             provider = "codex", method = "turn/completed", phase = "observation",
                             exchange_id = address.scope.exchange_id.as_str(),
-                            invocation_id = address.scope.invocation_id.as_str(),
-                            thread_id = params["threadId"].as_str(), turn_id = params["turn"]["id"].as_str(),
+                            turn_id = address.scope.turn_id.as_str(),
+                            thread_id = params["threadId"].as_str(), native_turn_id = params["turn"]["id"].as_str(),
                             kind = ?error.kind(), code, error = native["message"].as_str());
                     }
                     entry.insert((outcome, timestamp()));

@@ -989,7 +989,7 @@ mod tests {
         );
         inbox.watch_tools(&initial, &watchdog)?;
         let successor = crate::provider::InvocationScope::new(initial.owner().clone(), "exchange");
-        assert_ne!(successor.invocation_id, initial.invocation_id);
+        assert_ne!(successor.turn_id, initial.turn_id);
         inbox.push(tool_started(&successor, "continuation-tool")?)?;
         tokio::time::advance(std::time::Duration::from_secs(2)).await;
         let expired = watchdog.expired().await?;

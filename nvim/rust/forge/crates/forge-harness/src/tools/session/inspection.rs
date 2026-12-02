@@ -276,7 +276,7 @@ impl HarnessInspectionScope {
                         if search.iter().any(|field|field=="tool_outputs") {
                             for turn in &exchange.turn { for tool in exchange.tools_for_turn(turn.id()) {
                                 let mut tail=String::new();
-                                reader.output(&exchange.id,turn.id(),&tool.id,|text| {
+                                reader.output(exchange.execution_exchange_id(),turn.id(),&tool.id,|text| {
                                     self.check(name)?;
                                     let combined=format!("{tail}{text}");
                                     if let Some(excerpt)=excerpt(&combined,query) {
@@ -409,7 +409,7 @@ impl HarnessInspectionScope {
                             "normalized_changes" => page.push(json!({"field":"normalized_changes","value":tool.change}))?,
                             "output" => {
                                 let mut offset=0usize;
-                                reader.output(&exchange.id,turn.id(),&tool.id,|text| {
+                                reader.output(exchange.execution_exchange_id(),turn.id(),&tool.id,|text| {
                                     self.check(name)?;
                                     page.push(json!({"field":"output","offset":offset,"text":text}))?;
                                     offset+=text.chars().count(); Ok(())

@@ -16,7 +16,7 @@ pub(crate) use runtime::{
     SettlementCheckout, SettlementError,
 };
 
-use super::{InvocationId, InvocationScope, ThreadOwner};
+use super::{InvocationScope, ThreadOwner};
 use forge_provider_api::{
     CompletedTurn, DeliveryAttemptId, ThreadId, TurnId,
     lifecycle::{LifecycleError, ObservationFailure, SubmissionId},
@@ -158,8 +158,8 @@ pub(crate) enum ExecutionReadiness {
 /// Retain original ownership and exact attempted-input coverage.
 pub(crate) struct ExecutionState {
     owner: ThreadOwner,
-    latest: Option<InvocationId>,
-    invocations: HashMap<InvocationId, InvocationState>,
+    latest: Option<TurnId>,
+    invocations: HashMap<TurnId, InvocationState>,
 }
 struct InvocationState {
     scope: InvocationScope,
@@ -228,7 +228,7 @@ impl ExecutionState {
                 ));
             }
         }
-        if let Some(state) = self.invocations.get(&scope.invocation_id) {
+        if let Some(state) = self.invocations.get(&scope.turn_id) {
             if state.scope != scope
                 || matches!(
                     state.turn,
@@ -246,10 +246,10 @@ impl ExecutionState {
             }
         }
         // Commit all original identities together under the retained invocation.
-        self.latest = Some(scope.invocation_id.clone());
+        self.latest = Some(scope.turn_id.clone());
         let state = self
             .invocations
-            .entry(scope.invocation_id.clone())
+            .entry(scope.turn_id.clone())
             .or_insert_with(|| InvocationState {
                 scope,
                 submissions: HashMap::new(),
@@ -299,7 +299,7 @@ impl ExecutionState {
     /// Recognize retained original ownership after foreground completion.
     pub(crate) fn contains(&self, scope: &InvocationScope) -> bool {
         self.invocations
-            .get(&scope.invocation_id)
+            .get(&scope.turn_id)
             .is_some_and(|state| &state.scope == scope)
     }
     /// Commit grouped acceptance while preserving each original input's native coverage requirement.
@@ -353,7 +353,7 @@ impl ExecutionState {
     ) -> Result<(), LifecycleError> {
         let state = self
             .invocations
-            .get(&scope.invocation_id)
+            .get(&scope.turn_id)
             .filter(|state| &state.scope == scope)
             .ok_or(LifecycleError::OwnershipMismatch)?;
         let input = state
@@ -376,7 +376,7 @@ impl ExecutionState {
     ) -> Result<(), LifecycleError> {
         let state = self
             .invocations
-            .get(&scope.invocation_id)
+            .get(&scope.turn_id)
             .filter(|state| &state.scope == scope)
             .ok_or(LifecycleError::OwnershipMismatch)?;
         if &scope.owner().thread_id() != thread_id
@@ -479,11 +479,9 @@ impl ExecutionState {
 
     /// Identify collected no-start operations without assigning them a native outcome.
     pub(crate) fn not_started(&self, scope: &InvocationScope) -> bool {
-        self.invocations
-            .get(&scope.invocation_id)
-            .is_some_and(|state| {
-                &state.scope == scope && matches!(state.turn, NativeTurnState::NotStarted)
-            })
+        self.invocations.get(&scope.turn_id).is_some_and(|state| {
+            &state.scope == scope && matches!(state.turn, NativeTurnState::NotStarted)
+        })
     }
 
     /// Fence affected waits without inventing a native result.
@@ -501,7 +499,7 @@ impl ExecutionState {
     ) -> Result<ExecutionReadiness, LifecycleError> {
         let state = self
             .invocations
-            .get(&scope.invocation_id)
+            .get(&scope.turn_id)
             .filter(|state| &state.scope == scope)
             .ok_or(LifecycleError::OwnershipMismatch)?;
         if let Some(failure) = &state.observation_failure {
@@ -537,7 +535,7 @@ impl ExecutionState {
         scope: &InvocationScope,
     ) -> Result<&mut InvocationState, LifecycleError> {
         self.invocations
-            .get_mut(&scope.invocation_id)
+            .get_mut(&scope.turn_id)
             .filter(|state| &state.scope == scope)
             .ok_or(LifecycleError::OwnershipMismatch)
     }

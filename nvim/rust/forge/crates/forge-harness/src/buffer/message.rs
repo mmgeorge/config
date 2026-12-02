@@ -197,7 +197,10 @@ mod tests {
             ("First\nSecond\n\nFourth", &["First", "Second"][..]),
             ("First\n\n   \nFourth", &["First"][..]),
             ("First\n\nThird\nFourth", &["First", "", "Third"][..]),
-            ("First\nSecond\nThird\nFourth", &["First", "Second", "Third"][..]),
+            (
+                "First\nSecond\nThird\nFourth",
+                &["First", "Second", "Third"][..],
+            ),
             ("\n\n\nFourth", &[""][..]),
         ] {
             let mut source = renderer.response(BlockId("response".into()), text)?.block;

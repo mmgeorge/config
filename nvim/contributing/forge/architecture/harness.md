@@ -515,7 +515,7 @@ log as a `tracing` event beside it.
 | `exchange.stop.interrupt.started` | `exchange_id` | The collection began interrupting this exchange. |
 | `exchange.stop.interrupt.slow` | `stage`, `elapsed_ms` | Five seconds passed, with the step still waiting. |
 | `exchange.stop.interrupt.finished` | `outcome`, `stage`, `elapsed_ms` | `settled`, `failed`, `timeout`, or why no interrupt was sent: `no_invocation`, `no_turn`, `scope_unreadable`. |
-| `provider.cancel.route` | `kind`, `exchange_id`, `invocation_id` | How the actor cancelled the exchange. |
+| `provider.cancel.route` | `kind`, `exchange_id`, `turn_id` | How the actor cancelled the exchange. |
 | `provider.cancel.finished` | `kind`, `success` | The cancellation's result. |
 | `provider.abandon.released` | `exchange_id` | The abandoned exchange's native work ended. |
 | `provider.abandon.unproven` | `kind`, `state` | The actor could not prove the provider idle, with the failure and the terminal state it saw. |

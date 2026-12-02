@@ -22,6 +22,11 @@ Mediated native permission callbacks consult the invocation's shared mutation se
 
 ## Provider contract and ownership
 
+The host allocates a normalized `TurnId` before dispatch. Retries and
+continuations allocate a new turn ID even when they keep the same exchange.
+Callbacks, cancellation, and settlement use that ID with the original thread
+and exchange. Provider-native IDs stay in adapter correlation state.
+
 The provider boundary spans three crates. `forge-provider-api` defines the object-safe `Provider` interface, normalized requests, events, errors, models, and capabilities. `forge-providers` owns native protocol decoding, process runtimes, SDK handles, resource profiles, and session state; its native modules are private behind the registry. `forge-harness::provider::ProviderBridge` prepares host resources and binds normalized callbacks to tools, permissions, task authority, and durable submissions. The API and native implementation crates do not depend on Harness, and the interface has no Harness-associated types.
 
 Providers address conversations only by `ThreadId`. `InvocationScope`, `EventScope`, `TurnAddress`, `SessionRequest`, `ForkTarget`, permission callbacks, and test controls carry the thread, never the Harness session and agent that own it. Harness defines `SessionId` and `ThreadOwner` in `provider/thread_owner.rs` and derives each root thread identity from its owner, keeping the persisted `thread:<session, agent>` form. An adapter mints an observed child's thread with `ThreadId::child`, which keeps the parent's host namespace and adds the child's `AgentId`; `register_observed_turn` rejects a child thread outside the binding's namespace. Harness therefore resolves the owner of any admitted thread through `ThreadOwner::from_thread_id` (exposed on scopes by `ScopeOwner::owner`) without a second table that could disagree with the adapter, and maps owners back to threads for cancellation, permissions, and per-owner event subscriptions. Adapter-private state keyed by owner, such as Copilot's trace correlation label and terminal inventory key, uses the thread identity.

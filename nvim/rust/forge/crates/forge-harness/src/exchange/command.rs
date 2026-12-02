@@ -731,15 +731,16 @@ impl CommandRequest {
                 InputAction::Submit {
                     message: Box::new(match (&input.turn, &input.target) {
                         (Some(turn), _) => message.with_turn((**turn).clone()),
-                        (None, InputSubmissionTarget::StatusDiff { action, context }) => {
-                            message.with_turn(forge_provider_api::forge::TurnInput::new(
+                        (None, InputSubmissionTarget::StatusDiff { action, context }) => message
+                            .with_turn(forge_provider_api::forge::TurnInput::new(
                                 forge_provider_api::forge::TurnKind::StatusDiff {
-                                    input: forge_provider_api::PromptInput::Text(input.text.clone()),
+                                    input: forge_provider_api::PromptInput::Text(
+                                        input.text.clone(),
+                                    ),
                                     action: *action,
                                     context: (**context).clone(),
                                 },
-                            ))
-                        }
+                            )),
                         (None, _) => message,
                     }),
                 }

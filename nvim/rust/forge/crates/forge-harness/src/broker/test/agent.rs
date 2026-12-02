@@ -112,7 +112,8 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
         let scope = crate::provider::InvocationScope {
             thread_id: forge_provider_api::ThreadId::from(owner.clone()),
             exchange_id: admission.task.id.clone().into(),
-            invocation_id: format!("fixture:{}", admission.task.id).into(),
+            turn_id: forge_provider_api::TurnId::new(format!("fixture:{}", admission.task.id))
+                .unwrap(),
         };
         let (sink, mut stream) = crate::provider::events::channel(scope.clone());
         waiters.push(tokio::spawn(async move {
@@ -2713,7 +2714,7 @@ async fn child_backlog_publishes_the_agent_snapshot_once_it_drains() -> Result<(
     let scope = crate::provider::InvocationScope {
         thread_id: forge_provider_api::ThreadId::from(owner.clone()),
         exchange_id: admission.task.id.as_str().into(),
-        invocation_id: format!("fixture:{}", admission.task.id).into(),
+        turn_id: forge_provider_api::TurnId::new(format!("fixture:{}", admission.task.id)).unwrap(),
     };
     let mut backlog = vec![child_event(
         &address,

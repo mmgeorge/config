@@ -15,8 +15,8 @@ use super::{
     DeliveryState, ExecutionReadiness, ExecutionState, InputPresentation, OwnerObservation,
 };
 use crate::provider::{
-    HarnessEvent, HarnessEventSink, InvocationId, InvocationScope, Provider, ProviderCompletion,
-    ProviderError, ProviderRequest, ThreadOwner,
+    HarnessEvent, HarnessEventSink, InvocationScope, Provider, ProviderCompletion, ProviderError,
+    ProviderRequest, ThreadOwner, TurnId,
 };
 
 /// Preserve native and retained-work failures at the registry boundary.
@@ -1363,9 +1363,9 @@ struct Driver {
     trace: Arc<crate::trace::TraceStore>,
     queue_loss_reported: AtomicBool,
     state: ExecutionState,
-    invocations: HashMap<InvocationId, Invocation>,
+    invocations: HashMap<TurnId, Invocation>,
     /// Retain completed authority to reject late native work and deduplicate terminal evidence.
-    committed_invocations: HashMap<InvocationId, Invocation>,
+    committed_invocations: HashMap<TurnId, Invocation>,
     submissions: JoinSet<SubmissionOutcome>,
     deliveries: JoinSet<Result<(), ProviderError>>,
     delivery: Option<mpsc::Sender<Delivery>>,
@@ -1374,7 +1374,7 @@ struct Driver {
     failed_waiters: Vec<FailedWaiter>,
     commands: mpsc::Sender<Command>,
     next_ticket_nonce: u64,
-    committed_tickets: HashMap<(InvocationId, u64), InvocationScope>,
+    committed_tickets: HashMap<(TurnId, u64), InvocationScope>,
     failed: bool,
     healthy: Arc<AtomicBool>,
     first_failure: Option<ObservationFailure>,
@@ -2438,19 +2438,20 @@ impl Driver {
     /// Publish a read-only owner snapshot without transferring transition authority to readers.
     fn publish_activity(&self) {
         if let Ok(mut activity) = self.activity.lock() {
-            *activity =
-                (!self.failed && self.retiring.is_none())
-                    .then(|| {
-                        self.state
-                            .active_scope()
-                            .filter(|scope| {
-                                self.invocations.get(&scope.invocation_id).is_some_and(
-                                    |invocation| !matches!(invocation.terminal, Some(Ok(_))),
-                                )
-                            })
-                            .cloned()
-                    })
-                    .flatten();
+            *activity = (!self.failed && self.retiring.is_none())
+                .then(|| {
+                    self.state
+                        .active_scope()
+                        .filter(|scope| {
+                            self.invocations
+                                .get(&scope.turn_id)
+                                .is_some_and(|invocation| {
+                                    !matches!(invocation.terminal, Some(Ok(_)))
+                                })
+                        })
+                        .cloned()
+                })
+                .flatten();
         }
     }
     /// Reduce a binding event before acknowledging its stream position to operation waiters.
@@ -2804,8 +2805,8 @@ impl Driver {
                 };
                 let prior = self
                     .invocations
-                    .get(&scope.invocation_id)
-                    .or_else(|| self.committed_invocations.get(&scope.invocation_id))
+                    .get(&scope.turn_id)
+                    .or_else(|| self.committed_invocations.get(&scope.turn_id))
                     .filter(|invocation| invocation.scope == scope);
                 let previous_collected =
                     prior.is_some_and(collected) || self.prevented_invocations.contains_key(&scope);
@@ -2916,7 +2917,7 @@ impl Driver {
                     .invocations
                     .values()
                     .filter(|invocation| invocation.scope.exchange_id == exchange)
-                    .map(|invocation| invocation.scope.invocation_id.clone())
+                    .map(|invocation| invocation.scope.turn_id.clone())
                     .collect();
                 for invocation in &invocations {
                     self.settle(invocation);
@@ -2934,7 +2935,7 @@ impl Driver {
                 }));
                 let Some(invocation) =
                     self.invocations
-                        .get_mut(&scope.invocation_id)
+                        .get_mut(&scope.turn_id)
                         .filter(|invocation| {
                             invocation.scope == scope
                                 && matches!(invocation.host_collection, HostCollection::Collecting)
@@ -2952,7 +2953,7 @@ impl Driver {
                         return;
                     }
                 }
-                self.settle(&scope.invocation_id);
+                self.settle(&scope.turn_id);
             }
             Command::ReconcileInput {
                 submission,
@@ -2977,8 +2978,8 @@ impl Driver {
                 }
                 if self
                     .invocations
-                    .get(&scope.invocation_id)
-                    .or_else(|| self.committed_invocations.get(&scope.invocation_id))
+                    .get(&scope.turn_id)
+                    .or_else(|| self.committed_invocations.get(&scope.turn_id))
                     .is_some_and(|invocation| {
                         invocation.scope == scope
                             && matches!(invocation.terminal, Some(Ok(_)))
@@ -3110,7 +3111,7 @@ impl Driver {
                             CancellationKind::Native => "native_interrupt",
                         },
                         "exchange_id":scope.exchange_id,
-                        "invocation_id":scope.invocation_id,
+                        "turn_id":scope.turn_id,
                         "success":result.is_ok(),
                         "error":result.as_ref().err().map(ToString::to_string),
                     }),
@@ -3118,12 +3119,11 @@ impl Driver {
                 if result.is_ok() && matches!(outcome, CancellationKind::Native) {
                     match self.state.cancel_unstarted(&scope) {
                         Ok(true) => {
-                            if let Some(invocation) = self.invocations.get_mut(&scope.invocation_id)
-                            {
+                            if let Some(invocation) = self.invocations.get_mut(&scope.turn_id) {
                                 invocation.terminal = Some(Err(ProviderError::Cancelled));
                             }
                             self.begin_host_collection(&scope);
-                            self.settle(&scope.invocation_id);
+                            self.settle(&scope.turn_id);
                         }
                         Ok(false) => {}
                         Err(_) => {
@@ -3154,13 +3154,13 @@ impl Driver {
                     }
                     if let Some(invocation) = self
                         .invocations
-                        .get_mut(&scope.invocation_id)
+                        .get_mut(&scope.turn_id)
                         .filter(|invocation| invocation.scope == scope)
                     {
                         invocation.terminal = Some(Err(ProviderError::Cancelled));
                     }
                     self.begin_host_collection(&scope);
-                    self.settle(&scope.invocation_id);
+                    self.settle(&scope.turn_id);
                 }
                 reply.complete_with_withdrawal(result);
             }
@@ -3195,7 +3195,7 @@ impl Driver {
                     || self.state.active_scope() != Some(&scope)
                     || self
                         .invocations
-                        .get(&scope.invocation_id)
+                        .get(&scope.turn_id)
                         .is_none_or(|invocation| matches!(invocation.terminal, Some(Ok(_))))
                 {
                     let _ = reply.send(Err(not_admitted()));
@@ -3214,8 +3214,8 @@ impl Driver {
                 let dispatch = || -> Result<(), ProviderError> {
                     let invocation = self
                         .invocations
-                        .get_mut(&scope.invocation_id)
-                        .or_else(|| self.committed_invocations.get_mut(&scope.invocation_id))
+                        .get_mut(&scope.turn_id)
+                        .or_else(|| self.committed_invocations.get_mut(&scope.turn_id))
                         .ok_or_else(|| protocol("steering has no retained host authority"))?;
                     let revision = invocation
                         .revision
@@ -3474,7 +3474,7 @@ impl Driver {
                 if let Some((previous_scope, revision, effects_revision, nonce)) = continuation {
                     if scope.owner() != previous_scope.owner()
                         || scope.exchange_id != previous_scope.exchange_id
-                        || scope.invocation_id == previous_scope.invocation_id
+                        || scope.turn_id == previous_scope.turn_id
                     {
                         let _ = reply.send(Err(protocol(
                             "continuation requires a fresh scope within its exchange",
@@ -3483,7 +3483,7 @@ impl Driver {
                     }
                     let Some(invocation) = self
                         .invocations
-                        .get_mut(&previous_scope.invocation_id)
+                        .get_mut(&previous_scope.turn_id)
                         .filter(|invocation| invocation.scope == previous_scope)
                     else {
                         let _ = reply.send(Err(protocol(
@@ -3539,13 +3539,13 @@ impl Driver {
                     let completion = context.clone();
                     let previous = self
                         .invocations
-                        .remove(&previous_scope.invocation_id)
+                        .remove(&previous_scope.turn_id)
                         .expect("continuation predecessor was validated under the owner");
                     self.attempts.remove(&previous_scope);
                     self.committed_invocations
-                        .insert(previous_scope.invocation_id.clone(), previous);
+                        .insert(previous_scope.turn_id.clone(), previous);
                     self.invocations.insert(
-                        scope.invocation_id.clone(),
+                        scope.turn_id.clone(),
                         Invocation {
                             scope: scope.clone(),
                             output: sink,
@@ -3582,7 +3582,7 @@ impl Driver {
                         return;
                     }
                     self.invocations.insert(
-                        scope.invocation_id.clone(),
+                        scope.turn_id.clone(),
                         Invocation {
                             scope: scope.clone(),
                             output: sink,
@@ -3705,7 +3705,7 @@ impl Driver {
             } => {
                 let Some(invocation) = self
                     .invocations
-                    .get_mut(&scope.invocation_id)
+                    .get_mut(&scope.turn_id)
                     .filter(|invocation| invocation.scope == scope)
                 else {
                     let _ =
@@ -3722,7 +3722,7 @@ impl Driver {
                 }
                 invocation.reply = Some(reply);
                 invocation.abandoned = abandoned;
-                self.settle(&scope.invocation_id);
+                self.settle(&scope.turn_id);
             }
             Command::CommitSettlement {
                 scope,
@@ -3731,17 +3731,13 @@ impl Driver {
                 nonce,
                 reply,
             } => {
-                if self
-                    .committed_tickets
-                    .get(&(scope.invocation_id.clone(), nonce))
-                    == Some(&scope)
-                {
+                if self.committed_tickets.get(&(scope.turn_id.clone(), nonce)) == Some(&scope) {
                     let _ = reply.send(Ok(()));
                     return;
                 }
                 let Some(invocation) = self
                     .invocations
-                    .get_mut(&scope.invocation_id)
+                    .get_mut(&scope.turn_id)
                     .filter(|invocation| invocation.scope == scope)
                 else {
                     let _ = reply.send(Err(SettlementError::Stale));
@@ -3770,12 +3766,11 @@ impl Driver {
                     Ok(true) => {
                         self.attempts.remove(&scope);
                         self.committed_tickets
-                            .insert((scope.invocation_id.clone(), nonce), scope.clone());
-                        if let Some(mut invocation) = self.invocations.remove(&scope.invocation_id)
-                        {
+                            .insert((scope.turn_id.clone(), nonce), scope.clone());
+                        if let Some(mut invocation) = self.invocations.remove(&scope.turn_id) {
                             invocation.ticket_outstanding = false;
                             self.committed_invocations
-                                .insert(scope.invocation_id.clone(), invocation);
+                                .insert(scope.turn_id.clone(), invocation);
                         }
                         let _ = reply.send(Ok(()));
                     }
@@ -3856,7 +3851,7 @@ impl Driver {
                 tracing::dispatcher::with_default(&self.trace.dispatch(), || {
                     tracing::warn!(target: "forge::provider", event_name = "provider.acceptance_uncertain",
                         session_id = self.owner.session_id().as_str(), exchange_id = scope.exchange_id.as_str(),
-                        invocation_id = scope.invocation_id.as_str(), submission_id = submission.as_ref().map(|id| id.as_str()),
+                        turn_id = scope.turn_id.as_str(), submission_id = submission.as_ref().map(|id| id.as_str()),
                         provider = %self.provider.descriptor().kind, ?operation, state,
                         kind = ?crate::provider::lifecycle_error::diagnostic(operation, error).kind());
                 });
@@ -3872,9 +3867,9 @@ impl Driver {
             result = Err(error);
         }
         // Commit delivery without replacing an independently observed native outcome.
-        let Some(invocation) = self.invocations.get_mut(&scope.invocation_id) else {
+        let Some(invocation) = self.invocations.get_mut(&scope.turn_id) else {
             if control_reply.is_some()
-                && let Some(invocation) = self.committed_invocations.get_mut(&scope.invocation_id)
+                && let Some(invocation) = self.committed_invocations.get_mut(&scope.turn_id)
             {
                 let Some(pending) = invocation.pending_controls.checked_sub(1) else {
                     self.fail_all("idle control accounting underflow");
@@ -3918,7 +3913,7 @@ impl Driver {
         if collected_without_start {
             self.begin_host_collection(&scope);
         }
-        self.settle(&scope.invocation_id);
+        self.settle(&scope.turn_id);
     }
 
     /// Apply the runner's sole completion and retain all content under its original owner.
@@ -3990,7 +3985,7 @@ impl Driver {
             },
             HarnessEvent::Host { .. } => None,
         };
-        if !self.invocations.contains_key(&scope.invocation_id) {
+        if !self.invocations.contains_key(&scope.turn_id) {
             if let Some((thread_id, turn_id, turn)) = native_turn {
                 let result = match turn {
                     TurnEvent::Started(_) => {
@@ -4035,7 +4030,7 @@ impl Driver {
         }
         let invocation = self
             .invocations
-            .get_mut(&scope.invocation_id)
+            .get_mut(&scope.turn_id)
             .expect("admitted invocation remains owned by driver");
         let mut begin_collection = false;
         if let Some((_, _, turn)) = native_turn {
@@ -4122,12 +4117,12 @@ impl Driver {
             self.fail_observation(ObservationFailure::Disconnected);
             return;
         }
-        self.settle(&scope.invocation_id);
+        self.settle(&scope.turn_id);
     }
 
     /// Start host collection once for a proven native end or collected no-start operation.
     fn begin_host_collection(&mut self, scope: &InvocationScope) {
-        let Some(invocation) = self.invocations.get_mut(&scope.invocation_id) else {
+        let Some(invocation) = self.invocations.get_mut(&scope.turn_id) else {
             return;
         };
         if !matches!(invocation.host_collection, HostCollection::Pending) {
@@ -4191,7 +4186,7 @@ impl Driver {
             receipt,
             presentation,
         };
-        if let Some(invocation) = self.invocations.get(&scope.invocation_id) {
+        if let Some(invocation) = self.invocations.get(&scope.turn_id) {
             let sink = invocation.output.clone();
             if !self.enqueue(Delivery::Event {
                 sink,
@@ -4334,7 +4329,7 @@ impl Driver {
             serde_json::json!({
                 "kind":kind,
                 "exchange_id":scope.exchange_id,
-                "invocation_id":scope.invocation_id,
+                "turn_id":scope.turn_id,
             }),
         );
     }
@@ -4362,7 +4357,7 @@ impl Driver {
         }
     }
 
-    fn settle(&mut self, id: &InvocationId) {
+    fn settle(&mut self, id: &TurnId) {
         let Some(invocation) = self.invocations.get(id) else {
             return;
         };
@@ -4410,7 +4405,7 @@ impl Driver {
                         "provider.abandon.unproven",
                         serde_json::json!({
                             "exchange_id":invocation.scope.exchange_id,
-                            "invocation_id":invocation.scope.invocation_id,
+                            "turn_id":invocation.scope.turn_id,
                             "kind":format!("{failure:?}"),
                             "state":format!("{:?}", invocation.terminal.as_ref().map(|terminal| terminal.as_ref().map(drop))),
                         }),
@@ -5094,7 +5089,7 @@ mod tests {
             let (reply, response) = oneshot::channel();
             let mut committed = HashMap::new();
             committed.insert(
-                scope.invocation_id.clone(),
+                scope.turn_id.clone(),
                 Invocation {
                     scope: scope.clone(),
                     output: sink,
@@ -5149,7 +5144,7 @@ mod tests {
                 latest_reservations: Default::default(),
                 submission_exits: Default::default(),
             };
-            driver.settle(&scope.invocation_id);
+            driver.settle(&scope.turn_id);
             assert!(
                 deliveries.try_recv().is_err(),
                 "terminal bypassed provider settlement"
@@ -5163,7 +5158,7 @@ mod tests {
             })?;
             driver
                 .invocations
-                .get_mut(&scope.invocation_id)
+                .get_mut(&scope.turn_id)
                 .unwrap()
                 .host_collection = HostCollection::Collecting;
             assert!(
@@ -5206,11 +5201,7 @@ mod tests {
             });
             committed.await??;
             assert!(slot.preview()?.completion.is_none());
-            assert!(
-                driver
-                    .committed_invocations
-                    .contains_key(&scope.invocation_id)
-            );
+            assert!(driver.committed_invocations.contains_key(&scope.turn_id));
             let (_task_root, mut task_store, controller) =
                 crate::task::SessionTaskController::test_goal();
             let task = controller.current()?.context("task fixture missing")?;

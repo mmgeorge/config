@@ -47,7 +47,7 @@ impl DeliveryTrace {
         tracing::warn!(target: "forge::provider", event_name = "provider.input_delivery_failed",
             provider = "copilot", operation = ?self.operation, stage = ?stage, kind = ?kind, code,
             session_id = self.scope.thread_id.host_parts().ok().map(|(session, _)| session),
-            exchange_id = self.scope.exchange_id.as_str(), invocation_id = self.scope.invocation_id.as_str(),
+            exchange_id = self.scope.exchange_id.as_str(), turn_id = self.scope.turn_id.as_str(),
             submission_id = self.input.as_ref().map(|input| input.submission_id().as_str()),
             attempt_id = self.input.as_ref().map(|input| input.attempt_id().as_str()),
             elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX));

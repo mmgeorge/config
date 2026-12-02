@@ -364,7 +364,7 @@ pub(super) fn child_address(
     crate::provider::test_support::address(&crate::provider::InvocationScope {
         thread_id: forge_provider_api::ThreadId::from(owner.clone()),
         exchange_id: task_id.into(),
-        invocation_id: format!("fixture:{task_id}").into(),
+        turn_id: forge_provider_api::TurnId::new(format!("fixture:{task_id}")).unwrap(),
     })
 }
 
@@ -413,7 +413,7 @@ impl HarnessBroker {
         let scope = crate::provider::InvocationScope {
             thread_id: forge_provider_api::ThreadId::from(owner.clone()),
             exchange_id: task_id.into(),
-            invocation_id: format!("fixture:{task_id}").into(),
+            turn_id: forge_provider_api::TurnId::new(format!("fixture:{task_id}")).unwrap(),
         };
         let updates = match batch.into() {
             FixtureBatch::Event(event) => {

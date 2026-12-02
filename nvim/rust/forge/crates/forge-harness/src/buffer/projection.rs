@@ -239,7 +239,9 @@ impl ProjectionSource<'_> {
         };
         loop {
             match entry {
-                TimelineEntry::Inherited { entry: inherited, .. } => entry = inherited,
+                TimelineEntry::Inherited {
+                    entry: inherited, ..
+                } => entry = inherited,
                 TimelineEntry::Exchange { exchange, .. } => return Some(exchange.id.clone()),
                 TimelineEntry::AgentLifecycle { .. }
                 | TimelineEntry::ObservedAgent { .. }
@@ -402,6 +404,11 @@ pub(super) fn timing_blocks(
         if exchange.is_finished() || exchange.state() != ExchangeState::Running {
             continue;
         }
+        let current = exchange
+            .has_follow_up()
+            .then(|| exchange.conversation_exchanges().last())
+            .flatten();
+        let exchange = current.as_ref().unwrap_or(exchange);
         if heading_clock_runs(exchange)
             && let Some(previous) = document.block(&BlockId(format!("{}:summary", exchange.id)))
         {
@@ -799,7 +806,9 @@ pub(super) fn project_with_options(
     super::nodes::link(&mut blocks);
     let exchange = entry.exchange_id();
     for block in &mut blocks {
-        block.metadata.transcript_exchange.clone_from(&exchange);
+        if block.metadata.transcript_exchange.is_none() {
+            block.metadata.transcript_exchange.clone_from(&exchange);
+        }
         TranscriptRenderer::resolve_marker(block)?;
         super::layout::materialize(block)?;
         super::message::prepare(block, width)?;
@@ -1544,6 +1553,27 @@ impl TimelineRenderer<'_> {
         agents: &HashMap<&str, &TimelineEntry>,
         depth: usize,
     ) -> Result<()> {
+        if !interaction.has_follow_up() {
+            return self.interaction_section(interaction, agents, depth);
+        }
+        for section in interaction.conversation_exchanges() {
+            let first = self.block.len();
+            self.interaction_section(&section, agents, depth)?;
+            for block in &mut self.block[first..] {
+                if block.metadata.transcript_exchange.is_none() {
+                    block.metadata.transcript_exchange = Some(section.id.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn interaction_section(
+        &mut self,
+        interaction: &Exchange,
+        agents: &HashMap<&str, &TimelineEntry>,
+        depth: usize,
+    ) -> Result<()> {
         if interaction
             .node_list
             .iter()
@@ -1633,7 +1663,9 @@ impl TimelineRenderer<'_> {
                 .filter_map(|entry| match entry {
                     TimelineEntry::ObservedAgent {
                         id, created_at_ms, ..
-                    } => Some(((*created_at_ms, id.as_str()), *entry)),
+                    } if interaction.id == interaction.execution_exchange_id() => {
+                        Some(((*created_at_ms, id.as_str()), *entry))
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>();
@@ -3320,7 +3352,13 @@ Action",
             let bytes = std::fs::metadata(&path)?.len();
             ToolOutputView::file(call_id, path, bytes)
         } else if let Some(root) = &exchange.output_store {
-            ToolOutputView::stored(call_id, root, &exchange.id, interaction, &tool.id)
+            ToolOutputView::stored(
+                call_id,
+                root,
+                exchange.execution_exchange_id(),
+                interaction,
+                &tool.id,
+            )
         } else {
             ToolOutputView::new(call_id, &tool.output)
         };
@@ -5619,7 +5657,11 @@ pub(crate) mod tests {
         exchange.finish(crate::exchange::ExchangeOutcome::Interrupted, 4)?;
         let settled = render(&exchange)?;
         assert!(
-            text(&settled).lines().filter(|row| *row == "● Prefer the short form").count() == 1,
+            text(&settled)
+                .lines()
+                .filter(|row| *row == "● Prefer the short form")
+                .count()
+                == 1,
             "{}",
             text(&settled)
         );

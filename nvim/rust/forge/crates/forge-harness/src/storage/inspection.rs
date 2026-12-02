@@ -55,22 +55,55 @@ impl SessionReader {
         for row in statement.query_map(params![session.id, session.primary_agent_id], |row| {
             row.get::<_, String>(0)
         })? {
-            visit(decode(&row?)?)?;
+            let exchange: Exchange = decode(&row?)?;
+            if exchange.has_follow_up() {
+                for section in exchange.conversation_exchanges() {
+                    visit(section)?;
+                }
+            } else {
+                visit(exchange)?;
+            }
         }
         Ok(())
     }
 
     pub(crate) fn exchange(&self, session: &str, id: &str) -> Result<Exchange> {
-        let payload: String = self
+        let payload: Option<String> = self
             .connection
             .query_row(
                 "SELECT payload FROM exchange_record WHERE session_id=?1 AND id=?2",
                 params![session, id],
                 |row| row.get(0),
             )
-            .optional()?
-            .context("exchange does not belong to the selected session")?;
-        decode(&payload)
+            .optional()?;
+        if let Some(payload) = payload {
+            let exchange: Exchange = decode(&payload)?;
+            if !exchange.has_follow_up() {
+                return Ok(exchange);
+            }
+            return exchange
+                .conversation_exchanges()
+                .next()
+                .context("missing conversation opening");
+        }
+        if let Some((owner, _)) = id.split_once(":follow-up:") {
+            let payload: Option<String> = self
+                .connection
+                .query_row(
+                    "SELECT payload FROM exchange_record WHERE session_id=?1 AND id=?2",
+                    params![session, owner],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(payload) = payload {
+                let exchange: Exchange = decode(&payload)?;
+                return exchange
+                    .conversation_exchanges()
+                    .find(|exchange| exchange.id == id)
+                    .context("follow-up does not belong to the selected exchange");
+            }
+        }
+        anyhow::bail!("exchange does not belong to the selected session")
     }
 
     pub(crate) fn task(&self, session: &HarnessSession) -> Result<serde_json::Value> {

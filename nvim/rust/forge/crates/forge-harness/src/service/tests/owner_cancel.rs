@@ -1008,7 +1008,12 @@ async fn a_stop_whose_interrupt_fails_reports_it_and_allows_new_input() -> Resul
                 .expect("fixture events poisoned")
                 .iter()
                 .find(|(_, event)| event["payload"]["code"] == "stop_interrupt_failed")
-                .map(|(_, event)| event["payload"]["text"].as_str().unwrap_or_default().to_owned());
+                .map(|(_, event)| {
+                    event["payload"]["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned()
+                });
             if let Some(reported) = reported {
                 break reported;
             }

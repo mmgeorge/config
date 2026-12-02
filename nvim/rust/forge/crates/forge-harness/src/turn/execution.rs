@@ -319,6 +319,17 @@ impl Turn {
         &self.message
     }
 
+    /// Restrict a history view to the items admitted in one conversational exchange.
+    pub(crate) fn retain_history_items(&mut self, keep: impl Fn(&TurnItem) -> bool) {
+        self.item.retain(keep);
+        self.message.retain(|message| {
+            self.item
+                .iter()
+                .any(|item| matches!(item, TurnItem::Message { id } if id == message.id()))
+        });
+        self.current_message = None;
+    }
+
     /// Return the latest readable reasoning summary section for this execution.
     pub fn latest_reasoning_summary(&self) -> Option<&str> {
         self.message
@@ -726,7 +737,7 @@ mod tests {
                 "session",
             )),
             exchange_id: "exchange".into(),
-            invocation_id: "invocation".into(),
+            turn_id: forge_provider_api::TurnId::new("invocation").unwrap(),
         };
         TurnAddress {
             thread_id: scope.owner().thread_id(),

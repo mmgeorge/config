@@ -335,7 +335,7 @@ In the session list, Enter on an active session offers **Fork session** or
 **Retry session**. In Normal mode, `f` forks the highlighted session directly.
 
 **Transcript guides** under `/config` → **System** → **Display** is on by default.
-Guides run beside continuation lines and visible section content. The last gutter
+Guides run beside continuation lines, wrapped tables, and visible section content. The last gutter
 symbol in an exchange curves if it is a guide. A final fold arrow stays as-is. Prompt
 guides match the prompt's salmon color. Turning the setting off leaves fold
 markers and transcript text unchanged. Inside a session, this changes that
@@ -344,6 +344,8 @@ session. Open `/config` from the editor to change the default for new sessions.
 Markdown links in the transcript appear in light blue and underlined. Move the
 cursor onto a link and press `.` or `Enter`. HTTP and HTTPS links open in your
 default browser. File links open in the current window at the linked line.
+Markdown table borders use one color throughout, while header labels keep their
+muted heading color.
 
 `Up` and `Down` move through suggestions while the completion menu is open.
 With the menu closed, `Up` starts browsing prompt history from an empty composer.
@@ -800,7 +802,10 @@ whole conversation when the provider supports it.
 
 Choose **Conversation only** to keep current files or **Conversation and files** to restore
 the checkpoint from before the first removed exchange. Conversation-only
-rollback works without a file checkpoint. The list also includes the exchange of a
+rollback works without a file checkpoint. A steer the provider reads after a completed
+answer opens a new exchange without resending the prompt. If the provider did not
+record a rewind point between the two exchanges, `/undo` marks that boundary
+unavailable. The list also includes the exchange of a
 running turn or a paused goal. A `/undo` that cannot open its list, because Harness refused it or a rollback is
 already in progress, leaves `/undo` in the composer. Confirming conversation rollback collects active execution before changing history and
 leaves a task that was working paused, while a plan waiting in review stays in review; choosing **Conversation and files** collects it before showing the

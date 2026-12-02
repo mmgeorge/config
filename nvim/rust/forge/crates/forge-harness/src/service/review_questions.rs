@@ -1,6 +1,8 @@
 use super::*;
 use crate::broker::publication::SessionUpdate;
-use crate::broker::review_question::{CommentAnswerActivity, ReviewAnswerModel, ReviewAnswerProgress};
+use crate::broker::review_question::{
+    CommentAnswerActivity, ReviewAnswerModel, ReviewAnswerProgress,
+};
 use crate::exchange::ExchangeState;
 use crate::plan::review_answer::ReviewAnswerScope;
 use crate::session::state_machine::SessionPhase;

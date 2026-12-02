@@ -12,12 +12,25 @@ Transcript and tool-output requests share `forge.infra.request_completion`, whic
 
 ## Exchange content
 
+A confirmed user steer opens a new conversation exchange when its native input
+event follows a completed final answer in the same provider turn. The input
+record preserves that boundary even if the consumption report precedes
+acknowledgement. The renderer and session inspection split the recorded nodes at
+the same boundary. Tool results stay with the section containing the tool
+request, even when they settle after the split. Confirmed steers read before
+the answer stay inside Thought. Unconfirmed input does not start an exchange.
+
+The split does not submit another request or create a checkpoint. The original
+execution record still owns provider callbacks and recovery. `/undo` shows an
+internal boundary as unavailable when the execution record has no provider
+checkpoint there, and does not offer a file checkpoint from a different boundary.
+
 The Thinking and Thought headings place the workspace file tally after elapsed
 time, then show tool and token usage. The edit tally counts distinct workspace
 paths and the added and removed lines in successful reported edits. Both the
 initial projection and live clock refresh wrap and decorate those counts.
 
-An exchange owns an ordered `ExchangeEntry` list of commentary, steering, responses, and typed event references. Commentary owns its tool records, reported file changes, and completed check runs. Steering and events stay siblings of commentary, so collapsing commentary never hides steering. A settled exchange also folds its activity under its heading, and a steer that preceded the response sits in that activity; when a stop or an abandoned draft leaves no visible response, nothing follows the fold at all. `ExchangeLayout::new` (`buffer/layout.rs`) therefore moves the user's steering out of the activity once the exchange settles, and `TimelineRenderer::interaction` draws it directly below the heading, with its original text regardless of read confirmation, so the fold never hides the user's own message. The exchange retains each tool's recorded owner. After filtering hidden inputs and tools, `Exchange::content` groups activity with the preceding visible commentary. Internal check results and the intermediate responses they continue keep that group open. A visible steering message, question, or response ends the group, and an interrupted provider turn keeps its activity separate from its restart. The projection emits one "Considering initial steps" heading for activity before the first commentary and omits groups whose visible activity is empty.
+An exchange owns an ordered `ExchangeEntry` list of commentary, steering, responses, and typed event references. Commentary owns its tool records, reported file changes, and completed check runs. Steering and events stay siblings of commentary, so collapsing commentary never hides steering within an expanded Thought. `ExchangeLayout::new` exposes unconfirmed input below the settled heading because it has no confirmed position in the provider's activity. After filtering hidden inputs and tools, `Exchange::content` groups activity with the preceding visible commentary. Internal check results and the intermediate responses they continue keep that group open. A visible steering message, question, or response ends the group, and an interrupted provider turn keeps its activity separate from its restart. The projection emits one "Considering initial steps" heading for activity before the first commentary and omits groups whose visible activity is empty.
 
 The transcript omits assistant responses whose message state is `Interrupted`, while durable history retains their text and outcome. `Exchange::displays_node` applies this rule to live rendering and reopened documents. Completed responses remain visible even when later steering produces another response in the same exchange. Codex abandons a draft it was streaming when a steer arrives and never records it in the conversation, so that draft ends `Interrupted` and leaves the transcript when the steer is delivered, not when the turn settles: Codex reports the steer as a new `userMessage` item and stops streaming the draft without completing it, so `CodexNormalization::abandon_streaming_drafts` finishes every open agent message of that turn as `Interrupted` on the steer's `item/started` and ignores late deltas for those items; Claude Code finishes the draft before it reads the steer, so the draft stays as commentary. The rule reads the message's role, so the role must be settled when the turn ends: Codex and Copilot carry the phase from the item's start, and Claude Code and ACP, which classify late, mark the last pending prose as the response at every turn end, interrupted or not ([Messages](providers.md#messages)). A turn the host settles receives no such event. A stop commits the exchange as `Cancelled` and kills the provider (`HarnessBroker::owner_commit_stop`), failure finalization settles turns whose terminal event cleanup dropped, and recovery settles the turns of a host that exited. `Turn::finish` therefore applies the adapters' rule to prose still streaming without a role when it settles a running turn: the last such message becomes the response, earlier ones become commentary, and all of them end `Interrupted`. Prose the adapter completed or classified keeps what the adapter reported, and the adapter's own late classification of the same message is an accepted replay. Before this rule the interrupted reply of a stopped Claude Code or Antigravity turn kept no role and stayed under the `Cancelled` heading, cut off mid-word, while Codex and Copilot replies left the transcript. Interrupted commentary and reasoning stay in the transcript.
 
@@ -222,12 +235,16 @@ Transcript windows soft-wrap raw Markdown rather than hard-wrapping it in Rust. 
 The status column draws a guide on continuation rows of top-level
 entries, including soft wraps and collapsed previews. It follows the projected
 node ancestry through a section's visible children, so their own indented
-markers stay in place. The host identifies the exchange that owns each block.
+markers stay in place. Wrapped table rows and virtual table borders carry the
+guide of their Markdown source row, not the row where `render-markdown` anchors
+them. Other virtual rows, such as transcript padding, do not draw guides.
+The host identifies the exchange that owns each block.
 The editor uses those boundaries and the window's wrap height to curve a guide
 only when it is the exchange's last gutter symbol. A later fold marker prevents
 the curve, even when it occupies a single row. Prompt
 guides reuse the prompt marker's color. The saved visibility setting defaults
-to on and redraws the gutter without reprojecting the transcript.
+to on and refreshes the gutter and Markdown decorations without reprojecting
+the transcript.
 
 A tab label stores no session name. `views/harness/tabline.lua` resolves each tab at render time to the Harness view whose transcript window lies in that tab and shows that view's transcript buffer, then prints that view's session name, truncated to 30 characters. `/sessions` can move a view's windows to another tab, a background view can receive a rename, and a session can be deleted. A copied label went stale after each of these events, so the derived label changes at the next redraw instead. `controller.refresh_winbar`, session deletion, and history clearing call `tabline.refresh`. A tab without a Harness transcript falls back to its buffer name. The user's tabline returns once no tab displays a Harness view.
 

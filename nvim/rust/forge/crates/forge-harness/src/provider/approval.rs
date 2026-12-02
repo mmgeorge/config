@@ -2293,7 +2293,7 @@ mod test {
         InvocationScope {
             thread_id: forge_provider_api::ThreadId::from(ThreadOwner::root("approval")),
             exchange_id: "exchange".into(),
-            invocation_id: "invocation".into(),
+            turn_id: forge_provider_api::TurnId::new("invocation").unwrap(),
         }
     }
 

@@ -528,11 +528,19 @@ impl HarnessBroker {
             }
         }
         for input_id in restarted_steering {
-            let prompt = interaction.node_list.iter_mut().find_map(|node| match node {
-                ExchangeNode::ExchangeInput { prompt } if prompt.id == input_id.as_ref() => Some(prompt),
-                _ => None,
-            }).context("restarted steer missing from originating exchange")?;
-            prompt.restarted_submission = Some(forge_provider_api::SubmissionId::try_from(submission_id.to_owned())?);
+            let prompt = interaction
+                .node_list
+                .iter_mut()
+                .find_map(|node| match node {
+                    ExchangeNode::ExchangeInput { prompt } if prompt.id == input_id.as_ref() => {
+                        Some(prompt)
+                    }
+                    _ => None,
+                })
+                .context("restarted steer missing from originating exchange")?;
+            prompt.restarted_submission = Some(forge_provider_api::SubmissionId::try_from(
+                submission_id.to_owned(),
+            )?);
         }
         interaction.resume(self.clock.now_ms())?;
         self.store.save_exchange(&interaction)?;

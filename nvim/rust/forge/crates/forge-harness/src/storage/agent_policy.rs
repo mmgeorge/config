@@ -308,7 +308,7 @@ mod tests {
                 "session",
             )),
             exchange_id: ExchangeId::from(parent.id.as_str()),
-            invocation_id: forge_provider_api::InvocationId::from("accepted-parent-input"),
+            turn_id: forge_provider_api::TurnId::new("accepted-parent-input").unwrap(),
         };
         let mut stale = task.clone();
         stale.state = crate::exchange::ExchangeState::Complete;

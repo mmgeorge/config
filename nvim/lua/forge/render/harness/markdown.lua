@@ -182,7 +182,9 @@ local function install_final_replacement_anchor(replacements)
   replacements.resolve = function(visible, line_count)
     local groups = resolve(visible, line_count)
     local hidden = {}
+    local table_gutter = false
     for _, mark in ipairs(visible) do
+      if mark.replace and mark.table_gutter then table_gutter = true end
       if mark.opts.conceal_lines then
         local end_row = mark.opts.end_row or mark.start_row
         if end_row > mark.start_row and mark.opts.end_col == 0 then end_row = end_row - 1 end
@@ -190,6 +192,7 @@ local function install_final_replacement_anchor(replacements)
       end
     end
     for _, group in ipairs(groups) do
+      if table_gutter then group.opts.virt_lines_leftcol = true end
       local anchor = group.start_row
       if anchor >= line_count then
         anchor = line_count - 1
@@ -288,6 +291,37 @@ local function install_complete_table_rows()
   end
 end
 
+local function install_table_gutter_tags()
+  local renderer = require("render-markdown.render.markdown.table")
+  local run = renderer.run
+  function renderer:run()
+    local context = self.context
+    if not layout_ranges[context.buf] or vim.bo[context.buf].filetype ~= "ForgeHarness"
+      or not vim.api.nvim_win_is_valid(context.win)
+      or not vim.wo[context.win].statuscolumn:find("forge.nodes", 1, true) then return run(self) end
+    local marks = self.marks:get()
+    local first = #marks + 1
+    run(self)
+    for index = first, #marks do
+      local mark = marks[index]
+      if mark.replace or mark.opts.virt_lines then mark.table_gutter = true end
+    end
+  end
+end
+
+---Draw the gutter as part of the virtual table rows so it follows their source, not their anchor.
+---@param buffer integer
+---@param mark render.md.Mark
+local function draw_table_gutter(buffer, mark)
+  local lines = mark.replace or mark.opts.virt_lines
+  local capture, last = require("forge.nodes").table_guide(buffer, mark.start_row)
+  for index, line in ipairs(lines) do
+    local ending = last and index == #lines and not mark.opts.virt_lines_above
+    table.insert(line, 1, { capture and (ending and "╰ " or "│ ") or "  ", capture or "Normal" })
+  end
+  if mark.opts.virt_lines then mark.opts.virt_lines_leftcol = true end
+end
+
 --- Keeps a wrapped table row rendered while the cursor is on it.
 --- render-markdown hides a wrapped row and draws it as virtual lines, then reveals the row's source
 --- under the cursor because a hidden row has no cell to edit. The transcript is read, not edited,
@@ -355,6 +389,18 @@ function M.follow_view(buf, win)
     render_pending[buf] = { epoch = pending.epoch, window = win, tick = vim.api.nvim_buf_get_changedtick(buf) }
   end
   require("render-markdown.core.ui").update(buf, win, "WinScrolled", false)
+end
+
+---Redraw the virtual table gutters when the transcript guide setting changes.
+---@param buf integer
+function M.refresh_guides(buf)
+  if not renderer_configured[buf] then return end
+  local pending = render_pending[buf]
+  local win = pending and pending.window
+  if not win or not vim.api.nvim_win_is_valid(win) or vim.api.nvim_win_get_buf(win) ~= buf then
+    win = vim.fn.win_findbuf(buf)[1]
+  end
+  if win then require("render-markdown.core.ui").update(buf, win, "TranscriptGuides", true) end
 end
 
 --- Removes render-markdown extmarks that fall outside designated markdown ranges.
@@ -638,7 +684,8 @@ function M.render(buf, win, range_list)
                 -- own copy; copying every mark of every parse dominated this handler.
                 local mark = source_mark
                 local framed = range.frame and (options.virt_text or options.virt_lines or options.hl_eol)
-                if clipped or shifted ~= 0 or padded or framed or replace_icon then
+                local table_gutter = source_mark.table_gutter
+                if clipped or shifted ~= 0 or padded or framed or replace_icon or table_gutter then
                   mark = vim.deepcopy(source_mark)
                   if clipped then mark.opts.end_row, mark.opts.end_col = range.after0, 0 end
                   if replace_icon then
@@ -658,6 +705,7 @@ function M.render(buf, win, range_list)
                       table.insert(line, 1, { string.rep(" ", padding), "Normal" })
                     end
                   end
+                  if table_gutter then draw_table_gutter(context.buf, mark) end
                 end
                 visible[#visible + 1] = mark
                 break
@@ -687,6 +735,7 @@ function M.render(buf, win, range_list)
       install_final_replacement_anchor(replacements)
       install_linear_sibling_count()
       install_complete_table_rows()
+      install_table_gutter_tags()
       install_cursor_independent_rows()
       install_scroll_margin()
       local state = require("render-markdown.state")
@@ -721,6 +770,7 @@ function M.render(buf, win, range_list)
           anti_conceal = { enabled = false },
           completions = { lsp = { enabled = false } },
           sign = { enabled = false },
+          pipe_table = vim.bo[buf].filetype == "ForgeHarness" and { head = "RenderMarkdownTableRow" } or nil,
           win_options = {
             conceallevel = { default = conceallevel, rendered = 3 },
             concealcursor = { default = concealcursor, rendered = "nvic" },

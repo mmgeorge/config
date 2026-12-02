@@ -171,8 +171,8 @@ struct FixtureSession {
 
 #[derive(Default)]
 struct SessionState {
-    active: Option<InvocationId>,
-    invocations: HashMap<InvocationId, Arc<FixtureInvocation>>,
+    active: Option<TurnId>,
+    invocations: HashMap<TurnId, Arc<FixtureInvocation>>,
     history_boundary: Option<(
         InvocationScope,
         SubmissionId,
@@ -953,7 +953,7 @@ impl EventFixtureProvider {
             .lock()
             .await
             .invocations
-            .get(&request.scope.invocation_id)
+            .get(&request.scope.turn_id)
             .cloned()
             .filter(|invocation| invocation.scope == request.scope)
             .ok_or_else(|| {
@@ -1053,7 +1053,7 @@ impl EventFixtureProvider {
         });
         {
             let mut state = session.state.lock().await;
-            if state.invocations.contains_key(&request.scope.invocation_id) {
+            if state.invocations.contains_key(&request.scope.turn_id) {
                 return Err(fixture_error(
                     ProviderOperation::TurnStart,
                     ProviderFailureKind::WrongInvocation,
@@ -1061,10 +1061,10 @@ impl EventFixtureProvider {
             }
             context.check_admission(ProviderOperation::TurnStart)?;
             state.history_boundary = None;
-            state.active = Some(request.scope.invocation_id.clone());
+            state.active = Some(request.scope.turn_id.clone());
             state
                 .invocations
-                .insert(request.scope.invocation_id.clone(), invocation.clone());
+                .insert(request.scope.turn_id.clone(), invocation.clone());
         }
         let acceptance = InputAcceptance {
             submission_id: request.submission_id.clone(),
@@ -1150,7 +1150,7 @@ impl EventFixtureProvider {
                 };
             if result.is_ok() || unconsumed {
                 let mut state = task_session.state.lock().await;
-                if state.active.as_ref() == Some(&request.scope.invocation_id) {
+                if state.active.as_ref() == Some(&request.scope.turn_id) {
                     state.active = None;
                 }
                 if let Ok(completed) = &result {
@@ -1210,14 +1210,14 @@ impl EventFixtureProvider {
             ));
         }
         let state = session.state.lock().await;
-        if state.active.as_ref() != Some(&request.scope.invocation_id)
+        if state.active.as_ref() != Some(&request.scope.turn_id)
             || request.scope.owner() != session.owner
         {
             return Err(ProviderError::NotConsumed);
         }
         let invocation = state
             .invocations
-            .get(&request.scope.invocation_id)
+            .get(&request.scope.turn_id)
             .cloned()
             .filter(|invocation| invocation.scope == request.scope)
             .ok_or_else(|| {
@@ -1347,7 +1347,7 @@ impl EventFixtureProvider {
                 ProviderFailureKind::ExecutionActive,
             ));
         }
-        let invocation = state.invocations.get(&request.scope.invocation_id).cloned();
+        let invocation = state.invocations.get(&request.scope.turn_id).cloned();
         let Some(invocation) = invocation.filter(|invocation| {
             invocation.scope == request.scope
                 && invocation.submission_id == request.submission_id
@@ -1750,7 +1750,7 @@ impl Provider for EventFixtureProvider {
                                 .lock()
                                 .await
                                 .invocations
-                                .get(&cleanup_scope.invocation_id)
+                                .get(&cleanup_scope.turn_id)
                                 .is_some_and(|invocation| invocation.scope == cleanup_scope);
                             if !admitted {
                                 return Ok(());

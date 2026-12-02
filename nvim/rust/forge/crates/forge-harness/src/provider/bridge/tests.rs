@@ -820,7 +820,7 @@ async fn native_input_rejection_preserves_delivery_proof_and_exact_collection(
         .invocations
         .lock()
         .await
-        .get(&scope.invocation_id)
+        .get(&scope.turn_id)
         .cloned()
         .unwrap();
     assert_eq!(effects.foreground_pending(), !unconsumed);

@@ -1022,7 +1022,7 @@ impl TurnControl for HostInvocation {
                     result = gate.wait() => return result.map_err(|cause| {
                         tracing::warn!(target: "forge::provider", event_name = "provider.checkpoint_wait_failed",
                             session_id = scope.thread_id.host_parts().ok().map(|(session, _)| session),
-                            exchange_id = scope.exchange_id.as_str(), invocation_id = scope.invocation_id.as_str(),
+                            exchange_id = scope.exchange_id.as_str(), turn_id = scope.turn_id.as_str(),
                             stage = "checkpoint_wait", kind = ?cause,
                             elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
                         rejected()

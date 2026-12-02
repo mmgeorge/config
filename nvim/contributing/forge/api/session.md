@@ -443,6 +443,10 @@ List exchanges available for review.
 - **Result and effects:** Returns the exchange-review inventory. Each row includes
   active exchange time as `elapsed_ms`. When it has a readable, completed checkpoint
   comparison, it includes `edits` with `file_count`, `additions`, and `deletions`.
+  A follow-up read inside the preceding exchange's provider turn has its own row
+  and `execution_exchange_id`, the stored record used for latest-history
+  validation in rollback requests. Its `rollback_unavailable` explains that
+  the provider did not record a checkpoint at the internal boundary.
 - **Boundary:** Listing does not roll back or resume an exchange.
 - **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/broker/mod.rs`](../../../rust/forge/crates/forge-harness/src/broker/mod.rs).
 

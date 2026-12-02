@@ -520,7 +520,8 @@ async fn checkpoint_diff_matching(
         if before_id == after_id {
             continue;
         }
-        let source = checkpoint_source(objects, reads, &before.workspace, before_id, after_id).await?;
+        let source =
+            checkpoint_source(objects, reads, &before.workspace, before_id, after_id).await?;
         let before_mode = before_id.map(|file| file.mode);
         let after_mode = after_id.map(|file| file.mode);
         if matches!(source, CheckpointSource::IdenticalBytes) && before_mode == after_mode {

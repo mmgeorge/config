@@ -277,10 +277,9 @@ async fn stop_held_turn(held_turn: HeldTurn) -> Result<StoppedTurn> {
     let (sink, mut output) = forge_protocol::outbound::channel();
     let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let reported = errors.clone();
-    let timeline = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(
-        String,
-        tokio::time::Instant,
-    )>::new()));
+    let timeline = std::sync::Arc::new(std::sync::Mutex::new(
+        Vec::<(String, tokio::time::Instant)>::new(),
+    ));
     let published = timeline.clone();
     let resend_rows = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let drawn = resend_rows.clone();

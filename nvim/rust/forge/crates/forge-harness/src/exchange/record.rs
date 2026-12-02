@@ -214,6 +214,9 @@ pub struct Exchange {
     /// detached them. An input acknowledged under one of them settles as unconfirmed at once.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) closed_input_consumption: Vec<forge_provider_api::InvocationScope>,
+    /// Native input anchors that followed a completed response before acknowledgement.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) follow_up_anchors: std::collections::BTreeMap<String, i64>,
 }
 
 #[derive(Deserialize)]
@@ -298,6 +301,8 @@ struct ExchangeRecord {
     pub checklist: Option<ChecklistSnapshot>,
     #[serde(default)]
     pub(crate) closed_input_consumption: Vec<forge_provider_api::InvocationScope>,
+    #[serde(default)]
+    pub(crate) follow_up_anchors: std::collections::BTreeMap<String, i64>,
 }
 
 impl<'de> Deserialize<'de> for Exchange {
@@ -305,6 +310,23 @@ impl<'de> Deserialize<'de> for Exchange {
         deserializer: Deserializer,
     ) -> Result<Self, Deserializer::Error> {
         let mut exchange = ExchangeRecord::deserialize(deserializer)?;
+        for node in &exchange.node_list {
+            if let ExchangeNode::ExchangeInput { prompt } = node
+                && prompt.follow_up_at_ms.is_some()
+                && (!prompt.consumption.is_consumed()
+                    || prompt.submission_id.is_none()
+                    || !matches!(
+                        &prompt.intent,
+                        InputIntent::User {
+                            content: crate::input::UserInputContent::UserText { .. }
+                        }
+                    ))
+            {
+                return Err(serde::de::Error::custom(
+                    "conversation follow-up requires confirmed native user steering",
+                ));
+            }
+        }
         let mut retained_tools = std::collections::HashSet::new();
         for entry in &exchange.entry {
             if let super::ExchangeEntry::Commentary { commentary } = entry {
@@ -546,6 +568,7 @@ impl Exchange {
             comment: Vec::new(),
             checklist: None,
             closed_input_consumption: Vec::new(),
+            follow_up_anchors: Default::default(),
 
             question: crate::exchange::ExchangeQuestion::None,
             clock: crate::exchange::ExchangeClock::Paused { elapsed_ms: 0 },
@@ -609,6 +632,7 @@ impl Exchange {
             comment: Vec::new(),
             checklist: None,
             closed_input_consumption: Vec::new(),
+            follow_up_anchors: Default::default(),
 
             question: crate::exchange::ExchangeQuestion::None,
             clock: crate::exchange::ExchangeClock::Paused { elapsed_ms: 0 },
@@ -981,7 +1005,9 @@ impl Exchange {
                                 turn_id: turn_id.clone(),
                                 item: item.clone(),
                             };
-                            if let Some(prompt) = self.consume_input(index, &submission, anchor) {
+                            if let Some(prompt) =
+                                self.consume_input(index, &submission, anchor, now_ms)
+                            {
                                 *consumed_input = Some(prompt);
                             }
                             continue;
@@ -996,7 +1022,7 @@ impl Exchange {
                 }
                 if !tool
                     && !admitted_now
-                    && let Some(prompt) = self.admit_read_native_input(index, item_id)
+                    && let Some(prompt) = self.admit_read_native_input(index, item_id, now_ms)
                 {
                     *consumed_input = Some(prompt);
                 }
@@ -1160,7 +1186,7 @@ impl Exchange {
                 && *address.scope.owner().session_id()
                     == crate::provider::SessionId::from(self.session_id.as_str())
                 && address.scope.owner().agent_id().as_str() == self.agent_id
-                && !address.scope.invocation_id.as_str().is_empty(),
+                && !address.scope.turn_id.as_str().is_empty(),
             "provider invocation does not belong to this exchange"
         );
         anyhow::ensure!(
@@ -1668,7 +1694,7 @@ impl Exchange {
     pub fn append_delegation(
         &mut self,
         run_id: &str,
-        invocation_id: &str,
+        operation_id: &str,
         task: &str,
         now_ms: i64,
     ) -> anyhow::Result<bool> {
@@ -1679,7 +1705,7 @@ impl Exchange {
             ),
             "delegation requires a current running exchange"
         );
-        let delegation_id = format!("{}:agent:{run_id}:{invocation_id}", self.id);
+        let delegation_id = format!("{}:agent:{run_id}:{operation_id}", self.id);
         if self.node_list.iter().any(|node| {
             matches!(
                 node,
@@ -1900,6 +1926,21 @@ impl Exchange {
             .filter(|node| matches!(node, ExchangeNode::ExchangeInput { .. }))
             .count()
             + 1;
+        let follow_up_at_ms = if steering.is_some()
+            && matches!(
+                &intent,
+                InputIntent::User {
+                    content: crate::input::UserInputContent::UserText { .. }
+                }
+            ) {
+            anchor.and_then(|position| {
+                self.follow_up_anchors
+                    .get(self.node_list[position].id())
+                    .copied()
+            })
+        } else {
+            None
+        };
         let prompt = ExchangeInput {
             question,
             intent,
@@ -1909,12 +1950,17 @@ impl Exchange {
             submission_id,
             restarted_submission: None,
             consumption,
+            follow_up_at_ms,
         };
         let node = ExchangeNode::ExchangeInput {
             prompt: prompt.clone(),
         };
         match anchor {
-            Some(position) => self.node_list[position] = node,
+            Some(position) => {
+                let id = self.node_list[position].id();
+                self.follow_up_anchors.remove(id);
+                self.node_list[position] = node;
+            }
             None => self
                 .node_list
                 .insert(dispatched_position.unwrap_or(self.node_list.len()), node),
@@ -1975,6 +2021,7 @@ impl Exchange {
         &mut self,
         turn_index: usize,
         provider_item: &forge_provider_api::ItemId,
+        now_ms: i64,
     ) -> Option<ExchangeInput> {
         let message_id = self.turn[turn_index]
             .messages()
@@ -2008,7 +2055,7 @@ impl Exchange {
                 None
             }
             NativeInput::Submission(submission) => {
-                self.consume_input(turn_index, &submission, node)
+                self.consume_input(turn_index, &submission, node, now_ms)
             }
             NativeInput::NotInput | NativeInput::HarnessAuthored | NativeInput::Unread => None,
         }
@@ -2120,8 +2167,35 @@ impl Exchange {
         turn_index: usize,
         submission: &forge_provider_api::SubmissionId,
         anchor: ExchangeNode,
+        now_ms: i64,
     ) -> Option<ExchangeInput> {
         let invocation = self.turn[turn_index].provider().scope.clone();
+        let follows_response = self
+            .node_list
+            .iter()
+            .rev()
+            .find_map(|node| match node {
+                ExchangeNode::ExchangeInput { prompt } if prompt.follow_up_at_ms.is_some() => {
+                    Some(false)
+                }
+                node if self.follow_up_anchors.contains_key(node.id()) => Some(false),
+                ExchangeNode::TurnContent {
+                    turn_id,
+                    item: crate::turn::TurnItem::Message { id },
+                    ..
+                } if turn_id == self.turn[turn_index].id() => self.turn[turn_index]
+                    .messages()
+                    .iter()
+                    .find(|message| message.id() == id)
+                    .filter(|message| {
+                        message.role() == Some(forge_provider_api::AgentMessageRole::Response)
+                            && message.state() == crate::turn::MessageState::Completed
+                            && !message.text().trim().is_empty()
+                    })
+                    .map(|_| !self.response_continues_with_checks(node)),
+                _ => None,
+            })
+            .unwrap_or(false);
         for node in &mut self.node_list {
             if let ExchangeNode::ExchangeInput { prompt } = node
                 && prompt.restarted_submission.as_ref() == Some(submission)
@@ -2143,6 +2217,14 @@ impl Exchange {
                 return None;
             }
             prompt.consumption = InputConsumption::Consumed;
+            prompt.follow_up_at_ms = (follows_response
+                && matches!(
+                    &prompt.intent,
+                    InputIntent::User {
+                        content: crate::input::UserInputContent::UserText { .. }
+                    }
+                ))
+            .then_some(now_ms);
             let consumed = prompt.clone();
             let node = self.node_list.remove(position);
             self.node_list.push(node);
@@ -2154,6 +2236,10 @@ impl Exchange {
                 .is_some_and(|(_, anchored)| anchored == submission)
         }) {
             return None;
+        }
+        if follows_response {
+            self.follow_up_anchors
+                .insert(anchor.id().to_owned(), now_ms);
         }
         self.node_list.push(anchor);
         self.turn[turn_index].close_message();
@@ -2362,6 +2448,7 @@ mod test {
             comment: Vec::new(),
             checklist: None,
             closed_input_consumption: Vec::new(),
+            follow_up_anchors: Default::default(),
 
             question: crate::exchange::ExchangeQuestion::None,
             clock: crate::exchange::ExchangeClock::Paused { elapsed_ms: 0 },
@@ -2760,11 +2847,31 @@ mod test {
                 prompt.restarted_submission = Some(replacement.clone());
             }
         }
-        observe(&mut exchange, &echo(&next, "foreign", &submission("other")), 5);
-        assert_eq!(consumption(&exchange, &prompt.id), InputConsumption::Unconfirmed);
-        observe(&mut exchange, &echo(&next, "replacement-echo", &replacement), 6);
-        assert_eq!(consumption(&exchange, &prompt.id), InputConsumption::Consumed);
-        assert_eq!(displayed(&exchange).iter().filter(|id| **id == prompt.id).count(), 1);
+        observe(
+            &mut exchange,
+            &echo(&next, "foreign", &submission("other")),
+            5,
+        );
+        assert_eq!(
+            consumption(&exchange, &prompt.id),
+            InputConsumption::Unconfirmed
+        );
+        observe(
+            &mut exchange,
+            &echo(&next, "replacement-echo", &replacement),
+            6,
+        );
+        assert_eq!(
+            consumption(&exchange, &prompt.id),
+            InputConsumption::Consumed
+        );
+        assert_eq!(
+            displayed(&exchange)
+                .iter()
+                .filter(|id| **id == prompt.id)
+                .count(),
+            1
+        );
     }
 
     /// Acknowledgement waits for consumption, and the echo places the row where it arrived.

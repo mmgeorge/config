@@ -707,11 +707,15 @@ impl HarnessBroker {
         let previous_submission = self.input_submission.take();
         let scoped = sink.clone();
         let result = self.with_publication_sink(&scoped, |broker| {
-            broker.begin_foreground_dispatch_inner(Request {
-                id: 0,
-                method: "session.prompt.submit".into(),
-                params: json!({"text":message.text}),
-            }, sink, turn)
+            broker.begin_foreground_dispatch_inner(
+                Request {
+                    id: 0,
+                    method: "session.prompt.submit".into(),
+                    params: json!({"text":message.text}),
+                },
+                sink,
+                turn,
+            )
         });
         self.input_purpose = previous_purpose;
         self.input_submission = previous_submission;
@@ -975,9 +979,15 @@ impl HarnessBroker {
             Some(_) | None => None,
         };
         let admission = user_admission.as_ref().or(admission);
-        let (exchange, new_runtime, events, effects) =
-            self.stage_admit_interaction(text, mode, admission, input_message_id, selected,
-                input.turn().restarted_steering_ids(), submission.id())?;
+        let (exchange, new_runtime, events, effects) = self.stage_admit_interaction(
+            text,
+            mode,
+            admission,
+            input_message_id,
+            selected,
+            input.turn().restarted_steering_ids(),
+            submission.id(),
+        )?;
         Ok(StagedInteraction {
             exchange,
             new_runtime,
@@ -1386,16 +1396,17 @@ impl HarnessBroker {
         );
         self.require_restore_recovered()?;
         let text = required_text(&request.params, "text")?;
-        let command = if turn.is_none() && matches!(self.input_purpose, crate::input::InputPurpose::User) {
-            let operation_id = request
-                .params
-                .get("operation_id")
-                .and_then(Value::as_str)
-                .or(self.active_operation_id.as_deref());
-            crate::task::command::SessionCommand::parse_text(&text, operation_id)?
-        } else {
-            None
-        };
+        let command =
+            if turn.is_none() && matches!(self.input_purpose, crate::input::InputPurpose::User) {
+                let operation_id = request
+                    .params
+                    .get("operation_id")
+                    .and_then(Value::as_str)
+                    .or(self.active_operation_id.as_deref());
+                crate::task::command::SessionCommand::parse_text(&text, operation_id)?
+            } else {
+                None
+            };
         let submission = self.begin_prompt_submission(&request.params)?;
         let purpose = std::mem::take(&mut self.input_purpose);
         Ok(TurnTransaction::Admitting(Box::new(ForegroundAdmission {
@@ -1656,9 +1667,16 @@ impl HarnessBroker {
         admission: &mut ForegroundAdmission,
     ) -> Result<StagedInteraction> {
         let text = admission.text.clone();
-        let status_diff = admission.turn.as_ref().filter(|turn| {
-            matches!(turn.kind(), forge_provider_api::forge::TurnKind::StatusDiff { .. })
-        }).cloned();
+        let status_diff = admission
+            .turn
+            .as_ref()
+            .filter(|turn| {
+                matches!(
+                    turn.kind(),
+                    forge_provider_api::forge::TurnKind::StatusDiff { .. }
+                )
+            })
+            .cloned();
         if let crate::input::InputPurpose::CheckResult { exchange_id, .. } = &admission.purpose {
             let target = crate::provider::ExchangeId::from(exchange_id.clone());
             let turn = admission
@@ -1702,7 +1720,8 @@ impl HarnessBroker {
                     additional_replies,
                     ..
                 } => ProviderInput::question_replies(reply, additional_replies),
-                _ => status_diff.map_or_else(|| ProviderInput::from_user_text(text), ProviderInput::new),
+                _ => status_diff
+                    .map_or_else(|| ProviderInput::from_user_text(text), ProviderInput::new),
             };
             return self.stage_foreground_interaction(
                 &visible,
@@ -1853,20 +1872,22 @@ impl HarnessBroker {
             )
             .into());
         }
-        if status_diff.is_none() && matches!(
-            text.split_whitespace().next(),
-            Some(
-                "/read"
-                    | "/write"
-                    | "/mode"
-                    | "/ask"
-                    | "/deny"
-                    | "/allow"
-                    | "/yolo"
-                    | "/clear"
-                    | "/plan"
+        if status_diff.is_none()
+            && matches!(
+                text.split_whitespace().next(),
+                Some(
+                    "/read"
+                        | "/write"
+                        | "/mode"
+                        | "/ask"
+                        | "/deny"
+                        | "/allow"
+                        | "/yolo"
+                        | "/clear"
+                        | "/plan"
+                )
             )
-        ) {
+        {
             return Err(super::PromptRefused(
                 "Use /read full, /write, /write full, /ask, /deny, /allow, or /yolo".into(),
             )
