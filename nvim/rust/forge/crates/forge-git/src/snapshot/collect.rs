@@ -229,6 +229,20 @@ fn collect_with(
         check,
     )?;
     let line_stats_ms = phase_started.elapsed().as_millis();
+    if !verify_metadata {
+        // Line statistics stamp only the worktree files whose text they read. A deletion, a binary
+        // file, or a submodule would stay unobserved, and a document reconciling against an
+        // unobserved path must assume its worktree side changed on every refresh.
+        for observed in &mut path {
+            let staged_only = matches!(observed.change.state, super::PathState::Tracked { .. })
+                && observed.change.unstaged == super::ChangeKind::Unchanged;
+            if staged_only || observed.worktree != WorktreeStamp::Unobserved {
+                continue;
+            }
+            check()?;
+            observed.worktree = read_worktree_stamp(root, &observed.change.path)?;
+        }
+    }
     let phase_started = Instant::now();
     if verify_metadata {
         let changes = path

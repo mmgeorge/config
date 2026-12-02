@@ -16,6 +16,16 @@ request, rejects superseded responses, and transfers waiting consumers to the
 replacement, so an open commit editor receives the replacement rather than an
 obsolete result.
 
+Status and each commit editor are separate consumers of one request. Manual input,
+a write, or closing the editor releases only that editor, and the owner cancels a
+request when its last consumer leaves. An About request therefore outlives an
+editor that stops waiting for it, and the draft stays reusable.
+
+Status decides whether to regenerate on refocus from the HEAD object and the file
+generations of the paths About describes. That comparison is only as stable as the
+generations, so a refresh that finds no change must not increment them. See
+[Status](status.md).
+
 ## Excerpt rules
 
 The system instructions and user prompt together hold at most 500,000 UTF-8 bytes, counted before JSON escaping. The prompt lists changed paths with full counts, then excerpts in path order, with test and spec paths last. Emission stops at the byte limit.

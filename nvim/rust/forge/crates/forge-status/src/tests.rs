@@ -397,6 +397,33 @@ async fn changed_file_refresh_retires_old_body_before_reloading() {
     assert!(rows(&loaded).contains(&"newer content"));
 }
 
+/// Keep file generations stable across a refresh when no path changed, including paths whose
+/// worktree side has no text to read.
+#[tokio::test]
+async fn unchanged_refresh_keeps_generations_of_deleted_and_binary_paths() {
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    std::fs::write(root.join("removed.txt"), "tracked\n").unwrap();
+    stage_and_commit(root, &["removed.txt"], "tracked file");
+    std::fs::remove_file(root.join("removed.txt")).unwrap();
+    std::fs::write(root.join("image.bin"), [0_u8, 159, 146, 150, 0, 1]).unwrap();
+    let snapshot = service
+        .open(DocumentId("unchanged".into()), root.to_owned())
+        .await
+        .unwrap();
+    assert_eq!(snapshot.file.len(), 3);
+    for _ in 0..2 {
+        assert!(
+            service.refresh(&snapshot.document).await.unwrap().is_none(),
+            "an unchanged refresh reported changed files"
+        );
+    }
+    assert_eq!(
+        service.snapshot(&snapshot.document).await.unwrap(),
+        snapshot
+    );
+}
+
 /// Retry both cached-analysis validation and fresh content reads after repository invalidation.
 #[test]
 fn invalidated_body_demand_remains_retryable_after_unchanged_refresh() {

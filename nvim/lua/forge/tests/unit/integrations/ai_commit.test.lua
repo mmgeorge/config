@@ -216,9 +216,9 @@ T["ai_commit"] = function()
       local workspace = "D:/manual-" .. comparison
       local subject = comparison == "status" and "" or "existing subject"
       buffer = buffer_support.scratch({ subject, "", "existing body", "# Git comment" })
-      local finish, request
+      local finish, request, release_status
       if comparison == "status" then
-        ai_commit.ensure(workspace, { ref = "HEAD" })
+        release_status = ai_commit.ensure(workspace, { ref = "HEAD" })
         finish, request = take("generate", comparison)
         ai_commit.populate_commit_buffer_when_ready(buffer, workspace)
       else
@@ -234,7 +234,11 @@ T["ai_commit"] = function()
       vim.api.nvim_set_current_buf(buffer)
       eq(vim.fn.maparg("i", "n"), "", { fail_reason = "fixture requires the native Insert-mode command" })
       keymap.feed("i<Esc>")
-      assert(request.cancelled, "InsertEnter did not cancel " .. comparison .. " generation")
+      if release_status then
+        assert(not request.cancelled, "InsertEnter cancelled a draft another consumer still waits for")
+        release_status()
+      end
+      assert(request.cancelled, "the last consumer leaving did not cancel " .. comparison .. " generation")
       eq(buffer_support.line(buffer, 1), subject, { fail_reason = "InsertEnter retained the spinner" })
       eq(buffer_support.line(buffer, 3), "existing body")
       local manual = { "manual subject", "", "manual body", "# Git comment" }
@@ -325,6 +329,44 @@ T["ai_commit"] = function()
   end
 
   run()
+end
+
+-- The commit editor only borrows the draft Status started. Typing a message by hand detaches the
+-- editor, and Status still receives the draft it is waiting for.
+T["insert_keeps_shared_draft"] = function()
+  local ai_commit = require("forge.integrations.ai_commit")
+  package.loaded["forge.client"] = { generation_get_config = function() return { provider = { kind = "fixture_alpha" } } end }
+  package.loaded["forge.integrations.commit_settings"] = {
+    request = function(_, _, callback) callback({ settings = {} }) end,
+    selection = function()
+      local choice = { model = "fixture-model" }
+      return { provider = "fixture_beta", model = choice.model }, choice
+    end,
+  }
+  local requests = {}
+  ai_commit.set_provider({ request_async = function(params, callback)
+    local request = { params = params, callback = callback, cancelled = false }
+    requests[#requests + 1] = request
+    return function() request.cancelled = true end
+  end })
+  local cwd = "D:/shared-draft"
+  local about
+  ai_commit.ensure(cwd, { ref = "HEAD" }, function(state) about = state end)
+  local editor = buffer_support.scratch({ "", "# Git comment" })
+  ai_commit.populate_commit_buffer_when_ready(editor, cwd)
+  wait_until(function() return buffer_support.line(editor, 1):find("Generating with", 1, true) end,
+    "commit editor did not join the pending draft")
+  eq(#requests, 1, { fail_reason = "commit editor started its own generation" })
+  vim.api.nvim_set_current_buf(editor)
+  eq(vim.fn.maparg("i", "n"), "", { fail_reason = "fixture requires the native Insert-mode command" })
+  keymap.feed("i<Esc>")
+  eq(buffer_support.line(editor, 1), "", { fail_reason = "InsertEnter retained the spinner" })
+  eq(requests[1].cancelled, false, { fail_reason = "typing in the commit editor cancelled the draft Status is waiting for" })
+  requests[1].callback({ state = "ready", message = "shared draft" })
+  eq(about and about.message, "shared draft", { fail_reason = "Status lost its draft" })
+  eq(buffer_support.line(editor, 1), "", { fail_reason = "generated text replaced manual input" })
+  eq(ai_commit.state(cwd, "HEAD").message, "shared draft", { fail_reason = "the draft is no longer reusable" })
+  vim.api.nvim_buf_delete(editor, { force = true })
 end
 
 return T

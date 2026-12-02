@@ -261,9 +261,11 @@ line show an animated `Generating with <model>` status, including thinking and s
 Failures and cancellation restore the previous subject. In the commit editor, `Ctrl-A` cancels the previous
 generation request before regenerating from staged changes, or from the latest commit
 when amending. Late results from the cancelled request cannot replace the new draft.
-Entering Insert mode while generation is pending cancels that request and removes
-the spinner, preserving the current draft for manual editing. `Ctrl-A` can start
-generation again explicitly.
+Entering Insert mode while generation is pending detaches the editor and removes
+the spinner, preserving the current text for manual editing. A request the editor
+started with `Ctrl-A` is cancelled. An About request that Status started keeps
+running, so About and a later commit editor still receive its draft. `Ctrl-A` can
+start generation again explicitly.
 
 Git LFS files are excluded from both the changed-file inventory and compact diff before
 Forge reads their content. This applies to automatic drafts, staged regeneration, amend
