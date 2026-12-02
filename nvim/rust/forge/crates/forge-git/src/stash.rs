@@ -1,6 +1,6 @@
 //! Git stash entries and exact reflog updates.
 
-use std::{io::Write, path::Path, sync::Arc};
+use std::{collections::HashSet, io::Write, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use gix::{ObjectId, lock};
@@ -178,10 +178,66 @@ fn locked_file(root: &Path, name: &str) -> Result<lock::File> {
     )?)
 }
 
-fn rewrite(
+fn replace_entry(
     repository: &gix::Repository,
     target: &StashTarget,
-    replacement: Option<ObjectId>,
+    replacement: ObjectId,
+) -> Result<()> {
+    edit_log(repository, |entries| {
+        let index = select(entries, target)?;
+        entries[index].new = replacement;
+        if let Some(next) = entries.get_mut(index + 1) {
+            next.old = replacement;
+        }
+        Ok(())
+    })
+}
+
+fn drop_entries(repository: &gix::Repository, target: &[StashTarget]) -> Result<()> {
+    ensure!(!target.is_empty(), "select at least one stash to drop");
+    let entries = read_log(repository)?;
+    let selected = select_all(&entries, target)?;
+    if selected.len() == entries.len() {
+        return drop_stack(
+            repository,
+            target,
+            entries.last().expect("nonempty selection").new,
+        );
+    }
+    edit_log(repository, |entries| {
+        let selected = select_all(entries, target)?;
+        ensure!(
+            selected.len() < entries.len(),
+            "stash stack changed before deletion"
+        );
+        let mut index = 0;
+        let mut previous = None;
+        entries.retain_mut(|entry| {
+            let drop = selected.contains(&index);
+            index += 1;
+            if drop {
+                previous.get_or_insert(entry.old);
+            } else if let Some(old) = previous.take() {
+                entry.old = old;
+            }
+            !drop
+        });
+        Ok(())
+    })
+}
+
+fn select_all(entries: &[LogEntry], target: &[StashTarget]) -> Result<HashSet<usize>> {
+    let selected: HashSet<_> = target
+        .iter()
+        .map(|target| select(entries, target))
+        .collect::<Result<_>>()?;
+    ensure!(selected.len() == target.len(), "duplicate stash selection");
+    Ok(selected)
+}
+
+fn edit_log(
+    repository: &gix::Repository,
+    edit: impl FnOnce(&mut Vec<LogEntry>) -> Result<()>,
 ) -> Result<()> {
     let root = repository.common_dir();
     // Git takes the ref lock before rewriting its reflog. Read the selected position only
@@ -189,22 +245,12 @@ fn rewrite(
     let mut reference = locked_file(root, STASH)?;
     let mut reflog = locked_file(root, LOG)?;
     let mut entries = read_log(repository)?;
-    let index = select(&entries, target)?;
-    let old_tip = entries.last().expect("selected entry").new;
-    let previous = entries[index].old;
-    if let Some(object) = replacement {
-        entries[index].new = object;
-    } else {
-        entries.remove(index);
-    }
+    let old_tip = entries.last().context("stash stack is empty")?.new;
+    edit(&mut entries)?;
     let new_tip = entries
         .last()
-        .context("last stash must be removed through Git")?
+        .context("empty stash stack requires ref deletion")?
         .new;
-    let next = index + usize::from(replacement.is_some());
-    if let Some(entry) = entries.get_mut(next) {
-        entry.old = replacement.unwrap_or(previous);
-    }
     for entry in entries {
         write!(reflog, "{} {} ", entry.old, entry.new)?;
         reflog.write_all(&entry.metadata)?;
@@ -220,7 +266,7 @@ fn rewrite(
     Ok(())
 }
 
-fn drop_last(repository: &gix::Repository, target: &StashTarget) -> Result<()> {
+fn drop_stack(repository: &gix::Repository, target: &[StashTarget], tip: ObjectId) -> Result<()> {
     use gix::refs::{
         Target,
         transaction::{Change, PreviousValue, RefEdit, RefLog},
@@ -230,9 +276,7 @@ fn drop_last(repository: &gix::Repository, target: &StashTarget) -> Result<()> {
             name: STASH.try_into()?,
             deref: false,
             change: Change::Delete {
-                expected: PreviousValue::MustExistAndMatch(Target::Object(ObjectId::from_hex(
-                    target.object.as_bytes(),
-                )?)),
+                expected: PreviousValue::MustExistAndMatch(Target::Object(tip)),
                 log: RefLog::AndReference,
             },
         }],
@@ -240,8 +284,11 @@ fn drop_last(repository: &gix::Repository, target: &StashTarget) -> Result<()> {
         lock::acquire::Fail::Immediately,
     )?;
     let entries = read_log(repository)?;
-    ensure!(entries.len() == 1, "stash stack changed before deletion");
-    select(&entries, target)?;
+    ensure!(
+        entries.len() == target.len(),
+        "stash stack changed before deletion"
+    );
+    select_all(&entries, target)?;
     transaction.commit(None)?;
     Ok(())
 }
@@ -281,20 +328,28 @@ mod tests {
             position: 1,
             object: first.to_string(),
         };
-        rewrite(&repository, &old, Some(changed)).unwrap();
+        let latest = StashTarget {
+            position: 0,
+            object: second.to_string(),
+        };
+        assert!(drop_stack(&repository, std::slice::from_ref(&latest), second).is_err());
+        replace_entry(&repository, &old, changed).unwrap();
         let log = read_log(&repository).unwrap();
         assert_eq!(log[0].new, changed);
         assert_eq!(log[1].old, changed);
         assert_eq!(log[1].new, second);
-        assert!(rewrite(&repository, &old, None).is_err());
+        assert!(drop_entries(&repository, &[latest.clone(), old]).is_err());
+        assert_eq!(read_log(&repository).unwrap().len(), 2);
         let updated = StashTarget {
             position: 1,
             object: changed.to_string(),
         };
-        rewrite(&repository, &updated, None).unwrap();
+        drop_entries(&repository, std::slice::from_ref(&updated)).unwrap();
         let log = read_log(&repository).unwrap();
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].new, second);
         assert!(log[0].old.is_null());
+        drop_entries(&repository, std::slice::from_ref(&latest)).unwrap();
+        assert!(read_log(&repository).unwrap().is_empty());
     }
 }

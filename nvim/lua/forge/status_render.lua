@@ -327,15 +327,16 @@ local function prepare(session, snapshot, checkpoint)
   if snapshot.view.kind == "comparison" and #snapshot.file == 0 then
     push("comparison:empty", entry({ "", "No changes" }, { {}, { { "No changes", "ForgeStatusHeader" } } }, nil, "label"))
   end
-  if snapshot.view.kind == "status" and (#(session.stash or {}) > 0 or session.pending_stash) then
-    local text = ("Stashes (%d):"):format(#(session.stash or {}))
+  local stashes = session.stash or {}
+  if snapshot.view.kind == "status" and #stashes > 0 then
+    local text = ("Stashes (%d):"):format(#stashes)
     local header = push("status:stashes", entry({ "", text }, { {}, { { text, "ForgeStatusHeader" } } }, nil, "label"))
     local endpoint = header
     if session.pending_stash then
       local label = session.pending_stash .. "  [active, unsaved]"
       endpoint = push("status:stash-pending", entry({ label }, { { { label, "ForgeStatusLabel" } } }, nil, "label"))
     end
-    for _, stash in ipairs(session.stash or {}) do
+    for _, stash in ipairs(stashes) do
       local label = history.stash_label(stash)
       local active = stash.key == session.active_stash and "  [active]" or ""
       local row = push(stash.key, entry({ label .. active }, { {
@@ -374,7 +375,7 @@ local function prepare(session, snapshot, checkpoint)
       end
       fold(row.id, row, 0, endpoint, endpoint.entry.row_count, true)
     end
-    fold(header.id, header, 1, endpoint, endpoint.entry.row_count, false)
+    fold(header.id, header, 1, endpoint, endpoint.entry.row_count, true)
   end
   if context and #context.recent > 0 then
     local label = "Recent Commits (" .. #context.recent .. "):"

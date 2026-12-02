@@ -25,7 +25,7 @@ local history = require("forge.status_history")
 ---@field save fun(window: integer, capture: table)
 ---@field restore fun(entry: ForgeStashEntry, capture: table[])
 ---@field apply fun(entry: ForgeStashEntry, pop: boolean)
----@field drop fun(entry: ForgeStashEntry)
+---@field drop fun(selected: ForgeStashEntry[])
 ---@field close fun()
 
 local active_by_workspace = {}
@@ -114,8 +114,11 @@ function M.attach(replica, options)
         active_by_workspace[workspace] = active
       end
       local diagnostic = failure or result and result.diagnostic
-      if result and type(diagnostic) ~= "string" and (action.kind == "drop" or action.pop)
-        and active and previous and active.key == previous.key then
+      local removed = active and (action.pop and previous and active.key == previous.key
+        or action.kind == "drop" and vim.iter(action.target):any(function(target)
+          return vim.deep_equal(active.target, target)
+        end))
+      if result and type(diagnostic) ~= "string" and removed then
         active, active_by_workspace[workspace] = nil, nil
       end
       if type(diagnostic) == "string" then options.notice(diagnostic) end
@@ -189,9 +192,14 @@ function M.attach(replica, options)
     write({ kind = "apply", target = entry.target, pop = pop }, entry)
   end
 
-  function commands.drop(entry)
-    require("forge.infra.confirm").open("Drop " .. history.stash_label(entry) .. "?", function()
-      if options.is_alive() then write({ kind = "drop", target = entry.target }, entry) end
+  function commands.drop(selected)
+    local target = {}
+    for _, entry in ipairs(selected) do target[#target + 1] = entry.target end
+    local first = history.stash_label(selected[1])
+    local prompt = #selected == 1 and { "Drop " .. first .. "?" }
+      or { ("Drop %d stashes?"):format(#selected), first, history.stash_label(selected[#selected]) }
+    require("forge.infra.confirm").open(prompt, function()
+      write({ kind = "drop", target = target })
     end)
   end
 

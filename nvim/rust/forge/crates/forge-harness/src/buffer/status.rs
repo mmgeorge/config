@@ -526,6 +526,8 @@ fn append_checks(
     last_group: bool,
     now_ms: i64,
 ) -> Result<()> {
+    use crate::checks::adapter::{AdapterProgress, events::TestPhase};
+
     if checks.command_list.is_empty() {
         return Ok(());
     }
@@ -552,47 +554,48 @@ fn append_checks(
             .map_or_else(String::new, |elapsed| {
                 format!(" · {}", elapsed_label(elapsed / 1000))
             });
-        if command.state == CheckState::Running {
+        let running = command.state == CheckState::Running;
+        if running {
             running_rows.push(lines.len());
         }
         let mut details = Vec::new();
         if let Some(selection) = &command.selection {
             details.push(selection.clone());
         }
-        if command.state == CheckState::Running {
-            if let Some(crate::checks::adapter::AdapterProgress::Tests(tests)) = &command.progress {
-                let detail = if let Some(total) = tests.total.filter(|_| {
-                    tests.phase != Some(crate::checks::adapter::events::TestPhase::Build)
-                }) {
-                    format!(
-                        "{}/{} tests · {} failed",
-                        tests.finished, total, tests.failed
-                    )
-                } else {
-                    match tests.phase {
-                        Some(crate::checks::adapter::events::TestPhase::Build) => "Building".into(),
-                        Some(crate::checks::adapter::events::TestPhase::Discover) => {
-                            "Discovering tests".into()
-                        }
-                        Some(crate::checks::adapter::events::TestPhase::Run) => {
-                            "Running tests".into()
-                        }
-                        None => "Preparing tests".into(),
-                    }
+        let mut show_output = true;
+        if let Some(AdapterProgress::Tests(tests)) = &command.progress {
+            let failed_cases = command.state == CheckState::Failed && tests.failed > 0;
+            if let Some(total) = tests
+                .total
+                .filter(|_| tests.phase != Some(TestPhase::Build) && (running || failed_cases))
+            {
+                details.push(format!(
+                    "{}/{} tests · {} failed",
+                    tests.finished, total, tests.failed
+                ));
+                show_output = false;
+            } else if running {
+                show_output = tests.phase != Some(TestPhase::Run);
+                let detail = match tests.phase {
+                    Some(TestPhase::Build) => "Building",
+                    Some(TestPhase::Discover) => "Discovering tests",
+                    Some(TestPhase::Run) => "Running tests",
+                    None => "Preparing tests",
                 };
                 let message = tests
                     .message
                     .as_deref()
+                    .filter(|_| show_output)
                     .map(|message| message.split_whitespace().collect::<Vec<_>>().join(" "));
                 if let Some(message) = message.filter(|message| !message.is_empty()) {
                     details.push(format!("{detail} · {message}"));
                 } else {
-                    details.push(detail);
+                    details.push(detail.into());
                 }
             }
-            if let Some(crate::checks::adapter::AdapterProgress::Diagnostics(diagnostics)) =
-                &command.progress
-            {
+        }
+        if running {
+            if let Some(AdapterProgress::Diagnostics(diagnostics)) = &command.progress {
                 let targets = diagnostics.targets_total.map_or_else(
                     || format!("{} targets", diagnostics.targets_finished),
                     |total| format!("{}/{total} targets", diagnostics.targets_finished),
@@ -602,7 +605,7 @@ fn append_checks(
                     diagnostics.errors, diagnostics.warnings
                 ));
             }
-            if let Some(crate::checks::adapter::AdapterProgress::Format(format)) = &command.progress
+            if let Some(AdapterProgress::Format(format)) = &command.progress
                 && (format.total.is_some() || format.reported > 0)
             {
                 let files = format.total.map_or_else(
@@ -612,10 +615,12 @@ fn append_checks(
                 details.push(format!("{files} · {} unformatted", format.unformatted));
             }
         }
-        if !matches!(
-            command.state,
-            CheckState::Pending | CheckState::Passed | CheckState::Skipped
-        ) && let Some(output_line) = &command.output_line
+        if show_output
+            && !matches!(
+                command.state,
+                CheckState::Pending | CheckState::Passed | CheckState::Skipped
+            )
+            && let Some(output_line) = &command.output_line
             && !details.iter().any(|detail| {
                 detail == output_line || detail.ends_with(&format!(" · {output_line}"))
             })
@@ -1207,10 +1212,7 @@ mod tests {
         assert_eq!(checks.completed_count, 2);
         assert_eq!(checks.command_list.len(), 4);
         assert_eq!(checks.command_list[3].title, "Lua host tests");
-        assert_eq!(
-            checks.command_list[3].selection.as_deref(),
-            Some("skill_marker_aligns_with_commentary")
-        );
+        assert_eq!(checks.command_list[3].selection, None);
         assert_eq!(checks.command_list[0].elapsed_ms(18_000), Some(1000));
         let status = SessionPhase::Working {
             duration_ms: 0,
@@ -1246,7 +1248,7 @@ mod tests {
                 "├─ ✓ format · passed · 1s",
                 "├─ ✗ lint · failed · 2s · unknown field",
                 "├─ ⠋ tests · running · 15s · Building · Built test targets · Running session tests",
-                "└─ ○ Lua host tests · queued · skill_marker_aligns_with_commentary",
+                "└─ ○ Lua host tests · queued",
             ]
         );
         let document = BufferDocument::new(DocumentId("status-layout:status".into()), vec![block])?;
@@ -1257,7 +1259,27 @@ mod tests {
 
         run.commands[3].state = CheckState::Running;
         run.commands[3].started_at_ms = Some(15_000);
-        run.commands[3].preview = "Compiling forge".into();
+        let id = crate::checks::adapter::TestItemId::try_from(
+            "nvim/lua/forge/tests/integration/views/harness/harness.test.lua::skill_marker_aligns_with_commentary".to_owned(),
+        )?;
+        run.commands[3].preview = format!("Running {}", id.as_str());
+        let mut cases = TestEventSink::new(TestSelection::default(), Path::new("unused-output"))?;
+        cases.accept(TestEvent::Plan {
+            cases: vec![id.clone()],
+            widened: None,
+            items: Vec::new(),
+        })?;
+        cases.accept(TestEvent::Phase {
+            name: TestPhase::Run,
+            message: Some(format!("Running {}", id.as_str())),
+        })?;
+        cases.accept(TestEvent::Finished {
+            id,
+            status: crate::checks::adapter::events::CaseStatus::Failed,
+            duration_ms: None,
+            failures: Vec::new(),
+        })?;
+        run.commands[3].adapter_progress = Some(AdapterProgress::Tests(cases.progress()));
         let checks = CheckActivity::from_run(&run).unwrap();
         let block = StatusView {
             id: "status",
@@ -1274,13 +1296,10 @@ mod tests {
             "
 ",
         );
-        assert!(
-            text.contains(
-                "└─ ⠋ Lua host tests · running · 3s · skill_marker_aligns_with_commentary"
-            ),
-            "{rows:#?}"
+        assert_eq!(
+            rows.last().copied(),
+            Some("└─ ⠋ Lua host tests · running · 3s · 1/1 tests · 1 failed"),
         );
-        assert!(text.contains("Compiling forge"), "{rows:#?}");
         assert!(
             text.contains("├─ ⠋ tests · running · 15s · Building · Built test targets"),
             "{rows:#?}"
@@ -1298,6 +1317,24 @@ mod tests {
                 "⠋"
             );
         }
+        run.commands[3].state = CheckState::Failed;
+        run.commands[3].completed_at_ms = Some(18_000);
+        run.commands[3].error = Some("skill_marker_aligns_with_commentary failed".into());
+        let checks = CheckActivity::from_run(&run).unwrap();
+        let block = StatusView {
+            id: "status",
+            status: &SessionPhase::Idle,
+            agents: &[],
+            status_thoughts: false,
+            checks: Some(&checks),
+        }
+        .render(&WidthProfile::default(), 18_000)?
+        .block
+        .unwrap();
+        assert_eq!(
+            block.text.wire_rows().last().copied(),
+            Some("└─ ✗ Lua host tests · failed · 3s · 1/1 tests · 1 failed"),
+        );
         let context = run.commands[3].context.as_mut().unwrap();
         let crate::checks::CheckSelection::Tests { tests } = &mut context.selection else {
             unreachable!("fixture selects tests")

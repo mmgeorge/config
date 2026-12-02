@@ -81,11 +81,8 @@ impl CheckActivity {
                     let super::CheckSelection::Tests { tests } = &context.selection else {
                         return None;
                     };
-                    match tests.ids.as_slice() {
-                        [] => None,
-                        [test] => Some(test.display_name().to_owned()),
-                        selected => Some(format!("{} tests selected", selected.len())),
-                    }
+                    let count = tests.ids.len();
+                    (count > 1).then(|| format!("{count} tests selected"))
                 }),
                 started_at_ms: command.started_at_ms,
                 completed_at_ms: command.completed_at_ms,
@@ -121,7 +118,7 @@ impl CheckActivity {
 pub struct CheckCommandActivity {
     /// Configured check name, file selection, or normalized command text.
     pub title: String,
-    /// Compact selected test name or count, independent of its execution identity.
+    /// Count of explicitly selected items when several were requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection: Option<String>,
     /// Command execution interval used by the status timer.

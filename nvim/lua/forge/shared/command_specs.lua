@@ -28,7 +28,7 @@ M.specs = {
   { id = "stash_new", label = "new stash", desc = "Name a new active stash", modes = "n", views = { status = true } },
   { id = "stash_apply", label = "apply stash", desc = "Apply the stash under the cursor and keep it", modes = "n", views = { status = true } },
   { id = "stash_pop", label = "pop stash", desc = "Restore the stash under the cursor and remove it on success", modes = "n", views = { status = true } },
-  { id = "stash_drop", label = "drop stash", desc = "Drop the stash under the cursor after confirmation", modes = "n", views = { status = true } },
+  { id = "stash_drop", label = "drop stash", desc = "Drop the stash under the cursor or highlighted stashes", modes = { "n", "x" }, visual = true, views = { status = true } },
   { id = "stash_restore", label = "put back", desc = "Move selected changes from a stash back to the checkout", modes = { "n", "x" }, visual = true, views = { status = true } },
   { id = "discard", label = "discard", desc = "Discard hunk/file/selection", modes = { "n", "x" }, visual = true, pinned = true, views = { status = true } },
   { id = "ask", label = "ask", desc = "Ask about the diff or follow up in a question card", modes = { "n", "x" }, visual = true, pinned = true, views = { status = true } },

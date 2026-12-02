@@ -133,9 +133,10 @@ including when invoked from a Visual selection.
 
 ### Stashes
 
-The **Stashes** section lists the repository's Git stashes. Press `Tab` on a
-stash to show its staged and unstaged changes inline, then `Tab` on a file to
-show its diff. Saved new files appear under **Unstaged changes**.
+The **Stashes** section appears when the repository has a saved Git stash and
+starts folded. Press `Tab` to expand the section, then press `Tab` on a stash to
+show its staged and unstaged changes inline. Press `Tab` on a file to show its
+diff. Saved new files appear under **Unstaged changes**.
 
 | Key | Action |
 | --- | --- |
@@ -144,7 +145,7 @@ show its diff. Saved new files appear under **Unstaged changes**.
 | `z n` | Name a new active stash |
 | `z a` | Apply the stash under the cursor and keep it |
 | `P` | Pop the stash under the cursor |
-| `J` | Drop the stash under the cursor after confirmation |
+| `J` | Confirm and drop the stash under the cursor or the highlighted stash headings |
 | `z u` | Move a file, hunk, or Visual selection from an unfolded stash into the checkout |
 
 The active row shows `[active]`. If there is no active stash, `Z` opens the Forge
@@ -676,7 +677,7 @@ Individual rows show each call's duration, so their sum can exceed the group dur
 
 Loaded skills appear as `≡ Skill · name`, aligned with commentary rather than nested beneath its tool group; opening a skill entry opens its instruction file.
 
-The live check status shows a single selected test by name on a child row beneath its check. Multiple selected tests show a count; full paths and IDs remain available in check details.
+The live check status shows test progress as counts, including for a single test. Test names and IDs appear in check details.
 
 Child agents appear in three places. Each spawn adds a `◇ Spawned name · provider · model` row to the thought that started it. While a child runs, the status area shows its row with elapsed time, name, model, tool summary, and newest reasoning summary; a child that reports no reasoning summary leaves that column empty. Once children finish, an **Agents** summary beside **Checks** lists each finished child with its outcome, tool counts, and token usage. Enter on a spawn row or a summary row opens that child's own transcript, also while running children keep changing the transcript.
 

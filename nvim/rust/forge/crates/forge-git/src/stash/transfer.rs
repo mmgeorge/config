@@ -16,7 +16,8 @@ use forge_diff::{
 use gix::{ObjectId, bstr::ByteSlice};
 
 use super::{
-    STASH, StashEntry, StashSide, StashSource, StashTarget, message, read_log, rewrite, select,
+    STASH, StashEntry, StashSide, StashSource, StashTarget, drop_entries, message, read_log,
+    replace_entry, select,
 };
 use crate::{
     RepositoryPath,
@@ -70,8 +71,8 @@ pub enum StashDestination {
 pub enum StashWrite {
     /// Restore a complete stack entry, optionally dropping it after success.
     Apply { target: StashTarget, pop: bool },
-    /// Remove a captured stack entry.
-    Drop { target: StashTarget },
+    /// Remove captured stack entries as one checked selection.
+    Drop { target: Vec<StashTarget> },
     /// Save a selection into a stash before removing it from the checkout.
     Save {
         destination: StashDestination,
@@ -111,7 +112,11 @@ impl StashWrite {
                     })
                 })
                 .sum(),
-            Self::Apply { .. } | Self::Drop { .. } => 0,
+            Self::Drop { target } => target
+                .iter()
+                .map(|target| std::mem::size_of::<StashTarget>() + target.object.capacity())
+                .sum(),
+            Self::Apply { .. } => 0,
         }
     }
 }
@@ -166,9 +171,9 @@ pub(crate) fn run(
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Output> {
     let local = repository.local_repository()?;
-    let entries = read_log(&local)?;
     match action {
         StashWrite::Apply { target, pop } => {
+            let entries = read_log(&local)?;
             let object = entries[select(&entries, target)?].new.to_string();
             let output = git(
                 repository,
@@ -178,14 +183,17 @@ pub(crate) fn run(
                 check,
             )?;
             if *pop && output.status.success() {
-                let dropped = drop_entry(&local, target, check)
-                    .and_then(|output| checked(output, "drop popped stash"))
+                check()?;
+                drop_entries(&local, std::slice::from_ref(target))
                     .context("stash applied, but the original entry could not be dropped")?;
-                return Ok(dropped);
             }
             Ok(output)
         }
-        StashWrite::Drop { target } => drop_entry(&local, target, check),
+        StashWrite::Drop { target } => {
+            check()?;
+            drop_entries(&local, target)?;
+            Ok(success())
+        }
         StashWrite::Save {
             destination,
             path,
@@ -201,6 +209,7 @@ pub(crate) fn run(
                     (None, name.to_owned())
                 }
                 StashDestination::Saved(target) => {
+                    let entries = read_log(&local)?;
                     (Some(target), message(&entries[select(&entries, target)?]))
                 }
             };
@@ -213,6 +222,7 @@ pub(crate) fn run(
             path,
             updated,
         } => {
+            let entries = read_log(&local)?;
             let name = message(&entries[select(&entries, target)?]);
             transfer(
                 repository,
@@ -766,7 +776,7 @@ fn publish(
 ) -> Result<()> {
     check()?;
     let position = if let Some(target) = target {
-        rewrite(local, target, Some(object))?;
+        replace_entry(local, target, object)?;
         target.position
     } else {
         let previous = read_log(local)?
@@ -800,22 +810,6 @@ fn publish(
         message: name.to_owned(),
     });
     Ok(())
-}
-
-fn drop_entry(
-    local: &gix::Repository,
-    target: &StashTarget,
-    check: &mut dyn FnMut() -> Result<()>,
-) -> Result<Output> {
-    check()?;
-    let entries = read_log(local)?;
-    select(&entries, target)?;
-    if entries.len() == 1 {
-        super::drop_last(local, target)?;
-        return Ok(success());
-    }
-    rewrite(local, target, None)?;
-    Ok(success())
 }
 
 fn git<'a>(

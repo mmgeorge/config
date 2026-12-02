@@ -34,7 +34,7 @@ pub enum StashAction {
         pop: bool,
     },
     Drop {
-        target: StashTarget,
+        target: Vec<StashTarget>,
     },
     Save {
         target: Option<StashTarget>,

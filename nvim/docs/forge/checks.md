@@ -58,7 +58,8 @@ available in the saved result.
 Rust tests show `Building · Built <package>` as Cargo completes new artifacts, then
 switch to test counts when execution begins. The package names the latest completed
 compilation, not a currently running compiler; cached artifacts do not replace it.
-For planned-case context, the check label includes the selected test name.
+The live status uses counts for test cases, including single-test runs. Expand the
+check result to see individual test names and failures.
 Explicit inputs appear in the frozen invocation and expanded details.
 Single-file checks show the selected path alongside the configured check name in
 live progress and completed history.

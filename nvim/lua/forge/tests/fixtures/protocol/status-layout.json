@@ -9,7 +9,7 @@
         "├─ ✓ format · passed · 1s",
         "├─ ✗ lint · failed · 2s · unknown field",
         "├─ ⠋ tests · running · 15s · Building · Built test targets · Running session tests",
-        "└─ ○ Lua host tests · queued · skill_marker_aligns_with_commentary",
+        "└─ ○ Lua host tests · queued",
         "Reviewing the remaining diagnostics and checking 界界界 for a complete result"
       ],
       "metadata": {

@@ -131,6 +131,14 @@ local function open_stash_status(repository)
   MiniTest.finally(function() pcall(status.close, state) end)
   wait_until(function() return state.replica.stash and state.ready end, "Stashes did not load",
     { errors = errors, timeout_ms = 3000 })
+  local heading = buffer.find_row(state.replica.buffer, "Stashes (")
+  if #state.replica.stash > 0 then
+    MiniTest.expect.equality(require("forge.nodes").closed(state.replica, "status:stashes"), true)
+    vim.api.nvim_win_set_cursor(0, { assert(heading), 0 })
+    keymap.feed("<Tab>")
+  else
+    MiniTest.expect.equality(heading, nil)
+  end
   return state, errors
 end
 
@@ -190,10 +198,61 @@ T["stash_unfold_and_pop_preserve_the_saved_index_split"] = function()
   keymap.feed("P")
   wait_until(function() return #state.replica.stash == 0 end,
     "P did not remove the popped stash", { errors = errors, timeout_ms = 3000 })
+  MiniTest.expect.equality(buffer.find_row(buf, "Stashes ("), nil)
   MiniTest.expect.equality(state.replica.active_stash, nil)
   MiniTest.expect.equality(repository.run({ "show", ":source.txt" }), "staged version\n")
   MiniTest.expect.equality(vim.fn.readfile(path), { "staged version", "unstaged addition" })
   MiniTest.expect.equality(vim.fn.readfile(repository.path .. "/new.txt"), { "new file" })
+end
+
+-- requires-forge-host
+T["stash_drop_confirms_and_removes_the_stash_under_the_cursor"] = function()
+  local repository = git_repository.create({ files = { ["source.txt"] = { "base" } } })
+  local path = repository.path .. "/source.txt"
+  vim.fn.writefile({ "drop this" }, path)
+  repository.run({ "stash", "push", "-m", "drop this stash" })
+  vim.fn.writefile({ "keep this" }, path)
+  repository.run({ "stash", "push", "-m", "keep this stash" })
+  local state, errors = open_stash_status(repository)
+  local buf = state.replica.buffer
+  local kept = state.replica.stash[1].target.object
+  vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(buf, "keep this stash")), 0 })
+  keymap.feed("a")
+  vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(buf, "drop this stash")), 0 })
+  keymap.feed("J")
+  MiniTest.expect.equality(vim.bo.filetype, "ForgeConfirm")
+  MiniTest.expect.equality(buffer.find_row(0, "drop this stash") ~= nil, true)
+  keymap.feed("y")
+  wait_until(function() return #state.replica.stash == 1 end,
+    "J did not drop the selected stash", { errors = errors })
+  MiniTest.expect.equality(state.replica.stash[1].target.object, kept)
+  MiniTest.expect.equality(state.replica.active_stash, state.replica.stash[1].key)
+  MiniTest.expect.equality(vim.trim(repository.run({ "stash", "list", "--format=%H" })), kept)
+end
+
+-- requires-forge-host
+T["stash_drop_confirms_and_removes_only_highlighted_stashes"] = function()
+  local repository = git_repository.create({ files = { ["source.txt"] = { "base" } } })
+  for _, name in ipairs({ "oldest selection", "middle selection", "newest stays" }) do
+    vim.fn.writefile({ name }, repository.path .. "/source.txt")
+    repository.run({ "stash", "push", "-m", name })
+  end
+  local state, errors = open_stash_status(repository)
+  local buf = state.replica.buffer
+  local kept = state.replica.stash[1].target.object
+  local oldest = assert(buffer.find_row(buf, "oldest selection"))
+  vim.api.nvim_win_set_cursor(0, { oldest, 0 })
+  keymap.feed("a")
+  keymap.feed("VgkJ")
+  MiniTest.expect.equality(vim.bo.filetype, "ForgeConfirm")
+  MiniTest.expect.equality(buffer.find_row(0, "middle selection") ~= nil, true)
+  MiniTest.expect.equality(buffer.find_row(0, "oldest selection") ~= nil, true)
+  MiniTest.expect.equality(buffer.find_row(0, "newest stays"), nil)
+  keymap.feed("y")
+  wait_until(function() return #state.replica.stash == 1 end,
+    "J did not drop the highlighted stashes", { errors = errors })
+  MiniTest.expect.equality(state.replica.active_stash, nil)
+  MiniTest.expect.equality(vim.trim(repository.run({ "stash", "list", "--format=%H" })), kept)
 end
 
 -- requires-forge-host

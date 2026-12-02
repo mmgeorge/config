@@ -693,13 +693,29 @@ function M.stash_action(state, action, visual)
   local window = vim.api.nvim_get_current_win()
   if action == "stash_new" then controller.new(window) return end
   local cursor = vim.api.nvim_win_get_cursor(window)
+  if action == "stash_drop" then
+    local first, last = cursor[1] - 1, cursor[1] - 1
+    if visual then first, last = require("forge.document_commands").visual_row_range(window) end
+    local entries = {}
+    for row = first, last do
+      local folded = vim.fn.foldclosed(row + 1)
+      if folded == -1 or folded == row + 1 then
+        local located = buffer.locate(state.replica, row, 0)
+        local location = located and located.location
+        if location and location.kind == "stash" then entries[#entries + 1] = location.entry end
+      end
+    end
+    if #entries == 0 then notice("Select one or more stash headings") return end
+    if visual then vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false) end
+    controller.drop(entries)
+    return
+  end
   local located = buffer.locate(state.replica, cursor[1] - 1, cursor[2])
   local location = located and located.location
-  if action == "stash_activate" or action == "stash_apply" or action == "stash_pop" or action == "stash_drop" then
+  if action == "stash_activate" or action == "stash_apply" or action == "stash_pop" then
     local entry = location and location.kind == "stash" and location.entry
     if not entry then notice("Place the cursor on a stash") return end
     if action == "stash_activate" then controller.activate(entry)
-    elseif action == "stash_drop" then controller.drop(entry)
     else controller.apply(entry, action == "stash_pop") end
     return
   end

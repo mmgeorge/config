@@ -102,7 +102,8 @@ Forge Ignore on a staged file unstages it first, including both rename endpoints
 ## Stashes
 
 Status lists native Git stash entries by reflog position and object identity.
-Lua owns the active destination and the inline fold. Expanding a stash opens
+Lua owns the active destination and the inline fold. The section starts folded
+and appears only when there is a saved stash. Expanding a stash opens
 immutable comparison documents for its saved index, tracked worktree, and
 optional new files. Those documents use the ordinary Status body loader. The
 renderer groups new files with unstaged changes.
@@ -121,6 +122,10 @@ revalidate the selected position and object. Replacing an entry preserves
 the order of the other stashes and repairs the reflog links around it. Apply
 and pop use the captured object with index restoration. Pop drops the entry
 only after Git applies it successfully.
+
+Drop captures the visible stash headings in the cursor or Visual selection and
+sends them in one request after confirmation. The writer validates every
+captured position and object under the Git locks before changing the stack.
 
 ## Mutation admission
 
