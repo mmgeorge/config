@@ -187,7 +187,7 @@ function M.attach(session, options)
   local selection = M.attach_selection(session, { normalize = normalize_gutter })
   handler.visual_line_with_gutter = handler.visual_line_with_gutter or selection.start
   handler.help = handler.help or function()
-    keymaps.show_bindings_help(owner.binding, "Forge Commands")
+    keymaps.show_bindings_help(owner.binding, "Forge Commands", { sort_by_key = options.view == "status" })
   end
   local callbacks = {}
   for _, spec in ipairs(specs.specs) do

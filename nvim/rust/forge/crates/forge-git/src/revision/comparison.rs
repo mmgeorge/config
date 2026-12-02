@@ -16,6 +16,7 @@ use crate::{
         ChangeKind, ContentClassification, LineStats, ObjectState, ObservedPath, PathRecord,
         PathState, Relocation, WorktreeStamp, read_index_stamp,
     },
+    stash::{StashSide, StashSource, StashTarget},
     store::RepositoryStore,
 };
 
@@ -45,6 +46,101 @@ pub struct ComparisonObservation {
     pub commit: gix::ObjectId,
     pub worktree: bool,
     pub path: Vec<ObservedPath>,
+}
+
+/// Compare the immutable snapshots of one stash layer without reading the live checkout.
+pub async fn observe_stash(
+    store: &RepositoryStore,
+    repository: Arc<RepositoryState>,
+    target: StashTarget,
+    side: StashSide,
+) -> Result<ComparisonObservation> {
+    let worker = Arc::clone(&repository);
+    let analysis = Arc::clone(&store.analysis);
+    let generation = repository.generation();
+    Ok(store
+        .read(
+            repository,
+            target.object.len(),
+            move |local, cancellation| {
+                let mut check = || cancellation.check();
+                let source = StashSource::select(&local, &target)?;
+                let (before, after) = match side {
+                    StashSide::Staged => (Some(source.base), source.index),
+                    StashSide::Unstaged => (Some(source.index), source.worktree),
+                    StashSide::Untracked => {
+                        let Some(untracked) = source.untracked else {
+                            return Ok(ComparisonObservation {
+                                commit: source.worktree,
+                                worktree: false,
+                                path: Vec::new(),
+                            });
+                        };
+                        (None, untracked)
+                    }
+                };
+                let mut command = crate::writer::git_command(&worker)?;
+                command.args([
+                    "diff-tree",
+                    "--root",
+                    "--no-commit-id",
+                    "-r",
+                    "--raw",
+                    "--no-abbrev",
+                    "-z",
+                    "--find-renames=50%",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                ]);
+                if let Some(before) = before {
+                    command.arg(before.to_string());
+                }
+                command.arg(after.to_string()).arg("--");
+                let output = read_command(
+                    &mut command,
+                    CommandLimits {
+                        stderr_bytes: 4096,
+                        timeout: Duration::from_secs(30),
+                    },
+                    &mut check,
+                )?;
+                ensure!(
+                    output.status.success(),
+                    "stash comparison failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let mut path = parse(&output.stdout, false)?
+                    .into_iter()
+                    .map(|change| ObservedPath {
+                        change,
+                        analysis: Default::default(),
+                        worktree: WorktreeStamp::Unobserved,
+                        origin: None,
+                    })
+                    .collect::<Vec<_>>();
+                crate::snapshot::collect_line_stats(
+                    &local,
+                    &worker.identity,
+                    &mut path,
+                    Some(&analysis),
+                    Some(&worker.line_stats),
+                    false,
+                    &mut check,
+                )?;
+                for observed in &mut path {
+                    for prepared in observed.analysis.iter_mut().flatten() {
+                        prepared.generation = Some(generation);
+                    }
+                }
+                Ok(ComparisonObservation {
+                    commit: after,
+                    worktree: false,
+                    path,
+                })
+            },
+        )
+        .await?
+        .value)
 }
 
 pub async fn observe(

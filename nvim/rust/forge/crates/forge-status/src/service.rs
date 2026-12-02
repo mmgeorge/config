@@ -189,7 +189,7 @@ pub struct StatusService {
     pub(crate) writer: Arc<GitWriteService>,
     context: Arc<crate::context::StatusContextService>,
     pub(crate) document: Arc<Mutex<HashMap<DocumentId, Arc<tokio::sync::Mutex<StatusDocument>>>>>,
-    admitted: Arc<crate::document::DocumentAdmissionStore>,
+    pub(crate) admitted: Arc<crate::document::DocumentAdmissionStore>,
     pub(crate) closed: Arc<AtomicBool>,
     pub(crate) ignored_directory: Arc<Mutex<Option<PathBuf>>>,
     pub(crate) mutation: Arc<crate::mutation::MutationStore>,
@@ -496,6 +496,9 @@ impl StatusService {
     /// Reconciles changed file ranges while preserving unchanged body blocks and their identities.
     pub async fn refresh(&self, id: &DocumentId) -> Result<Option<StatusDelta>> {
         let owner = self.get(id)?;
+        if owner.lock().await.stash.is_some() {
+            return Ok(None);
+        }
         let repository = Arc::clone(&owner.lock().await.repository);
         self.writer.reconcile(&repository).await?;
         if self.has_pending_mutation(&repository).await {

@@ -54,6 +54,10 @@ local section_label = { unstaged = "Unstaged changes", staged = "Staged changes"
 ---@field sequence table
 ---@field block table<string, table>
 ---@field body_owner table<string, integer|string>
+---@field stash? ForgeStashEntry[]
+---@field stash_raw? table
+---@field active_stash? string
+---@field pending_stash? string
 ---@field inventory table
 ---@field presentation table
 ---@field width integer
@@ -290,6 +294,17 @@ local function prepare(session, snapshot, checkpoint)
     end
     return node
   end
+  local function push_comparison_file(owner, value)
+    local key = history.file_key(owner, value.id)
+    local previous = session.file[key]
+    local body = previous and previous.record.generation == value.generation and previous.body or nil
+    local display_path = relative_file_path(session, snapshot, value.path)
+    local model = { record = value, display_path = display_path, body = body, owner = owner,
+      header = file_header(value, body, key, display_path),
+      recovering = previous and previous.record.generation == value.generation and previous.recovering or nil }
+    file[key] = model
+    return push_file(key, model)
+  end
   for _, section in ipairs(snapshot.section) do
     assert(section_label[section.kind] and not seen[section.kind] and #section.file > 0, "invalid status section")
     seen[section.kind] = true
@@ -312,6 +327,55 @@ local function prepare(session, snapshot, checkpoint)
   if snapshot.view.kind == "comparison" and #snapshot.file == 0 then
     push("comparison:empty", entry({ "", "No changes" }, { {}, { { "No changes", "ForgeStatusHeader" } } }, nil, "label"))
   end
+  if snapshot.view.kind == "status" and (#(session.stash or {}) > 0 or session.pending_stash) then
+    local text = ("Stashes (%d):"):format(#(session.stash or {}))
+    local header = push("status:stashes", entry({ "", text }, { {}, { { text, "ForgeStatusHeader" } } }, nil, "label"))
+    local endpoint = header
+    if session.pending_stash then
+      local label = session.pending_stash .. "  [active, unsaved]"
+      endpoint = push("status:stash-pending", entry({ label }, { { { label, "ForgeStatusLabel" } } }, nil, "label"))
+    end
+    for _, stash in ipairs(session.stash or {}) do
+      local label = history.stash_label(stash)
+      local active = stash.key == session.active_stash and "  [active]" or ""
+      local row = push(stash.key, entry({ label .. active }, { {
+        { label, "ForgeStatusPath" }, { active, "ForgeStatusLabel" },
+      } }, { kind = "stash", entry = stash }, "label"))
+      endpoint = row
+      local function push_stash_section(name, sides)
+        local sources, count = {}, 0
+        for _, side in ipairs(sides) do
+          local owner = session.commit[history.stash_comparison_key(stash, side)]
+          if owner and owner.snapshot then
+            sources[#sources + 1] = owner
+            count = count + #owner.snapshot.file
+          end
+        end
+        if count == 0 then return end
+        local title = ("%s (%d):"):format(section_label[name], count)
+        local section = push(stash.key .. ":" .. name, entry({ title }, { { { title, "ForgeStatusHeader" } } }, nil, "label"))
+        for _, owner in ipairs(sources) do
+          for _, value in ipairs(owner.snapshot.file) do endpoint = push_comparison_file(owner, value) end
+        end
+        fold(section.id, section, 0, endpoint, endpoint.entry.row_count, false)
+      end
+      push_stash_section("staged", { "staged" })
+      push_stash_section("unstaged", { "unstaged", "untracked" })
+      if endpoint == row then
+        local complete, failure = true, nil
+        for _, side in ipairs(history.stash_sides()) do
+          local owner = session.commit[history.stash_comparison_key(stash, side)]
+          if not owner or not owner.snapshot then complete = false end
+          if owner and owner.failure then failure = owner.failure end
+        end
+        local placeholder = failure and ("Unable to load stash: " .. failure:gsub("[\r\n]", " "))
+          or complete and "No changed files" or "Loading…"
+        endpoint = push(row.id .. ":placeholder", entry({ placeholder }, { { { placeholder, "Comment" } } }, nil, "label"))
+      end
+      fold(row.id, row, 0, endpoint, endpoint.entry.row_count, true)
+    end
+    fold(header.id, header, 1, endpoint, endpoint.entry.row_count, false)
+  end
   if context and #context.recent > 0 then
     local label = "Recent Commits (" .. #context.recent .. "):"
     local header = push("status:context:recent-title", entry({ "", label }, { {}, { { label, "ForgeStatusHeader" } } }, nil, "label"))
@@ -322,15 +386,7 @@ local function prepare(session, snapshot, checkpoint)
       endpoint = commit
       if owner and owner.snapshot and #owner.snapshot.file > 0 then
         for _, record_value in ipairs(owner.snapshot.file) do
-          local key = history.file_key(owner, record_value.id)
-          local previous = session.file[key]
-          local body = previous and previous.record.generation == record_value.generation and previous.body or nil
-          local display_path = relative_file_path(session, snapshot, record_value.path)
-          local model = { record = record_value, display_path = display_path, body = body, owner = owner,
-            header = file_header(record_value, body, key, display_path),
-            recovering = previous and previous.record.generation == record_value.generation and previous.recovering or nil }
-          file[key] = model
-          endpoint = push_file(key, model)
+          endpoint = push_comparison_file(owner, record_value)
         end
       else
         local text = owner and owner.failure and ("Unable to load commit: " .. owner.failure:gsub("[\r\n]", " "))
@@ -712,6 +768,8 @@ function M.locate(session, row, column)
       block = node.id, position = { row = relative, column = column }, target = target }
   elseif source.kind == "file" and relative > 0 or source.kind == "section" and relative == 0 then
     semantic = nil
+  elseif semantic and semantic.kind == "stash" then
+    target = semantic.entry.key
   elseif semantic then
     target = semantic.kind == "file" and file_key(semantic.id) or semantic.kind == "context" and ("status:context:" .. semantic.role)
       or "section:" .. semantic.section
@@ -732,13 +790,17 @@ function M.capture(session, view, action, selection)
   local cursor = vim.api.nvim_win_get_cursor(view.window)
   local located = M.locate(session, cursor[1] - 1, cursor[2])
   local location = selection and selection.target[1] or located and located.location
+  if location and location.kind == "stash" and action == "navigate" then
+    location = { kind = "boundary", after_files = true }
+  end
   if not location and located and action == "navigate" then
     location = session.source_entry[located.block].location
-      or { kind = "boundary", after_files = located.block == "status:context:recent-title" }
+      or { kind = "boundary", after_files = located.block == "status:context:recent-title" or located.block == "status:stashes" }
   end
   if not location then return nil, "status row has no target" end
   local model = session.file[location.kind == "file" and location.id or location.file]
-  if model and model.owner and action ~= "open" and action ~= "navigate" and action ~= "demand" and action ~= "source_expand" and action ~= "source_collapse" then
+  if model and model.owner and not (model.owner.stash and action == "stash_restore")
+    and action ~= "open" and action ~= "navigate" and action ~= "demand" and action ~= "source_expand" and action ~= "source_collapse" then
     return nil, "Historical commit diffs are read-only"
   end
   assert(view.sequence < maximum, "input sequence exhausted")
@@ -753,16 +815,17 @@ end
 ---@param action? string
 ---@return table
 function M.selection(session, first, last, action)
-  local index_lines = action == "stage" or action == "unstage"
+  local index_lines = action == "stage" or action == "unstage" or action == "stash_save" or action == "stash_restore"
   local candidates, hunk_file, raw_file = {}, {}, {}
   for row = first, last do
     local folded = index_lines and vim.fn.foldclosed(row + 1) or -1
     if folded == -1 or folded == row + 1 then
       local located = M.locate(session, row, 0)
-      if located and located.target and located.location then
+      if located and located.target and located.location and located.location.kind ~= "stash" then
         local location = located.location
         local model = session.file[location.kind == "file" and location.id or location.file]
-        assert(not model or not model.owner, "Historical commit diffs are read-only")
+        assert(not model or not model.owner or model.owner.stash and action == "stash_restore",
+          "Historical commit diffs are read-only")
         candidates[#candidates + 1] = { location = location, target = located.target, row = row }
         if location.kind == "body" then
           hunk_file[location.file] = true

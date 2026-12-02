@@ -2,6 +2,7 @@ local M = {}
 local buffer = require("forge.status_render")
 local input = require("forge.input")
 local history = require("forge.status_history")
+local stashes = require("forge.views.status.stashes")
 local perf = require("forge.infra.perf")
 local next_document = 0
 local runner_for_test
@@ -52,6 +53,7 @@ local host_unavailable_message = "Forge host stopped or restarted; refresh or re
 ---@field request_queue? function[]
 ---@field request_active? boolean
 ---@field opening_failed? boolean Initial request failed before a usable snapshot arrived.
+---@field stashes? ForgeStatusStashController
 ---@field finish_open? fun(failure?: string) Completes startup timing on ready, failure, or close.
 ---@field fold_open? {window: table<integer, boolean>, command: string}
 ---@field navigation? ForgeStatusNavigation
@@ -329,7 +331,7 @@ function M.flush_diff_controls(state)
 end
 
 ---@param state ForgeNativeStatus
----@return ForgeStatusInput|{commit: string}|nil
+---@return ForgeStatusInput|{commit: string, stash?: ForgeStashTarget, side?: string}|nil
 local function visible_demand(state)
   for window, view in pairs(state.view) do
     if not vim.api.nvim_win_is_valid(window) or vim.api.nvim_win_get_buf(window) ~= state.replica.buffer then
@@ -377,6 +379,12 @@ local function visible_demand(state)
         local oid = semantic.role:sub(8)
         if not state.replica.commit[oid] then return { commit = oid } end
       end
+      if (folded < row + 1 or state.fold_open) and semantic and semantic.kind == "stash" then
+        for _, side in ipairs(history.stash_sides()) do
+          local key = history.stash_comparison_key(semantic.entry, side)
+          if not state.replica.commit[key] then return { commit = key, stash = semantic.entry.target, side = side } end
+        end
+      end
       if (folded < row + 1 or deferred_open) and semantic and (semantic.kind == "file" or semantic.kind == "body") then
         local file = semantic.kind == "file" and semantic.id or semantic.file
         if not state.done[file] then return file_demand(file) end
@@ -391,6 +399,9 @@ local function prune_commits(state)
   local retained = {}
   if type(context) == "table" then
     for _, commit in ipairs(context.recent) do retained[commit.oid] = true end
+  end
+  for _, entry in ipairs(state.replica.stash or {}) do
+    for _, side in ipairs(history.stash_sides()) do retained[history.stash_comparison_key(entry, side)] = true end
   end
   for oid, owner in pairs(state.replica.commit) do
     if not retained[oid] then
@@ -437,7 +448,7 @@ function M.demand(state)
     if state.request_active then return end
     if demand.section then M.source_section(state, demand.section, true) return end
     if demand.commit then
-      local owner = history.new(state.document, demand.commit)
+      local owner = history.new(state.document, demand.commit, demand.stash, demand.side)
       state.replica.commit[demand.commit] = owner
       if not runner_for_test then
         owner.unsubscribe = require("forge.client").document_events_subscribe(owner.document, function(event, update, generation)
@@ -449,11 +460,13 @@ function M.demand(state)
           end)
         end)
       end
-      request(state, { operation = "comparison", document = owner.document,
-        workspace = state.replica.inventory.context.workspace,
-        reference = owner.oid, worktree = false, diff_view = state.replica.inventory.diff_view }, function(result, failure)
+      local params = demand.stash and { operation = "stash_open", parent = state.document, document = owner.document,
+        target = demand.stash, side = demand.side, diff_view = state.replica.inventory.diff_view }
+        or { operation = "comparison", document = owner.document, workspace = state.replica.inventory.context.workspace,
+          reference = owner.oid, worktree = false, diff_view = state.replica.inventory.diff_view }
+      request(state, params, function(result, failure)
         if failure or not result then
-          owner.failure = failure or "Missing commit comparison"
+          owner.failure = failure or "Missing comparison"
           if owner.unsubscribe then owner.unsubscribe() owner.unsubscribe = nil end
           notice(owner.failure)
         else owner.snapshot = result end
@@ -551,6 +564,7 @@ function M.refresh(state, callback)
         notice(failure)
       else
         if state.context then state.context.refresh() end
+        if state.stashes then state.stashes.refresh() end
         M.demand(state)
       end
       record("complete", { status = failure and "failed" or "ok" })
@@ -668,6 +682,80 @@ function M.navigate_step(state)
   end, "repository.status.navigate")
 end
 
+---Capture a stash command against the target displayed at invocation.
+---@param state ForgeNativeStatus
+---@param action string
+---@param visual? boolean
+function M.stash_action(state, action, visual)
+  if not host_current(state) then notice(host_unavailable_message) return end
+  local controller = state.stashes
+  if not controller then return end
+  local window = vim.api.nvim_get_current_win()
+  if action == "stash_new" then controller.new(window) return end
+  local cursor = vim.api.nvim_win_get_cursor(window)
+  local located = buffer.locate(state.replica, cursor[1] - 1, cursor[2])
+  local location = located and located.location
+  if action == "stash_activate" or action == "stash_apply" or action == "stash_pop" or action == "stash_drop" then
+    local entry = location and location.kind == "stash" and location.entry
+    if not entry then notice("Place the cursor on a stash") return end
+    if action == "stash_activate" then controller.activate(entry)
+    elseif action == "stash_drop" then controller.drop(entry)
+    else controller.apply(entry, action == "stash_pop") end
+    return
+  end
+
+  local selection
+  if visual then
+    local first, last = require("forge.document_commands").visual_row_range(window)
+    local ok, result = pcall(buffer.selection, state.replica, first, last, action)
+    if not ok then notice(tostring(result)) return end
+    selection = result
+  end
+  local captured, failure = buffer.capture(state.replica, view_for(state, window), action, selection)
+  if not captured then notice(failure or "Cannot capture stash selection") return end
+  if action == "stash_save" then
+    local target = captured.location
+    if target.kind ~= "file" and target.kind ~= "body" then notice("Select a file, hunk, or changed lines") return end
+    if visual then vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false) end
+    controller.save(window, { input = captured, selection = selection })
+    return
+  end
+
+  local function comparison(value)
+    local model = state.replica.file[value.kind == "file" and value.id or value.file]
+    return model and model.owner
+  end
+  local source = comparison(selection and selection.target[1] or location or {})
+  local target = source and source.stash
+  if not target then notice("Select changes inside an unfolded stash") return end
+  local entry
+  for _, value in ipairs(state.replica.stash or {}) do
+    if vim.deep_equal(value.target, target) then entry = value break end
+  end
+  if not entry then notice("Selected stash changed. Select it again.") return end
+  local capture = {}
+  if selection then
+    local grouped = {}
+    for _, value in ipairs(selection.target) do
+      local owner = comparison(value)
+      if not owner or not vim.deep_equal(owner.stash, target) then
+        notice("Select changes from one stash")
+        return
+      end
+      local group = grouped[owner]
+      local target_input = history.input(state.replica, vim.tbl_extend("force", captured,
+        { document = state.document, revision = state.replica.revision, location = value }))
+      if not group then
+        group = { input = target_input, selection = { target = {} } }
+        grouped[owner], capture[#capture + 1] = group, group
+      end
+      group.selection.target[#group.selection.target + 1] = target_input.location
+    end
+  else capture[1] = { input = captured } end
+  if visual then vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false) end
+  controller.restore(entry, capture)
+end
+
 function M.action(state, action, visual)
   local action_started = vim.uv.hrtime()
   local log = require("forge.startup_log")
@@ -684,6 +772,9 @@ function M.action(state, action, visual)
   end
   local window = vim.api.nvim_get_current_win()
   if action == "open" and not visual then
+    local cursor = vim.api.nvim_win_get_cursor(window)
+    local located = buffer.locate(state.replica, cursor[1] - 1, cursor[2])
+    if located and located.location and located.location.kind == "stash" then return end
     local destination = require("forge.draft_comments").link_at_cursor(window)
     if destination then
       local context = state.replica.inventory and state.replica.inventory.context
@@ -981,6 +1072,9 @@ function M.open(options)
     toggle_visibility = function() M.toggle_diff(state, "toggle_visibility") end,
     toggle_presentation = function() M.toggle_diff(state, "toggle_presentation") end,
   }
+  for _, action in ipairs({ "stash_activate", "stash_save", "stash_new", "stash_apply", "stash_pop", "stash_drop", "stash_restore" }) do
+    handler[action] = function(visual) M.stash_action(state, action, visual) end
+  end
   local function bind_commands()
   state.replica.node_action = function(id, expanded)
     local entry = state.replica.source_entry[id]
@@ -1025,6 +1119,13 @@ function M.open(options)
         local oid = location.role:sub(8)
         local owner = state.replica.commit[oid]
         if owner and owner.failure then state.replica.commit[oid] = nil end
+      end
+      if located and location and location.kind == "stash" and not require("forge.nodes").closed(state.replica, located.block) then
+        for _, side in ipairs(history.stash_sides()) do
+          local key = history.stash_comparison_key(location.entry, side)
+          local owner = state.replica.commit[key]
+          if owner and owner.failure then state.replica.commit[key] = nil end
+        end
       end
       if located and location and location.kind == "file" and not state.done[location.id] and not require("forge.nodes").closed(state.replica, located.block) then
         state.body_started = state.body_started or {}
@@ -1082,6 +1183,16 @@ function M.open(options)
     if not state.active or (applied.kind ~= "Applied" and applied.kind ~= "Superseded")
       or state.replica.status ~= "Applied" then return end
     result = state.replica.inventory
+    if result.view.kind == "status" and not runner_for_test then
+      state.stashes = stashes.attach(state.replica, {
+        request = function(params, callback) request(state, params, callback) end,
+        refresh = function() M.refresh(state) end,
+        redraw = function() buffer.apply_snapshot(state.replica, state.replica.inventory) end,
+        notice = notice,
+        is_alive = function() return state.active and host_current(state) end,
+      })
+      state.stashes.refresh()
+    end
     require("forge.startup_log").write("status.snapshot.applied", { document = document, status = state.replica.status,
       files = #result.file, rows = state.replica.row_count,
       elapsed_ms = math.floor((vim.uv.hrtime() - snapshot_apply_started) / 1e6) })
@@ -1250,6 +1361,7 @@ function M.close(state, on_closed)
   state.refresh_callback = {}
   if state.commands then state.commands.close() end
   if state.context then state.context.close() end
+  if state.stashes then state.stashes.close() end
   if state.diff_questions then state.diff_questions.close() end
   for window, view in pairs(state.view) do close_view(state, window, view) end
   if state.group ~= 0 then vim.api.nvim_del_augroup_by_id(state.group) end

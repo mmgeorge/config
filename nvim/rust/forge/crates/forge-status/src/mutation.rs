@@ -664,6 +664,140 @@ impl StatusService {
         self.mutation.event.subscribe()
     }
 
+    /// Capture exact selected raw edits and their inverse for a stash transfer.
+    pub(crate) async fn stash_paths(
+        &self,
+        repository: &Arc<forge_git::repository::RepositoryState>,
+        capture: crate::stash::StashCapture,
+        stash: Option<&forge_git::stash::StashTarget>,
+    ) -> Result<(
+        Vec<forge_git::stash::StashPath>,
+        HeadState,
+        Vec<forge_git::snapshot::ObservedPath>,
+    )> {
+        use forge_git::stash::{StashLines, StashPath, StashSide};
+        let input = capture.input;
+        let owner = self.get(&input.document)?;
+        let (mut version, head, side) = {
+            let mut document = owner.lock().await;
+            document._admission.check()?;
+            input.validate()?;
+            ensure!(
+                Arc::ptr_eq(&document.repository, repository),
+                "stash selection belongs to another repository"
+            );
+            let side = match (stash, &document.stash) {
+                (Some(target), Some((source, side))) if target == source => Some(*side),
+                (None, None) if document.comparison.is_none() => None,
+                _ => anyhow::bail!("stash selection belongs to another source"),
+            };
+            ensure!(
+                input.revision == document.revision,
+                "stash selection changed. Select it again."
+            );
+            ensure!(
+                document
+                    .input
+                    .get(&input.view)
+                    .is_none_or(|sequence| *sequence < input.sequence),
+                "stash input sequence was already accepted"
+            );
+            document.input.insert(input.view.clone(), input.sequence);
+            (
+                SelectionVersion::capture(&document),
+                document.observed_head.clone(),
+                side,
+            )
+        };
+        let mut selected = HashMap::new();
+        if let Some(selection) = capture.selection {
+            for location in selection.target {
+                version.select(&location, SelectionUnit::Line, &mut selected)?;
+            }
+        } else {
+            version.select(&input.location, SelectionUnit::Hunk, &mut selected)?;
+        }
+        ensure!(
+            !selected.is_empty(),
+            "select files, hunks, or changed lines for the stash"
+        );
+        crate::source::ensure_writable(
+            &self.store,
+            repository,
+            selected
+                .keys()
+                .map(|id| {
+                    let file = &version.file[id];
+                    (file.observed.change.path.clone(), file.analysis.clone())
+                })
+                .collect(),
+        )
+        .await?;
+        let mut path = Vec::new();
+        let mut observation = Vec::new();
+        for (id, selected) in selected {
+            let file = version
+                .file
+                .get_mut(&id)
+                .context("selected stash file expired")?;
+            let side = if let Some(side) = side {
+                side
+            } else {
+                match file.section {
+                    StatusSection::Staged => StashSide::Staged,
+                    StatusSection::Unstaged => StashSide::Unstaged,
+                    StatusSection::Untracked => StashSide::Untracked,
+                    _ => anyhow::bail!("selected change cannot be stashed"),
+                }
+            };
+            let origin = if selected.whole {
+                match &file.observed.change.state {
+                    PathState::Tracked {
+                        relocation: Some(relocation),
+                        ..
+                    } if relocation.kind == ChangeKind::Renamed => Some(relocation.origin.clone()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let lines = if selected.whole {
+                None
+            } else {
+                if selected.requires_comparison(version.visibility) {
+                    file.prepare_comparison(self, repository, false).await?;
+                }
+                let analysis = file
+                    .analysis
+                    .as_ref()
+                    .context("selected stash analysis expired")?;
+                let edit = |direction| -> Result<EditSelection> {
+                    selected
+                        .capture(
+                            analysis,
+                            file.comparison.as_deref(),
+                            version.visibility,
+                            direction,
+                        )?
+                        .context("stash hunk has no edit")
+                };
+                Some(Box::new(StashLines {
+                    source: analysis.source().clone(),
+                    forward: edit(EditDirection::Forward)?,
+                    reverse: edit(EditDirection::Reverse)?,
+                }))
+            };
+            path.push(StashPath {
+                path: file.observed.change.path.clone(),
+                origin,
+                side,
+                lines,
+            });
+            observation.push(file.observed.clone());
+        }
+        Ok((path, head, observation))
+    }
+
     pub(crate) async fn admit_mutation(
         &self,
         input: StatusInput,

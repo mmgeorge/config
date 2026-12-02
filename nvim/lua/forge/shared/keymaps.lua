@@ -300,10 +300,19 @@ end
 ---Show registered bindings with the shared Forge help layout.
 ---@param bindings {keys: string[], spec: {desc: string}}[]
 ---@param title string
----@param options? {zindex?: integer, wrap?: boolean}
+---@param options? {zindex?: integer, wrap?: boolean, sort_by_key?: boolean}
 ---@return integer
 function M.show_bindings_help(bindings, title, options)
   options = options or {}
+  if options.sort_by_key then
+    bindings = vim.list_slice(bindings)
+    table.sort(bindings, function(left, right)
+      local left_key, right_key = left.keys[1], right.keys[1]
+      local left_folded, right_folded = vim.fn.tolower(left_key), vim.fn.tolower(right_key)
+      if left_folded == right_folded then return left_key < right_key end
+      return left_folded < right_folded
+    end)
+  end
   local lines, key_width, width = {}, 0, 1
   for _, binding in ipairs(bindings) do
     key_width = math.max(key_width, vim.fn.strdisplaywidth(table.concat(binding.keys, ", ")))

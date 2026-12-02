@@ -11,6 +11,7 @@ pub mod reader;
 pub mod repository;
 pub mod revision;
 pub mod snapshot;
+pub mod stash;
 pub mod store;
 pub mod writer;
 

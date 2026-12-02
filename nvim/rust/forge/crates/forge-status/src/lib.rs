@@ -14,6 +14,7 @@ mod selection;
 mod service;
 mod source;
 pub mod source_document;
+pub mod stash;
 
 pub use service::{
     BodyDelivery, BodyState, NavigationDelivery, NavigationEffect, StatusAction, StatusOpenTarget,

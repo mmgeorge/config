@@ -55,6 +55,13 @@
 ---@field stage ForgeKeymap
 ---@field unstage ForgeKeymap
 ---@field ignore ForgeKeymap
+---@field stash_activate ForgeKeymap
+---@field stash_save ForgeKeymap
+---@field stash_new ForgeKeymap
+---@field stash_apply ForgeKeymap
+---@field stash_pop ForgeKeymap
+---@field stash_drop ForgeKeymap
+---@field stash_restore ForgeKeymap
 ---@field discard ForgeKeymap
 ---@field open ForgeKeymap
 ---@field commit ForgeKeymap
@@ -300,6 +307,13 @@ M.defaults = {
       stage = "S",
       unstage = "U",
       ignore = "I",
+      stash_activate = "a",
+      stash_save = "Z",
+      stash_new = "zn",
+      stash_apply = "za",
+      stash_pop = "P",
+      stash_drop = "J",
+      stash_restore = "zu",
       discard = "j",
       ask = "A",
       request_changes = "C",

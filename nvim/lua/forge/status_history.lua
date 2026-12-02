@@ -1,5 +1,25 @@
 local M = {}
 
+local stash_sides = { "staged", "unstaged", "untracked" }
+
+---Get the ordered source layers of a saved stash.
+function M.stash_sides()
+  return stash_sides
+end
+
+---Identify one immutable stash projection independently of the active marker.
+---@param entry ForgeStashEntry
+---@param side string
+function M.stash_comparison_key(entry, side)
+  return entry.key .. ":" .. entry.target.object .. ":" .. entry.target.position .. ":" .. side
+end
+
+---Format a saved stash selector for display and confirmation.
+---@param entry ForgeStashEntry
+function M.stash_label(entry)
+  return ("stash@{%d}  %s"):format(entry.target.position, entry.message)
+end
+
 ---@class ForgeStatusCommitComparison
 ---@field document string
 ---@field oid string
@@ -8,12 +28,17 @@ local M = {}
 ---@field prefix string
 ---@field unsubscribe? fun()
 ---@field recovering? boolean
+---@field stash? ForgeStashTarget
+---@field side? string
 
 ---@param document string
 ---@param oid string
+---@param stash? ForgeStashTarget
+---@param side? string
 ---@return ForgeStatusCommitComparison
-function M.new(document, oid)
-  return { document = document .. ":commit:" .. oid, oid = oid, prefix = "commit:" .. oid .. ":" }
+function M.new(document, oid, stash, side)
+  return { document = document .. ":commit:" .. oid, oid = oid, prefix = "commit:" .. oid .. ":",
+    stash = stash, side = side }
 end
 
 ---@param owner ForgeStatusCommitComparison

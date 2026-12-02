@@ -118,6 +118,132 @@ T["visual_stage_and_unstage_select_lines_within_a_hunk"] = function()
   MiniTest.expect.equality(vim.fn.readfile(path), worktree)
 end
 
+local function open_stash_status(repository)
+  local cwd = vim.fn.getcwd()
+  vim.opt.runtimepath:prepend(cwd .. "/nvim")
+  MiniTest.finally(function() pcall(vim.fn.chdir, cwd) end)
+  host.start({ config = true })
+  vim.fn.chdir(repository.path)
+  require("forge").setup({ harness = { provider = "mock" }, about_auto_generate = false })
+  local errors = notify.capture({ min_level = vim.log.levels.ERROR })
+  local status = require("forge.status")
+  local state = status.open()
+  MiniTest.finally(function() pcall(status.close, state) end)
+  wait_until(function() return state.replica.stash and state.ready end, "Stashes did not load",
+    { errors = errors, timeout_ms = 3000 })
+  return state, errors
+end
+
+-- requires-forge-host
+T["stash_visual_selection_updates_the_selected_existing_entry"] = function()
+  local repository = git_repository.create({ files = {
+    ["source.txt"] = { "start", "end" }, ["old.txt"] = { "before" }, ["recent.txt"] = { "before" },
+  } })
+  vim.fn.writefile({ "old saved value" }, repository.path .. "/old.txt")
+  repository.run({ "stash", "push", "-m", "older destination" })
+  vim.fn.writefile({ "newer saved value" }, repository.path .. "/recent.txt")
+  repository.run({ "stash", "push", "-m", "newer stash" })
+  local path = repository.path .. "/source.txt"
+  vim.fn.writefile({ "start", "leave this addition", "move this addition", "end" }, path)
+  local state, errors = open_stash_status(repository)
+  local buf = state.replica.buffer
+  local before = state.replica.stash[2].target.object
+  local row = assert(buffer.find_row(buf, "older destination"))
+  vim.api.nvim_win_set_cursor(0, { row, 0 })
+  keymap.feed("a")
+  MiniTest.expect.equality(buffer.line(buf, row):find("[active]", 1, true) ~= nil, true)
+  vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(buf, "Modified source.txt")), 0 })
+  keymap.feed("<Tab>")
+  wait_until(function() return buffer.find_row(buf, "move this addition") end,
+    "Live diff did not unfold", { errors = errors })
+  vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(buf, "move this addition")), 0 })
+  keymap.feed("VZ")
+  wait_until(function() return state.replica.stash[2].target.object ~= before end,
+    "Selected stash was not updated", { errors = errors, timeout_ms = 3500 })
+  MiniTest.expect.equality(vim.fn.readfile(path), { "start", "leave this addition", "end" })
+  MiniTest.expect.equality(repository.run({ "show", "stash@{1}:source.txt" }), "start\nmove this addition\nend\n")
+  MiniTest.expect.equality(repository.run({ "show", "stash@{1}:old.txt" }), "old saved value\n")
+  MiniTest.expect.equality(repository.run({ "show", "stash@{0}:recent.txt" }), "newer saved value\n")
+  MiniTest.expect.equality(state.replica.active_stash, state.replica.stash[2].key)
+end
+
+-- requires-forge-host
+T["stash_unfold_and_pop_preserve_the_saved_index_split"] = function()
+  local repository = git_repository.create({ files = { ["source.txt"] = { "base" } } })
+  local path = repository.path .. "/source.txt"
+  vim.fn.writefile({ "staged version" }, path)
+  repository.run({ "add", "source.txt" })
+  vim.fn.writefile({ "staged version", "unstaged addition" }, path)
+  vim.fn.writefile({ "new file" }, repository.path .. "/new.txt")
+  repository.run({ "stash", "push", "-u", "-m", "mixed stash" })
+  local state, errors = open_stash_status(repository)
+  local buf = state.replica.buffer
+  local function stash_row() return assert(buffer.find_row(buf, "mixed stash")) end
+  vim.api.nvim_win_set_cursor(0, { stash_row(), 0 })
+  keymap.feed("<Tab>")
+  wait_until(function() return buffer.find_row(buf, "Unstaged changes (2):") end,
+    "Saved changes did not unfold inline", { errors = errors, timeout_ms = 3000 })
+  MiniTest.expect.equality(buffer.find_row(buf, "Staged changes (1):") ~= nil, true)
+  MiniTest.expect.equality(buffer.find_row(buf, "New%s+new%.txt", { pattern = true }) ~= nil, true)
+  vim.api.nvim_win_set_cursor(0, { stash_row(), 0 })
+  keymap.feed("a")
+  keymap.feed("P")
+  wait_until(function() return #state.replica.stash == 0 end,
+    "P did not remove the popped stash", { errors = errors, timeout_ms = 3000 })
+  MiniTest.expect.equality(state.replica.active_stash, nil)
+  MiniTest.expect.equality(repository.run({ "show", ":source.txt" }), "staged version\n")
+  MiniTest.expect.equality(vim.fn.readfile(path), { "staged version", "unstaged addition" })
+  MiniTest.expect.equality(vim.fn.readfile(repository.path .. "/new.txt"), { "new file" })
+end
+
+-- requires-forge-host
+T["stash_first_transfer_saves_a_new_native_entry"] = function()
+  local repository = git_repository.create({ files = { ["source.txt"] = { "base" } } })
+  local new_path = repository.path .. "/new.txt"
+  vim.fn.writefile({ "new content" }, new_path)
+  local state, errors = open_stash_status(repository)
+  local buf = state.replica.buffer
+  vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(buf, "new.txt")), 0 })
+  keymap.feed("Z")
+  local picker = require("forge.views.picker")
+  MiniTest.expect.equality(picker.is_open(), true)
+  keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
+  local editor = picker._state_for_test()
+  buffer.set(assert(editor.input_buf), { "New selection" })
+  keymap.invoke("<C-s>", { buffer = editor.input_buf, mode = "i" })
+  wait_until(function() return #state.replica.stash == 1 end,
+    "New selection did not create a native stash", { errors = errors, timeout_ms = 3500 })
+  MiniTest.expect.equality(state.replica.stash[1].message, "New selection")
+  MiniTest.expect.equality(state.replica.active_stash, state.replica.stash[1].key)
+  MiniTest.expect.equality(vim.uv.fs_stat(new_path), nil)
+  MiniTest.expect.equality(repository.run({ "show", "stash@{0}^3:new.txt" }), "new content\n")
+end
+
+-- requires-forge-host
+T["stash_restore_moves_only_the_selected_lines_back"] = function()
+  local repository = git_repository.create({ files = { ["source.txt"] = { "start", "end" } } })
+  local path = repository.path .. "/source.txt"
+  vim.fn.writefile({ "start", "keep in stash", "put back now", "end" }, path)
+  repository.run({ "stash", "push", "-m", "partial restore" })
+  local state, errors = open_stash_status(repository)
+  local buf = state.replica.buffer
+  local oid = state.replica.stash[1].target.object
+  vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(buf, "partial restore")), 0 })
+  keymap.feed("<Tab>")
+  wait_until(function() return buffer.find_row(buf, "Modified source.txt") end,
+    "Saved file did not unfold", { errors = errors })
+  vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(buf, "Modified source.txt")), 0 })
+  keymap.feed("<Tab>")
+  wait_until(function() return buffer.find_row(buf, "put back now") end,
+    "Saved diff did not unfold", { errors = errors })
+  vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(buf, "put back now")), 0 })
+  keymap.feed("Vzu")
+  wait_until(function() return state.replica.stash[1].target.object ~= oid end,
+    "Partial restore did not settle", { errors = errors, timeout_ms = 3500 })
+  MiniTest.expect.equality(vim.fn.readfile(path), { "start", "put back now", "end" })
+  MiniTest.expect.equality(repository.run({ "show", "stash@{0}:source.txt" }), "start\nkeep in stash\nend\n")
+end
+
 T["select_text_in_a_diff_answer_and_ask_a_follow_up"] = function()
   local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
   local render = require("forge.status_render")

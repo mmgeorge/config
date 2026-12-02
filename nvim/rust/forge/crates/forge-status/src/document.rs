@@ -34,6 +34,8 @@ pub(crate) struct StatusDocument {
     pub context: Option<crate::context::StatusContext>,
     pub comparison: Option<forge_git::revision::comparison::ComparisonRequest>,
     pub comparison_label: Option<String>,
+    /// Stash layer associated with an immutable comparison document.
+    pub stash: Option<(forge_git::stash::StashTarget, forge_git::stash::StashSide)>,
     pub local_path: Option<forge_git::RepositoryPath>,
     pub _admission: DocumentAdmission,
     pub history: std::collections::VecDeque<crate::mutation::SelectionVersion>,
@@ -314,6 +316,7 @@ impl StatusDocument {
             context,
             comparison,
             comparison_label,
+            stash: None,
             local_path,
             _admission: admission,
             history: Default::default(),

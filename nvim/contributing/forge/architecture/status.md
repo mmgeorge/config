@@ -99,6 +99,29 @@ The writer groups adjacent compatible targets into commands of at most 256 paths
 
 Forge Ignore on a staged file unstages it first, including both rename endpoints, and saves the ignore marker only after the unstage completes.
 
+## Stashes
+
+Status lists native Git stash entries by reflog position and object identity.
+Lua owns the active destination and the inline fold. Expanding a stash opens
+immutable comparison documents for its saved index, tracked worktree, and
+optional new files. Those documents use the ordinary Status body loader. The
+renderer groups new files with unstaged changes.
+
+The status service captures each file or exact forward and reverse raw edit
+from its owning document. The Git writer reserves the worktree, index, and
+shared ref scopes. It prepares source and destination trees using disposable
+indexes. A temporary merge must succeed on both sides before the writer checks
+the real checkout and publishes anything. The writer saves a standard Git
+stash before removing selected edits from the checkout. For a partial restore,
+it keeps the original stash until the checkout update succeeds. A failure in a
+later write can leave both copies reachable.
+
+Updates to an existing entry take Git's reference and reflog locks and
+revalidate the selected position and object. Replacing an entry preserves
+the order of the other stashes and repairs the reflog links around it. Apply
+and pop use the captured object with index restoration. Pop drops the entry
+only after Git applies it successfully.
+
 ## Mutation admission
 
 Each `RepositoryStore` owns one `MutationCoordinator`, which keeps at most 64 operations. Index and worktree-file scopes use `WorktreeId`, and shared-reference scopes use `GitStorageId`. An operation starts only after every earlier operation with an intersecting scope finishes, including queued ones, so a multi-scope operation cannot be bypassed. Dropping the `wait_start` future cancels a queued operation.

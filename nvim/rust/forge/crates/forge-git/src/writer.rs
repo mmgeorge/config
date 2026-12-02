@@ -94,6 +94,7 @@ enum GroupPatchDirection {
 }
 
 enum SingleWrite<'action> {
+    Stash(&'action crate::stash::StashWrite),
     DiscardStaged(&'action PatchTarget),
     DiscardCombined {
         staged: &'action PatchTarget,
@@ -129,6 +130,7 @@ impl SingleWrite<'_> {
             }
             Self::UpdateRepositoryConfig { .. } => Some(RepositoryPath::project_config()),
             Self::CreateBranch { .. }
+            | Self::Stash(_)
             | Self::Commit { .. }
             | Self::CommitWithEditor { .. }
             | Self::Push
@@ -224,6 +226,8 @@ pub struct PatchTarget {
 
 #[derive(Clone, Debug)]
 pub enum GitWriteAction {
+    /// A stash operation with explicit source and stack identities.
+    Stash(Box<crate::stash::StashWrite>),
     Batch {
         action: Vec<GitWriteAction>,
     },
@@ -729,6 +733,7 @@ impl GitWriteAction {
                 }
             }
             Self::Stage { .. } => "stage",
+            Self::Stash(_) => "stash",
             Self::Unstage { .. } => "unstage",
             Self::Discard { .. } => "discard",
             Self::Patch { .. } => "patch",
@@ -746,6 +751,7 @@ impl GitWriteAction {
 
     fn paths(&self) -> Vec<RepositoryPath> {
         match self {
+            Self::Stash(action) => action.paths(),
             Self::Batch { action } => action.iter().flat_map(Self::paths).collect(),
             Self::Stage { path } | Self::Unstage { path } | Self::Discard { path, .. } => {
                 path.clone()
@@ -774,6 +780,7 @@ impl GitWriteAction {
         let mut groups = Vec::new();
         while let Some(action) = pending.pop() {
             let single = match action {
+                Self::Stash(action) => SingleWrite::Stash(action),
                 Self::Batch { action } => {
                     pending.extend(action.iter().rev());
                     continue;
@@ -983,6 +990,7 @@ impl GitWriteAction {
                 })
                 .sum(),
             Self::CreateBranch { name } => name.capacity(),
+            Self::Stash(action) => action.retained_bytes(),
             Self::PublishBranch {
                 name,
                 expected_head,
@@ -1034,6 +1042,7 @@ impl GitWriteAction {
         matches!(
             self,
             Self::CreateBranch { .. }
+                | Self::Stash(_)
                 | Self::Commit { .. }
                 | Self::CommitWithEditor { .. }
                 | Self::Push
@@ -1282,7 +1291,7 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
     outcome
 }
 
-fn git_command(repository: &RepositoryState) -> Result<Command> {
+pub(crate) fn git_command(repository: &RepositoryState) -> Result<Command> {
     let mut command = Command::new("git");
     command
         .args([
@@ -1453,6 +1462,20 @@ fn run_single_write(
     let mut command = git_command(&intent.repository)?;
     let mut input = None;
     match action {
+        SingleWrite::Stash(action) => {
+            let paths = action.paths();
+            intent.store.writes.command_started(intent.operation());
+            return crate::stash::transfer::run(
+                &intent.repository,
+                action,
+                |check| {
+                    intent
+                        .precondition()
+                        .validate_targets(&intent.repository, &paths, check)
+                },
+                check,
+            );
+        }
         SingleWrite::DiscardStaged(target) => return discard_staged_patch(intent, target, check),
         SingleWrite::DiscardCombined { staged, unstaged } => {
             return compound::discard(intent, staged, unstaged, check);

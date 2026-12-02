@@ -122,6 +122,7 @@ matches on disk before editing an unsaved buffer.
 
 `:ForgeStatus` opens in a new tab, preserving the invoking window and its buffer.
 If its buffer is already displayed, the command focuses that tab.
+Press `?` to see commands sorted by key sequence.
 
 Expand a file with `<Tab>`, select diff lines in Visual mode, and press `S` to
 stage them or `U` to unstage them. Each selected added or deleted row counts as a
@@ -129,6 +130,33 @@ whole line. Select both sides of a replacement to move both changes. Context
 rows and hidden fold contents carry no line edits. In Normal mode, `S` and `U`
 act on the hunk or file under the cursor. `I` ignores whole files in Forge,
 including when invoked from a Visual selection.
+
+### Stashes
+
+The **Stashes** section lists the repository's Git stashes. Press `Tab` on a
+stash to show its staged and unstaged changes inline, then `Tab` on a file to
+show its diff. Saved new files appear under **Unstaged changes**.
+
+| Key | Action |
+| --- | --- |
+| `a` | Make the stash under the cursor active |
+| `Z` | Move a file, hunk, or Visual selection of changed lines into the active stash |
+| `z n` | Name a new active stash |
+| `z a` | Apply the stash under the cursor and keep it |
+| `P` | Pop the stash under the cursor |
+| `J` | Drop the stash under the cursor after confirmation |
+| `z u` | Move a file, hunk, or Visual selection from an unfolded stash into the checkout |
+
+The active row shows `[active]`. If there is no active stash, `Z` opens the Forge
+picker to choose or name one. The first transfer into a named stash saves a Git
+entry. Every later transfer updates that entry. An overlapping change can
+prevent a transfer, so Forge reports the conflict and preserves the original work.
+
+Apply and pop restore the saved index as well as the working tree. A successful
+pop removes the stash. If applying it leaves conflicts, Status shows them and
+keeps the stash available.
+
+### Diff questions
 
 Press `A` on a file heading, a diff line, or a Visual selection to ask the
 active Harness session about the change without editing. Press `C` on the same

@@ -6,6 +6,24 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["status_help_groups_key_sequences_regardless_of_case"] = function()
+  local replica = require("forge.buffer")
+  local session = replica.open("status-help-fixture")
+  vim.api.nvim_set_current_buf(session.buffer)
+  local function handler() end
+  local owner = require("forge.document_commands").attach(session, { view = "status", handler = {
+    stash_save = handler, stash_new = handler, stash_apply = handler, stash_restore = handler,
+    stash_pop = handler, stash_drop = handler, stash_activate = handler,
+  } })
+  MiniTest.finally(function() pcall(owner.close) pcall(replica.close, session) end)
+  keymap.invoke("?")
+  local keys = vim.tbl_map(function(line) return line:match("^%s*(%S+)") end,
+    vim.api.nvim_buf_get_lines(0, 0, -1, true))
+  eq(vim.tbl_filter(function(key) return key:match("^%a") end, keys),
+    { "a", "J", "N", "P", "W", "Z", "za", "zn", "zu" })
+  keymap.invoke("q")
+end
+
 T["document_commands"] = function()
   local replica = require("forge.buffer")
   local input = require("forge.input")

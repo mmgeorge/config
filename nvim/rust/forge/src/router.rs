@@ -300,6 +300,20 @@ enum StatusRequest {
     Refresh {
         document: DocumentId,
     },
+    StashList {
+        document: DocumentId,
+    },
+    StashOpen {
+        parent: DocumentId,
+        document: DocumentId,
+        target: forge_git::stash::StashTarget,
+        side: forge_git::stash::StashSide,
+        diff_view: forge_diff::view::DiffViewOptions,
+    },
+    StashWrite {
+        document: DocumentId,
+        action: forge_status::stash::StashAction,
+    },
     Demand {
         input: forge_status::StatusInput,
     },
@@ -843,6 +857,24 @@ impl HostRouter {
                     StatusRequest::Refresh { document } => {
                         serde_json::to_value(self.host.status.refresh(&document).await?)?
                     }
+                    StatusRequest::StashList { document } => {
+                        serde_json::to_value(self.host.status.stash_list(&document).await?)?
+                    }
+                    StatusRequest::StashOpen {
+                        parent,
+                        document,
+                        target,
+                        side,
+                        diff_view,
+                    } => serde_json::to_value(
+                        self.host
+                            .status
+                            .stash_open(&parent, document, target, side, diff_view)
+                            .await?,
+                    )?,
+                    StatusRequest::StashWrite { document, action } => serde_json::to_value(
+                        self.host.status.stash_write(&document, action).await?,
+                    )?,
                     StatusRequest::Demand { input } => {
                         serde_json::to_value(self.host.status.demand(input).await?)?
                     }
