@@ -217,29 +217,24 @@ impl ExchangeDriver {
                             self.deferred_configuration = None;
                         }
                         Ok(crate::broker::PendingConfigurationRetry::Ready(patch)) => {
-                            self.deferred_configuration = None;
                             let (reply, _response) = oneshot::channel();
-                            self.commands.admit(
-                                CommandAdmission {
-                                    stop_target: None,
-                                    request: CommandRequest {
-                                        id: CommandId::new(uuid::Uuid::new_v4().to_string())
-                                            .expect("generated retry command identity is nonempty"),
-                                        command: Command::ConfigureSession(
-                                            crate::exchange::command::ConfigurationChange::Settings(
-                                                *patch,
-                                            ),
-                                        ),
-                                        input_control: InputControl::AtExecution,
-                                    },
-                                    reply,
-                                    task_admission: None,
-                                },
-                                None,
-                                trace,
-                                session_id,
-                                step,
-                            );
+                            let request = CommandRequest {
+                                id: CommandId::new(uuid::Uuid::new_v4().to_string())
+                                    .expect("generated retry command identity is nonempty"),
+                                command: Command::ConfigureSession(
+                                    crate::exchange::command::ConfigurationChange::Settings(patch),
+                                ),
+                                input_control: InputControl::AtExecution,
+                            };
+                            match self.intake.submit(request, None, None, reply) {
+                                Ok(_) => self.deferred_configuration = None,
+                                Err(ExecuteCommandError::QueueFull) => {}
+                                Err(error) => {
+                                    self.deferred_configuration = None;
+                                    trace.record(session_id, "exchange.configuration.retry_failed",
+                                        serde_json::json!({"update_step":step,"reason":error.to_string()}));
+                                }
+                            }
                         }
                         Err(error) => {
                             trace.record(
@@ -637,7 +632,9 @@ impl ExchangeDriver {
         queued: QueuedCommand,
         step: u64,
     ) {
-        use crate::exchange::command::{CancelledInputPolicy, TaskCommand, TaskCommandFailure};
+        use crate::exchange::command::{
+            CancellationOutcome, CancelledInputPolicy, TaskCommand, TaskCommandFailure,
+        };
 
         let DriverEnv {
             broker,
@@ -647,12 +644,14 @@ impl ExchangeDriver {
             ..
         } = env;
         let id = queued.record.request.id.clone();
-        let (restore, pause) = match &queued.record.request.command {
+        let (restore, pause, steering) = match &queued.record.request.command {
             Command::CancelExchange(request) => (
-                request.input == CancelledInputPolicy::RestoreIfUnconsumed,
+                request.input == CancelledInputPolicy::RestoreIfUnconsumed
+                    && request.steering.is_empty(),
                 None,
+                (!request.steering.is_empty()).then_some(request.steering.as_slice()),
             ),
-            Command::Task(command @ TaskCommand::Pause(_)) => (false, Some(command)),
+            Command::Task(command @ TaskCommand::Pause(_)) => (false, Some(command), None),
             _ => unreachable!("only explicit stop and task pause reach this boundary"),
         };
         let provider = broker.lock().await.provider_handle();
@@ -693,6 +692,34 @@ impl ExchangeDriver {
                 .is_ok_and(|children| !children.is_empty());
             provider_work |= native_child_work;
             interrupt &= !native_child_work;
+            let (acknowledged, mut observed) = if let Some(inputs) = steering {
+                if state.foreground.is_none() || self.execution_state != ExecutionState::Ready {
+                    return Ok((
+                        CommandOutcome::Cancelled(CancellationOutcome::NoWork),
+                        Vec::new(),
+                        Vec::new(),
+                    ));
+                }
+                if !interrupt {
+                    return Err(CommandFailure::PrerequisiteFailed.into());
+                }
+                let (acknowledged, observed) = broker.owner_steering_for_interrupt(&id, inputs)?;
+                let input = services.input.snapshot()?;
+                let waiting = input.messages.iter().any(|message| {
+                    message.is_pending_steering()
+                        && inputs.iter().any(|id| id.as_str() == message.id)
+                });
+                if input.suspended || (acknowledged.is_empty() && !waiting) {
+                    return Ok((
+                        CommandOutcome::Cancelled(CancellationOutcome::NoWork),
+                        observed,
+                        Vec::new(),
+                    ));
+                }
+                (acknowledged, observed)
+            } else {
+                (Vec::new(), Vec::new())
+            };
             let task = services.tasks.current();
             if let Some(pause) = pause {
                 let task = task
@@ -745,9 +772,12 @@ impl ExchangeDriver {
                     services.cancellation.request();
                     let hold = services.children.begin_quiescence();
                     quiescence = Some((hold, Vec::new()));
-                    let (_, children) = quiescence.as_mut().expect("termination owns quiescence");
-                    *children = broker.owner_stop_child_targets()?;
-                    broker.owner_stop_children()?;
+                    if steering.is_none() {
+                        let (_, children) =
+                            quiescence.as_mut().expect("termination owns quiescence");
+                        *children = broker.owner_stop_child_targets()?;
+                        broker.owner_stop_children()?;
+                    }
                 }
                 state.check_runs.retire_results()?;
                 services.check_inbox.retire_stopped_check_inputs(None)?;
@@ -756,6 +786,36 @@ impl ExchangeDriver {
             let task = task?;
             let native_children = native_children?;
             let mut input = Vec::new();
+            if !stops_work
+                && steering.is_none()
+                && pause.is_none()
+                && matches!(
+                    self.execution_state,
+                    ExecutionState::Stopping
+                        | ExecutionState::Retiring
+                        | ExecutionState::Restarting
+                )
+            {
+                let snapshot = services.input.snapshot()?;
+                if !snapshot.suspended
+                    && let Some(operation) = snapshot.control_operation_id
+                    && let Some(prior) = self.commands.committed(&CommandId::new(operation)?)?
+                    && matches!(
+                        prior.request.command,
+                        Command::CancelExchange(request) if !request.steering.is_empty()
+                    )
+                {
+                    input.push(services.input.suspend(true, Some(id.as_str()))?);
+                    let (prior, paused) = broker.owner_cancel_local(None)?;
+                    debug_assert!(prior.is_none());
+                    observed.extend(paused);
+                    return Ok((
+                        CommandOutcome::Cancelled(CancellationOutcome::Stopped),
+                        observed,
+                        input,
+                    ));
+                }
+            }
             let mut restored_input = None;
             if restore && self.execution_state == ExecutionState::Ready {
                 if let Some((input_id, submission)) = state
@@ -817,11 +877,20 @@ impl ExchangeDriver {
                 } else {
                     None
                 };
-                input.push(services.input.suspend_for_stop(
-                    id.as_str(),
-                    unproven.as_deref(),
-                    interrupted.as_ref(),
-                )?);
+                input.push(if let Some(inputs) = steering {
+                    services.input.stop_and_send_steering(
+                        id.as_str(),
+                        interrupted.as_ref(),
+                        inputs,
+                        acknowledged,
+                    )?
+                } else {
+                    services.input.suspend_for_stop(
+                        id.as_str(),
+                        unproven.as_deref(),
+                        interrupted.as_ref(),
+                    )?
+                });
             }
             let (outcome, mut events) = if stops_work {
                 let unrecorded_provider_work = state
@@ -832,6 +901,7 @@ impl ExchangeDriver {
                     restored_input.as_deref(),
                     unrecorded_provider_work,
                     native_children,
+                    steering.is_none(),
                 )?
             } else {
                 (
@@ -848,14 +918,15 @@ impl ExchangeDriver {
                     &mut events,
                 )?)
             } else {
-                if stops_work {
+                if stops_work && steering.is_none() {
                     let (prior, paused) = broker.owner_cancel_local(None)?;
                     debug_assert!(prior.is_none());
                     events.extend(paused);
                 }
                 CommandOutcome::Cancelled(outcome)
             };
-            Ok((outcome, events, input))
+            observed.append(&mut events);
+            Ok((outcome, observed, input))
         })();
         interrupt &= quiescence
             .as_ref()
@@ -976,6 +1047,11 @@ impl ExchangeDriver {
             Ok(committed) => committed,
             Err(error) => {
                 publish_control(cleanup_events, None, env.context(step), &id);
+                if let Some(failure) = error.downcast_ref::<CommandFailure>() {
+                    self.commands
+                        .finish(queued, Err(failure.clone()), trace, session_id, step);
+                    return;
+                }
                 if let Some(failure) = error.downcast_ref::<TaskCommandFailure>() {
                     self.commands.finish(
                         queued,
@@ -1003,10 +1079,7 @@ impl ExchangeDriver {
                 None,
                 None,
                 state.command_messages.as_ref(),
-                services,
-                trace,
-                session_id,
-                step,
+                env.context(step),
             )
         {
             tracing::error!(session_id, %error, "could not publish Stop activity");
@@ -1520,10 +1593,7 @@ impl ExchangeDriver {
             foreground.as_ref().map(|turn| turn.id),
             self.failure_reason.clone(),
             command_messages.as_ref(),
-            services,
-            trace,
-            session_id,
-            step,
+            env.context(step),
         ) {
             self.commands.retention_failed(trace, session_id, step);
             services.execution.close();

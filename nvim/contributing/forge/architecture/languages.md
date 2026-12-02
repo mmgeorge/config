@@ -9,13 +9,15 @@ A language feature can work in one consumer and silently fail in another, becaus
 | Capability | Source of truth | Result |
 | --- | --- | --- |
 | Native syntax rendering | `forge-diff/src/syntax/assets.rs` and grammar dependencies | Highlight and injection captures |
-| Declaration planning | `DeclarationOverview::language` and its adapters | Body-free interfaces, imports, fields, and documentation |
-| Structural references | `declaration_index.rs`, `declaration_calls.rs`, and Harness plan modules | Scopes, callable owners, and source coordinates |
+| Source declarations | `query/forge/<language>/declarations.scm` | Named declarations, signature and body ranges, nesting, and visibility |
+| Declaration planning | `query/forge/<language>/design.scm` | Body-free interfaces, imports, fields, and documentation |
+| Complete configuration planning | `ConfigurationFormat::for_path` | Validated configuration with its original text |
+| Structural references | `query/forge/<language>/references.scm` and `imports.scm` | Scopes, bindings, namespaces, imports, and source coordinates |
 | Commit-message excerpts | `SyntaxHandle::outline` and `src/runtime/commit_message/excerpt.rs` | Signatures and changed-body excerpts, with plain diff fallback |
 | Workspace definitions and agent queries | The shared Lua LSP adapter and the running project server | Definitions, references, and diagnostics for real source |
 | Check invocation | Harness typed inputs and literal argv substitution | One configured command with recorded inputs |
 
-The syntax registry supports more languages than planning, so add each extension to every capability you promise. Rust, TypeScript, TSX, and Lua have plan adapters, and configuration formats keep their values. Python, CUE, C, and C++ have syntax and commit excerpts but no plan adapters. `.scm` selects the Tree-sitter query grammar, not Scheme. The check executor has no test-runner adapters, so adding syntax support never implies a source-to-test mapping.
+Rust, TypeScript, TSX, JavaScript, and Lua provide source declarations. Rust, TypeScript, TSX, and Lua also provide plan projection. Python, CUE, C, and C++ have syntax and commit excerpts. The `.scm` extension selects the Tree-sitter query grammar.
 
 Parse errors disable only the affected declarations, so a recovered C or C++ header still produces excerpts.
 
@@ -25,11 +27,19 @@ Parse errors disable only the affected declarations, so a recovered C or C++ hea
 
 Harness uses Bash, Zsh, and Nushell grammars for [shell approval analysis](permissions.md#shell-command-analysis), and its classifier must keep rejecting unresolved execution after parser updates. The repository-owned `algorithm` grammar parses plan Algorithm blocks.
 
-`forge-diff/query/manifest.json` records query provenance, and `QUERY_ASSET` embeds the query text. Neovim runtime overrides in `nvim/queries/` and the bundled `nvim/lua/forge/queries/` are separate consumers, so updating one never updates another. Query node names, fields, predicates, and capture order must match the selected grammar. `query_runtime.lua` adds the plugin root to the runtimepath before any consumer calls `vim.treesitter.query.get(lang, "diff_context")`.
+`forge-diff/query/manifest.json` records query provenance, and `QUERY_ASSET` embeds the query text. Neovim reads its own runtime overrides in `nvim/queries/`. Query node names, fields, predicates, and capture order must match the selected grammar.
+
+Each Forge language directory under `forge-diff/query/forge/` supplies its own capabilities. `language.toml` gives the inspection filetype, qualified name separators, and trivia and delimiter spellings. The declaration query identifies each `@declaration` and `@declaration.name`, with optional body, value, prefix, and owner captures. An `@annotate` pattern can contribute facts to an existing record. Later patterns override earlier properties on the same node, and the widest owner sets the extent. Properties identify the role, member visibility, and initial fold state. The extractor establishes nesting from source ranges and resolves visibility after the parent is known.
+
+Plan consumers read the same declaration evidence for visibility, signatures, and ownership. Imports carry statement and leaf positions, and Rust group prefixes compose from the enclosing captures. The reference index adds scope and namespace evidence for plan validation without adding its local bindings to Status or the agent declaration list. Harness resolves those references against its Cargo and source-module graphs.
+
+The registry compiles structural queries on first use and caches each capability independently. A failed query disables that capability and logs the error once. Highlights and injected hunk context keep their own query passes. The complete query tests check compilation and verify that every bundled query is reachable through a production consumer, including inherited and overridden assets.
 
 ## Declarations and coordinates
 
-`DeclarationOverview` compiles each declaration query once per grammar. Parsers, trees, and cursors stay local to each operation. Formatting can move rows, so source-token maps stay separate from displayed coordinates. Comment scans, callable extraction, and structural indexing use work lists instead of recursion, and traverse complete trees without a depth limit.
+Each syntax snapshot caches its complete root declaration list. Parsers and cursors stay local to each operation. Plan projection parses a separate tree and admits signature-only captures for plan review. Complete configuration documents use their own validation and inspection filetype even when a highlighting grammar is unavailable. Formatting can move rows, so source-token maps stay separate from displayed coordinates.
+
+`PlanSurrogate` supplies grammar-specific repairs for body-free signatures and the coordinate-preserving Rust public macro substitution. It also synthesizes Lua function signatures and qualified table members from captured source nodes.
 
 The Rust navigation boundary uses one-based lines and zero-based UTF-8 byte columns. The Lua adapter converts columns to each client's position encoding, and source digests guard both directions. An LSP result describes current project source, and cannot prove that a changed virtual signature type-checks.
 

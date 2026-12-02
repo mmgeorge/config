@@ -106,7 +106,11 @@ function Reveal:publish(document, views, reset, handoff)
   end
   local function position_end(window)
     if finish == document.sequence:count() - 1 then
-      layout.follow_tail(document.buffer, window)
+      if follow then
+        layout.follow_tail(document.buffer, window)
+      else
+        layout.position_tail(document.buffer, window)
+      end
     else
       local top = vim.api.nvim_win_call(window, vim.fn.winsaveview)
       vim.api.nvim_win_set_cursor(window, { last_row + 1, 0 })

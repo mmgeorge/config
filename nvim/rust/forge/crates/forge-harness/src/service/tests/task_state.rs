@@ -2428,6 +2428,7 @@ impl StoppedGoalFixture {
             .execute_command(Command::CancelExchange(CancelExchangeRequest {
                 input: CancelledInputPolicy::RestoreIfUnconsumed,
                 foreground: Default::default(),
+                steering: Vec::new(),
             }))
             .await
             .context("Stop failed")?;

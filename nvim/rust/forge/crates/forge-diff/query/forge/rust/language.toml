@@ -1,0 +1,11 @@
+filetype = "rust"
+path_separator = "::"
+name_separator = ["::"]
+default_visibility = "private"
+doc_line_prefix = ["///","//!","/**","*","#["]
+signature_trim_suffix = []
+comment_line_prefix = ["///","//!","//"]
+block_close = "}"
+block_open = "{"
+test_path_component = "tests"
+keyword = "as break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while async await dyn abstract become box do final macro override priv typeof unsized virtual yield try gen"

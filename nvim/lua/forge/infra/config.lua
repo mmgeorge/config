@@ -201,6 +201,8 @@
 ---@field goal_max_turns integer
 ---@field non_git_write_confirm boolean
 ---@field providers table<string, ForgeHarnessProviderConfig>
+---@field backend? string Legacy provider selection migrated by setup.
+---@field backends? table<string, ForgeHarnessProviderConfig> Legacy provider settings migrated by setup.
 
 ---@class ForgePickerConfig
 ---@field choice_keys string[]
@@ -333,6 +335,7 @@ M.defaults = {
       submit = "<C-s>",
       queue = "<C-q>",
       steer = false,
+      interrupt = "<C-i>",
       retry_input = "<M-r>",
       cancel = "<C-c>",
       edit_queued = "<M-s>",

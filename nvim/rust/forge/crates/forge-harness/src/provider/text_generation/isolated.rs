@@ -546,7 +546,7 @@ async fn collect(
                     api::ThreadEvent::IdentityResolved(_)
                     | api::ThreadEvent::ContextUsage(_)
                     | api::ThreadEvent::TerminalsUpdated(_)
-                    | api::ThreadEvent::CompactionUpdated(_) => {}
+                    | api::ThreadEvent::CompactionUpdated { .. } => {}
                 }
             }
             api::ProviderEvent::Turn {

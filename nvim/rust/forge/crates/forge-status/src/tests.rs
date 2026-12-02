@@ -15,7 +15,7 @@ use forge_git::test_support::{
 use crate::protocol::{StatusFile, StatusStatistics};
 use crate::{BodyState, StatusInput, StatusLocation, StatusSection, StatusService, StatusSnapshot};
 
-async fn fixture() -> (
+pub(crate) async fn fixture() -> (
     tempfile::TempDir,
     StatusService,
     Arc<DiffEngine>,
@@ -253,7 +253,12 @@ fn captured(
     }
 }
 
-fn input(snapshot: &StatusSnapshot, filename: &str, sequence: u64, action: &str) -> StatusInput {
+pub(crate) fn input(
+    snapshot: &StatusSnapshot,
+    filename: &str,
+    sequence: u64,
+    action: &str,
+) -> StatusInput {
     captured(
         snapshot,
         StatusLocation::File {

@@ -428,8 +428,9 @@ local function install_metadata(session, prepared, replace_all)
       local function install_range(range, options)
         local first, last = start_row + range.start.row, start_row + range["end"].row
         if physical_row then
-          first = layout_row(first)
-          last = range["end"].column == 0 and physical_row(last) or layout_row(last)
+          local map_layout_row = layout_row or physical_row
+          first = map_layout_row(first)
+          last = range["end"].column == 0 and physical_row(last) or map_layout_row(last)
           if not first or not last or last < first then return end
           local first_text = vim.api.nvim_buf_get_lines(session.buffer, first, first + 1, false)[1] or ""
           local last_text = vim.api.nvim_buf_get_lines(session.buffer, last, last + 1, false)[1] or ""

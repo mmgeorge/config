@@ -75,6 +75,7 @@ impl InspectionPage {
                 serde_json::to_writer(&mut self.file, &crate::trace::inspection_record(&record))?;
                 self.file.write_all(b"\n")?;
             }
+            log.snapshot.prepare_next(&mut check_active)?;
             self.file.flush()?;
             length = self.file.get_ref().as_file().metadata()?.len();
             log.boundaries.insert(length);

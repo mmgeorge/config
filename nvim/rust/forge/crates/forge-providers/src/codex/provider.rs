@@ -4838,7 +4838,11 @@ async fn observe_compaction(
         for event in output.event {
             match &event {
                 AdapterActivity::Thread {
-                    event: forge_provider_api::ThreadEvent::CompactionUpdated(update),
+                    event:
+                        forge_provider_api::ThreadEvent::CompactionUpdated {
+                            compaction: update,
+                            ..
+                        },
                     ..
                 } if update.thread_id == session.owner.clone().as_str()
                     && update.state != forge_provider_api::compaction::CompactionState::Running =>

@@ -5,18 +5,36 @@ use serde_json::json;
 pub(super) const NAME: &str = "harness_session_log";
 /// Describe the harness_session_log tool and its input.
 pub(super) fn definition() -> ControlToolDefinition {
-    let mut properties = vec![
+    let properties = vec![
         session(),
+        cursor(),
         (
             "limit",
-            json!({"type":"integer","minimum":1,"default":1000,"description":"Maximum complete log entries per page; defaults to 1000. Follow next_cursor for older entries."}),
+            json!({"type":"integer","minimum":1,"default":1000,"description":"Maximum matching entries per page. Defaults to 1000."}),
+        ),
+        (
+            "from_ms",
+            json!({"type":"integer","description":"Earliest timestamp to include, in Unix milliseconds."}),
+        ),
+        (
+            "to_ms",
+            json!({"type":"integer","description":"Latest timestamp to include, in Unix milliseconds."}),
+        ),
+        (
+            "events",
+            json!({"type":"array","items":{"type":"string","minLength":1},"minItems":1,
+                "description":"Include records matching any of these exact event names."}),
+        ),
+        (
+            "exchange_id",
+            json!({"type":"string","description":"Restrict to the exchange's recorded time window across its turns. Includes untagged session events in the window and excludes events tagged to a different exchange. Find IDs by prompt text with harness_session_search."}),
         ),
     ];
-    properties.push(cursor());
     ControlToolDefinition {
         name: NAME,
         description: "Read retained diagnostic metadata newest-first, including rotated logs. Omit session_id for \
-                current. Each page contains up to limit complete entries (default 1000), without byte-budget \
+                current. Combine time, event and exchange filters. Each page contains up to limit matching \
+                entries (default 1000), without byte-budget \
                 splitting. Logs exclude raw prompts, credentials, private reasoning and provider transport \
                 bodies. Missing logs are explicit. Follow next_cursor with the same arguments to read older \
                 entries; later appends are excluded.",

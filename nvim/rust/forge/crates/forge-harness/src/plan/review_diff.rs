@@ -163,6 +163,7 @@ impl FileDiff {
             result_bytes: bytes.result,
         });
         let key = AnalysisKey {
+            matcher: forge_diff::cache::MatcherKey::Lines,
             old: diff.source().old.identity(),
             new: diff.source().new.identity(),
         };

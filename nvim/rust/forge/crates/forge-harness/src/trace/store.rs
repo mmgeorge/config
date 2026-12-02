@@ -135,6 +135,14 @@ impl TraceStore {
         });
     }
 
+    /// Enqueue an operational event with the same metadata-only policy as Trace events.
+    pub(crate) fn record_info(&self, session_id: &str, event: &str, payload: &Value) {
+        tracing::dispatcher::with_default(&self.dispatch, || {
+            tracing::info!(target: "forge::record", session_id, event_name = event,
+                payload = %super::policy::metadata_payload(payload));
+        });
+    }
+
     /// Get a dispatcher for scoped instrumentation without changing the process subscriber.
     pub fn dispatch(&self) -> tracing::Dispatch {
         self.dispatch.clone()
@@ -189,7 +197,12 @@ impl TraceStore {
 
     /// Get cached enablement for inline future instrumentation.
     pub(crate) fn is_enabled(&self) -> bool {
-        !self.admission.is_closed() && self.writer.level() == LogLevel::Trace
+        self.allows(tracing::Level::TRACE)
+    }
+
+    /// Check the cached level and writer admission before preparing diagnostics.
+    pub(crate) fn allows(&self, level: tracing::Level) -> bool {
+        !self.admission.is_closed() && self.writer.level().allows(&level)
     }
 
     /// Route process diagnostics only when one data root owns the host's logging destination.

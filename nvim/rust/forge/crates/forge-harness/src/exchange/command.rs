@@ -187,6 +187,9 @@ pub(crate) struct CancelExchangeRequest {
     /// The foreground visible to the editor when it requested Stop.
     #[serde(default)]
     pub(crate) foreground: StopForeground,
+    /// Steering to send after interrupting the exact foreground, or empty for Cancel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) steering: Vec<InputId>,
 }
 
 /// Preserve the editor's observed scope even when it was between foreground turns.

@@ -3526,7 +3526,7 @@ fn binding_metadata(event: &ProviderEvent, owner: &ThreadOwner) -> Option<Bindin
             forge_provider_api::ThreadEvent::Error { .. }
             | forge_provider_api::ThreadEvent::ContextUsage(_)
             | forge_provider_api::ThreadEvent::TerminalsUpdated(_)
-            | forge_provider_api::ThreadEvent::CompactionUpdated(_) => None,
+            | forge_provider_api::ThreadEvent::CompactionUpdated { .. } => None,
         },
         ProviderEvent::Turn { .. } | ProviderEvent::Item { .. } | ProviderEvent::Agent { .. } => {
             None
@@ -3735,7 +3735,16 @@ async fn relay_events(
             }
             Ok(Some(observation)) if observation.binding_id == binding => {
                 let registration = match &observation.event {
-                    ProviderEvent::Turn { turn_id, .. } | ProviderEvent::Item { turn_id, .. } => {
+                    ProviderEvent::Turn { turn_id, .. }
+                    | ProviderEvent::Item { turn_id, .. }
+                    | ProviderEvent::Thread {
+                        event:
+                            forge_provider_api::ThreadEvent::CompactionUpdated {
+                                turn_id: Some(turn_id),
+                                ..
+                            },
+                        ..
+                    } => {
                         events.registrations().registered_turn(turn_id)
                     }
                     ProviderEvent::Agent {
@@ -3782,7 +3791,8 @@ async fn relay_events(
                     // Completed or unconfirmed compaction may have summarized away earlier context.
                     ProviderEvent::Thread {
                         thread_id,
-                        event: forge_provider_api::ThreadEvent::CompactionUpdated(compaction),
+                        event:
+                            forge_provider_api::ThreadEvent::CompactionUpdated { compaction, .. },
                     } if thread_id == &owner.thread_id()
                         && matches!(
                             compaction.state,
@@ -3922,7 +3932,17 @@ async fn relay_events(
                     None
                 };
                 let observed_context = (|| -> Result<_, ProviderError> {
-                    Ok(if invocation.is_none() {
+                    // Late compaction uses its retained turn identity for timeline ownership and
+                    // needs neither a live invocation nor an observed child's tool context.
+                    Ok(if invocation.is_none()
+                        && !matches!(
+                            &observation.event,
+                            ProviderEvent::Thread {
+                                event: forge_provider_api::ThreadEvent::CompactionUpdated { .. },
+                                ..
+                            }
+                        )
+                    {
                         if let Some(child) = scope.invocation() {
                             let ownership = host
                                 .observation

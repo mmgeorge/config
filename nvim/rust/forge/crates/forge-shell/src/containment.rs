@@ -345,7 +345,7 @@ mod tests {
     fn start_escaped_child_then_idle() {
         // The launching test assigns this process to its job before releasing it.
         std::io::stdin().read_exact(&mut [0_u8]).unwrap();
-        let child = fixture("containment::tests::idle_until_input_closes")
+        let mut child = fixture("containment::tests::idle_until_input_closes")
             .stdin(Stdio::inherit())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -354,6 +354,7 @@ mod tests {
             .unwrap();
         println!("{ESCAPED}{}", child.id());
         let _ = std::io::stdin().read_to_end(&mut Vec::new());
+        child.wait().unwrap();
     }
 
     /// Close one process handle when the test ends.

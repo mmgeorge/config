@@ -237,6 +237,10 @@ further launches. Harness collects running processes before releasing ownership
 and keeps completed case results; cleanup may extend beyond the timeout.
 Other check runs use a separate timeout for each command.
 
+Forge also fails a running check after 60 seconds without new output or adapter progress.
+This critical timeout applies even when every case has reported. Forge collects the
+owned processes and keeps completed results. Reading check status does not reset the timer.
+
 Harness runs selected source preparation and its transitive prerequisites before
 unrelated verification. Among checks whose prerequisites have been ordered, the
 default priority is **typecheck → test → format → lint → build → custom**. Compiler/type
@@ -491,6 +495,11 @@ changed files reports outcomes, not a count of all files checked.
 The aggregate exit code is null for multiple selected commands. Waiting ignores
 progress updates and ends on completion or the original deadline. A deadline
 returns the current summary without cancelling work.
+
+Forge stops a running check after 60 seconds without output or progress and
+reports a critical timeout. The timer stays active after the last case reports
+its result, including when the status shows 74/74. Reading the status does
+not reset it. Completed case results remain available in `check_detail`.
 
 Tool-started check results reach the agent through a host-owned inbox. Pausing or
 editing queued user messages does not pause result delivery. Pending deliveries

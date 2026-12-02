@@ -62,6 +62,13 @@ M.diff_line_content_lengths = {}
 ---@type table<integer, table>
 M.empty_diff_rows = {}
 
+---@class ForgeHarnessActivity
+---@field revision integer
+---@field phase 'idle'|'working'|'unavailable'
+---@field foreground_id? string Foreground currently eligible to stop.
+---@field last_foreground_id? string Latest foreground, retained between turns.
+---@field unavailable_reason? string Failure that prevents the owner from running.
+
 ---@class ForgeHarnessPresentationState
 ---@field publication_cursor? integer Last received publication page durably confirmed by the owner.
 ---@field presentation? HarnessPresentation
@@ -101,12 +108,13 @@ M.empty_diff_rows = {}
 ---@field render_initialized boolean
 ---@field render_fold_signature? string
 ---@field queue (string|ForgeQueuedPrompt)[]
+---@field queue_edit? ForgeQueueEdit
 ---@field input? ForgeInputViewState
----@field activity? {revision: integer, phase: 'idle'|'working'|'unavailable', unavailable_reason?: string}
+---@field activity? ForgeHarnessActivity
+---@field stop_request_id? string Active Stop request awaiting acknowledgement.
 ---@field status_thoughts? boolean
 ---@field show_token_usage? boolean
 ---@field show_transcript_guides? boolean
----@field ask_model? ForgeAskModel
 ---@field subagent_tools? boolean
 ---@field subagent_limit? integer
 ---@field lsp_tools? boolean
@@ -152,6 +160,7 @@ M.empty_diff_rows = {}
 ---@field mode_restart_requested boolean?
 ---@field mode_restart {accepted: boolean, finished: boolean, applying: boolean, cancelled?: boolean, stopping?: boolean}?
 ---@field host_error string?
+---@field start_failure? string Reason the session could not start.
 ---@field execution_notice string?
 ---@field plan_question_open boolean?
 ---@field presented_question_key string?

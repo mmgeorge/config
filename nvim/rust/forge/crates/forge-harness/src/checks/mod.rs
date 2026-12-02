@@ -28,6 +28,7 @@ mod supervisor;
 mod tests;
 mod tools;
 mod verification;
+mod watchdog;
 pub(crate) use tools::model_check_operations;
 
 pub use activity::{CheckActivity, CheckCommandActivity};

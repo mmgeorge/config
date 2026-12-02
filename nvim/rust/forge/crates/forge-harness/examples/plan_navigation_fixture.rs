@@ -3,7 +3,7 @@
 //! Seeds a disposable mock Harness session with real captured language fixtures.
 
 use anyhow::{Context, Result};
-use forge_diff::syntax::DeclarationOverview;
+use forge_diff::syntax::{DeclarationCalls, DeclarationOverview};
 use forge_harness::plan::{DeclarationDesign, DeclarationFile, FunctionBody, PlanFileStore};
 use forge_harness::storage::SqliteStore;
 use sha2::{Digest, Sha256};
@@ -43,7 +43,9 @@ fn main() -> Result<()> {
     let mut proposed_calls = BTreeMap::<String, Vec<FunctionBody>>::new();
     for path in paths {
         let source = std::fs::read_to_string(workspace.join(path))?;
-        let (text, callables) = DeclarationOverview::extract_with_calls(path, &source)
+        let text = DeclarationOverview::extract(path, &source)
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        let callables = DeclarationCalls::extract(path, &source, false)
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
         // Captured baselines record no references, so only the proposal carries behaviors.
         let changed = callables

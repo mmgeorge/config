@@ -370,7 +370,9 @@ T["diff_question_uses_active_timeline_and_follows_change"] = function()
     { "Which fixture?", question })
   assert(not buffer.text(transcript):find("Captured diff excerpt", 1, true))
 
-  local scope = { workspace = repository.path, base = vim.trim(repository.run({ "rev-parse", "HEAD" })) }
+  local inventory = state.replica.inventory
+  local scope = { workspace = inventory.context.workspace, base = inventory.head.object }
+  MiniTest.expect.equality(scope.base, vim.trim(repository.run({ "rev-parse", "HEAD" })))
   local links = request("session.status.question.list", scope)
   MiniTest.expect.equality(#links, 2)
   MiniTest.expect.equality(links[2].parent_id, links[1].input_id)

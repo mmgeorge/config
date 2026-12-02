@@ -1387,8 +1387,9 @@ mod tests {
         let text = exchange_rows("failed")?;
         assert!(!text.contains("No automatic checks ran"), "{text}");
         assert!(
-            text.lines().any(|row| row.contains("Checks · failed · ")
-                && row.contains("planned test resolution has not completed")),
+            text.lines()
+                .any(|row| row.contains("Checks · 0ms · failed · ")
+                    && row.contains("planned test resolution has not completed")),
             "{text}"
         );
         assert!(text.contains("lint · Skipped"), "{text}");
@@ -2127,27 +2128,6 @@ mod tests {
         exchange.record_check(run)
     }
 
-    /// Append a plan event at the exchange's current source position.
-    fn push_plan_event(
-        exchange: &mut crate::exchange::Exchange,
-        id: &str,
-        occurred_at_ms: i64,
-        event: serde_json::Value,
-    ) -> Result<()> {
-        let node_count = exchange
-            .node_list
-            .iter()
-            .filter(|node| crate::timeline::ownership::source_node(node))
-            .count();
-        exchange.node_list.push(serde_json::from_value(json!({
-            "kind":"plan_event","event":{
-                "id":id,"node_count":node_count,"occurred_at_ms":occurred_at_ms,
-                "content":{"kind":"execution","event":event}
-            }
-        }))?);
-        Ok(())
-    }
-
     fn rows_of(exchange: crate::exchange::Exchange) -> Result<Vec<String>> {
         crate::buffer::projection::tests::project_rows_expanded(&TimelineEntry::Exchange {
             id: exchange.id.clone(),
@@ -2193,124 +2173,6 @@ mod tests {
         )?;
         record_passing_check(&mut exchange, 2)?;
         let rows = rows_of(exchange)?;
-        assert_eq!(check_headings(&rows), 1, "{rows:#?}");
-        Ok(())
-    }
-
-    /// In a Resolve exchange whose plan revision was accepted between two turns, the rows follow
-    /// the order of the events: the revision awaiting review, the first response, the
-    /// acceptance, the second turn's checks, its response, and the completion last.
-    ///
-    /// The checks were drawn right beneath the Thought heading, above the revision request,
-    /// and the acceptance recorded after the first turn ended was drawn above that turn's
-    /// response.
-    #[test]
-    fn resolve_rows_follow_the_order_of_their_events() -> Result<()> {
-        use forge_provider_api::AgentMessageRole;
-        let mut exchange: crate::exchange::Exchange = serde_json::from_value(json!({
-            "id":"resolve","session_id":"session","agent_id":"session:primary","ordinal":1,
-            "prompt":"Resolve","state":"running","created_at_ms":0,
-            "attributed_matches_checkpoint":false,"node_list":[]
-        }))?;
-        exchange.resume(0)?;
-        observe_turn(
-            &mut exchange,
-            "request",
-            &[(
-                "request-commentary",
-                AgentMessageRole::Commentary,
-                "The planned test title is stale.",
-            )],
-            10,
-            None,
-        )?;
-        push_plan_event(
-            &mut exchange,
-            "resolve:awaiting",
-            11,
-            json!({"kind":"phase","title":"Plan revision awaiting review","phase":"resolve",
-                "revision":2,"state":"active"}),
-        )?;
-        let first_response = "The plan revision is awaiting review.";
-        let address = crate::turn::test_support::address(&exchange, "request");
-        for event in [
-            crate::turn::test_support::message(
-                &address,
-                "request-response",
-                Some(AgentMessageRole::Response),
-                first_response,
-            ),
-            crate::turn::test_support::message_completed(
-                &address,
-                "request-response",
-                first_response,
-            ),
-            crate::turn::test_support::completed_event(
-                &address,
-                crate::turn::TurnOutcome::Completed {
-                    stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-                },
-                20,
-            ),
-        ] {
-            exchange.observe_event(&event, 12)?;
-        }
-        push_plan_event(
-            &mut exchange,
-            "resolve:accepted",
-            30,
-            json!({"kind":"phase","title":"Plan revision accepted","phase":"resolve",
-                "revision":2,"state":"active"}),
-        )?;
-        let second_response = "The plan now names the test as the source does.";
-        observe_turn(
-            &mut exchange,
-            "verify",
-            &[
-                (
-                    "verify-commentary",
-                    AgentMessageRole::Commentary,
-                    "Verifying the test file against the accepted revision.",
-                ),
-                (
-                    "verify-response",
-                    AgentMessageRole::Response,
-                    second_response,
-                ),
-            ],
-            31,
-            Some(40),
-        )?;
-        record_passing_check(&mut exchange, 41)?;
-        push_plan_event(
-            &mut exchange,
-            "resolve:complete",
-            42,
-            json!({"kind":"completed","title":"Allocate money"}),
-        )?;
-        exchange.finish(crate::exchange::ExchangeOutcome::Complete, 43)?;
-        let rows = rows_of(exchange)?;
-        let position = |text: &str| {
-            rows.iter()
-                .position(|row| row.contains(text))
-                .unwrap_or_else(|| panic!("no row contains {text:?}: {rows:#?}"))
-        };
-        let checks = rows
-            .iter()
-            .position(|row| row.contains("Checks · "))
-            .unwrap_or_else(|| panic!("no check row: {rows:#?}"));
-        let order = [
-            position("Plan revision awaiting review"),
-            position(first_response),
-            position("Plan revision accepted"),
-            checks,
-            position(second_response),
-            position("Plan complete: Allocate money"),
-        ];
-        assert!(
-            order.windows(2).all(|pair| pair[0] < pair[1]),
-            "{order:?} {rows:#?}"
-        );
         assert_eq!(check_headings(&rows), 1, "{rows:#?}");
         Ok(())
     }

@@ -28,7 +28,8 @@ end
 config.animation_fps = 30
 config.max_fps = 120
 config.scrollback_lines = 3000
--- config.enable_kitty_keyboard = true
+-- Let Neovim map Ctrl-I and Tab separately.
+config.enable_kitty_keyboard = true
 
 -- config.default_prog = { "nu" }
 -- config.default_prog                         = {

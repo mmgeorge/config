@@ -380,6 +380,10 @@ impl CodexNormalization {
             | AdapterActivity::Item {
                 thread_id, turn_id, ..
             } => (thread_id, Some(turn_id)),
+            AdapterActivity::Thread {
+                thread_id,
+                event: ThreadEvent::CompactionUpdated { turn_id, .. },
+            } => (thread_id, Some(turn_id.as_ref()?)),
             AdapterActivity::Thread { thread_id, .. } => (thread_id, None),
             AdapterActivity::Agent { .. } | AdapterActivity::Warning(_) => return None,
         };
@@ -736,24 +740,33 @@ impl CodexNormalization {
                 .as_ref()
                 .and_then(|native_id| self.threads.get(native_id))
                 .ok_or_else(protocol_error)?;
+            let manual = self
+                .scope
+                .as_ref()
+                .is_some_and(|scope| scope.invocation().is_none());
+            let turn_id = if manual {
+                None
+            } else {
+                self.address(params).map(|address| address.turn_id)
+            };
             events.push(AdapterActivity::Thread {
                 thread_id: thread.clone(),
-                event: ThreadEvent::CompactionUpdated(Box::new(Compaction {
-                    id: self.compaction_id(thread, params)?,
-                    thread_id: thread.clone().as_str().to_owned(),
-                    state: if method == "item/started" {
-                        CompactionState::Running
-                    } else {
-                        CompactionState::Completed
-                    },
-                    manual: self
-                        .scope
-                        .as_ref()
-                        .is_some_and(|scope| scope.invocation().is_none()),
-                    started_at_ms: None,
-                    completed_at_ms: None,
-                    result: CompactionResult::default(),
-                })),
+                event: ThreadEvent::CompactionUpdated {
+                    turn_id,
+                    compaction: Box::new(Compaction {
+                        id: self.compaction_id(thread, params)?,
+                        thread_id: thread.as_str().to_owned(),
+                        state: if method == "item/started" {
+                            CompactionState::Running
+                        } else {
+                            CompactionState::Completed
+                        },
+                        manual,
+                        started_at_ms: None,
+                        completed_at_ms: None,
+                        result: CompactionResult::default(),
+                    }),
+                },
             });
             return Ok(events);
         }
@@ -1841,6 +1854,41 @@ fn timestamp() -> i64 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Resolve in-turn compaction through its native turn even when the thread has older turns.
+    #[test]
+    fn compaction_keeps_the_native_turn_owner() -> Result<()> {
+        let thread = forge_provider_api::testing::root_thread("session");
+        let mut normalization = CodexNormalization::default();
+        normalization.admit_turn(
+            "native",
+            "previous",
+            &InvocationScope::new(thread.clone(), "one"),
+        )?;
+        let owner =
+            normalization.admit_turn("native", "current", &InvocationScope::new(thread, "two"))?;
+        for method in ["item/started", "item/completed"] {
+            let event = normalization.activities(
+                &json!({"method":method, "params":{
+                    "threadId":"native", "turnId":"current",
+                    "item":{"type":"contextCompaction","id":"compaction"}
+                }}),
+                "",
+            )?;
+            assert_eq!(
+                normalization.activity_address(&event[0]),
+                Some(owner.clone())
+            );
+        }
+        let event = normalization.activities(
+            &json!({"method":"item/completed", "params":{
+                "threadId":"native", "item":{"type":"contextCompaction","id":"unscoped"}
+            }}),
+            "",
+        )?;
+        assert_eq!(normalization.activity_address(&event[0]), None);
+        Ok(())
+    }
 
     /// Codex abandons the answer it is streaming when a steer reaches the turn and never
     /// records it, so the steer's native user message ends that draft as interrupted at once,

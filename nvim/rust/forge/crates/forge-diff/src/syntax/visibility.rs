@@ -1,9 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use tree_sitter::{Node, Parser};
 
 use super::declaration::{DeclarationOverview, declaration_surrogate};
-use crate::syntax::{ConfigurationFormat, SyntaxError, SyntaxLanguage};
+use super::extract::{DeclarationFacts, attached_row};
+use super::imports::ImportSet;
+use super::{ConfigurationFormat, LanguageCapability, LanguageSpec, SyntaxError, SyntaxLanguage};
 
 /// Independent declaration review filters. The default shows all declarations.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -59,35 +61,15 @@ impl DeclarationVisibility {
                 replacement: HashMap::new(),
             };
         };
-        if !public_only
-            || !matches!(
-                language,
-                SyntaxLanguage::Rust
-                    | SyntaxLanguage::Typescript
-                    | SyntaxLanguage::Tsx
-                    | SyntaxLanguage::Javascript
-                    | SyntaxLanguage::Lua
-            )
-        {
+        if !public_only || !language.supports(LanguageCapability::Declarations) {
             return Self {
                 rows: vec![true; text.lines().count()],
                 replacement: HashMap::new(),
             };
         }
-        let mut visibility = Visibility {
-            language,
-            source: true,
-            text,
-            rows: vec![false; text.lines().count()],
-            types: HashMap::new(),
-            replacement: HashMap::new(),
-            lines: text.lines().collect(),
-            returned: text
-                .lines()
-                .find_map(|line| line.trim().strip_prefix("return ").map(str::to_owned)),
-        };
-        visibility.collect_types(tree.root_node());
-        visibility.group(tree.root_node(), Scope::Top);
+        let root = tree.root_node();
+        let mut visibility = Visibility::new(root, text, text, language, true);
+        visibility.group(root, Scope::Top);
         Self {
             rows: visibility.rows,
             replacement: HashMap::new(),
@@ -125,46 +107,25 @@ impl DeclarationVisibility {
                 "invalid declaration visibility syntax".into(),
             ));
         }
-        Ok(DeclarationFilter::modes().map(|filter| {
-            Self::inspection(path, text, &surrogate, language, tree.root_node(), filter)
-        }))
+        let root = tree.root_node();
+        let mut visibility = Visibility::new(root, &surrogate, text, language, false);
+        Ok(DeclarationFilter::modes()
+            .map(|filter| Self::inspection(path, text, root, filter, &mut visibility)))
     }
 
     fn inspection(
         path: &str,
         text: &str,
-        surrogate: &str,
-        language: SyntaxLanguage,
         root: Node<'_>,
         filter: DeclarationFilter,
+        visibility: &mut Visibility<'_>,
     ) -> Self {
-        let mut visibility = Visibility {
-            language,
-            source: false,
-            text: surrogate,
-            rows: vec![!filter.public_only; text.lines().count()],
-            types: HashMap::new(),
-            replacement: HashMap::new(),
-            lines: text.lines().collect(),
-            returned: text
-                .lines()
-                .find_map(|line| line.trim().strip_prefix("return ").map(str::to_owned)),
-        };
+        visibility.rows.fill(!filter.public_only);
+        visibility.replacement.clear();
         if filter.public_only {
-            visibility.collect_types(root);
             visibility.group(root, Scope::Top);
         }
-        if !filter.show_tests
-            && language == SyntaxLanguage::Rust
-            && (path.split('/').any(|part| part == "tests")
-                || root.named_children(&mut root.walk()).any(|item| {
-                    item.kind() == "inner_attribute_item"
-                        && surrogate[item.byte_range()]
-                            .chars()
-                            .filter(|character| !character.is_whitespace())
-                            .eq("#![cfg(test)]".chars())
-                }))
-        {
+        if !filter.show_tests && visibility.file_is_test(path, root) {
             visibility.rows.fill(false);
         } else if filter != DeclarationFilter::ALL {
             visibility.filter_items(root, filter);
@@ -186,76 +147,94 @@ impl DeclarationVisibility {
                 following |= visibility.rows[row];
             }
         }
-        visibility.elide_trait_implementation(root);
+        visibility.elide_trait_implementations(root);
         Self {
-            rows: visibility.rows,
-            replacement: visibility.replacement,
+            rows: visibility.rows.clone(),
+            replacement: std::mem::take(&mut visibility.replacement),
         }
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Scope {
     Top,
     Explicit,
     Inherited,
-    Members,
     Tuple,
 }
 
-struct Visibility<'text> {
-    language: SyntaxLanguage,
+struct Visibility<'tree> {
     source: bool,
-    text: &'text str,
+    text: &'tree str,
     rows: Vec<bool>,
-    types: HashMap<String, bool>,
-    returned: Option<String>,
+    facts: DeclarationFacts<'static, 'tree>,
+    imports: HashSet<usize>,
+    types: HashMap<&'tree str, bool>,
     replacement: HashMap<usize, String>,
-    lines: Vec<&'text str>,
+    lines: Vec<&'tree str>,
+    spec: &'static LanguageSpec,
 }
 
-impl Visibility<'_> {
+impl<'tree> Visibility<'tree> {
+    fn new(
+        root: Node<'tree>,
+        text: &'tree str,
+        display: &'tree str,
+        language: SyntaxLanguage,
+        source: bool,
+    ) -> Self {
+        let spec = LanguageSpec::of(language).expect("a declaration grammar has a language spec");
+        let facts = DeclarationFacts::read(root, text, language);
+        let imports = ImportSet::extract(root, text, language)
+            .statement
+            .into_iter()
+            .filter(|entry| !entry.export)
+            .map(|entry| entry.node.id())
+            .collect();
+        let mut declared_types = facts
+            .node
+            .values()
+            .filter(|entry| entry.flag("inspection.owner_type"))
+            .filter_map(|entry| {
+                let name = entry.name()?;
+                Some((name, entry.flag("inspection.visible")))
+            })
+            .collect::<Vec<_>>();
+        declared_types.sort_unstable_by_key(|(name, _)| name.start_byte());
+        let types = declared_types
+            .into_iter()
+            .map(|(name, visible)| (&text[name.byte_range()], visible))
+            .collect();
+        Self {
+            source,
+            text,
+            rows: vec![false; display.lines().count()],
+            facts,
+            imports,
+            types,
+            replacement: HashMap::new(),
+            lines: display.lines().collect(),
+            spec,
+        }
+    }
+
     fn filter_items(&mut self, node: Node<'_>, filter: DeclarationFilter) {
-        let mut attached = None;
         let mut test = false;
-        let mut preceding_end = None;
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
-            let kind = child.kind();
-            let start_row = child.start_position().row;
-            if !test && preceding_end.is_some_and(|end| start_row > end + 1) {
-                attached = None;
-            }
-            preceding_end = Some(child.end_position().row);
-            if matches!(
-                kind,
-                "attribute_item" | "line_comment" | "block_comment" | "comment"
-            ) {
-                attached.get_or_insert(start_row);
-                if kind == "attribute_item" && self.language == SyntaxLanguage::Rust {
-                    let attribute: String = self.text[child.byte_range()]
-                        .chars()
-                        .filter(|character| !character.is_whitespace())
-                        .collect();
-                    test |= attribute == "#[cfg(test)]"
-                        || attribute
-                            .strip_prefix("#[")
-                            .and_then(|name| name.split(['(', ']']).next())
-                            .and_then(|name| name.rsplit("::").next())
-                            .is_some_and(|name| matches!(name, "test" | "rstest"));
-                }
+            if let Some(facts) = self
+                .facts
+                .node
+                .get(&child.id())
+                .filter(|entry| entry.flag("trivia"))
+            {
+                test |= facts.flag("inspection.test");
                 continue;
             }
-            let start = attached.take().unwrap_or(start_row);
             let tested = std::mem::take(&mut test);
-            let import = matches!(
-                kind,
-                "use_declaration" | "extern_crate_declaration" | "import_statement"
-            ) || self.language == SyntaxLanguage::Lua
-                && is_lua_import(child, self.text);
             let show = if tested && !filter.show_tests {
                 Some(false)
-            } else if import {
+            } else if self.imports.contains(&child.id()) {
                 Some(
                     filter.show_imports
                         && (node.parent().is_none()
@@ -265,116 +244,59 @@ impl Visibility<'_> {
                 None
             };
             if let Some(show) = show {
-                let end = child.end_position();
-                let boundary = (end.row + usize::from(end.column > 0)).min(self.rows.len());
-                if start < boundary {
-                    self.rows[start..boundary].fill(show);
-                }
+                self.mark(child, show);
             } else {
                 self.filter_items(child, filter);
             }
         }
     }
 
-    fn elide_trait_implementation(&mut self, node: Node<'_>) {
-        if self.language == SyntaxLanguage::Rust
-            && node.kind() == "impl_item"
-            && node.child_by_field_name("trait").is_some()
-            && let Some(body) = node.child_by_field_name("body")
-        {
-            let opening = body.start_position().row;
-            let closing = body.end_position().row;
-            if opening < closing && self.rows[opening] {
-                self.rows[opening + 1..closing].fill(false);
-                self.replacement.insert(
-                    opening,
-                    format!(
-                        "{}{}",
-                        self.lines[opening].trim_end(),
-                        self.lines[closing].trim_start()
-                    ),
-                );
-                self.replacement.insert(closing, String::new());
+    fn file_is_test(&self, path: &str, root: Node<'_>) -> bool {
+        self.spec
+            .test_path_component
+            .as_ref()
+            .is_some_and(|component| path.split('/').any(|part| part == component))
+            || root.named_children(&mut root.walk()).any(|child| {
+                self.facts
+                    .node
+                    .get(&child.id())
+                    .is_some_and(|facts| facts.flag("inspection.file_test"))
+            })
+    }
+
+    fn elide_trait_implementations(&mut self, root: Node<'_>) {
+        let mut cursor = root.walk();
+        for node in root.named_children(&mut cursor) {
+            if let Some(body) = self.facts.node.get(&node.id()).and_then(|facts| {
+                facts.capture("inspection.trait")?;
+                facts.capture("inspection.body")
+            }) {
+                let opening = body.start_position().row;
+                let closing = body.end_position().row;
+                if opening < closing && closing < self.rows.len() && self.rows[opening] {
+                    self.rows[opening + 1..closing].fill(false);
+                    self.collapse(opening, closing);
+                }
+            } else {
+                self.elide_trait_implementations(node);
             }
-            return;
-        }
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            self.elide_trait_implementation(child);
         }
     }
 
-    fn public(&self, node: Node<'_>) -> bool {
-        let mut cursor = node.walk();
-        node.named_children(&mut cursor)
-            .any(|child| child.kind() == "visibility_modifier")
-    }
-
-    fn collect_types(&mut self, node: Node<'_>) {
-        if matches!(
-            node.kind(),
-            "struct_item" | "enum_item" | "trait_item" | "type_item"
-        ) && let Some(name) = node.child_by_field_name("name")
-        {
-            self.types
-                .insert(self.text[name.byte_range()].into(), self.public(node));
-        }
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            self.collect_types(child);
-        }
-    }
-
-    fn mark(&mut self, node: Node<'_>) {
+    fn mark(&mut self, node: Node<'_>, visible: bool) {
+        let start = attached_row(node, self.text, self.spec);
         let end = node.end_position();
-        let last = end.row.saturating_sub(usize::from(end.column == 0));
-        for row in node.start_position().row..=last {
-            if let Some(visible) = self.rows.get_mut(row) {
-                *visible = true;
-            }
+        let boundary = (end.row + usize::from(end.column > 0)).min(self.rows.len());
+        if start < boundary {
+            self.rows[start..boundary].fill(visible);
         }
     }
 
     fn group(&mut self, owner: Node<'_>, scope: Scope) -> bool {
         let mut cursor = owner.walk();
-        let mut attachment = Vec::new();
-        let mut tuple_public = false;
         let mut any = false;
         for node in owner.named_children(&mut cursor) {
-            if matches!(
-                node.kind(),
-                "attribute_item"
-                    | "inner_attribute_item"
-                    | "line_comment"
-                    | "block_comment"
-                    | "comment"
-            ) {
-                attachment.push(node);
-                continue;
-            }
-            if matches!(scope, Scope::Tuple) && node.kind() == "visibility_modifier" {
-                tuple_public = self.text[node.byte_range()].trim() == "pub";
-                attachment.push(node);
-                continue;
-            }
-            let visible = if matches!(scope, Scope::Tuple) {
-                if tuple_public {
-                    self.mark(node);
-                }
-                let visible = tuple_public;
-                tuple_public = false;
-                visible
-            } else {
-                self.item(node, scope)
-            };
-            if visible {
-                for attached in attachment.drain(..) {
-                    self.mark(attached);
-                }
-            } else {
-                attachment.clear();
-            }
-            any |= visible;
+            any |= self.item(node, scope);
         }
         any
     }
@@ -385,233 +307,113 @@ impl Visibility<'_> {
         body: Node<'_>,
         scope: Scope,
         allow_empty: bool,
+        collapse_empty: bool,
     ) -> bool {
         let any = self.group(body, scope);
         if !any && !allow_empty {
             return false;
         }
-        for row in node.start_position().row..=body.start_position().row {
-            if let Some(visible) = self.rows.get_mut(row) {
-                *visible = true;
-            }
+        let opening = body.start_position().row;
+        let closing = body.end_position().row;
+        let start = attached_row(node, self.text, self.spec);
+        let boundary = (opening + 1).min(self.rows.len());
+        if start < boundary {
+            self.rows[start..boundary].fill(true);
         }
-        if let Some(visible) = self.rows.get_mut(body.end_position().row) {
-            *visible = true;
+        if let Some(row) = self.rows.get_mut(closing) {
+            *row = true;
         }
-        if !any
-            && node.kind() == "struct_item"
-            && body.start_position().row != body.end_position().row
-        {
-            let opening = body.start_position().row;
-            let closing = body.end_position().row;
-            self.replacement.insert(
-                opening,
-                format!(
-                    "{}{}",
-                    self.lines[opening].trim_end(),
-                    self.lines[closing].trim_start()
-                ),
-            );
-            self.replacement.insert(closing, String::new());
+        if !any && collapse_empty && opening != closing && closing < self.rows.len() {
+            self.collapse(opening, closing);
         }
-        any
+        any || allow_empty
+    }
+
+    fn collapse(&mut self, opening: usize, closing: usize) {
+        self.replacement.insert(
+            opening,
+            format!(
+                "{}{}",
+                self.lines[opening].trim_end(),
+                self.lines[closing].trim_start()
+            ),
+        );
+        self.replacement.insert(closing, String::new());
     }
 
     fn item(&mut self, node: Node<'_>, scope: Scope) -> bool {
-        if self.source {
-            let known = matches!(
-                node.kind(),
-                "impl_item"
-                    | "function_item"
-                    | "function_signature_item"
-                    | "struct_item"
-                    | "enum_item"
-                    | "trait_item"
-                    | "mod_item"
-                    | "type_item"
-                    | "const_item"
-                    | "static_item"
-                    | "field_declaration"
-                    | "enum_variant"
-                    | "export_statement"
-                    | "function_declaration"
-                    | "class_declaration"
-                    | "abstract_class_declaration"
-                    | "interface_declaration"
-                    | "type_alias_declaration"
-                    | "enum_declaration"
-                    | "lexical_declaration"
-                    | "variable_declaration"
-                    | "method_definition"
-                    | "method_signature"
-                    | "abstract_method_signature"
-                    | "public_field_definition"
-                    | "property_signature"
-                    | "assignment_statement"
-                    | "field"
-            );
-            if node.has_error() || !known {
-                self.mark(node);
-                return true;
-            }
-        }
-        if self.language == SyntaxLanguage::Rust {
-            if node.kind() == "impl_item" {
-                let Some(owner) = node.child_by_field_name("type") else {
-                    return false;
-                };
-                let owner_name = self.text[owner.byte_range()]
-                    .split('<')
-                    .next()
-                    .unwrap_or_default()
-                    .trim();
-                if self.types.get(owner_name) == Some(&false) {
-                    return false;
-                }
-                if let Some(trait_node) = node.child_by_field_name("trait") {
-                    let name = self.text[trait_node.byte_range()]
-                        .split('<')
-                        .next()
-                        .unwrap_or_default()
-                        .trim();
-                    if self.types.get(name) == Some(&false) {
-                        return false;
-                    }
-                }
-                let Some(body) = node.child_by_field_name("body") else {
-                    return false;
-                };
-                let member_scope = if node.child_by_field_name("trait").is_some() {
-                    Scope::Inherited
-                } else {
-                    Scope::Explicit
-                };
-                return self.container(node, body, member_scope, false);
-            }
-            let entry_point = matches!(scope, Scope::Top)
-                && matches!(node.kind(), "function_item" | "function_signature_item")
-                && node
-                    .child_by_field_name("name")
-                    .is_some_and(|name| &self.text[name.byte_range()] == "main");
-            if !matches!(scope, Scope::Inherited) && !self.public(node) && !entry_point {
-                return false;
-            }
-            if self.source && matches!(node.kind(), "function_item" | "function_signature_item") {
-                self.mark(node);
-                return true;
-            }
-            if let Some(body) = node.child_by_field_name("body") {
-                let child_scope = match body.kind() {
-                    _ if node.kind() == "enum_variant" => Scope::Inherited,
-                    "enum_variant_list" => Scope::Inherited,
-                    "ordered_field_declaration_list" => Scope::Tuple,
-                    _ if node.kind() == "trait_item" => Scope::Inherited,
-                    _ => Scope::Explicit,
-                };
-                self.container(node, body, child_scope, true);
-            } else {
-                self.mark(node);
-            }
-            return true;
-        }
-        if matches!(
-            self.language,
-            SyntaxLanguage::Typescript | SyntaxLanguage::Tsx | SyntaxLanguage::Javascript
-        ) {
-            if node.kind() == "export_statement" {
-                if let Some(declaration) = node.child_by_field_name("declaration") {
-                    return self.item(declaration, Scope::Inherited);
-                }
-                self.mark(node);
-                return true;
-            }
-            if matches!(scope, Scope::Top) {
-                return false;
-            }
-            let mut cursor = node.walk();
-            if node.named_children(&mut cursor).any(|child| {
-                child.kind() == "private_property_identifier"
-                    || child.kind() == "accessibility_modifier"
-                        && matches!(
-                            self.text[child.byte_range()].trim(),
-                            "private" | "protected"
-                        )
-            }) {
-                return false;
-            }
-            if let Some(body) = node
-                .child_by_field_name("body")
-                .or_else(|| node.child_by_field_name("value"))
-                && matches!(
-                    body.kind(),
-                    "class_body" | "interface_body" | "object_type" | "enum_body"
-                )
-            {
-                self.container(node, body, Scope::Members, true);
-            } else {
-                self.mark(node);
-            }
-            return true;
-        }
-        let text = self.text[node.byte_range()].trim();
-        let mut local_owner = false;
-        if node.kind() == "variable_declaration" {
-            let mut declaration_cursor = node.walk();
-            for assignment in node.named_children(&mut declaration_cursor) {
-                let mut assignment_cursor = assignment.walk();
-                for variables in assignment
-                    .named_children(&mut assignment_cursor)
-                    .filter(|child| child.kind() == "variable_list")
-                {
-                    let mut binding_cursor = variables.walk();
-                    local_owner |= variables
-                        .named_children(&mut binding_cursor)
-                        .any(|binding| {
-                            binding.kind() == "identifier"
-                                && self.returned.as_deref()
-                                    == Some(&self.text[binding.byte_range()])
-                        });
-                }
-            }
-        }
-        if text.starts_with("local ") && !local_owner {
+        let facts = self.facts.node.get(&node.id());
+        let flag = |key| facts.is_some_and(|entry| entry.flag(key));
+        let capture = |key| facts.and_then(|entry| entry.capture(key));
+        if flag("trivia") {
             return false;
         }
-        self.mark(node);
+        if scope == Scope::Tuple {
+            let public = flag("inspection.visible");
+            if public {
+                self.mark(node, true);
+            }
+            return public;
+        }
+        if self.source && (node.has_error() || !flag("inspection.known")) {
+            self.mark(node, true);
+            return true;
+        }
+        if let Some(wrapped) = capture("inspection.wrapper") {
+            return self.item(wrapped, Scope::Inherited);
+        }
+        if let Some(owner) = capture("inspection.type") {
+            let hidden_owner = [Some(owner), capture("inspection.trait")]
+                .into_iter()
+                .flatten()
+                .any(|name| {
+                    let text = self.text[name.byte_range()]
+                        .split('<')
+                        .next()
+                        .unwrap_or_default();
+                    self.types.get(text.trim()) == Some(&false)
+                });
+            if hidden_owner {
+                return false;
+            }
+        } else {
+            let exported = self
+                .facts
+                .inspection_bindings
+                .get(&node.id())
+                .is_some_and(|names| {
+                    names
+                        .iter()
+                        .any(|name| self.facts.inspection_exports.contains(name))
+                });
+            let public = exported
+                || !flag("inspection.restricted")
+                    && (scope == Scope::Inherited
+                        || flag("inspection.visible")
+                        || flag("entry") && scope == Scope::Top
+                        || self.spec.inspection_public_by_default);
+            if !public {
+                return false;
+            }
+        }
+        if let Some(body) =
+            capture("inspection.body").filter(|_| !(self.source && flag("inspection.source_whole")))
+        {
+            let member_scope = match facts.and_then(|entry| entry.property("inspection.members")) {
+                _ if capture("inspection.trait").is_some() => Scope::Inherited,
+                Some("inherit") => Scope::Inherited,
+                Some("tuple") => Scope::Tuple,
+                _ => Scope::Explicit,
+            };
+            return self.container(
+                node,
+                body,
+                member_scope,
+                !flag("inspection.require_members"),
+                flag("inspection.collapse_empty"),
+            );
+        }
+        self.mark(node, true);
         true
     }
-}
-
-fn is_lua_import(node: Node<'_>, source: &str) -> bool {
-    let require_call = |node: Node<'_>| {
-        node.kind() == "function_call"
-            && node
-                .child_by_field_name("name")
-                .is_some_and(|name| &source[name.byte_range()] == "require")
-    };
-    if require_call(node)
-        && node
-            .parent()
-            .is_some_and(|parent| matches!(parent.kind(), "chunk" | "block"))
-    {
-        return true;
-    }
-    let assignment = match node.kind() {
-        "assignment_statement" => Some(node),
-        "variable_declaration" => node
-            .named_child(0)
-            .filter(|child| child.kind() == "assignment_statement"),
-        _ => None,
-    };
-    let Some(assignment) = assignment else {
-        return false;
-    };
-    let mut cursor = assignment.walk();
-    assignment
-        .named_children(&mut cursor)
-        .filter(|child| child.kind() == "expression_list")
-        .any(|values| {
-            values.named_child_count() > 0
-                && values.named_children(&mut values.walk()).all(require_call)
-        })
 }

@@ -652,19 +652,23 @@ def adapter_drain [worker: record, target: path] {
   for line in ($records | skip $worker.seen) {
     let event = $line | from json
     adapter_emit $target $event
-    if $event.event == "started" { $updated.running = $updated.running | append $event.id | uniq }
-    if $event.event == "finished" { $updated.running = $updated.running | where {|id| $id != $event.id } }
+    if $event.event == "finished" { $updated.remaining = $updated.remaining | where {|id| $id != $event.id } }
   }
   $updated.seen = $records | length
   $updated
 }
 
-# A crashed process cannot send its own terminal event. Settle every outstanding case once.
+# A worker may exit before the reporter starts every selected case.
 def adapter_finish [worker: record, outcome: record, target: path] {
-  for id in $worker.running {
+  let message = if $outcome.state == "passed" {
+    "Test process exited successfully without reporting a terminal result"
+  } else {
+    $"Test process ($outcome.state), exit ($outcome.exit_status)"
+  }
+  for id in $worker.remaining {
     adapter_emit $target {event: "finished", id: $id,
       status: (if $outcome.state == "timed_out" { "timed_out" } else { "failed" }),
-      failures: [{message: $"Test process ($outcome.state), exit ($outcome.exit_status)"}]}
+      failures: [{message: $message}]}
   }
 }
 
@@ -686,8 +690,12 @@ def adapter_run [request: record, jobs: int, partition: string = "all"] {
   let cases = partition_cases $selected $partition
   let fixtures = $cases | group-by path | transpose file cases | each {|group|
     let whole_file = ($group.cases | length) == ($collected | where path == $group.file | length)
-    if (is_unit_test_path $group.file) and $whole_file { [$group.file] } else { $group.cases | get id }
-  } | flatten | sort
+    if (is_unit_test_path $group.file) and $whole_file {
+      [{fixture: $group.file, remaining: ($group.cases | get id)}]
+    } else {
+      $group.cases | each {|case| {fixture: $case.id, remaining: [$case.id]} }
+    }
+  } | flatten | sort-by fixture
   let widened = $affected | where {|file| (is_test_tree_path $file) and not (is_fixture_path $file) or not ($file =~ '^nvim/lua/[^/]+/.+\.lua$') }
   mut plan = {event: "plan", cases: ($cases | get id), items: (adapter_items $cases)}
   if not ($widened | is-empty) { $plan = $plan | insert widened $"Shared test infrastructure changed: ($widened | str join ', ')" }
@@ -704,7 +712,8 @@ def adapter_run [request: record, jobs: int, partition: string = "all"] {
   mut ordinal = 0
   while not ($pending | is-empty) or not ($workers | is-empty) {
     while ($workers | length) < $jobs and not ($pending | is-empty) {
-      let fixture = $pending | first
+      let selected = $pending | first
+      let fixture = $selected.fixture
       $pending = $pending | skip 1
       let events = $scratch | path join $"($ordinal).events"
       let result = $scratch | path join $"($ordinal).json"
@@ -713,7 +722,7 @@ def adapter_run [request: record, jobs: int, partition: string = "all"] {
         let outcome = run_fixture $fixture [] $minitest $events
         publish_record $outcome $result
       } | ignore
-      $workers = $workers | append {fixture: $fixture, events: $events, result: $result, seen: 0, running: []}
+      $workers = $workers | append {fixture: $fixture, events: $events, result: $result, seen: 0, remaining: $selected.remaining}
     }
     mut active = []
     for worker in $workers {
@@ -722,10 +731,15 @@ def adapter_run [request: record, jobs: int, partition: string = "all"] {
         let outcome = open $current.result
         $current = adapter_drain $current $request.events
         if $outcome.output != "" { adapter_emit $request.events {event: "output", text: $outcome.output} }
-        if $outcome.state != "passed" {
+        if $outcome.state != "passed" or not ($current.remaining | is-empty) {
           $failed = true
           adapter_finish $current $outcome $request.events
-          adapter_emit $request.events {event: "error", message: $"($current.fixture): ($outcome.state), exit ($outcome.exit_status)"}
+          let reason = if $outcome.state == "passed" {
+            "exited without terminal case results"
+          } else {
+            $"($outcome.state), exit ($outcome.exit_status)"
+          }
+          adapter_emit $request.events {event: "error", message: $"($current.fixture): ($reason)"}
         }
       } else { $active = $active | append $current }
     }

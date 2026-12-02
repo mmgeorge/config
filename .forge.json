@@ -1,32 +1,5 @@
 {
   "checks": {
-    "rust-test": {
-      "trigger": {
-        "auto": true,
-        "paths": [
-          "nvim/rust/forge/**"
-        ],
-        "exclude": [
-          "**/target/**",
-          "nvim/rust/forge/**/*.md"
-        ]
-      },
-      "action": {
-        "adapter": {
-          "rust_nextest": {
-            "cargo_profile": "dev",
-            "nextest_profile": "default",
-            "locked": true,
-            "features": [],
-            "all_features": false,
-            "cargo_args": []
-          }
-        },
-        "directory": "nvim/rust/forge",
-        "label": "Run Rust tests",
-        "category": "test"
-      }
-    },
     "lua-adapter-test": {
       "trigger": {
         "auto": true,
@@ -85,6 +58,33 @@
         "after": [
           "rust-build"
         ]
+      }
+    },
+    "lua-language-check": {
+      "trigger": {},
+      "action": {
+        "command": [
+          "nu",
+          "--no-config-file",
+          ".forge/checks/lua-language-check.nu",
+          "{server}",
+          "{logpath}"
+        ],
+        "inputs": {
+          "logpath": {
+            "type": "string",
+            "description": "Scratch directory outside the checkout for LuaLS logs",
+            "required": true
+          },
+          "server": {
+            "type": "string",
+            "description": "Executable from a standalone LuaLS installation",
+            "required": false,
+            "default": "lua-language-server"
+          }
+        },
+        "label": "Type-check Forge Lua",
+        "category": "custom"
       }
     },
     "lua-test": {
@@ -360,6 +360,33 @@
         "directory": "nvim/rust/forge",
         "label": "Lint Rust workspace",
         "category": "lint"
+      }
+    },
+    "rust-test": {
+      "trigger": {
+        "auto": true,
+        "paths": [
+          "nvim/rust/forge/**"
+        ],
+        "exclude": [
+          "**/target/**",
+          "nvim/rust/forge/**/*.md"
+        ]
+      },
+      "action": {
+        "adapter": {
+          "rust_nextest": {
+            "cargo_profile": "dev",
+            "nextest_profile": "default",
+            "locked": true,
+            "features": [],
+            "all_features": false,
+            "cargo_args": []
+          }
+        },
+        "directory": "nvim/rust/forge",
+        "label": "Run Rust tests",
+        "category": "test"
       }
     }
   }

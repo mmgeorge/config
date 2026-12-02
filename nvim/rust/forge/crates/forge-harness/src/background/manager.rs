@@ -445,7 +445,9 @@ impl BackgroundManager {
                                 && let crate::provider::ProviderEvent::Thread {
                                     thread_id,
                                     event:
-                                        forge_provider_api::ThreadEvent::CompactionUpdated(compaction),
+                                        forge_provider_api::ThreadEvent::CompactionUpdated {
+                                            compaction, ..
+                                        },
                                 } = boxed_native_event.as_ref()
                                 && thread_id == &root_thread
                             {

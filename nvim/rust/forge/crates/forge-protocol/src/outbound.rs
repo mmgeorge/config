@@ -123,6 +123,16 @@ impl MessageSender {
         }
         self.send_encoded_wait(encoded, true).await
     }
+    /// Deliver a session receipt on reserved output capacity while preserving large event support.
+    pub async fn send_control_event(&self, event: SessionEvent) -> io::Result<()> {
+        crate::contract::validate("session", &event.event, &event.payload)
+            .map_err(io::Error::other)?;
+        if let Ok(encoded) = encode(&event, MAX_FRAME_BYTES) {
+            return self.send_encoded_wait(encoded, true).await;
+        }
+        self.send_event(event).await
+    }
+
     /// Transfers a session event atomically through bounded frames without discarding its payload.
     pub async fn send_event(&self, event: SessionEvent) -> io::Result<()> {
         crate::contract::validate("session", &event.event, &event.payload)

@@ -153,7 +153,8 @@ end
 ---Cancel the root exchange independently of the selected child timeline.
 ---@param state table
 ---@param reserved? ForgeReservedStop Identity a key handler reserved for this stop before it could run.
-local function cancel_exchange(state, reserved)
+---@param steering? string[] Pending steering to send after the native interrupt.
+local function cancel_exchange(state, reserved, steering)
   local session_id = state.session and state.session.id
   if reserved and reserved.input ~= state.input then
     M.withdraw_reserved_stop(reserved)
@@ -171,7 +172,7 @@ local function cancel_exchange(state, reserved)
   local foreground_id = state.activity and state.activity.foreground_id
   local check_run_id
   local terminals_visible
-  if #(state.pending_submit or {}) == 0 and #(state.pending_handoff or {}) == 0 then
+  if not steering and #(state.pending_submit or {}) == 0 and #(state.pending_handoff or {}) == 0 then
     if state.checks_running and (not foreground_id or not activity.turn_running(state)) then
       check_run_id = state.active_check_run
     elseif state.activity then
@@ -184,8 +185,9 @@ local function cancel_exchange(state, reserved)
   if state.input then state.input.pause_operation_id = operation_id end
   state.stop_request_id = operation_id
   client.request({ session_id = session_id, method = "session.turn.cancel",
-    params = { operation_id = operation_id, restore_prompt_if_no_output = true,
+    params = { operation_id = operation_id, restore_prompt_if_no_output = not steering,
       foreground_id = foreground_id, check_run_id = check_run_id, runtime_epoch = epoch,
+      steering_input_ids = steering,
       terminals_visible = terminals_visible,
       last_foreground_id = state.activity and state.activity.last_foreground_id } }, function(result, failure)
     if not state.session or state.session.id ~= session_id or state.runtime_epoch ~= epoch
@@ -207,7 +209,7 @@ local function cancel_exchange(state, reserved)
         state.input.pause_operation_id = previous_control
       end
     end
-    if failure then notifications.error(failure, "Harness cancellation") end
+    if failure then notifications.error(failure, steering and "Harness interrupt" or "Harness cancellation") end
     if harness_state() == state then M.render() end
   end)
 end
@@ -222,7 +224,7 @@ local function picker_host(state)
   local actions = {}
   for _, key in ipairs(keymaps.view_keys_for("harness", "cancel")) do
     actions[#actions + 1] = {
-      key = key, modes = { "n", "i" }, desc = "Interrupt Harness task", input = true, label = "interrupt",
+      key = key, modes = { "n", "i" }, desc = "Cancel Harness task", input = true, label = "cancel",
       callback = function()
         picker.close(true, "user")
         if session.harness == state then cancel_exchange(state) end
@@ -337,7 +339,7 @@ end
 ---@return string text
 ---@return string tier
 local function root_model_status(state)
-  local active_session = state.session
+  local active_session = assert(state.session)
   local configured_model = active_session.model or config.options.harness.model
   local confirmed_model = type(active_session.resolved_model) == "string" and active_session.resolved_model or nil
   local model_catalog = state.model_provider == active_session.provider and state.model_list or nil
@@ -561,6 +563,7 @@ render_status_hint = function(state)
       message_notice = diagnostic.get(state, "execution_notice", "warning"),
       status_notice = require("forge.views.harness.health").notice(state),
       questions = state.questions,
+      can_interrupt_steering = function() return M.interrupt_steering_ids(state) ~= nil end,
     }
     if state.presentation.set_staging then
       -- A claimed follow-up keeps its row until the transcript shows its prompt, where the host
@@ -863,6 +866,7 @@ local function on_event(event, payload)
   -- A `document_changed` patch does not invalidate a state read: the read's `timeline_revision`
   -- comparison already rejects a snapshot older than the patch. Counting it would discard and
   -- reissue every read that overlaps a streamed patch.
+  if event == "input_received" then input_state.received(state, payload) return end
   local changes_session = event ~= "provider_event" and event ~= "input_changed"
     and event ~= "activity_changed" and event ~= "command_completed" and event ~= "document_changed"
   if event == "provider_event" then
@@ -1487,6 +1491,35 @@ function M.cancel_turn(reserved)
   end
   cancel_exchange(state, reserved)
 end
+
+---Capture local and acknowledged steering for the visible root foreground.
+---@param state ForgeHarnessPresentationState
+---@return string[]?
+function M.interrupt_steering_ids(state)
+  if state.selected_agent_run_id or state.stop_request_id or not activity.turn_running(state)
+    or not (state.session and state.activity and state.activity.foreground_id and state.input
+      and not state.input.suspended and state.capability and state.capability.native_steer) then return nil end
+  local ids, seen = {}, {}
+  local function include(id)
+    if type(id) ~= "string" or seen[id] then return end
+    ids[#ids + 1], seen[id] = id, true
+  end
+  local view = state.presentation and state.presentation.status_view
+  for _, block in ipairs(view and view.snapshot and view.snapshot.block or {}) do
+    for _, id in ipairs(block.metadata and block.metadata.steering_input_ids or {}) do include(id) end
+  end
+  for _, entry in ipairs(state.pending_steer or {}) do
+    if not entry.error and entry.purpose and entry.purpose.kind == "user" then include(entry.id) end
+  end
+  if #ids > 0 then return ids end
+end
+
+---Interrupt the observed root turn and give its pending steering first delivery.
+function M.interrupt_turn()
+  local state = harness_state()
+  local ids = M.interrupt_steering_ids(state)
+  if ids then cancel_exchange(state, nil, ids) end
+end
 function M.compact(completed)
   if not (harness_state().capability and harness_state().capability.native_compact) then
     notifications.error("The current provider does not support manual context compaction", "ForgeHarness")
@@ -1533,7 +1566,7 @@ end
 ---@param state ForgeHarnessPresentationState
 ---@return fun(): boolean
 local function take_fork_command(state)
-  local composer = state.composer_buf
+  local composer = assert(state.composer_buf)
   return require("forge.views.harness.composer_draft").take(composer,
     vim.api.nvim_buf_get_lines(composer, 0, -1, false), attachment.capture(composer).attachments,
     function() return harness_state() == state and state.composer_buf == composer end)
@@ -2389,11 +2422,12 @@ local function admit_composer_input(state)
       .. ". The draft stays in the composer; submit it again once the switch finishes.", "ForgeHarness")
     return false
   end
-  if state.host_error then
+  local host_error = state.host_error
+  if host_error then
     -- A view whose host stopped or now serves another provider comes back on its own submit; the
     -- draft stays in the composer until the user submits it to the returned session.
     if not require("forge.views.harness").reconnect(state) then
-      notifications.error(state.execution_notice or state.host_error, "ForgeHarness")
+      notifications.error(state.execution_notice or host_error, "ForgeHarness")
     end
     return false
   end
@@ -2939,11 +2973,12 @@ function M.change_effort(direction)
     local destination = model
     local effort
     if target then
-      destination = options.find(model_list, target.model)
-      if not destination or (target.effort ~= "default" and not vim.tbl_contains(destination.reasoning or {}, target.effort)) then
+      local target_model = options.find(model_list, target.model)
+      if not target_model or (target.effort ~= "default" and not vim.tbl_contains(target_model.reasoning or {}, target.effort)) then
         notifications.error(("Unavailable jumplist entry: %s %s"):format(target.model, target.effort), "Harness effort")
         return
       end
+      destination = target_model
       effort = target.effort
     else
       effort = options.step_thinking(model, current, direction)
@@ -3101,6 +3136,10 @@ function M.select_model(on_confirm)
     notifications.warn("The current provider does not support model selection", "ForgeHarness")
     return
   end
+  if not provider then
+    M.report_uninitialized(state, "ForgeHarness")
+    return
+  end
   if loading then
     picker.open({ owner = loading_owner, host = picker_host(state), page_list = { {
       id = "model-loading", title = "Select Model", option_list = {}, empty_text = "Loading models...",
@@ -3234,7 +3273,7 @@ end
 
 ---@param action table
 ---@param submitted_text? string
----@param completed? fun(success: boolean)
+---@param completed? fun(success: boolean, failure?: string)
 ---@param method? string
 function M.task_transition(action, submitted_text, completed, method)
   local state = harness_state()
@@ -3480,6 +3519,10 @@ function M.command_set()
     if state.input and state.input.suspended and #(state.queue or {}) > 0 then input_state.resume(state) end
   end)
   command_set.register(set, "cancel", M.cancel_turn)
+  command_set.register(set, "interrupt", M.interrupt_turn, { bind_while_disabled = true, enabled = function(context)
+    if context.can_interrupt_steering then return context.can_interrupt_steering() end
+    return M.interrupt_steering_ids(harness_state()) ~= nil
+  end })
   command_set.register(set, "toggle_write", M.toggle_write)
   command_set.register(set, "previous_prompt", function() M.jump_prompt(-1) end)
   command_set.register(set, "next_prompt", function() M.jump_prompt(1) end)

@@ -66,4 +66,49 @@ T["walkthrough"] = function()
   assert(host.stop(), "host did not collect")
 end
 
+-- requires-forge-host
+T["review_excerpt_keeps_moved_lines_on_both_sides"] = function()
+  local state
+  MiniTest.finally(function()
+    if state then pcall(require("forge.walkthrough").close, state) end
+    pcall(host.stop)
+  end)
+  host.start()
+  local walkthrough = require("forge.walkthrough")
+  require("forge.infra.config").options.walkthrough_inventory = false
+  local path = "source.rs"
+  local before = { "fn a() {", "    setup();", "    x1();", "    x2();", "    x3();", "    x4();", "    finish();", "}" }
+  local after = {
+    "fn a() {", "    setup();", "    helper();", "    finish();", "}", "",
+    "fn helper() {", "    x1();", "    x2();", "    x3();", "    x4();", "}",
+  }
+  local repository = git_repository.create({ files = { [path] = before }, message = "before extraction" })
+  vim.fn.writefile(after, repository.path .. "/" .. path)
+  local artifact = {
+    version = 12,
+    root = "Extract helper",
+    overview = "Move the repeated calls into a helper.",
+    flow = { { text = "Call the helper" } },
+    commit = vim.trim(repository.run({ "rev-parse", "HEAD" })),
+    tasks = { { title = "Extract helper", subtasks = { { title = "Move calls", changes = { {
+      action = "Add", kind = "Function", target = "helper", note = "Move calls",
+      file = path, line = 8, annotation = { title = "New helper", comment = "Contains the moved calls." },
+    } } } } } },
+  }
+  vim.fn.writefile({ vim.json.encode(artifact) }, repository.path .. "/.walkthrough.json")
+  state = walkthrough.open({ workspace = repository.path })
+  wait_until(function() return state.replica.status == "Applied" and not state.pending and #state.queue == 0 end,
+    "Walkthrough did not settle")
+  assert(require("forge.buffer").set_expansion(state.replica, "walkthrough:task:0:subtask:0", true))
+  local row = assert(buffer.find_row(state.replica.buffer, "Add Function: helper"))
+  vim.api.nvim_win_set_cursor(0, { row, 0 })
+  walkthrough.open_change(state)
+  wait_until(function()
+    return not state.opening and not state.pending and state.source[1] and state.source[1].annotation
+  end, "Walkthrough review did not settle")
+  local review = vim.api.nvim_buf_get_lines(state.source[1].annotation.buffer, 0, -1, true)
+  local moved = vim.iter(review):filter(function(line) return line == "    x1();" end):totable()
+  MiniTest.expect.equality(#moved, 2, vim.inspect(review))
+end
+
 return T

@@ -230,6 +230,87 @@ fn stable_commit_ids(recording: serde_json::Value, commit: &[(&str, char)]) -> s
 }
 
 #[tokio::test]
+async fn extracted_function_preserves_pull_request_inline_comment_sides() {
+    use forge_diff::{cache::CacheLimits, engine::DiffEngine, syntax::SyntaxEngine};
+    use forge_github::review_api::ReviewPage;
+    use forge_review::{comments::CommentSide, service::ReviewSectionKind};
+
+    let remote = remote();
+    let directory = remote.recovery.path().to_path_buf();
+    forge_git::test_support::init_repository(&directory);
+    let base = commit_file(
+        &directory,
+        "source.rs",
+        b"fn a() {\n    setup();\n    x1();\n    x2();\n    x3();\n    x4();\n    finish();\n}\n",
+        "before extraction",
+    );
+    let head = commit_file(
+        &directory,
+        "source.rs",
+        b"fn a() {\n    setup();\n    helper();\n    finish();\n}\n\nfn helper() {\n    x1();\n    x2();\n    x3();\n    x4();\n}\n",
+        "extract helper",
+    );
+    let blob = forge_git::test_support::resolve_revision(&directory, "HEAD:source.rs").to_string();
+    let patch = "@@ -1,8 +1,12 @@\n fn a() {\n     setup();\n+    helper();\n+    finish();\n+}\n+\n+fn helper() {\n     x1();\n     x2();\n     x3();\n     x4();\n-    finish();\n }";
+    remote.section_page.lock().unwrap().extend([
+        ReviewPage {
+            records: vec![serde_json::json!({
+                "number": 7, "node_id": "PR_test", "title": "Extract helper", "state": "open",
+                "base": {"sha": base}, "head": {"sha": head, "repo": {"full_name": "owner/repo"}}
+            })],
+            next_cursor: None,
+            complete: true,
+        },
+        ReviewPage {
+            records: vec![serde_json::json!({
+                "filename": "source.rs", "status": "modified", "sha": blob, "patch": patch
+            })],
+            next_cursor: None,
+            complete: true,
+        },
+    ]);
+    let diff = DiffEngine::new(CacheLimits::default(), 2);
+    let syntax = SyntaxEngine::new(diff.analysis_pool());
+    let service = ReviewService::with_engines(github(&remote), Arc::default(), diff, syntax);
+    let document = service
+        .open_pr(remote.clone(), target())
+        .await
+        .unwrap()
+        .document;
+    for section in [ReviewSectionKind::Overview, ReviewSectionKind::Files] {
+        service
+            .read_section(&document, directory.clone(), remote.clone(), section, None)
+            .await
+            .unwrap();
+    }
+    service
+        .read_file(&document, directory, "source.rs".into())
+        .await
+        .unwrap();
+    let frame = service
+        .materialize(&document, Default::default())
+        .await
+        .unwrap();
+    let left: Vec<_> = frame
+        .inline_anchor
+        .values()
+        .filter(|anchor| anchor.side == CommentSide::Left)
+        .collect();
+    assert!(
+        left.iter()
+            .all(|anchor| !(3..=6).contains(&anchor.first_line)),
+        "{left:?}"
+    );
+    assert!(left.iter().any(|anchor| anchor.first_line == 7), "{left:?}");
+    assert!(
+        frame
+            .inline_anchor
+            .values()
+            .any(|anchor| { anchor.side == CommentSide::Right && anchor.first_line == 3 })
+    );
+}
+
+#[tokio::test]
 async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() {
     use forge_buffer::{
         block::TextPosition,
@@ -2086,14 +2167,14 @@ async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_ref
     );
     let blob = resolve_revision(&directory, "HEAD:source.rs").to_string();
     remote.section_page.lock().unwrap().extend([
-        ReviewPage { records: vec![serde_json::json!({"number":7,"node_id":"PR_test","title":"Initial title", "state":"open",
-            "base":{"sha":second},"head":{"sha":head,"repo":{"full_name":"owner/repo"}}})], next_cursor:None, complete:true },
-        ReviewPage { records: vec![serde_json::json!({"filename":"source.rs","status":"modified","sha":blob})], next_cursor:None, complete:true },
-        ReviewPage { records: vec![
-            serde_json::json!({"sha":first,"commit":{"message":"first commit", "committer":{"date":"1 day ago"}}}),
-            serde_json::json!({"sha":second,"commit":{"message":"second commit", "committer":{"date":"2 days ago"}}}),
-        ], next_cursor:None, complete:true },
-    ]);
+    ReviewPage { records: vec![serde_json::json!({"number":7,"node_id":"PR_test","title":"Initial title", "state":"open",
+        "base":{"sha":second},"head":{"sha":head,"repo":{"full_name":"owner/repo"}}})], next_cursor:None, complete:true },
+    ReviewPage { records: vec![serde_json::json!({"filename":"source.rs","status":"modified","sha":blob})], next_cursor:None, complete:true },
+    ReviewPage { records: vec![
+        serde_json::json!({"sha":first,"commit":{"message":"first commit", "committer":{"date":"1 day ago"}}}),
+        serde_json::json!({"sha":second,"commit":{"message":"second commit", "committer":{"date":"2 days ago"}}}),
+    ], next_cursor:None, complete:true },
+]);
     let diff = DiffEngine::new(CacheLimits::default(), 2);
     let syntax = SyntaxEngine::new(diff.analysis_pool());
     let service = ReviewService::with_engines(
@@ -2338,14 +2419,13 @@ async fn local_commit_diff_reads_the_first_parent_and_binary_patch() {
         snapshot::{ChangeKind, PathState},
         store::RepositoryStore,
         test_support::{
-            create_branch, git, init_repository, reset_index_to_head, resolve_revision,
-            set_head_branch, set_identity, stage_and_commit,
+            create_branch, init_repository, reset_index_to_head, resolve_revision, set_head_branch,
+            stage_and_commit, write_commit,
         },
     };
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     init_repository(root);
-    set_identity(root);
     std::fs::write(root.join("old.txt"), "rename this file\n").unwrap();
     std::fs::write(root.join("deleted.txt"), "delete this file\n").unwrap();
     std::fs::write(root.join("image.bin"), [0, 1]).unwrap();
@@ -2368,32 +2448,12 @@ async fn local_commit_diff_reads_the_first_parent_and_binary_patch() {
             "image.bin",
         ],
         "side",
-    )
-    .to_string();
-    let tree = resolve_revision(root, "HEAD^{tree}").to_string();
-    let merge = String::from_utf8(git(
-        root,
-        &[
-            "commit-tree",
-            &tree,
-            "-p",
-            &first,
-            "-p",
-            &side,
-            "-m",
-            "merge",
-        ],
-    ))
-    .unwrap()
-    .trim()
-    .to_owned();
-    let empty = String::from_utf8(git(
-        root,
-        &["commit-tree", &tree, "-p", &merge, "-m", "empty commit"],
-    ))
-    .unwrap()
-    .trim()
-    .to_owned();
+    );
+    let tree = resolve_revision(root, "HEAD^{tree}");
+    let first_parent = resolve_revision(root, &first);
+    let merge = write_commit(root, tree, &[first_parent, side], "merge");
+    let empty = write_commit(root, tree, &[merge], "empty commit").to_string();
+    let merge = merge.to_string();
 
     let store = RepositoryStore::default();
     let repository = store.open(root.to_path_buf()).await.unwrap().unwrap();

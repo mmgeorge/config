@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use super::assets::QUERY_ASSET;
+use super::assets::{QUERY_ASSET, QueryAsset};
 use regex::Regex;
 use tree_sitter::{Node, Query, QueryMatch, QueryPredicateArg};
 
@@ -218,15 +218,41 @@ fn lua_pattern(pattern: &str) -> Result<Regex, SyntaxError> {
 
 pub(super) fn source(language: &str, kind: &str) -> String {
     let mut output = String::new();
-    append_source(language, kind, &mut HashSet::new(), &mut output);
+    for asset in selected_assets(QUERY_ASSET, language, kind) {
+        output.push_str(asset.text);
+        output.push('\n');
+    }
     output
 }
 
-fn append_source(language: &str, kind: &str, visited: &mut HashSet<String>, output: &mut String) {
+/// Check whether the language has a root asset for this query kind.
+pub(super) fn has_assets(language: &str, kind: &str) -> bool {
+    QUERY_ASSET
+        .iter()
+        .any(|asset| asset.language == language && asset.kind == kind)
+}
+
+fn selected_assets<'asset>(
+    assets: &'asset [QueryAsset],
+    language: &str,
+    kind: &str,
+) -> Vec<&'asset QueryAsset> {
+    let mut selected = Vec::new();
+    append_assets(assets, language, kind, &mut HashSet::new(), &mut selected);
+    selected
+}
+
+fn append_assets<'asset>(
+    catalog: &'asset [QueryAsset],
+    language: &str,
+    kind: &str,
+    visited: &mut HashSet<String>,
+    output: &mut Vec<&'asset QueryAsset>,
+) {
     if !visited.insert(language.to_owned()) {
         return;
     }
-    let selected = QUERY_ASSET
+    let selected = catalog
         .iter()
         .filter(|asset| asset.language == language && asset.kind == kind);
     let assets: Vec<_> = selected.collect();
@@ -254,7 +280,8 @@ fn append_source(language: &str, kind: &str, visited: &mut HashSet<String>, outp
                 .strip_prefix("inherits:")
             {
                 for parent in inherited.split(',') {
-                    append_source(
+                    append_assets(
+                        catalog,
                         parent.trim().trim_matches(['(', ')']),
                         kind,
                         visited,
@@ -263,7 +290,155 @@ fn append_source(language: &str, kind: &str, visited: &mut HashSet<String>, outp
                 }
             }
         }
-        output.push_str(asset.text);
-        output.push('\n');
+        output.push(asset);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    use super::*;
+    use crate::syntax::{LanguageCapability, LanguageSpec, SyntaxLanguage, tree::PARSE_QUERY};
+
+    fn bundled_paths(root: &Path) -> BTreeSet<String> {
+        let mut paths = BTreeSet::new();
+        let mut directories = vec![root.join("query")];
+        while let Some(directory) = directories.pop() {
+            for entry in directory.read_dir().unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    directories.push(path);
+                } else if path.extension().is_some_and(|extension| extension == "scm") {
+                    paths.insert(
+                        path.strip_prefix(root)
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .replace('\\', "/"),
+                    );
+                }
+            }
+        }
+        paths
+    }
+
+    fn reached_paths(
+        assets: &[QueryAsset],
+        roots: impl IntoIterator<Item = (&'static str, &'static str)>,
+    ) -> BTreeSet<String> {
+        roots
+            .into_iter()
+            .flat_map(|(language, kind)| selected_assets(assets, language, kind))
+            .map(|asset| asset.path.to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn bundled_queries_are_reachable() {
+        let reached = reached_paths(
+            QUERY_ASSET,
+            registered_roots().map(|(language, kind)| (language.name(), kind)),
+        );
+        let bundled = bundled_paths(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let unreachable = bundled.difference(&reached).collect::<Vec<_>>();
+        let missing = reached.difference(&bundled).collect::<Vec<_>>();
+        assert!(
+            unreachable.is_empty() && missing.is_empty(),
+            "unreachable: {unreachable:?}, missing: {missing:?}"
+        );
+    }
+
+    fn registered_roots() -> impl Iterator<Item = (SyntaxLanguage, &'static str)> {
+        SyntaxLanguage::ALL.iter().copied().flat_map(|language| {
+            PARSE_QUERY
+                .map(|(_, kind)| (language, kind))
+                .into_iter()
+                .chain(
+                    LanguageCapability::ALL
+                        .into_iter()
+                        .map(move |capability| (language, capability.kind())),
+                )
+        })
+    }
+
+    #[test]
+    fn every_registered_query_compiles() {
+        for (language, kind) in registered_roots() {
+            let query = source(language.name(), kind);
+            if !query.is_empty() {
+                CompiledQuery::new(&language.grammar(), &query).unwrap_or_else(|error| {
+                    panic!("{} {kind}: {error:?}", language.name());
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn capability_follows_query_files() {
+        for &language in SyntaxLanguage::ALL {
+            for capability in LanguageCapability::ALL {
+                assert_eq!(
+                    language.supports(capability),
+                    language.has_query(capability)
+                );
+            }
+            if language.supports(LanguageCapability::Declarations) {
+                assert!(LanguageSpec::of(language).is_some());
+            }
+        }
+        assert!(SyntaxLanguage::Javascript.supports(LanguageCapability::Declarations));
+        assert!(!SyntaxLanguage::Javascript.supports(LanguageCapability::PlanProjection));
+    }
+
+    #[test]
+    fn reachability_follows_replacement_and_inheritance() {
+        let assets = [
+            QueryAsset {
+                language: "hlsl",
+                kind: "highlights",
+                origin: "upstream",
+                path: "hlsl",
+                text: "",
+            },
+            QueryAsset {
+                language: "typescript",
+                kind: "highlights",
+                origin: "upstream",
+                path: "shadowed",
+                text: "",
+            },
+            QueryAsset {
+                language: "typescript",
+                kind: "highlights",
+                origin: "repository",
+                path: "replacement",
+                text: "; inherits: ecma",
+            },
+            QueryAsset {
+                language: "ecma",
+                kind: "highlights",
+                origin: "upstream",
+                path: "base",
+                text: "",
+            },
+        ];
+        let bundled = assets
+            .iter()
+            .map(|asset| asset.path.to_owned())
+            .collect::<BTreeSet<_>>();
+        let reached = reached_paths(&assets, [("typescript", "highlights")]);
+        assert_eq!(
+            reached,
+            BTreeSet::from(["base".into(), "replacement".into()])
+        );
+        assert_eq!(
+            bundled
+                .difference(&reached)
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["hlsl", "shadowed"]
+        );
     }
 }

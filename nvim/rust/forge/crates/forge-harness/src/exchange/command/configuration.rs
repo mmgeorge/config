@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "change", content = "selection", rename_all = "snake_case")]
 pub(crate) enum ConfigurationChange {
     /// Commit validated model, resource, and host settings under owner-selected transition policy.
-    Settings(super::SessionConfigurationPatch),
+    Settings(Box<super::SessionConfigurationPatch>),
     /// Commit host tool permissions without interrupting native execution.
     Permission(PermissionChange),
     /// Commit automatic-check admission policy without changing recorded check outcomes.

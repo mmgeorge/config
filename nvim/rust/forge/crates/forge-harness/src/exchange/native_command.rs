@@ -96,7 +96,7 @@ impl NativeCommandRun {
             Command::ConfigureSession(ConfigurationChange::Settings(patch)) => (
                 NativeWork::Settings(Box::new(SettingsRun::new(
                     command.record.request.id.clone(),
-                    patch.clone(),
+                    patch.as_ref().clone(),
                     command.admitted_at,
                 ))),
                 patch.requires_native_authority(),

@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock, Weak},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -1354,7 +1354,8 @@ impl Submission {
         })
     }
 
-    /// Retarget a refused steer to the successor invocation that will send it as a prompt.
+    /// Bind a deferred input to the successor that sends it. The broker can defer input
+    /// before its first native steering attempt, in which case it has no previous target.
     pub(crate) fn bind_steering_fallback(
         &self,
         attempt: DeliveryAttemptId,
@@ -1366,15 +1367,13 @@ impl Submission {
                 record.attempt_id == attempt,
                 "steering fallback attempt changed"
             );
-            let previous = record
-                .steering
-                .as_ref()
-                .context("steering fallback has no original target")?;
-            ensure!(
-                previous.scope.thread_id == scope.thread_id
-                    && previous.scope.exchange_id == scope.exchange_id,
-                "steering fallback belongs to another exchange"
-            );
+            if let Some(previous) = &record.steering {
+                ensure!(
+                    previous.scope.thread_id == scope.thread_id
+                        && previous.scope.exchange_id == scope.exchange_id,
+                    "steering fallback belongs to another exchange"
+                );
+            }
             record.steering = Some(SteeringReceiptTarget {
                 attempt,
                 scope,

@@ -21,7 +21,7 @@ function CheckReview.parse(detail)
   local introduction, sections = {}, {}
   local title, fence, source = nil, nil, {}
   for _, line in ipairs(vim.split(detail, "\n", { plain = true })) do
-    if fence then
+    if title and fence then
       if line == fence then
         local text = table.concat(source, "\n") .. "\n"
         sections[#sections + 1] = {

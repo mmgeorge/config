@@ -163,13 +163,10 @@ impl SelectedSource {
                 Err(error) => return Err(error),
             }
         }
+        let analysis = self.analysis.clone().context("selected analysis expired")?;
         if let Some(language) =
-            crate::source::diff_language(&self.observed.change.path, self.analysis.as_ref())
+            crate::source::diff_language(&self.observed.change.path, analysis.source())
         {
-            let analysis = self
-                .analysis
-                .as_ref()
-                .context("selected analysis expired")?;
             for (source, syntax) in [
                 (&analysis.source().old, &mut self.old_syntax),
                 (&analysis.source().new, &mut self.new_syntax),
@@ -192,7 +189,6 @@ impl SelectedSource {
                 }
             }
         }
-        let analysis = self.analysis.clone().context("selected analysis expired")?;
         let old = self.old_syntax.clone();
         let new = self.new_syntax.clone();
         let permit = service

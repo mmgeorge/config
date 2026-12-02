@@ -108,7 +108,7 @@ function M.setup_view_keymaps(buf, group, command_set, context)
   local specs, handlers = {}, {}
   for _, command_id in ipairs(command_set.order or {}) do
     local action, spec = command_set.action_by_id[command_id], spec_by_id[command_id]
-    if action and spec and (not action.enabled or action.enabled(context)) then
+    if action and spec and (action.bind_while_disabled or not action.enabled or action.enabled(context)) then
       specs[#specs + 1] = spec
       handlers[command_id] = function()
         require("forge.shared.view_command_set").dispatch(command_set, command_id, context)

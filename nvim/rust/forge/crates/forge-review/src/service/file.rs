@@ -516,6 +516,7 @@ pub(super) async fn analyze_file(
     let source = source??;
     let analysis = diff
         .compare(DiffRequest {
+            matcher: forge_diff::engine::DiffMatcher::Lines,
             source: source.clone(),
             priority: WorkPriority::Foreground,
         })

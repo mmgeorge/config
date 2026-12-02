@@ -5,7 +5,6 @@ local M = {}
 ---@field exec? {state?:string,fails?:string[]}
 ---@class ForgeMiniEventReporter
 ---@field update fun(self:ForgeMiniEventReporter,index:integer)
----@field timeout fun(self:ForgeMiniEventReporter)
 
 ---Create one top-level-entry reporter from mini.test's collected case order.
 ---@param cases ForgeMiniCase[]
@@ -14,7 +13,7 @@ local M = {}
 ---@param clock fun():number Monotonic nanoseconds.
 ---@return ForgeMiniEventReporter
 function M.new(cases, path, emit, clock)
-  local groups, by_index, current = {}, {}, nil
+  local groups, by_index = {}, {}
   for index, case in ipairs(cases) do
     local name = assert(case.desc[2], "mini.test case has no top-level entry")
     local group = groups[name]
@@ -37,7 +36,6 @@ function M.new(cases, path, emit, clock)
 
   function reporter:update(index)
     local group, case = assert(by_index[index]), cases[index]
-    current = group
     if not group.started then
       group.started = clock()
       emit({ event = "started", id = group.id })
@@ -65,10 +63,6 @@ function M.new(cases, path, emit, clock)
       group.failures[#group.failures + 1] = failure
     end
     if index == group.last then finish(group, #group.failures == 0 and "passed" or "failed") end
-  end
-
-  function reporter:timeout()
-    if current and current.started and not current.finished then finish(current, "timed_out") end
   end
 
   return reporter

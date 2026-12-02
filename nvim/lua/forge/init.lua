@@ -144,9 +144,6 @@
 ---@field _gitstatus_debug_log_file string?
 local M = {}
 
--- Register the plugin's bundled treesitter queries on the runtimepath (see query_runtime).
-require("forge.query_runtime")
-
 local config = require("forge.infra.config")
 local highlights = require("forge.infra.highlights")
 local commands = require("forge.views.commands")
@@ -164,8 +161,6 @@ highlights.setup()
 ---@field first_item integer
 ---@field last_item integer
 ---@field context_line integer?
----@field context ForgeHunkTreeSitterContext|string?
----@field context_key string?
 ---@field changed_line integer?
 ---@field after_line integer?
 ---@field added integer
@@ -192,7 +187,6 @@ highlights.setup()
 ---@field source_lines string[]?
 ---@field occupied_lines table<integer, boolean>
 ---@field syntax_by_item table<integer, { syntax?: ForgeTreeSitterSyntax, row?: integer }>
----@field visible_source_lines table<string, boolean>
 ---@field before_padding_lines ForgeHunkContextPaddingLine[]
 ---@field after_padding_lines ForgeHunkContextPaddingLine[]
 ---@field changed_lines table<integer, boolean>
@@ -218,7 +212,7 @@ highlights.setup()
 ---@field label string
 ---@field desc string
 ---@field modes string|string[]
----@field keymap? "status"|"review"
+---@field keymap? "status"|"review"|"diff"
 ---@field visual? boolean
 ---@field pinned boolean
 ---@field hints? table<string, fun(context: table): string?>
@@ -232,20 +226,6 @@ function M.setup(opts)
   perf.configure_from_forge_options(M.config)
   highlights.setup()
   require("forge.text").setup()
-end
-
---- Asynchronously collects Git status items for external consumer integrations.
---- Invokes `cb` with an array of structured status items once collection completes.
----@param cb fun(items: table[]) Callback invoked with collected status items.
----@param _ctx table? Optional collection context.
-function M.get(cb, _ctx)
-  git_provider.git_root_async(function(cwd)
-    if not cwd then
-      cb({})
-      return
-    end
-    require("forge.git.git_data")._collect_items_from_git(cwd, cb, _ctx)
-  end)
 end
 
 -- Public API: the user-facing entry points, a thin facade over the command module.

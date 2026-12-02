@@ -5,11 +5,23 @@ use std::sync::{Arc, Mutex};
 
 use crate::raw::RawDiff;
 use crate::source::SourceIdentity;
+use crate::syntax::SyntaxLanguage;
+
+/// Distinguish the requested line matcher from each grammar's declaration matcher.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum MatcherKey {
+    /// Ordinary line matching.
+    Lines,
+    /// Declaration matching, including line fallback within the same request.
+    Declarations(SyntaxLanguage),
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct AnalysisKey {
     pub old: SourceIdentity,
     pub new: SourceIdentity,
+    /// Comparison strategy used to compute or request this result.
+    pub matcher: MatcherKey,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

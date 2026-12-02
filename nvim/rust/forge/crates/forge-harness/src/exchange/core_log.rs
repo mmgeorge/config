@@ -151,7 +151,7 @@ impl CoreProviderEvidence {
                 ThreadEvent::IdentityResolved(_)
                 | ThreadEvent::ContextUsage(_)
                 | ThreadEvent::TerminalsUpdated(Ok(_))
-                | ThreadEvent::CompactionUpdated(_) => None,
+                | ThreadEvent::CompactionUpdated { .. } => None,
             },
             ProviderEvent::Turn {
                 thread_id,

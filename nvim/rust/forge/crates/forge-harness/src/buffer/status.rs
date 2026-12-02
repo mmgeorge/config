@@ -158,7 +158,7 @@ impl StatusDocument {
     }
 
     fn publish(&mut self, content: StatusContent) -> Result<()> {
-        let mut blocks: Vec<_> = content.phase.iter().cloned().collect();
+        let mut blocks: Vec<_> = content.staging.iter().cloned().collect();
         if content.phase.is_some() && content.staging.is_some() {
             blocks.push(BufferBlock {
                 id: BlockId(format!("{}:staging-gap", self.id.0)),
@@ -166,7 +166,7 @@ impl StatusDocument {
                 metadata: Default::default(),
             });
         }
-        blocks.extend(content.staging.iter().cloned());
+        blocks.extend(content.phase.iter().cloned());
         self.document.edit(0..self.document.block_count(), blocks)?;
         self.content = content;
         Ok(())
@@ -417,7 +417,7 @@ fn primary_text(status: &SessionPhase, now_ms: i64) -> String {
             ..
         } => {
             let elapsed_seconds = status.elapsed_ms(now_ms) / 1_000;
-            working_status_text(elapsed_seconds, *activity, execution.as_ref())
+            working_status_text(elapsed_seconds, *activity, execution.as_deref())
         }
         SessionPhase::AwaitingInput { .. } => "Waiting for your answer".into(),
         SessionPhase::AwaitingApproval { .. } => "Waiting for your approval".into(),

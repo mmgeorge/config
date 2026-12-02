@@ -92,53 +92,6 @@ local function hunk_add_gutter(row, gutter, old_line, new_line, sign, sign_hl, l
   }
 end
 
---- Builds a rendered row representing an enclosing scope boundary header.
----@param text string Boundary header text.
----@param segments table[]? Syntax highlighted segments.
----@param line_number integer? Source line number.
----@param gutter ForgeGutterSpec? Gutter layout configuration.
----@param file string? Optional file path.
----@param old_line integer? Optional old revision line number.
----@param new_line integer? Optional new revision line number.
----@return table row Formatted row chunk array.
-local function hunk_boundary_row(text, segments, line_number, gutter, file, old_line, new_line)
-  local row = { forge_boundary = true }
-  gutter = gutter or default_hunk_gutter_spec()
-  old_line = old_line or line_number
-  new_line = new_line or line_number
-  if file and line_number then
-    row[#row + 1] = {
-      "",
-      nil,
-      meta = {
-        diff = hunk_model().diff_line_meta({
-          prefix = " ",
-          old_line = old_line,
-          new_line = new_line,
-          code = text,
-        }, file),
-      },
-    }
-  end
-  hunk_add_gutter(row, gutter, old_line, new_line, " ", nil)
-  if segments and #segments > 0 then
-    for _, segment in ipairs(segments) do
-      row[#row + 1] = segment.hl_group and { segment.text, segment.hl_group } or { segment.text }
-    end
-  else
-    row[#row + 1] = { text, "ForgeHunkBoundary" }
-  end
-  return row
-end
-
---- Builds an indented ellipsis row representing omitted scope lines.
----@param reference_text string Reference line for indentation calculation.
----@param gutter ForgeGutterSpec? Gutter layout configuration.
----@return table row Formatted ellipsis row.
-local function hunk_boundary_ellipsis_row(reference_text, gutter)
-  return hunk_boundary_row(syntax_engine().line_indent(reference_text) .. "...", nil, nil, gutter)
-end
-
 --- Builds a rendered row representing virtual hunk header information.
 ---@param header_parts table[] Array of header tokens with highlight groups.
 ---@return table row Formatted header row.
@@ -262,7 +215,6 @@ local function build_fancy_diff_rows(diff_text, hunk_staged, filename, context_c
   local debug_context = opts.debug_context
   ---@class ForgeFancyDiffRows : table<integer, table>
   ---@field forge_syntax_pending boolean
-  ---@field forge_context_pending boolean
   local ret = {} ---@type ForgeFancyDiffRows
   local hunk_idx = 0
   local old_syntax = nil
@@ -270,7 +222,6 @@ local function build_fancy_diff_rows(diff_text, hunk_staged, filename, context_c
   local new_syntax = nil
   local file_syntax = nil
   local syntax_pending = false
-  local context_pending = false
   local old_syntax_row = tonumber(opts.old_syntax_row_offset) or 0
   local new_syntax_row = tonumber(opts.new_syntax_row_offset) or 0
   local require_file_match_for_context = opts.require_file_match_for_context == true
@@ -315,16 +266,6 @@ local function build_fancy_diff_rows(diff_text, hunk_staged, filename, context_c
 
   local source_lines = source_matches_file and filename and syntax_engine().file_source_lines(filename) or nil
   local plans = {} ---@type ForgeHunkRenderPlan[]
-
-  local function context_for_line(block, line)
-    if not (source_matches_file and filename and line) then return nil end
-    local callback_key = context_callback_key and context_callback_key(line)
-      or ("diff-row:" .. (filename or block.file) .. ":" .. line)
-    local context = syntax_engine().cached_hunk_context(filename, line, callback_key, on_context_update)
-    local cached_context = syntax_engine().context_cache_entry(filename .. ":" .. line)
-    if type(cached_context) == "table" and cached_context.pending then context_pending = true end
-    return context
-  end
 
   local function syntax_for_line(parsed_line)
     local row_syntax = nil
@@ -372,9 +313,7 @@ local function build_fancy_diff_rows(diff_text, hunk_staged, filename, context_c
         end
       end
 
-      local regions = hunk_model().change_regions(render_items, line_by_position, function(line)
-        return context_for_line(block, line)
-      end)
+      local regions = hunk_model().change_regions(render_items, line_by_position)
       if type(source_lines) ~= "table" then
         for _, region in ipairs(regions) do
           region.first_item = 1
@@ -402,7 +341,6 @@ local function build_fancy_diff_rows(diff_text, hunk_staged, filename, context_c
         local before_padding_lines = hunk_model().context_padding_lines(
           source_lines,
           hunk,
-          region.context,
           "before",
           occupied_lines,
           include_render_line,
@@ -412,7 +350,6 @@ local function build_fancy_diff_rows(diff_text, hunk_staged, filename, context_c
         local after_padding_lines = hunk_model().context_padding_lines(
           source_lines,
           hunk,
-          region.context,
           "after",
           occupied_lines,
           include_render_line,
@@ -433,7 +370,6 @@ local function build_fancy_diff_rows(diff_text, hunk_staged, filename, context_c
           source_lines = source_lines,
           occupied_lines = occupied_lines,
           syntax_by_item = syntax_by_item,
-          visible_source_lines = hunk_model().region_visible_source_lines(region, render_items, include_render_line),
           before_padding_lines = before_padding_lines,
           after_padding_lines = after_padding_lines,
           changed_lines = hunk_model().region_changed_current_lines(region, render_items, line_by_position),
@@ -445,9 +381,7 @@ local function build_fancy_diff_rows(diff_text, hunk_staged, filename, context_c
   end
 
   local display_groups = merge_hunk_render_plans(plans)
-  local emitted_start_scope_keys = {}
-  for group_index, group in ipairs(display_groups) do
-    local next_group = display_groups[group_index + 1]
+  for _, group in ipairs(display_groups) do
     ret[#ret + 1] = hunk_header_row(hunk_model().virtual_header_parts(group, group.plans[1] and group.plans[1].hunk or nil))
     local emitted_context_lines = {}
 
@@ -474,8 +408,8 @@ local function build_fancy_diff_rows(diff_text, hunk_staged, filename, context_c
 
     local function add_context_bridge_rows(plan, next_plan)
       if not (plan and next_plan and type(source_lines) == "table") then return end
-      local previous_old_line, previous_new_line = hunk_model().last_visible_plan_coords(plan, plan.region.context)
-      local next_old_line, next_new_line = hunk_model().first_visible_plan_coords(next_plan, next_plan.region.context)
+      local previous_old_line, previous_new_line = hunk_model().last_visible_plan_coords(plan)
+      local next_old_line, next_new_line = hunk_model().first_visible_plan_coords(next_plan)
       local gap = hunk_model().render_coord_gap(previous_old_line, previous_new_line, next_old_line, next_new_line)
       if not (gap and gap > 0 and gap <= hunk_model().context_bridge_limit()) then return end
       if not (previous_new_line and next_new_line and next_new_line > previous_new_line + 1) then return end
@@ -496,100 +430,14 @@ local function build_fancy_diff_rows(diff_text, hunk_staged, filename, context_c
     end
 
     for plan_index, plan in ipairs(group.plans) do
-      local raw_context = plan.region.context
-      if opts.boundary_context and type(raw_context) == "table" then
-        local node_start = raw_context.start_row + 1
-        local start_text = raw_context.start_text or ""
-        local previous_plan = group.plans[plan_index - 1]
-        local start_boundaries = {}
-        for _, boundary in ipairs(raw_context.ancestor_boundaries or {}) do
-          start_boundaries[#start_boundaries + 1] = boundary
-        end
-        start_boundaries[#start_boundaries + 1] = {
-          key = syntax_engine().hunk_context_scope_key(raw_context),
-          row = node_start,
-          text = start_text,
-          segments = raw_context.start_segments,
-          selected = true,
-        }
-        for boundary_index, boundary in ipairs(start_boundaries) do
-          local boundary_key = boundary.key
-          local boundary_seen = boundary_key and emitted_start_scope_keys[boundary_key] == true
-          local suppress_boundary_key = boundary_key
-            and opts.suppress_start_boundary_keys
-            and opts.suppress_start_boundary_keys[boundary_key] == true
-          local suppress_start_boundary = (group_index == 1 and plan_index == 1 and opts.suppress_start_boundary)
-            or syntax_engine().same_hunk_context_scope(previous_plan and previous_plan.region.context, raw_context)
-            or boundary_seen
-            or suppress_boundary_key
-          local boundary_visible = plan.visible_source_lines[boundary.text] == true
-          local boundary_rendered = false
-          if not suppress_start_boundary
-            and not boundary_visible
-            and not emitted_context_lines[boundary.row] then
-            local boundary_old_line = hunk_model().old_line_for_new_line(plan.block.hunks, boundary.row)
-            local boundary_new_line = boundary.row
-            ret[#ret + 1] = hunk_boundary_row(
-              boundary.text,
-              boundary.segments,
-              boundary.row,
-              group.gutter,
-              filename or plan.block.file,
-              boundary_old_line,
-              boundary_new_line
-            )
-            boundary_rendered = true
-            emitted_context_lines[boundary.row] = true
-            local next_old_line = nil
-            local next_new_line = nil
-            local next_boundary = start_boundaries[boundary_index + 1]
-            if next_boundary then
-              next_old_line = hunk_model().old_line_for_new_line(plan.block.hunks, next_boundary.row)
-              next_new_line = next_boundary.row
-            else
-              next_old_line, next_new_line = hunk_model().first_visible_plan_coords(plan, raw_context)
-            end
-            local adjacent_to_next = hunk_model().render_coords_adjacent(boundary_old_line, boundary_new_line, next_old_line, next_new_line)
-            if not adjacent_to_next then
-              if boundary.selected then
-                local hidden_row, hidden_line = hunk_model().single_hidden_context_gap_row(
-                  source_lines,
-                  plan.block,
-                  boundary_new_line,
-                  next_new_line,
-                  group.changed_lines,
-                  emitted_context_lines,
-                  group.gutter,
-                  filename or plan.block.file,
-                  file_syntax
-                )
-                if hidden_row and hidden_line then
-                  ret[#ret + 1] = hidden_row
-                  emitted_context_lines[hidden_line] = true
-                else
-                  ret[#ret + 1] = hunk_boundary_ellipsis_row(boundary.text, group.gutter)
-                end
-              else
-                ret[#ret + 1] = hunk_boundary_ellipsis_row(boundary.text, group.gutter)
-              end
-            end
-          end
-          if boundary_key and not boundary_seen and (boundary_rendered or boundary_visible) then
-            emitted_start_scope_keys[boundary_key] = true
-          end
-        end
-      end
       add_context_padding_rows(plan.before_padding_lines, group.gutter, plan.block.file)
 
-      local previous_visible_changed = false
-      local last_visible_new_line = nil
       for item_index = plan.region.first_item, plan.region.last_item do
         local item = plan.render_items[item_index]
         local parsed_line = hunk_model().render_item_line(item)
         local syntax_entry = plan.syntax_by_item[item_index] or {}
         local row_syntax = syntax_entry.syntax
         local row_syntax_row = syntax_entry.row
-        local visible_in_scope = syntax_engine().hunk_line_visible_in_context_scope(parsed_line, raw_context)
         local visible_in_hunk = plan.include_render_line(parsed_line)
         local context_already_emitted = parsed_line.prefix == " " and parsed_line.new_line and emitted_context_lines[parsed_line.new_line]
         if item.kind == "replacement" then
@@ -597,50 +445,9 @@ local function build_fancy_diff_rows(diff_text, hunk_staged, filename, context_c
           for _, backing_line in ipairs(item.diff_lines or {}) do
             mark_emitted_context_line(backing_line)
           end
-          last_visible_new_line = parsed_line.new_line
-          previous_visible_changed = true
-        elseif visible_in_hunk and visible_in_scope and not context_already_emitted then
+        elseif visible_in_hunk and not context_already_emitted then
           ret[#ret + 1] = hunk_body_row(parsed_line, group.gutter, filename or plan.block.file, row_syntax, row_syntax_row)
           mark_emitted_context_line(parsed_line)
-          last_visible_new_line = parsed_line.new_line
-          previous_visible_changed = parsed_line.prefix == "+" or parsed_line.prefix == "-"
-        elseif hunk_model().hidden_closing_boundary_after_change(parsed_line, previous_visible_changed, raw_context, visible_in_hunk) then
-          local boundary_segments = nil
-          if row_syntax and row_syntax_row then
-            boundary_segments = syntax_engine().treesitter_line_segments(row_syntax.buf, row_syntax.tree, row_syntax.highlight_query, row_syntax_row, parsed_line.code)
-          end
-          local previous_line_emitted = parsed_line.new_line and emitted_context_lines[parsed_line.new_line - 1] == true
-          if not previous_line_emitted then
-            local hidden_row, hidden_line = hunk_model().single_hidden_context_gap_row(
-              source_lines,
-              plan.block,
-              last_visible_new_line,
-              parsed_line.new_line,
-              group.changed_lines,
-              emitted_context_lines,
-              group.gutter,
-              filename or plan.block.file,
-              file_syntax
-            )
-            if hidden_row and hidden_line then
-              ret[#ret + 1] = hidden_row
-              emitted_context_lines[hidden_line] = true
-            else
-              ret[#ret + 1] = hunk_boundary_ellipsis_row(parsed_line.code, group.gutter)
-            end
-          end
-          ret[#ret + 1] = hunk_boundary_row(
-            parsed_line.code,
-            boundary_segments,
-            parsed_line.new_line or parsed_line.old_line,
-            group.gutter,
-            filename or plan.block.file,
-            parsed_line.old_line,
-            parsed_line.new_line
-          )
-          mark_emitted_context_line(parsed_line)
-          last_visible_new_line = parsed_line.new_line
-          previous_visible_changed = false
         end
       end
 
@@ -654,102 +461,10 @@ local function build_fancy_diff_rows(diff_text, hunk_staged, filename, context_c
       end
       add_context_padding_rows(after_padding_lines, group.gutter, plan.block.file)
       add_context_bridge_rows(plan, next_plan)
-      if opts.boundary_context and type(raw_context) == "table" then
-        local node_start = raw_context.start_row + 1
-        local node_end = raw_context.end_row + 1
-        local end_text = raw_context.end_text or ""
-        local next_group_plan = next_plan == nil and next_group and next_group.plans and next_group.plans[1] or nil
-        local suppress_end_boundary = next_plan ~= nil
-          or (group_index == #display_groups and plan_index == #group.plans and opts.suppress_end_boundary)
-          or syntax_engine().same_hunk_context_scope(raw_context, next_plan and next_plan.region.context)
-          or syntax_engine().same_hunk_context_scope(raw_context, next_group_plan and next_group_plan.region.context)
-        if not suppress_end_boundary and not plan.visible_source_lines[end_text] and not emitted_context_lines[node_end] then
-          local boundary_old_line = hunk_model().old_line_for_new_line(plan.block.hunks, node_end)
-          local boundary_new_line = node_end
-          local previous_old_line, previous_new_line = hunk_model().last_visible_plan_coords(plan, raw_context)
-          local adjacent_to_previous = hunk_model().render_coords_adjacent(previous_old_line, previous_new_line, boundary_old_line, boundary_new_line)
-          if node_end ~= node_start and not adjacent_to_previous then
-            local hidden_row, hidden_line = hunk_model().single_hidden_context_gap_row(
-              source_lines,
-              plan.block,
-              previous_new_line,
-              boundary_new_line,
-              group.changed_lines,
-              emitted_context_lines,
-              group.gutter,
-              filename or plan.block.file,
-              file_syntax
-            )
-            if hidden_row and hidden_line then
-              ret[#ret + 1] = hidden_row
-              emitted_context_lines[hidden_line] = true
-            else
-              ret[#ret + 1] = hunk_boundary_ellipsis_row(end_text, group.gutter)
-            end
-          end
-          if node_end ~= node_start then
-            ret[#ret + 1] = hunk_boundary_row(
-              end_text,
-              raw_context.end_segments,
-              node_end,
-              group.gutter,
-              filename or plan.block.file,
-              boundary_old_line,
-              boundary_new_line
-            )
-          end
-        end
-        local ancestor_boundary = hunk_model().context_ancestor_boundary(raw_context)
-        if ancestor_boundary
-          and ancestor_boundary.end_row
-          and ancestor_boundary.end_row ~= node_end then
-          local suppress_ancestor_end = (ancestor_boundary.key ~= nil
-              and opts.suppress_end_boundary_keys
-              and opts.suppress_end_boundary_keys[ancestor_boundary.key] == true)
-            or (next_plan ~= nil and hunk_model().context_ancestor_key(next_plan.region.context) == ancestor_boundary.key)
-            or (next_group_plan ~= nil and hunk_model().context_ancestor_key(next_group_plan.region.context) == ancestor_boundary.key)
-          if not suppress_ancestor_end and not emitted_context_lines[ancestor_boundary.end_row] then
-            local boundary_old_line = hunk_model().old_line_for_new_line(plan.block.hunks, ancestor_boundary.end_row)
-            local boundary_new_line = ancestor_boundary.end_row
-            local previous_old_line, previous_new_line = hunk_model().last_visible_plan_coords(plan, raw_context)
-            local adjacent_to_previous = hunk_model().render_coords_adjacent(previous_old_line, previous_new_line, boundary_old_line, boundary_new_line)
-            if not adjacent_to_previous then
-              local hidden_row, hidden_line = hunk_model().single_hidden_context_gap_row(
-                source_lines,
-                plan.block,
-                previous_new_line,
-                boundary_new_line,
-                group.changed_lines,
-                emitted_context_lines,
-                group.gutter,
-                filename or plan.block.file,
-                file_syntax
-              )
-              if hidden_row and hidden_line then
-                ret[#ret + 1] = hidden_row
-                emitted_context_lines[hidden_line] = true
-              else
-                ret[#ret + 1] = hunk_boundary_ellipsis_row(ancestor_boundary.end_text, group.gutter)
-              end
-            end
-            ret[#ret + 1] = hunk_boundary_row(
-              ancestor_boundary.end_text,
-              ancestor_boundary.end_segments,
-              ancestor_boundary.end_row,
-              group.gutter,
-              filename or plan.block.file,
-              boundary_old_line,
-              boundary_new_line
-            )
-            emitted_context_lines[ancestor_boundary.end_row] = true
-          end
-        end
-      end
     end
   end
 
   ret.forge_syntax_pending = syntax_pending
-  ret.forge_context_pending = context_pending
   return ret
 end
 
@@ -886,8 +601,6 @@ M.merge_hunk_render_plans = merge_hunk_render_plans
 M.default_hunk_gutter_spec = default_hunk_gutter_spec
 M.hunk_gutter_chunks = hunk_gutter_chunks
 M.hunk_add_gutter = hunk_add_gutter
-M.hunk_boundary_row = hunk_boundary_row
-M.hunk_boundary_ellipsis_row = hunk_boundary_ellipsis_row
 M.hunk_header_row = hunk_header_row
 M.hunk_body_row = hunk_body_row
 M.build_fancy_diff_rows = build_fancy_diff_rows

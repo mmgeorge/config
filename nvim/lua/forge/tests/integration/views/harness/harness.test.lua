@@ -363,10 +363,97 @@ T["composer_arrows_prioritize_completion"] = function()
   eq(buffer.text(state.composer_buf), "Earlier prompt")
 
   buffer.set(state.composer_buf, { "" })
-  keymap.feed("i<Up>!<Up>", "xt!")
+  -- Queue the exit so headless Neovim never reads stdin while in Insert mode.
+  keymap.feed("i<Up>!<Up><Esc>")
   eq(buffer.text(state.composer_buf), "Earlier prompt!")
   eq(state.prompt_history_index, 0)
-  keymap.feed("<Esc>")
+end
+
+-- requires-forge-host
+T["exchange_keeps_one_response_across_empty_yields"] = function()
+  local workspace = temp.directory("exchange-response")
+  local started = host.start({ config = true })
+  vim.fn.chdir(workspace)
+  require("forge").setup({ harness = { provider = "mock" } })
+  local client, session_id = started.client, nil
+  local function request(method, params)
+    local result, failure, done
+    client.request({ session_id = session_id, method = method, params = params or {} }, function(value, error)
+      result, failure, done = value, error, true
+    end)
+    wait_until(function() return done end, method .. " did not finish")
+    eq(failure, nil)
+    return result
+  end
+  local initialized, failure
+  client.session_initialize(function(result, error) initialized, failure = result, error end)
+  wait_until(function() return initialized or failure end, "Harness did not initialize")
+  eq(failure, nil)
+  session_id = initialized.session.id
+  request("session.provider.mock_response", { operation = "script", script = { steps = {
+    { kind = "message", content = "response", text = "Initial progress" },
+    { kind = "barrier", id = "first-answer" },
+    { kind = "message", content = "response", text = "Completed work" },
+    { kind = "message", content = "commentary", text = "Collected the remaining output" },
+    { kind = "message", content = "response", text = "" },
+    { kind = "barrier", id = "last-answer" },
+  }, terminal = "completed" } })
+  request("session.prompt.submit", { text = "Complete the work" })
+  request("session.provider.mock_response", { operation = "wait", id = "first-answer" })
+  local document = request("session.document", { operation = "open", document = "response", view = "response-view",
+    width = { columns = 120, tabstop = 4 } }).transcript
+  local function marked_text(snapshot, capture, marker)
+    local result = {}
+    for _, block in ipairs(snapshot.block) do
+      local layout = block.metadata.layout
+      if layout and layout ~= vim.NIL and layout.marker and layout.marker ~= vim.NIL
+        and layout.marker.capture == capture then
+        local text = table.concat(block.text, "\n"):gsub("^%s*" .. marker .. "%s*", "")
+        result[#result + 1] = vim.trim(text)
+      end
+    end
+    return result
+  end
+  local function responses(snapshot)
+    return marked_text(snapshot, "ForgeHarnessResponse", "●")
+  end
+  wait_until(function()
+    document = request("session.document", { operation = "snapshot", document = "response" })
+    return #responses(document) > 0
+  end, "first response did not reach the document")
+  eq(responses(document), { "Initial progress" })
+  request("session.provider.mock_response", { operation = "release", id = "first-answer" })
+  request("session.provider.mock_response", { operation = "wait", id = "last-answer" })
+  wait_until(function()
+    document = request("session.document", { operation = "snapshot", document = "response" })
+    return vim.tbl_contains(marked_text(document, "ForgeHarnessCommentary", "○"), "Collected the remaining output")
+  end, "replacement response did not reach the document")
+  eq(responses(document), { "Completed work" })
+  eq(marked_text(document, "ForgeHarnessCommentary", "○"), { "Initial progress", "Collected the remaining output" })
+  local late_commentary, final_answer
+  for index, block in ipairs(document.block) do
+    local text = table.concat(block.text, "\n")
+    if text:find("Collected the remaining output", 1, true) then late_commentary = index end
+    if text:find("Completed work", 1, true) then final_answer = index end
+  end
+  eq(late_commentary < final_answer, true)
+  request("session.provider.mock_response", { operation = "release", id = "last-answer" })
+  wait_until(function() return request("session.state.get").status.kind == "idle" end, "exchange did not settle")
+  eq(responses(request("session.document", { operation = "snapshot", document = "response" })), { "Completed work" })
+  request("session.provider.mock_response", { operation = "script", script = { steps = {
+    { kind = "message", content = "response", text = "Answered the question" },
+  }, terminal = "completed" } })
+  request("session.prompt.submit", { text = "Answer a separate question" })
+  wait_until(function()
+    local snapshot = request("session.document", { operation = "snapshot", document = "response" })
+    return vim.tbl_contains(responses(snapshot), "Answered the question")
+      and request("session.state.get").status.kind == "idle"
+  end, "the separate exchange did not settle with its answer")
+  request("session.document", { operation = "close", document = "response" })
+  document = request("session.document", { operation = "open", document = "reopened-response", view = "reopened-view",
+    width = { columns = 120, tabstop = 4 } }).transcript
+  eq(responses(document), { "Completed work", "Answered the question" })
+  eq(host.stop(), true)
 end
 
 -- requires-forge-host
@@ -677,7 +764,7 @@ T["status_tree_preserves_controls_and_question_branch"] = function()
   wait_until(function() return applied ~= nil end, "status snapshot did not apply")
   eq(applied, true)
   eq(status.content.lines[1]:find("  Working · 18s · 2/4 checks finished", 1, true), 1)
-  eq(status.content.lines[1]:find("<C-c> interrupt · oe answer questions │ ", 1, true) ~= nil, true)
+  eq(status.content.lines[1]:find("<C-c> cancel · oe answer questions │ ", 1, true) ~= nil, true)
   eq(status.content.lines[2], "  ├─ ✓ format · passed · 1s")
   eq(status.content.lines[5], "  ├─ ○ Lua host tests · queued · skill_marker_aligns_with_commentary")
   eq(table.concat(status.content.lines, "\n"):find("nvim/lua/forge/tests", 1, true), nil)
@@ -1302,10 +1389,21 @@ T["steer_during_checks_and_cancel_from_a_later_turn"] = function()
   request("session.configure", { shell = "nushell" })
   local run = dofile(check_tool_path).start(request, { check = "slow" }).run_id
   local controller = require("forge.views.harness.controller")
+  local receipt_by_id = {}
+  local input_by_text = {}
+  local unsubscribe = client.session_events_subscribe(function(event, payload, session_id)
+    if session_id ~= state.session.id then return end
+    if event == "input_received" then receipt_by_id[payload.id] = payload end
+    if event == "input_changed" then
+      for _, entry in ipairs(payload.upsert or {}) do input_by_text[entry.text] = entry.id end
+    end
+  end)
+  MiniTest.finally(function() pcall(unsubscribe) end)
   local queued = "Follow up after the check"
   buffer.set(state.composer_buf, { queued })
   controller.queue_submit()
-  wait_until(function() return #state.queue > 0 end, "queued follow-up did not arrive")
+  wait_until(function() return receipt_by_id[input_by_text[queued]] ~= nil end,
+    "the host did not acknowledge the queued follow-up")
   request("session.provider.mock_response", { operation = "script", script = { steps = {
     { kind = "tool_call", name = "check_cancel", arguments = { run_id = run } },
     { kind = "message", content = "response", text = "Requested cancellation" },
@@ -1318,6 +1416,9 @@ T["steer_during_checks_and_cancel_from_a_later_turn"] = function()
   local steer = "Stop that check"
   buffer.set(state.composer_buf, { steer })
   controller.steer_submit()
+  wait_until(function() return receipt_by_id[input_by_text[steer]] ~= nil end,
+    "the host did not acknowledge steering while the provider turn was held")
+  eq(receipt_by_id[input_by_text[steer]].sequence > receipt_by_id[input_by_text[queued]].sequence, true)
   wait_until(function()
     local status = state.presentation.status_view
     local text = table.concat(status and status.content and status.content.lines or {}, "\n")
@@ -2142,19 +2243,12 @@ do
   controller.submit()
   assert(not completion_visible, "native submission retained completion for the consumed draft")
   assert(submitted and submitted.action.kind == "submit" and submitted.action.message.text == "native draft")
-  local function preview()
-    local namespace = vim.api.nvim_create_namespace("forge.harness.submitted_prompt")
-    local marks = vim.api.nvim_buf_get_extmarks(state.transcript_buf, namespace, 0, -1, { details = true })
-    return marks[1] and marks[1][4].virt_lines
-  end
-  assert(preview() and vim.inspect(preview()):find("native draft", 1, true),
-    "idle submission missing from transcript before the host reply")
   assert(#state.queue == 0 and #state.pending_steer == 0 and #state.pending_submit == 1,
     "idle Ctrl-S entered a queue instead of submitting directly")
   assert(not require("forge.views.harness").provider_switch_available(),
     "direct submission lost the pending-input provider-switch guard")
   wait_until(function() return sync_count > sync_before_submission end,
-    "optimistic submission did not refresh the native transcript", { timeout_ms = 2500 })
+    "submission did not refresh the native transcript", { timeout_ms = 2500 })
   assert(#staged_request.queue == 0 and #staged_request.steering == 0, "idle submission flashed in the visual queue")
   assert(buffer.line(state.composer_buf, 1) == "")
   -- Newer typing holds the composer, so the rejected prompt stays as a failed row to retry.
@@ -2162,7 +2256,7 @@ do
   submitted_callback({ operation_id = submitted.id, revision = state.input.revision + 1,
     suspended = false, upsert = {}, removed = {}, error = "simulated admission failure" })
   assert(#state.input.drafts == 1, "failed input draft was not retained")
-  assert(not preview(), "rejected prompt remained in the transcript")
+  eq(buffer.find_row(state.transcript_buf, "native draft"), nil)
   assert(buffer.line(state.composer_buf, 1) == "newer unsent draft")
   local input_state = require("forge.views.harness.input_state")
   local failed_id = state.input.drafts[1].id
@@ -5185,19 +5279,10 @@ T["submitted_prompts_stage_without_a_flash_or_a_gap"] = function()
   local first = mock_provider.hold(state.session.id)
   buffer.set(state.composer_buf, { "Start the task" })
   controller.submit()
-  local namespace = vim.api.nvim_create_namespace("forge.harness.submitted_prompt")
-  local function preview_count()
-    return #vim.api.nvim_buf_get_extmarks(state.transcript_buf, namespace, 0, -1, {})
-  end
-  eq(preview_count(), 1)
-  local message_id = state.pending_submit[1].id
   eq(first:wait().prompt, "Start the task")
   wait_until(function()
-    for _, block in pairs(state.presentation.transcript.block) do
-      if block.metadata.prompt_input_id == message_id then return preview_count() == 0 end
-    end
-    return false
-  end, "the admitted prompt did not replace its local preview")
+    return buffer.find_row(state.transcript_buf, "Start the task") ~= nil
+  end, "the admitted prompt did not reach the transcript")
   wait_until(function() return #state.pending_submit == 0 end, "the started prompt never left the input projection")
   for _, sample in ipairs(samples) do
     eq({ sample.queue, sample.handoff }, { {}, {} })
@@ -5212,6 +5297,12 @@ T["submitted_prompts_stage_without_a_flash_or_a_gap"] = function()
     return #state.queue == 1 and not state.queue[1].local_only
       and status_text():find("Then summarize it", 1, true) ~= nil
   end, "the queued follow-up never reached the status section")
+  local status = state.presentation.status_view
+  local queue_row = assert(buffer.find_row(status.buffer, "Queued follow-up inputs"))
+  local working_row = assert(buffer.find_row(status.buffer, "Working"))
+  eq(queue_row < working_row, true)
+  local spinner = vim.api.nvim_buf_get_extmark_by_id(status.buffer, status.animation_namespace, 1, {})
+  eq(spinner[1], working_row - 1)
   samples = {}
   first:release()
   eq(second:wait().prompt, "Then summarize it")
@@ -5235,6 +5326,65 @@ T["submitted_prompts_stage_without_a_flash_or_a_gap"] = function()
     return state.status.kind == "idle" and not require("forge.views.harness.activity").busy(state)
   end, "the follow-up turn did not settle")
   diagnostics:assert_none()
+  eq(host.stop(), true)
+end
+
+-- requires-forge-host
+T["idle_prompt_uses_the_transcript_renderer_from_its_first_render"] = function()
+  local workspace = temp.directory("prompt-rendering")
+  vim.fn.writefile({ vim.json.encode({ checks = vim.empty_dict() }) }, workspace .. "/.forge.json")
+  host.start({ config = true })
+  local mock_provider = dofile("nvim/lua/forge/tests/support/mock_provider.lua")
+  vim.fn.chdir(workspace)
+  require("forge").setup({ diff_logging = false, harness = { provider = "mock" } })
+  require("forge.views.harness").open()
+  local state = require("forge.session").harness
+  local controller = require("forge.views.harness.controller")
+  wait_until(function()
+    return state.ready and state.session and state.presentation and state.presentation.ready
+      and state.input and state.activity and state.activity.phase == "idle"
+  end, "Harness did not start", { timeout_ms = 4000 })
+
+  local function submit(lines)
+    local transcript = buffer.lines(state.transcript_buf)
+    buffer.set(state.composer_buf, lines)
+    controller.submit()
+    eq(buffer.lines(state.transcript_buf), transcript)
+    local marks = vim.api.nvim_buf_get_extmarks(state.transcript_buf, -1, 0, -1, { details = true })
+    eq(vim.iter(marks):any(function(mark)
+      return mark[4].virt_lines ~= nil and vim.inspect(mark[4].virt_lines):find(lines[1], 1, true) ~= nil
+    end), false)
+    eq(buffer.text(state.composer_buf), "")
+  end
+
+  submit({ "First prompt" })
+  wait_until(function()
+    return state.status.kind == "idle" and state.activity.phase == "idle" and #state.pending_submit == 0
+      and buffer.find_row(state.transcript_buf, "Mock response: First prompt") ~= nil
+  end, "The first exchange did not settle")
+
+  local run = mock_provider.hold(state.session.id)
+  submit({ "Next prompt", "Continuation" })
+  local message_id = state.pending_submit[1].id
+  eq(run:wait().prompt, "Next prompt\nContinuation")
+  local transcript = state.presentation.transcript
+  local prompt
+  wait_until(function()
+    for _, block in pairs(transcript.block) do
+      if block.metadata.prompt_input_id == message_id then prompt = block return true end
+    end
+  end, "The admitted prompt did not render while the provider was held")
+  local prompt_row = assert(buffer.find_row(state.transcript_buf, "Next prompt"))
+  eq(vim.list_slice(buffer.lines(state.transcript_buf), prompt_row - 1, prompt_row + 1),
+    { "", "● Next prompt", "Continuation" })
+  eq(prompt.metadata.layout.indent, 2)
+  eq(prompt.metadata.layout.marker, { text = "●", capture = "ForgeHarnessPrompt" })
+  local marks = vim.api.nvim_buf_get_extmarks(state.transcript_buf, transcript.namespace,
+    { prompt_row - 1, 0 }, { prompt_row - 1, 0 }, { details = true, hl_name = true })
+  eq(vim.iter(marks):any(function(mark)
+    return mark[4].hl_group == "ForgeHarnessPrompt" and mark[4].end_row == prompt_row + 1 and mark[4].end_col == 0
+  end), true)
+  run:release()
   eq(host.stop(), true)
 end
 
@@ -5511,6 +5661,7 @@ end
 -- A followed transcript that started inside a wrapped line bounced between that partial row and
 -- the paragraph start on every update while the composer stayed in Insert mode. The transcript
 -- window positions in whole lines, so its view only ever moves forward while a paragraph grows.
+-- requires-forge-host
 T["followed_transcript_view_only_moves_forward_while_a_wrapped_paragraph_grows"] = function()
   vim.o.lines, vim.o.columns = 24, 60
   -- An earlier Harness tab or the user's own setting can leave smooth scrolling on globally.
@@ -5556,26 +5707,34 @@ T["followed_transcript_view_only_moves_forward_while_a_wrapped_paragraph_grows"]
   buffer.set(state.composer_buf, { "Write one long paragraph" })
   vim.api.nvim_set_current_win(state.composer_win)
   require("forge.views.harness.controller").submit()
-  vim.api.nvim_feedkeys("A", "xn!", false)
-  eq(vim.fn.mode(), "i")
-  local previous
-  for index, barrier in ipairs(barriers) do
-    mock_response({ operation = "wait", id = barrier })
-    local marker = ("chunk %02d"):format(index)
-    wait_until(function()
-      return buffer.text(state.transcript_buf):find(marker, 1, true) ~= nil
-        and not state.presentation.syncing and not state.presentation.pending and not state.presentation.applying
-    end, "the transcript never showed " .. marker)
-    vim.cmd("redraw")
-    local view = vim.api.nvim_win_call(state.transcript_win, vim.fn.winsaveview)
-    local current = { view.topline, view.skipcol }
-    if previous and (current[1] < previous[1] or current[1] == previous[1] and current[2] < previous[2]) then
-      error(("the transcript view moved back at %s: %s after %s"):format(barrier, vim.inspect(current), vim.inspect(previous)))
+  local function observe_growth()
+    eq(vim.fn.mode(), "i")
+    local previous
+    for index, barrier in ipairs(barriers) do
+      mock_response({ operation = "wait", id = barrier })
+      local marker = ("chunk %02d"):format(index)
+      wait_until(function()
+        return buffer.text(state.transcript_buf):find(marker, 1, true) ~= nil
+          and not state.presentation.syncing and not state.presentation.pending and not state.presentation.applying
+      end, "the transcript never showed " .. marker)
+      vim.cmd("redraw")
+      local view = vim.api.nvim_win_call(state.transcript_win, vim.fn.winsaveview)
+      local current = { view.topline, view.skipcol }
+      if previous and (current[1] < previous[1] or current[1] == previous[1] and current[2] < previous[2]) then
+        error(("the transcript view moved back at %s: %s after %s"):format(barrier, vim.inspect(current), vim.inspect(previous)))
+      end
+      previous = current
+      mock_response({ operation = "release", id = barrier })
     end
-    previous = current
-    mock_response({ operation = "release", id = barrier })
+    eq(vim.fn.mode(), "i")
   end
-  eq(vim.fn.mode(), "i")
+  local observed, failure
+  vim.keymap.set("i", "<F24>", function()
+    observed, failure = xpcall(observe_growth, debug.traceback)
+  end, { buffer = state.composer_buf })
+  -- Queue the exit with the insert-mode observation so headless Neovim never reads stdin.
+  keymap.feed("A<F24><Esc>")
+  assert(observed, failure or "the insert-mode observation did not run")
   eq(vim.go.smoothscroll, true)
   eq(host.stop(), true)
 end
@@ -5654,6 +5813,8 @@ T["steering_waits_for_consumption"] = function()
   buffer.set(state.composer_buf, { steer_text })
   controller.steer_submit()
   wait_until(waiting_in_status, "acknowledged steering left the status section before consumption", wait_options)
+  local status = status_text()
+  eq(assert(status:find("Steering active turn", 1, true)) < assert(status:find("Working", 1, true)), true)
   eq(queued_steer, false)
   state.input.changed = changed
 
@@ -5686,6 +5847,52 @@ T["steering_waits_for_consumption"] = function()
   assert(not status_text():find("Steering active turn", 1, true),
     "consumed steering returned to the status section:\n" .. status_text())
   diagnostics:assert_none()
+  eq(host.stop(), true)
+end
+
+-- requires-forge-host
+T["interrupt_sends_acknowledged_steering_before_queued_follow_ups"] = function()
+  local workspace = temp.directory("interrupt-steering")
+  host.start({ config = true })
+  local mock_provider = dofile("nvim/lua/forge/tests/support/mock_provider.lua")
+  vim.cmd.lcd(workspace)
+  require("forge").setup({ diff_logging = false, harness = { provider = "mock" } })
+  require("forge.views.harness").open()
+  local state = require("forge.session").harness
+  local controller = require("forge.views.harness.controller")
+  local function status_text()
+    local view = state.presentation and state.presentation.status_view
+    return view and view.content and table.concat(view.content.lines, "\n") or ""
+  end
+  wait_until(function()
+    return state.ready and state.session and state.presentation and state.presentation.ready
+  end, "Harness did not start")
+  local first = mock_provider.hold(state.session.id)
+  buffer.set(state.composer_buf, { "Wait on the first turn" })
+  controller.submit()
+  eq(first:wait().prompt, "Wait on the first turn")
+  eq(status_text():find("<C-i> interrupt", 1, true), nil)
+
+  buffer.set(state.composer_buf, { "Ordinary follow-up" })
+  controller.queue_submit()
+  buffer.set(state.composer_buf, { "Prioritize this steer" })
+  controller.steer_submit()
+  wait_until(function()
+    local status = status_text()
+    return #state.pending_steer == 0 and status:find("Steering active turn", 1, true)
+      and status:find("<C-i> interrupt", 1, true) and status:find("<C-c> cancel", 1, true)
+  end, "acknowledged steering did not offer Interrupt")
+
+  local next_turn = mock_provider.hold(state.session.id)
+  keymap.invoke("<C-i>", { window = state.composer_win })
+  eq(next_turn:wait().prompt, "Prioritize this steer")
+  wait_until(function()
+    return not status_text():find("<C-i> interrupt", 1, true)
+      and vim.iter(state.queue):any(function(entry) return entry.text == "Ordinary follow-up" end)
+  end, "the new turn did not leave the ordinary follow-up queued")
+
+  keymap.invoke("<C-c>", { window = state.composer_win })
+  wait_until(function() return state.input and state.input.suspended end, "Cancel did not pause the queue")
   eq(host.stop(), true)
 end
 

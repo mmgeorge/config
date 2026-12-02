@@ -728,7 +728,7 @@ mod tests {
         let mut observed = job.state.compaction.clone();
         observed.result.model = Some("observed-model".into());
         observed.result.pre_compaction_tokens = Some(52049);
-        broker.retain_external_compaction(observed, broker.clock.now_ms())?;
+        broker.retain_external_compaction(observed, None, broker.clock.now_ms())?;
         let mut declined = job.state.compaction.clone();
         declined.state = crate::provider::CompactionState::Failed;
         declined.result.provider_explanation =

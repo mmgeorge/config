@@ -72,45 +72,30 @@ fn selection(record: &PathRecord, section: StatusSection) -> Result<SourceSelect
     Ok(SourceSelection { old, new, kind })
 }
 
-/// Compare expanded LFS display content or reuse verified canonical analysis for ordinary files.
-pub(crate) async fn analysis(
+/// Acquire display bytes for expanded LFS, verified cached bytes, or fresh canonical bytes.
+pub(crate) async fn body_sources(
     store: &RepositoryStore,
     repository: &Arc<RepositoryState>,
     record: &PathRecord,
     section: StatusSection,
     prepared: Option<&forge_git::snapshot::PreparedAnalysis>,
-    diff: &Arc<forge_diff::engine::DiffEngine>,
-) -> Result<(forge_diff::cache::AnalysisHandle, BodyKind)> {
+) -> Result<SourcePair> {
     let selected = selection(record, section)?;
     if let Some(source) = repository
         .lfs_diff_sources(store, record.path.clone(), [selected.old, selected.new])
         .await?
         .value
     {
-        let analysis = diff
-            .compare(forge_diff::engine::DiffRequest {
-                source,
-                priority: forge_diff::workers::WorkPriority::Visible,
-            })
-            .await
-            .map_err(|error| anyhow::anyhow!("LFS diff unavailable: {error:?}"))?;
-        return Ok((analysis, selected.kind));
+        return Ok(source);
     }
     if let Some(prepared) = prepared
         && let Some(analysis) = prepared.load(repository, store).await?
     {
-        let kind = selection(record, section)?.kind;
-        return Ok((analysis, kind));
+        return Ok(analysis.source().clone());
     }
-    let (source, kind) = sources(store, repository, record, section).await?;
-    let analysis = diff
-        .compare(forge_diff::engine::DiffRequest {
-            source,
-            priority: forge_diff::workers::WorkPriority::Visible,
-        })
+    sources(store, repository, record, section)
         .await
-        .map_err(|error| anyhow::anyhow!("diff unavailable: {error:?}"))?;
-    Ok((analysis, kind))
+        .map(|(source, _)| source)
 }
 
 pub(crate) async fn sources(
@@ -178,9 +163,8 @@ pub(crate) fn language(path: &forge_git::RepositoryPath) -> Option<SyntaxLanguag
 /// Select syntax only for complete editable sources, never expanded LFS display content.
 pub(crate) fn diff_language(
     path: &forge_git::RepositoryPath,
-    analysis: Option<&forge_diff::cache::AnalysisHandle>,
+    source: &SourcePair,
 ) -> Option<SyntaxLanguage> {
-    let source = analysis?.source();
     if source.old.identity().representation == Representation::DisplayOnly
         || source.new.identity().representation == Representation::DisplayOnly
     {

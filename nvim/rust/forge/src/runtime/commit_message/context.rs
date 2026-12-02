@@ -263,6 +263,7 @@ pub async fn collect(
         diff_pairs += 1;
         let analysis = diff
             .compare(DiffRequest {
+                matcher: forge_diff::engine::DiffMatcher::Lines,
                 source: SourcePair { old, new },
                 priority: WorkPriority::Speculative,
             })

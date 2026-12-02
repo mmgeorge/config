@@ -886,20 +886,14 @@ Change in Lua:
 - `nvim/lua/forge/render/diff_render.lua`: remove `context_for_line` (319-327) and `context_pending` (273, 752). The call at line 375 passes a resolver that returns `nil`, which is what it receives today. Phase 6 removes the consumers of that value.
 - `.rulesync/skills/neovim-lua-dev/references/architecture.md:130`: replace the `_collect_items_from_git` example with a surviving override seam, then regenerate with `rulesync generate`.
 
-Change in the migration inventory:
-
-- `nvim/rust/forge/migration.toml`: `nvim/tools/check_forge_migration.nu` fails with `Completed gate has an incomplete relocation` when a recorded destination is missing. Give each affected entry `mode = "replacement"` and a destination that exists:
-  - The six `queries/<language>/diff_context.scm` entries (from line 299) point to `nvim/rust/forge/crates/forge-diff/query/forge/<language>/diff_context.scm`.
-  - The three `queries/<language>/diff_inventory.scm` entries point to `nvim/rust/forge/crates/forge-diff/src/syntax/structure.rs`.
-  - The `query_runtime.lua` entry (line 380) points to `nvim/rust/forge/crates/forge-diff/src/syntax/query.rs`.
-  - The `diff_tree.lua` entry (line 452) points to `nvim/lua/forge/render/diff_component.lua`.
+Retire the completed Forge migration ledger, its design document, the migration check, and the old DiffReview permissions file.
 
 Add:
 
 - Refactor `query::source` to assemble text from the ordered assets selected by its existing resolver. Give each asset its bundled relative path. The test `bundled_queries_are_reachable` starts at each member of `SyntaxLanguage::ALL` with the kinds requested by the production consumers. It collects the paths selected by that same resolver, including inherited assets and repository replacement or extension rules. Compare that set with every `query/**/*.scm` file on disk and report the path differences. In phase 1 only, include the three exact directly consumed design paths for Rust, TypeScript, and Lua.
 - Exercise the reachability comparison with a registered HLSL highlight that has no root, a shadowed upstream asset, and an inherited base reached through a supported grammar. The first two must be reported as unreachable and the base must be counted. Run these cases in memory.
 
-Verification: `cargo nextest run --cargo-profile dev --locked -p forge-diff`, the same for `forge-harness` with the `plan::` filter, `nu .forge/checks/lua-tests.nu --affected` with the changed Lua paths, `lua-language-server --check nvim/lua/forge`, `nu nvim/tools/check_forge_migration.nu`, `rust-lint`, then `rust-build`. The syntax tests that pass through real queries are `tests/semantic_display.rs:502` for `diff_context` and `tests/saved_projection.rs:106` for highlights.
+Verification: `cargo nextest run --cargo-profile dev --locked -p forge-diff`, the same for `forge-harness` with the `plan::` filter, `nu .forge/checks/lua-tests.nu --affected` with the changed Lua paths, `lua-language-server --check nvim/lua/forge`, `rust-lint`, then `rust-build`. The syntax tests that pass through real queries are `tests/semantic_display.rs:502` for `diff_context` and `tests/saved_projection.rs:106` for highlights.
 
 ### Phase 2: language registry and the declaration query
 
@@ -1038,7 +1032,6 @@ Then check the goals:
 - `bundled_queries_are_reachable` and `every_registered_query_compiles` pass with all production consumers as roots.
 - Inspect per-language dispatch in `src/syntax/`. Declaration consumers use registry lookups and captured properties. Grammar selection, configuration highlighting, and pre-parse surrogates keep the language choices described above. Calls to `SyntaxLanguage::for_path` are registry lookups.
 - A search for the node-kind literals `"function_item"`, `"impl_item"`, `"export_statement"`, `"variable_declarator"`, and `"function_declaration"` in `src/syntax/` finds matches only in `plan_surrogate.rs` and `outline.rs`.
-- `nu nvim/tools/check_forge_migration.nu` passes.
 
 Verification: `nu .forge/checks/lua-tests.nu --affected` with the changed Lua paths, `lua-language-server --check nvim/lua/forge`, then `rust-build`.
 

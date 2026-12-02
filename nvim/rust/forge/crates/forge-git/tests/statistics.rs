@@ -91,6 +91,7 @@ async fn counts_only_changed_sides_reuses_index_and_retains_display_analysis() {
     let engine = DiffEngine::with_cache(Arc::clone(&store.analysis), 1);
     let displayed = engine
         .compare(DiffRequest {
+            matcher: forge_diff::engine::DiffMatcher::Lines,
             source: retained.source().clone(),
             priority: WorkPriority::Visible,
         })

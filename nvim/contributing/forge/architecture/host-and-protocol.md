@@ -22,6 +22,10 @@ The client sends `protocol_version` during initialization, and the host requires
 
 `HarnessMethod` enumerates every accepted Harness wire name. The router decodes the method before resolving a session, so an unknown name fails without touching Harness state.
 
+Wire version 52 adds steering input identities to status blocks and allows a Stop request to prioritize selected steering after its native interrupt.
+
+Wire version 51 adds the `input_received` event. Forge sends this receipt through reserved output capacity as soon as it stores a queued prompt or steer.
+
 Wire version 50 makes `session.preview` a runtime read with no session envelope.
 The host projects the named session's saved timeline on a read worker and returns its display lines.
 

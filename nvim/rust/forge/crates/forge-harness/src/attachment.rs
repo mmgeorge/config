@@ -164,6 +164,21 @@ impl Attachment {
 }
 
 impl InputAttachment {
+    /// Recover the visible selection for an acknowledged steering message sent in a new turn.
+    pub(crate) fn selection_for_redelivery(&self, text: &str) -> Result<AttachmentSelection> {
+        let start = text
+            .find(self.label.as_str())
+            .context("steering attachment label is missing")?;
+        Ok(AttachmentSelection {
+            id: crate::plan::digest(&serde_json::to_vec(&self.attachment)?),
+            label: self.label.clone(),
+            name: self.attachment.name.clone(),
+            media_type: self.attachment.media_type.clone(),
+            start,
+            end: start + self.label.len(),
+        })
+    }
+
     /// Prepare admitted file contents and context for a provider-neutral request.
     pub(crate) fn prepare(
         &self,

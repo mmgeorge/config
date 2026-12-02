@@ -24,7 +24,6 @@ M.submission_notice_delay_ms = 500
 ---  lasts until the message is accepted or removed, so a shown row never hides and returns.
 ---@field waiting_steer table<string, true> Automatic submissions still unclaimed after the notice
 ---  delay while a provider turn ran, listed under steering as waiting until the host claims them.
----@field preview_id? string Idle submission displayed locally until the timeline carries its identity.
 ---@field running_steer table<string, true> Steering the running turn took, kept staged after its
 ---  acceptance until that turn ends.
 ---@field committing table<string, integer> In-flight edit commits per message id.
@@ -157,10 +156,6 @@ end
 local function render(state)
   local input = state.input
   local queue, steering, handoff, submitting, retained, known = {}, {}, {}, {}, {}, {}
-  local function clear_preview()
-    if state.presentation and state.presentation.clear_submitted_prompt then state.presentation.clear_submitted_prompt() end
-    input.preview_id = nil
-  end
   local function place(entry, destination)
     if destination == queue then input.follow_up[entry.id] = true end
     -- A saved edit is drawn until the host publishes a revision past the one the commit edited.
@@ -179,15 +174,6 @@ local function render(state)
   -- A waiting steer leaves the steering section for the queue once the owner holds it; it never
   -- returns, so a held row does not move back and forth.
   local function unclaimed_destination(entry)
-    if entry.id == input.preview_id then
-      local phase = (state.status or {}).kind
-      local previous = input.entry_by_id[entry.id]
-      if not (entry.error or entry.reservation or input.suspended or state.checks_running or holding_phase[phase]
-        or phase == "compacting" or phase == "awaiting_input" or phase == "paused"
-        or (previous and previous.delivery == "delivering" and entry.delivery == "queued")) then return submitting end
-      clear_preview()
-      input.follow_up[entry.id] = true
-    end
     if input.waiting_steer[entry.id] and not awaits_steering(state, input, entry) then
       input.waiting_steer[entry.id] = nil
       input.follow_up[entry.id] = true
@@ -198,7 +184,6 @@ local function render(state)
   if not (input.running_steer and require("forge.views.harness.activity").busy(state)) then input.running_steer = {} end
   for _, entry in ipairs(input.confirmed) do
     known[entry.id] = true
-    if entry.id == input.preview_id and (entry.route == "steering" or input.removing[entry.id]) then clear_preview() end
     if entry.delivery == "accepted" then
       if input.running_steer[entry.id] and not input.removing[entry.id] then place(entry, steering) end
     else
@@ -227,7 +212,6 @@ local function render(state)
   for _, draft in ipairs(input.drafts) do
     if not known[draft.id] then place(draft, unclaimed_destination(draft)) end
   end
-  if input.preview_id and not retained[input.preview_id] and not known[input.preview_id] then clear_preview() end
   for id, entry in pairs(input.entry_by_id) do
     if not retained[id] and not (state.queue_edit and state.queue_edit.drafts[entry]) then
       input.entry_by_id[id] = nil
@@ -264,7 +248,7 @@ notice_overdue = function(state, input, id)
     if not unsettled then return end
     local settling, awaiting = input.settling[id], input.awaiting_claim[id]
     input.settling[id], input.awaiting_claim[id] = nil, nil
-    if awaiting and id ~= input.preview_id and not (confirmed and confirmed.delivery == "delivering") then
+    if awaiting and not (confirmed and confirmed.delivery == "delivering") then
       local entry = confirmed or input.drafts[index_of(input.drafts, id)]
       if awaits_steering(state, input, entry) then input.waiting_steer[id] = true else input.follow_up[id] = true end
     elseif not settling then
@@ -277,6 +261,18 @@ end
 local function discard_draft(input, id)
   local index = index_of(input.drafts, id)
   if index then table.remove(input.drafts, index) end
+end
+
+---Record the host's durable receipt while the session decides how to apply the input.
+function M.received(state, receipt)
+  local input = state.input
+  if not input or not owns_input(state, input) then return end
+  local index = index_of(input.drafts, receipt.id)
+  local draft = index and input.drafts[index]
+  if draft and draft.operation_id == receipt.operation_id and not draft.received then
+    draft.received = true
+    if not input.settling[draft.id] and index_of(state.queue, draft.id) then render(state) end
+  end
 end
 
 ---Apply ordered host input observations; only a missing baseline requires a snapshot.
@@ -358,7 +354,7 @@ end
 ---children, or a stop holds it in the queue.
 ---@param state table
 function M.status_changed(state)
-  if state.input and (state.input.preview_id or next(state.input.waiting_steer)) then render(state) end
+  if state.input and next(state.input.waiting_steer) then render(state) end
 end
 
 ---@param state table
@@ -431,7 +427,7 @@ function M.perform(state, action, callback, target, restore)
   if action.kind == "submit" then
     draft = vim.deepcopy(action.message)
     draft.local_only, draft.draft_state = true, "pending"
-    draft.operation_id, draft.submission_target = id, vim.deepcopy(target)
+    draft.operation_id, draft.submission_target = id, target and vim.deepcopy(target)
     -- A running turn takes an automatic submission as steering, so the steering section lists it
     -- from the start: awaiting its claim undrawn, a steer sent while the provider was still
     -- starting its turn was on screen nowhere for the whole notice delay. Every other automatic
@@ -442,12 +438,6 @@ function M.perform(state, action, callback, target, restore)
         input.waiting_steer[draft.id] = true
       else
         input.awaiting_claim[draft.id] = true
-        if draft.purpose and draft.purpose.kind == "user" and not target and not input.preview_id
-          and state.status and state.status.kind == "idle" and state.activity and state.activity.phase == "idle"
-          and not state.checks_running and not input.suspended and not state.stop_request_id
-          and #(state.queue or {}) == 0 and #(state.pending_submit or {}) == 0 and #(state.pending_handoff or {}) == 0
-          and state.presentation and state.presentation.show_submitted_prompt
-          and state.presentation.show_submitted_prompt(draft) then input.preview_id = draft.id end
       end
     end
     input.settling[draft.id] = true
@@ -471,7 +461,7 @@ function M.perform(state, action, callback, target, restore)
   local control = action.kind == "submit" and input.submission_fence or input
   client.request({ session_id = input.session_id, method = "session.input.apply", params = {
     id = id, action = vim.deepcopy(action), control_revision = control.control_revision,
-    after_control = control.pause_operation_id, target = vim.deepcopy(target),
+    after_control = control.pause_operation_id, target = target and vim.deepcopy(target),
   } }, function(result, failure, detail)
     if completed then return end
     completed = true

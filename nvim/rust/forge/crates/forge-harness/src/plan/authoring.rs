@@ -1153,11 +1153,13 @@ mod tests {
                         focused: None,
                     },
                     &Default::default(),
-                    Default::default(),
-                    None,
-                    &Default::default(),
                     None,
                     None,
+                    super::super::design_review::ReviewSelection {
+                        filter: Default::default(),
+                        revealed: &Default::default(),
+                        body: None,
+                    },
                 )?;
                 for (index, line) in text.lines().enumerate() {
                     let block = &blocks[index];

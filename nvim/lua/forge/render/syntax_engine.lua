@@ -1,6 +1,4 @@
---- Computes treesitter syntax and hunk-context data for the diff renderer: per-file and
---- per-diff syntax segments, context scopes, and prewarm scheduling. Producer layer
---- consumed by the row builders and orchestrators; owns no buffer/render state.
+--- Computes whole-file and diff syntax segments and schedules prewarming.
 ---@class ForgeSyntaxEngineModule
 local M = {}
 
@@ -9,7 +7,6 @@ local notifications = require("forge.infra.notifications")
 local diff_parse = require("forge.render.diff_parse")
 
 local util = require("forge.infra.util")
-local hunk_model = require("forge.render.hunk_model")
 -- git_data requires syntax_engine back, so this edge stays lazy to avoid a load-time cycle.
 local function git_data() return require("forge.git.git_data") end
 local trace = require("forge.infra.perf_trace")
@@ -22,40 +19,17 @@ local loaded_file_buffer = util.loaded_file_buffer
 local file_contains_nul = util.file_contains_nul
 local lines_contain_nul = util.lines_contain_nul
 local function status_diff_hunks_for_file(file) return file and (file.hunks or file.diff_hunks) or {} end
-local hunk_first_changed_current_line = diff_parse.hunk_first_changed_current_line
 local detect_filetype = util.detect_filetype
 local function notify_error(message, title) return notifications.error(message, title) end
 
--- Tree-sitter caches owned by the render engine, reset together on a status refresh.
--- `context` keyed "<file>:<line>", `file_syntax` by filename, `diff_syntax` by
--- "<file>:<side>:<sha>", `source_bufs` by filename. The functions below capture these
--- as upvalues, so a clear_* reassignment is visible to every reader at once.
-local ts_context_cache = {}
+-- Cache file syntax, diff syntax by side and digest, and source buffers.
 local ts_syntax_cache = {}
 local ts_diff_syntax_cache = {}
 local ts_source_bufs = {}
 
---- Clears the per-line hunk context cache.
-function M.clear_context_cache()
-  ts_context_cache = {}
-end
-
 --- Clears the per-diff-side syntax cache, forcing reparsing.
 function M.clear_diff_syntax_cache()
   ts_diff_syntax_cache = {}
-end
-
---- Retrieves a cached hunk context descriptor by `"<file>:<line>"` lookup key.
----@param key string Composite file and line lookup key.
----@return ForgeHunkTreeSitterContext|string|table? context Cached context record or pending table.
-function M.context_cache_entry(key)
-  return ts_context_cache[key]
-end
-
---- Returns the live hunk context cache table for debugging and inspection.
----@return table cache Live hunk context cache table.
-function M.context_cache()
-  return ts_context_cache
 end
 
 --- Retrieves the cached file syntax state table for a given filename.
@@ -230,219 +204,6 @@ local function treesitter_line_segments(buf, tree, query, row, text)
   return segments
 end
 
---- Resolves enclosing Tree-sitter scope hierarchies, sibling rows, and ancestor boundaries around a target line.
----@param buf integer Source buffer number.
----@param query any Scope query instance.
----@param highlight_query any? Syntax highlight query instance.
----@param trees any[] Array of parsed Tree-sitter trees.
----@param target integer Zero-based target line number.
----@return ForgeHunkTreeSitterContext? context Enclosing scope context structure, or nil.
-local function hunk_context_from_trees(buf, query, highlight_query, trees, target)
-  if not trees or #trees == 0 then return nil end
-
-  local scopes = {}
-  for id, node in query:iter_captures(trees[1]:root(), buf) do
-    if query.captures[id] == "scope" then
-      local sr, _, er, _ = node:range()
-      if sr <= target and er >= target then
-        scopes[#scopes + 1] = { node = node, sr = sr, er = er }
-      end
-    end
-  end
-
-  if #scopes == 0 then return nil end
-
-  -- Sort by start row descending (innermost scope first). If two captures start
-  -- on the same row, prefer the shorter range as the inner scope.
-  table.sort(scopes, function(a, b)
-    if a.sr ~= b.sr then return a.sr > b.sr end
-    return a.er < b.er
-  end)
-
-  -- Limit to 3 levels max
-  local max_depth = math.min(#scopes, 3)
-
-  local function scope_name(scope)
-    if scope.name ~= nil then return scope.name end
-    for cid, cnode in query:iter_captures(scope.node, buf) do
-      if query.captures[cid] == "scope.name" then
-        local name_text = vim.treesitter.get_node_text(cnode, buf)
-        if name_text and name_text ~= "" then
-          scope.name = name_text
-          return scope.name
-        end
-        break
-      end
-    end
-    scope.name = false
-    return nil
-  end
-
-  local function scope_key(scope)
-    return ("%s:%d:%d"):format(scope_name(scope) or scope.node:type(), scope.sr, scope.er)
-  end
-
-  -- Collect names from outermost to innermost
-  local names = {}
-  for i = max_depth, 1, -1 do
-    local scope = scopes[i]
-    local name_text = scope_name(scope)
-    if name_text then names[#names + 1] = name_text end
-  end
-
-  if #names == 0 then return nil end
-  local selected_scope = scopes[1]
-  local lines = vim.api.nvim_buf_get_lines(buf, selected_scope.sr, selected_scope.er + 1, false)
-  local start_text = lines[1] or ""
-  local end_text = lines[#lines] or start_text
-
-  local function same_node(left, right)
-    if not left or not right then return false end
-    local left_start_row, left_start_col, left_end_row, left_end_col = left:range()
-    local right_start_row, right_start_col, right_end_row, right_end_col = right:range()
-    return left:type() == right:type()
-      and left_start_row == right_start_row
-      and left_start_col == right_start_col
-      and left_end_row == right_end_row
-      and left_end_col == right_end_col
-  end
-
-  local function sorted_row_set(row_set)
-    local rows = {}
-    for row in pairs(row_set) do
-      rows[#rows + 1] = row
-    end
-    table.sort(rows)
-    return rows
-  end
-
-  local root = trees[1]:root()
-  local function row_node_for_context(row)
-    local row_text = vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
-    local row_node = nil
-    local node_ok, node = pcall(function()
-      return root:named_descendant_for_range(row, 0, row, #row_text)
-    end)
-    if node_ok then row_node = node end
-    if not row_node then
-      node_ok, node = pcall(function()
-        return root:descendant_for_range(row, 0, row, #row_text)
-      end)
-      if node_ok then row_node = node end
-    end
-    while row_node do
-      local parent = row_node:parent()
-      if not parent then break end
-      local parent_start_row, _, parent_end_row, _ = parent:range()
-      if parent_start_row == row
-        and parent_end_row == row
-        and parent_start_row >= selected_scope.sr
-        and parent_end_row <= selected_scope.er
-        and not same_node(parent, selected_scope.node) then
-        row_node = parent
-      else
-        break
-      end
-    end
-    return row_node
-  end
-
-  local path_start_rows = {}
-  local path_end_rows = {}
-  local target_node = row_node_for_context(target)
-  local target_row_node = target_node
-  while target_node do
-    local node_start_row, _, node_end_row, _ = target_node:range()
-    if node_start_row < selected_scope.sr or node_end_row > selected_scope.er then break end
-    if node_start_row < target then path_start_rows[node_start_row + 1] = true end
-    if node_end_row > target then path_end_rows[node_end_row + 1] = true end
-    if same_node(target_node, selected_scope.node) then break end
-    target_node = target_node:parent()
-  end
-
-  local function same_parent_neighbor_rows(direction)
-    local rows = {}
-    local target_parent = target_row_node and target_row_node:parent() or nil
-    if not target_parent then return rows end
-    for offset = 1, 3 do
-      local row = target + (direction * offset)
-      if row < selected_scope.sr or row > selected_scope.er then break end
-      local row_text = vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
-      if vim.trim(row_text) == "" then break end
-      local neighbor_node = row_node_for_context(row)
-      local neighbor_parent = neighbor_node and neighbor_node:parent() or nil
-      if not same_node(neighbor_parent, target_parent) then break end
-      rows[row + 1] = true
-    end
-    return rows
-  end
-
-  local ancestor_boundaries = {}
-  local ancestor_scope = scopes[2]
-  if ancestor_scope and ancestor_scope.sr < selected_scope.sr then
-    local ancestor_text = vim.api.nvim_buf_get_lines(buf, ancestor_scope.sr, ancestor_scope.sr + 1, false)[1] or ""
-    local ancestor_end_text = vim.api.nvim_buf_get_lines(buf, ancestor_scope.er, ancestor_scope.er + 1, false)[1] or ""
-    ancestor_boundaries[#ancestor_boundaries + 1] = {
-      key = scope_key(ancestor_scope),
-      row = ancestor_scope.sr + 1,
-      text = ancestor_text,
-      segments = treesitter_line_segments(buf, trees[1], highlight_query, ancestor_scope.sr, ancestor_text),
-      end_row = ancestor_scope.er + 1,
-      end_text = ancestor_end_text,
-      end_segments = treesitter_line_segments(buf, trees[1], highlight_query, ancestor_scope.er, ancestor_end_text),
-    }
-  end
-
-  return {
-    label = table.concat(names, "."),
-    start_row = selected_scope.sr,
-    end_row = selected_scope.er,
-    start_text = start_text,
-    end_text = end_text,
-    start_segments = treesitter_line_segments(buf, trees[1], highlight_query, selected_scope.sr, start_text),
-    end_segments = treesitter_line_segments(buf, trees[1], highlight_query, selected_scope.er, end_text),
-    ancestor_boundaries = ancestor_boundaries,
-    path_start_rows = sorted_row_set(path_start_rows),
-    path_end_rows = sorted_row_set(path_end_rows),
-    sibling_before_rows = sorted_row_set(same_parent_neighbor_rows(-1)),
-    sibling_after_rows = sorted_row_set(same_parent_neighbor_rows(1)),
-  }
-end
-
---- Retrieves or initiates asynchronous calculation of Tree-sitter context for a file line.
----@param filename string Target file path.
----@param line integer One-based target line number.
----@param callback_key string Unique cache key for listener callback registration.
----@param on_update fun(context: ForgeHunkTreeSitterContext?)? Async callback triggered upon computation completion.
----@return ForgeHunkTreeSitterContext|string? context Cached context if ready, or nil if pending.
-local function cached_hunk_context(filename, line, callback_key, on_update)
-  ts_context_cache = ts_context_cache or {}
-  local cache_key = filename .. ":" .. line
-  local cached = ts_context_cache[cache_key]
-  if cached == false then return nil end
-  if type(cached) == "string" then return cached end
-  if type(cached) == "table" and not cached.pending then return cached end
-  if type(cached) == "table" and cached.pending then
-    if on_update then cached.callbacks[callback_key] = on_update end
-    return nil
-  end
-
-  ts_context_cache[cache_key] = {
-    pending = true,
-    callbacks = on_update and { [callback_key] = on_update } or {},
-  }
-  git_data().compute_hunk_context_async(filename, line, function(context)
-    local pending = ts_context_cache and ts_context_cache[cache_key]
-    local callbacks = type(pending) == "table" and pending.callbacks or {}
-    ts_context_cache[cache_key] = context or false
-    for _, callback in pairs(callbacks) do
-      local ok, err = pcall(callback, context)
-      if not ok then notify_error("Tree-sitter context update failed: " .. tostring(err)) end
-    end
-  end)
-  return nil
-end
-
 --- Retrieves or asynchronously computes whole-file Tree-sitter syntax highlighting state.
 ---@param filename string Target file path.
 ---@param callback_key string Unique cache key for listener callback registration.
@@ -484,93 +245,6 @@ local function cached_file_syntax(filename, callback_key, on_update)
     end)
     return nil, true
   end)
-end
-
---- Formats a display label string from a context descriptor.
----@param context ForgeHunkTreeSitterContext|string? Context descriptor or string.
----@return string? label Formatted context label string, or nil.
-local function hunk_context_label(context)
-  if type(context) == "string" then return context end
-  if type(context) == "table" then return context.label end
-  return nil
-end
-
---- Builds a unique string identifier for a context scope interval.
----@param context ForgeHunkTreeSitterContext|string? Context descriptor.
----@return string? key Unique scope interval key, or nil.
-local function hunk_context_scope_key(context)
-  if type(context) ~= "table" then return nil end
-  return ("%s:%d:%d"):format(context.label, context.start_row, context.end_row)
-end
-
---- Compares two contexts for identical scope key equality.
----@param left ForgeHunkTreeSitterContext|string? First context descriptor.
----@param right ForgeHunkTreeSitterContext|string? Second context descriptor.
----@return boolean same True if context scopes are identical.
-local function same_hunk_context_scope(left, right)
-  local left_key = hunk_context_scope_key(left)
-  return left_key ~= nil and left_key == hunk_context_scope_key(right)
-end
-
---- Compares two contexts for identical ancestor scope key equality.
----@param left ForgeHunkTreeSitterContext|string? First context descriptor.
----@param right ForgeHunkTreeSitterContext|string? Second context descriptor.
----@return boolean same True if ancestor scopes are identical.
-local function same_hunk_ancestor_scope(left, right)
-  local left_key = hunk_model.context_ancestor_key(left)
-  return left_key ~= nil and left_key == hunk_model.context_ancestor_key(right)
-end
-
---- Extracts leading whitespace indentation from a text line.
----@param text string? Line text string.
----@return string indent Leading whitespace string.
-local function line_indent(text)
-  return tostring(text or ""):match("^%s*") or ""
-end
-
---- Collects un-prefixed source code line strings visible within diff hunks.
----@param diff_lines string[]|string Diff lines array or text string.
----@return table<string, boolean> visible Set of visible source line strings.
-local function hunk_visible_source_lines(diff_lines)
-  local lines = type(diff_lines) == "table" and diff_lines
-    or vim.split(tostring(diff_lines or ""), "\n", { plain = true })
-  local visible = {}
-  local in_hunk = false
-  for _, diff_line in ipairs(lines) do
-    if diff_line:match("^@@") then
-      in_hunk = true
-    elseif in_hunk then
-      local prefix = diff_line:sub(1, 1)
-      if prefix == " " or prefix == "+" or prefix == "-" then
-        visible[diff_line:sub(2)] = true
-      end
-    end
-  end
-  return visible
-end
-
---- Computes the representative anchor line number for a status view hunk.
----@param hunk table Status hunk descriptor table.
----@return integer? line Representative context line number.
-local function status_hunk_context_line(hunk)
-  if not hunk then return nil end
-  local diff = tostring(hunk.diff or "")
-  local blocks = parse_unified_diff(diff)
-  local parsed_hunk = blocks[1] and blocks[1].hunks and blocks[1].hunks[1] or nil
-  if not parsed_hunk then return hunk.pos end
-  return hunk_first_changed_current_line(parse_hunk_body(parsed_hunk))
-end
-
---- Checks if a diff line falls within the visible row span of an enclosing context scope.
----@param parsed_line ForgeParsedHunkLine Parsed hunk line record.
----@param context ForgeHunkTreeSitterContext|string? Syntax context descriptor.
----@return boolean visible True if line is inside the context scope bounds.
-local function hunk_line_visible_in_context_scope(parsed_line, context)
-  if parsed_line.prefix ~= " " or type(context) ~= "table" then return true end
-  if not parsed_line.new_line then return true end
-  local scope_start = context.start_row + 1
-  local scope_end = context.end_row + 1
-  return parsed_line.new_line >= scope_start and parsed_line.new_line <= scope_end
 end
 
 --- Extracts old or new revision source lines from diff text for patch syntax highlighting.
@@ -1038,8 +712,6 @@ end
 
 -- Public surface (init/hunk_model/render reach these via seams).
 M.file_source_lines = file_source_lines
-M.same_hunk_ancestor_scope = same_hunk_ancestor_scope
-M.status_hunk_context_line = status_hunk_context_line
 M.old_file_syntax_source_lines = old_file_syntax_source_lines
 M.diff_new_side_matches_file = diff_new_side_matches_file
 M.cached_old_file_syntax = cached_old_file_syntax
@@ -1053,15 +725,7 @@ M.clear_treesitter_source_buffers = clear_treesitter_source_buffers
 M.mark_syntax_scratch_buffer = mark_syntax_scratch_buffer
 M.syntax_buffer_filetype = syntax_buffer_filetype
 M.treesitter_line_segments = treesitter_line_segments
-M.hunk_context_from_trees = hunk_context_from_trees
-M.cached_hunk_context = cached_hunk_context
 M.cached_file_syntax = cached_file_syntax
-M.hunk_context_label = hunk_context_label
-M.hunk_context_scope_key = hunk_context_scope_key
-M.same_hunk_context_scope = same_hunk_context_scope
-M.line_indent = line_indent
-M.hunk_visible_source_lines = hunk_visible_source_lines
-M.hunk_line_visible_in_context_scope = hunk_line_visible_in_context_scope
 M.diff_syntax_source_lines = diff_syntax_source_lines
 M.cached_diff_syntax = cached_diff_syntax
 M.prewarm_file_diff_syntax = prewarm_file_diff_syntax

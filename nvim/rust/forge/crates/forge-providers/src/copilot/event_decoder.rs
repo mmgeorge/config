@@ -1787,7 +1787,7 @@ impl CopilotEventDecoder {
         writer
             .send_wait(AdapterActivity::Thread {
                 thread_id,
-                event: ThreadEvent::CompactionUpdated(Box::new(update.clone())),
+                event: ThreadEvent::compaction_updated(update.clone()),
             })
             .await?;
         self.compaction.insert(thread.into(), update);
@@ -2647,7 +2647,7 @@ mod native_agent_replay_tests {
                 matches!(
                     event,
                     forge_provider_api::ProviderEvent::Thread {
-                        event: ThreadEvent::CompactionUpdated(_),
+                        event: ThreadEvent::CompactionUpdated { .. },
                         ..
                     }
                 )

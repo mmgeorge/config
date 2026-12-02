@@ -317,7 +317,6 @@ function ModelPicker.open(options)
   end)
 end
 
-ModelPicker._format_token_count = format_token_count
 ModelPicker._column_layout = column_layout
 
 return ModelPicker

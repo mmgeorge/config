@@ -486,7 +486,7 @@ impl TurnInput {
     /// Reclassify ordinary user input without dropping restart steering or other turn context.
     pub fn retype_user_message(&mut self, kind: impl FnOnce(PromptInput) -> TurnKind) {
         if let TurnKind::UserMessage { input } = self.kind.as_ref() {
-            self.kind = Box::new(kind(input.clone()));
+            *self.kind = kind(input.clone());
         }
     }
 

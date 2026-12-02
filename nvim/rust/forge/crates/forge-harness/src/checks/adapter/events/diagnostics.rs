@@ -407,8 +407,9 @@ impl DiagnosticSink {
             | AdapterError::Selection(_)
             | AdapterError::Storage(_)
             | AdapterError::Process(_)
+            | AdapterError::InactivityTimeout
             | AdapterError::Timeout => {
-                self.error.get_or_insert_with(|| error.to_string());
+                super::common::record_execution_failure(&mut self.error, error);
             }
         }
     }

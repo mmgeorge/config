@@ -123,6 +123,7 @@ pub(crate) fn collect(
             timing.source_bytes += source.old.bytes().len() + source.new.bytes().len();
             let started = Instant::now();
             let key = retain.then(|| AnalysisKey {
+                matcher: forge_diff::cache::MatcherKey::Lines,
                 old: source.old.identity(),
                 new: source.new.identity(),
             });

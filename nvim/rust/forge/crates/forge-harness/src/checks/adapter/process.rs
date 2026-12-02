@@ -16,6 +16,8 @@ const STDERR_LIMIT: usize = 16 * 1024;
 
 /// Launch child trees with one command's cancellation, absolute deadline, and log.
 pub struct AdapterProcesses {
+    pub(in crate::checks) watchdog: crate::checks::watchdog::CheckWatchdog,
+    category: crate::checks::CheckCategory,
     cancelled: watch::Receiver<bool>,
     deadline: Instant,
     log: PathBuf,
@@ -24,8 +26,15 @@ pub struct AdapterProcesses {
 
 impl AdapterProcesses {
     /// Create a launcher from the supervisor's execution resources.
-    pub fn new(cancelled: watch::Receiver<bool>, deadline: Instant, log: PathBuf) -> Self {
+    pub fn new(
+        category: crate::checks::CheckCategory,
+        cancelled: watch::Receiver<bool>,
+        deadline: Instant,
+        log: PathBuf,
+    ) -> Self {
         Self {
+            watchdog: crate::checks::watchdog::CheckWatchdog::new(),
+            category,
             cancelled,
             deadline,
             log,
@@ -109,6 +118,8 @@ impl AdapterProcesses {
         let log_stdout = spec.log_stdout;
         let mut cancelled = self.cancelled.clone();
         let deadline = self.deadline;
+        let category = self.category;
+        let watchdog = self.watchdog.clone();
         let (stop, mut stopped) = watch::channel(false);
         let (send, recv) = mpsc::channel(16);
         let worker = tokio::spawn(async move {
@@ -121,6 +132,11 @@ impl AdapterProcesses {
             };
             tokio::pin!(input);
             let operation = async {
+                let mut exit = if category == crate::checks::CheckCategory::Test {
+                    child.wait_with_job_cleanup()
+                } else {
+                    child.wait()
+                };
                 let mut stdout_buffer = [0; READ_SIZE];
                 let mut stderr_buffer = [0; READ_SIZE];
                 let mut stderr_tail = StderrTail::default();
@@ -139,6 +155,9 @@ impl AdapterProcesses {
                         biased;
                         _ = cancellation(&mut cancelled, &mut stopped) => return Err(AdapterError::Cancelled),
                         _ = tokio::time::sleep_until(deadline) => return Err(AdapterError::Timeout),
+                        result = &mut exit, if status.is_none() => {
+                            status = Some(result.map_err(AdapterError::Process)?);
+                        }
                         result = &mut input, if !input_done => {
                             result.map_err(AdapterError::Process)?;
                             input_done = true;
@@ -150,6 +169,7 @@ impl AdapterProcesses {
                             let count = result.map_err(AdapterError::Process)?;
                             stdout_done = count == 0;
                             if count > 0 {
+                                watchdog.update();
                                 stdout_log.write_all(&stdout_buffer[..count]).await.map_err(AdapterError::Storage)?;
                                 if log_stdout { log.write_all(&stdout_buffer[..count]).await.map_err(AdapterError::Storage)?; }
                                 pending = Some(stdout_buffer[..count].to_vec());
@@ -159,13 +179,11 @@ impl AdapterProcesses {
                             let count = result.map_err(AdapterError::Process)?;
                             stderr_done = count == 0;
                             if count > 0 {
+                                watchdog.update();
                                 stderr_tail.append(&stderr_buffer[..count]);
                                 stderr_log.write_all(&stderr_buffer[..count]).await.map_err(AdapterError::Storage)?;
                                 log.write_all(&stderr_buffer[..count]).await.map_err(AdapterError::Storage)?;
                             }
-                        }
-                        result = child.wait(), if status.is_none() => {
-                            status = Some(result.map_err(AdapterError::Process)?);
                         }
                     }
                 }
@@ -376,6 +394,68 @@ async fn cancellation(cancelled: &mut watch::Receiver<bool>, stopped: &mut watch
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    const JOB_FIXTURE: &str = "checks::adapter::process::tests::job_fixture";
+
+    /// Run as a test CLI that exits with one live descendant sharing its output pipes.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "subprocess fixture for test_runner_collects_job_on_exit"]
+    fn job_fixture() {
+        let Ok(role) = std::env::var("FORGE_TEST_JOB_FIXTURE") else {
+            return;
+        };
+        if role == "child" {
+            loop {
+                std::thread::park();
+            }
+        }
+        let exit_code = role.parse::<i32>().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", JOB_FIXTURE])
+            .env("FORGE_TEST_JOB_FIXTURE", "child")
+            .spawn()
+            .unwrap();
+        std::fs::write("child.pid", child.id().to_string()).unwrap();
+        eprintln!("runner finished");
+        std::process::exit(exit_code);
+    }
+
+    /// Preserve both exit outcomes and collect a child whose inherited pipes would stay open.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn test_runner_collects_job_on_exit() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let program = std::env::current_exe()?;
+        let args = ["--ignored", "--exact", JOB_FIXTURE, "--nocapture"].map(String::from);
+        let (_cancel, receiver) = watch::channel(false);
+        let processes = AdapterProcesses::new(
+            crate::checks::CheckCategory::Test,
+            receiver,
+            Instant::now() + std::time::Duration::from_secs(5),
+            directory.path().join("run.log"),
+        );
+        for exit_code in [0, 23] {
+            let env = [("FORGE_TEST_JOB_FIXTURE".to_owned(), exit_code.to_string())];
+            let mut runner = processes
+                .spawn(ProcessSpec {
+                    program: program.to_str().unwrap(),
+                    args: &args,
+                    directory: directory.path(),
+                    env: &env,
+                    stdin: None,
+                    log_stdout: true,
+                })
+                .await?;
+            let collected = runner.collect().await?;
+            assert_eq!(collected.exit.code, Some(exit_code));
+            assert!(collected.stderr().contains("runner finished"));
+            let child = std::fs::read_to_string(directory.path().join("child.pid"))?.parse()?;
+            assert!(forge_shell::process_tree::identity(child)?.is_none());
+        }
+        Ok(())
+    }
 
     /// Keep only this invocation's latest diagnostics and count discarded raw bytes.
     #[test]

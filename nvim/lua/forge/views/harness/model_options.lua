@@ -114,8 +114,9 @@ end
 ---@return string
 function M.thinking(model, effort)
   if effort and effort ~= "default" then return effort end
-  local default_reasoning = model and model.default_reasoning
-  if default_reasoning and vim.tbl_contains(model.reasoning or {}, default_reasoning) then return default_reasoning end
+  if model and model.default_reasoning and vim.tbl_contains(model.reasoning or {}, model.default_reasoning) then
+    return model.default_reasoning
+  end
   return "default"
 end
 

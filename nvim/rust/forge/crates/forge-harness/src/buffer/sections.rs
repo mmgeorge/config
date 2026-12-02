@@ -1168,6 +1168,7 @@ fn prefix(source: &BufferBlock, budget: &PageQuota) -> Result<BufferBlock> {
                 .as_ref()
                 .filter(|status| status.row < rows.len())
                 .cloned(),
+            steering_input_ids: metadata.steering_input_ids.clone(),
             node: metadata.node.clone(),
             content_node: metadata.content_node.clone(),
             section: metadata.section.clone(),

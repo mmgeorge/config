@@ -298,6 +298,42 @@ fn resuming_prompt_runs_before_a_steer_the_stop_returned() -> Result<()> {
     Ok(())
 }
 
+/// Interrupt puts captured steering before follow-ups and leaves delivery enabled.
+#[test]
+fn interrupt_prioritizes_only_the_selected_steering() -> Result<()> {
+    let input = SessionInputQueue::default();
+    input.apply(submit("follow-up"))?;
+    for id in ["other", "selected"] {
+        let mut operation = submit(id);
+        if let InputAction::Submit { message } = &mut operation.action {
+            message.intent = InputIntent::Auto;
+        }
+        input.apply(operation)?;
+    }
+    let pending = crate::exchange::command::InputId::new("selected")?;
+    let acknowledged = InputDraft {
+        id: "acknowledged".into(),
+        text: "Already acknowledged".into(),
+        purpose: InputPurpose::User,
+        attachments: Vec::new(),
+        config: None,
+        intent: InputIntent::Auto,
+    };
+    let report = input.stop_and_send_steering("interrupt", None, &[pending], vec![acknowledged])?;
+    let snapshot = report.snapshot.unwrap();
+    assert!(!snapshot.suspended);
+    assert_eq!(
+        snapshot
+            .messages
+            .iter()
+            .map(|message| message.id.as_str())
+            .collect::<Vec<_>>(),
+        ["acknowledged", "selected", "other", "follow-up"]
+    );
+    assert_eq!(snapshot.control_operation_id.as_deref(), Some("interrupt"));
+    Ok(())
+}
+
 /// A user prompt that fails delivery pauses the queue, so the queue says it is held.
 ///
 /// A failed entry stays first and blocks every later follow-up until it is retried, but the queue

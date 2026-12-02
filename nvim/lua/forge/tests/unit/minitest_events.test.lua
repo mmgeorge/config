@@ -25,19 +25,6 @@ T["groups_parametrized_entries_and_keeps_failure_locations"] = function()
   eq(output[2].failures, {{ message = "entry | variant one: assertion failed", path = "nvim/lua/forge/client.lua", line = 12 }})
 end
 
-T["timeout_finishes_only_the_running_entry_once"] = function()
-  local output = {}
-  local cases = {{ desc = { "file", "entry" }, exec = { state = "Executing test", fails = {} } }}
-  local reporter = events.new(cases, "test.lua", function(event) output[#output + 1] = event end, function() return 0 end)
-  reporter:timeout()
-  eq(#output, 0)
-  reporter:update(1)
-  reporter:timeout()
-  reporter:timeout()
-  eq(#output, 2)
-  eq(output[2].status, "timed_out")
-end
-
 T["passing_entry_emits_one_terminal_result"] = function()
   local output = {}
   local cases = {{ desc = { "file", "entry" }, exec = { state = "Executing test", fails = {} } }}
@@ -45,7 +32,7 @@ T["passing_entry_emits_one_terminal_result"] = function()
   reporter:update(1)
   cases[1].exec.state = "Pass with notes"
   reporter:update(1)
-  reporter:timeout()
+  reporter:update(1)
   eq(#output, 2)
   eq(output[2].status, "passed")
 end

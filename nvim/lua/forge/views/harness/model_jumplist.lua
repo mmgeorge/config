@@ -12,6 +12,18 @@ local M = {}
 ---@field service_tier string
 ---@field context_window? string
 
+---@class ForgeModelJumplistOptions
+---@field host table
+---@field provider string
+---@field model_list ForgeHarnessModel[]
+---@field current_model? string
+---@field current_speed? string
+---@field current_context? string
+---@field capability? table
+---@field is_current fun(): boolean
+---@field on_close fun()
+---@field on_select fun(entry: ForgeModelJump)
+
 --- Share an outstanding read so rapid effort keypresses resolve in input order.
 ---@type table<string, (fun(entries: ForgeModelJump[]?, failure: string?))[]>
 local pending = {}
@@ -47,7 +59,7 @@ function M.adjacent(entries, selection, direction)
 end
 
 --- Edit the provider preference through the session's model catalog.
----@param options {host: table, provider: string, model_list: ForgeHarnessModel[], current_model: string?, current_speed: string?, current_context: string?, capability: table?, is_current: fun(): boolean, on_close: fun(), on_select: fun(entry: ForgeModelJump)}
+---@param options ForgeModelJumplistOptions
 function M.open(options)
   lifetime = lifetime + 1
   local owner = "harness-model-jumplist-" .. lifetime

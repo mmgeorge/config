@@ -224,7 +224,7 @@ pub enum SessionPhase {
         /// The newest running root tool, with a count when other calls overlap it.
         #[serde(skip_serializing_if = "Option::is_none")]
         running_tool: Option<String>,
-        execution: Option<ExecutionStatus>,
+        execution: Option<Box<ExecutionStatus>>,
     },
     AwaitingInput {
         owner: ElicitationOwner,
@@ -360,11 +360,11 @@ impl ExecutionStatusSnapshot {
             };
         }
         if let SessionPhase::Working { execution, .. } = status {
-            *execution = Some(ExecutionStatus {
+            *execution = Some(Box::new(ExecutionStatus {
                 id: self.id.clone(),
                 phase: self.phase,
                 progress: self.progress.clone(),
-            });
+            }));
         }
     }
 }

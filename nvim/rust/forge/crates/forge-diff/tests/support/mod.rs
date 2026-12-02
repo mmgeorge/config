@@ -5,6 +5,7 @@ use forge_diff::raw::RawDiff;
 pub fn retain(diff: RawDiff) -> AnalysisHandle {
     let mut cache = AnalysisCache::new(CacheLimits::default());
     let key = AnalysisKey {
+        matcher: forge_diff::cache::MatcherKey::Lines,
         old: diff.source().old.identity(),
         new: diff.source().new.identity(),
     };

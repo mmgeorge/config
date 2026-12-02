@@ -9,10 +9,12 @@ use tokio::sync::{Notify, watch};
 
 use crate::cache::{
     AnalysisBytes, AnalysisHandle, AnalysisKey, AnalysisReservation, AnalysisStore, CacheError,
-    CacheLimits, CacheUsage,
+    CacheLimits, CacheUsage, MatcherKey,
 };
-use crate::raw::{RawDiff, RawHunk, compute_hunks};
-use crate::source::SourcePair;
+use crate::declaration_change::DeclarationPartition;
+use crate::raw::{PartitionError, RawDiff, RawHunk, compute_hunks, compute_partitioned_hunks};
+use crate::source::{Representation, SourceError, SourcePair};
+use crate::syntax::{LanguageCapability, SyntaxError, SyntaxHandle};
 use crate::workers::{
     AnalysisPool, PoolError, PoolLimits, PoolUsage, WorkBudget, WorkPriority, WorkStop, WorkTicket,
 };
@@ -24,6 +26,58 @@ pub const MAX_ANALYSIS_CONSUMERS: usize = 64;
 pub struct DiffRequest {
     pub source: SourcePair,
     pub priority: WorkPriority,
+    /// Requested comparison strategy.
+    pub matcher: DiffMatcher,
+}
+
+/// Select line matching or declare the syntax snapshots used to partition it.
+#[derive(Clone)]
+pub enum DiffMatcher {
+    /// Match lines across the complete comparison.
+    Lines,
+    /// Match within declaration boundaries from the exact source pair.
+    Declarations {
+        /// Baseline syntax.
+        old: SyntaxHandle,
+        /// Proposed syntax.
+        new: SyntaxHandle,
+    },
+}
+
+impl DiffMatcher {
+    fn for_source(
+        source: &SourcePair,
+        old: Option<SyntaxHandle>,
+        new: Option<SyntaxHandle>,
+    ) -> Self {
+        match (old, new) {
+            (Some(old), Some(new))
+                if old.source_identity() == source.old.identity()
+                    && new.source_identity() == source.new.identity()
+                    && old.language() == new.language()
+                    && old.source_identity().representation != Representation::DisplayOnly
+                    && new.source_identity().representation != Representation::DisplayOnly
+                    && old.language().has_query(LanguageCapability::Declarations) =>
+            {
+                Self::Declarations { old, new }
+            }
+            _ => Self::Lines,
+        }
+    }
+
+    fn normalize(self, source: &SourcePair) -> Self {
+        match self {
+            Self::Lines => Self::Lines,
+            Self::Declarations { old, new } => Self::for_source(source, Some(old), Some(new)),
+        }
+    }
+
+    fn key(&self) -> MatcherKey {
+        match self {
+            Self::Lines => MatcherKey::Lines,
+            Self::Declarations { old, .. } => MatcherKey::Declarations(old.language()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,6 +90,8 @@ pub enum EngineError {
     WorkerFailed,
     Pool(PoolError),
     Cache(CacheError),
+    /// A declaration cut lies outside its source or preceding boundary.
+    Partition(SourceError),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -51,12 +107,15 @@ pub struct EngineShutdown {
     pub unfinished_workers: usize,
 }
 
+type ComputeDiff =
+    dyn Fn(SourcePair, DiffMatcher, &WorkBudget) -> Result<RawDiff, EngineError> + Send + Sync;
+
 pub struct DiffEngine {
     state: Mutex<EngineState>,
     completed: Notify,
     max_jobs: usize,
     pool: Arc<AnalysisPool>,
-    compute: Arc<dyn Fn(SourcePair) -> RawDiff + Send + Sync>,
+    compute: Arc<ComputeDiff>,
 }
 
 struct EngineState {
@@ -84,6 +143,7 @@ struct AnalysisInterest {
 struct AnalysisWork {
     // Drop input bytes before the completion guard releases their reservation.
     source: SourcePair,
+    matcher: DiffMatcher,
     completion: AnalysisCompletion,
 }
 
@@ -122,7 +182,7 @@ impl DiffEngine {
             completed: Notify::new(),
             max_jobs,
             pool,
-            compute: Arc::new(compute_hunks),
+            compute: Arc::new(compute_comparison),
         })
     }
 
@@ -149,14 +209,37 @@ impl DiffEngine {
         }
     }
 
+    /// Compare exact sources with their registered declaration strategy when both handles agree.
+    pub async fn compare_with_syntax(
+        self: &Arc<Self>,
+        source: SourcePair,
+        old: Option<SyntaxHandle>,
+        new: Option<SyntaxHandle>,
+        priority: WorkPriority,
+    ) -> Result<AnalysisHandle, EngineError> {
+        let matcher = DiffMatcher::for_source(&source, old, new);
+        self.compare(DiffRequest {
+            source,
+            priority,
+            matcher,
+        })
+        .await
+    }
+
     async fn compare_admitted(
         self: &Arc<Self>,
         request: DiffRequest,
     ) -> Result<AnalysisHandle, EngineError> {
-        let DiffRequest { source, priority } = request;
+        let DiffRequest {
+            source,
+            priority,
+            matcher,
+        } = request;
+        let matcher = matcher.normalize(&source);
         let key = AnalysisKey {
             old: source.old.identity(),
             new: source.new.identity(),
+            matcher: matcher.key(),
         };
         // Admit one immutable job or join its existing consumers.
         let (interest, mut result, work) = {
@@ -169,6 +252,7 @@ impl DiffEngine {
             }
             if let Some(job) = state.job.get(&key) {
                 drop(source);
+                drop(matcher);
                 job.consumer
                     .try_update(Ordering::AcqRel, Ordering::Acquire, |consumer| {
                         (consumer > 0 && consumer < MAX_ANALYSIS_CONSUMERS).then(|| consumer + 1)
@@ -211,6 +295,7 @@ impl DiffEngine {
                 state.job.insert(key, Arc::clone(&job));
                 let work = AnalysisWork {
                     source,
+                    matcher,
                     completion: AnalysisCompletion {
                         engine: Arc::clone(self),
                         key,
@@ -325,9 +410,10 @@ impl AnalysisWork {
     fn run(mut self) {
         let outcome = if self.completion.job.consumer.load(Ordering::Acquire) == 0 {
             drop(self.source);
+            drop(self.matcher);
             Err(EngineError::Cancelled)
         } else {
-            Ok((self.completion.engine.compute)(self.source))
+            (self.completion.engine.compute)(self.source, self.matcher, &self.completion.budget)
         };
         let outcome = match self.completion.budget.check() {
             Ok(()) => outcome,
@@ -400,5 +486,183 @@ pub fn reservation_bytes(source: &SourcePair) -> AnalysisBytes {
     AnalysisBytes {
         source: source_bytes,
         result: std::mem::size_of::<RawDiff>() + hunk_capacity * std::mem::size_of::<RawHunk>(),
+    }
+}
+
+fn compute_comparison(
+    source: SourcePair,
+    matcher: DiffMatcher,
+    budget: &WorkBudget,
+) -> Result<RawDiff, EngineError> {
+    budget.check().map_err(engine_stop)?;
+    let DiffMatcher::Declarations { old, new } = matcher else {
+        return Ok(compute_hunks(source));
+    };
+    let partition =
+        DeclarationPartition::between(&old, &new, budget).map_err(|error| match error {
+            SyntaxError::Cancelled => EngineError::Cancelled,
+            SyntaxError::Deadline => EngineError::Deadline,
+            _ => EngineError::WorkerFailed,
+        })?;
+    budget.check().map_err(engine_stop)?;
+    match partition {
+        Some(partition) => {
+            compute_partitioned_hunks(source, &partition, budget).map_err(|error| match error {
+                PartitionError::Source(error) => EngineError::Partition(error),
+                PartitionError::Stopped(reason) => engine_stop(reason),
+            })
+        }
+        None => Ok(compute_hunks(source)),
+    }
+}
+
+fn engine_stop(reason: WorkStop) -> EngineError {
+    match reason {
+        WorkStop::Cancelled => EngineError::Cancelled,
+        WorkStop::Deadline => EngineError::Deadline,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    use super::*;
+    use crate::source::SourceVersion;
+    use crate::syntax::{SyntaxEngine, SyntaxLanguage, SyntaxRequest};
+
+    fn pair(before: &str, after: &str) -> SourcePair {
+        let version = |text: &str| {
+            SourceVersion::new(text.as_bytes().to_owned(), Representation::Raw).unwrap()
+        };
+        SourcePair {
+            old: version(before),
+            new: version(after),
+        }
+    }
+
+    async fn handles(
+        engine: &Arc<DiffEngine>,
+        source: &SourcePair,
+        language: SyntaxLanguage,
+    ) -> (SyntaxHandle, SyntaxHandle) {
+        let syntax = SyntaxEngine::new(engine.analysis_pool());
+        let request = |source| SyntaxRequest {
+            source,
+            language,
+            priority: WorkPriority::Visible,
+            deadline: None,
+        };
+        let (old, new) = tokio::join!(
+            syntax.analyze(request(source.old.clone())),
+            syntax.analyze(request(source.new.clone()))
+        );
+        (old.unwrap(), new.unwrap())
+    }
+
+    #[tokio::test]
+    async fn declaration_requests_coalesce_and_reuse_an_empty_partition_fallback() {
+        let mut engine = DiffEngine::new(Default::default(), 4);
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_worker = Arc::clone(&count);
+        let (allow, allowed) = mpsc::channel();
+        let allowed = Mutex::new(allowed);
+        Arc::get_mut(&mut engine).unwrap().compute = Arc::new(move |source, matcher, budget| {
+            if count_worker.fetch_add(1, Ordering::Relaxed) == 0 {
+                allowed.lock().unwrap().recv().unwrap();
+            }
+            compute_comparison(source, matcher, budget)
+        });
+        let source = pair("const old = 1;\n", "const new = 2;\n");
+        let (before, after) = handles(&engine, &source, SyntaxLanguage::Typescript).await;
+        let compare = || {
+            engine.compare_with_syntax(
+                source.clone(),
+                Some(before.clone()),
+                Some(after.clone()),
+                WorkPriority::Visible,
+            )
+        };
+        let mut first = Box::pin(compare());
+        let mut joining = Box::pin(compare());
+        for pending in [&mut first, &mut joining] {
+            tokio::select! {
+                biased;
+                _ = pending => panic!("the admitted worker still holds its result"),
+                _ = std::future::ready(()) => {}
+            }
+        }
+        allow.send(()).unwrap();
+        let (first, joined) = tokio::join!(first, joining);
+        assert_eq!(first.unwrap().hunks()[0].id, joined.unwrap().hunks()[0].id);
+        let cached = compare().await.unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+
+        let lines = engine
+            .compare(DiffRequest {
+                source: source.clone(),
+                priority: WorkPriority::Visible,
+                matcher: DiffMatcher::Lines,
+            })
+            .await
+            .unwrap();
+        assert_eq!(cached.hunks()[0].id, lines.hunks()[0].id);
+        let (before, after) = handles(&engine, &source, SyntaxLanguage::Javascript).await;
+        engine
+            .compare_with_syntax(source, Some(before), Some(after), WorkPriority::Visible)
+            .await
+            .unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn cancelling_partition_work_does_not_publish_an_analysis() {
+        let mut engine = DiffEngine::new(Default::default(), 4);
+        let (entered, entry) = tokio::sync::oneshot::channel();
+        let entered = Mutex::new(Some(entered));
+        let (allow, allowed) = mpsc::channel();
+        let allowed = Mutex::new(allowed);
+        Arc::get_mut(&mut engine).unwrap().compute = Arc::new(move |source, matcher, budget| {
+            let DiffMatcher::Declarations { old, new } = matcher else {
+                panic!("syntax should select a declaration comparison");
+            };
+            let partition = DeclarationPartition::between(&old, &new, budget)
+                .unwrap()
+                .unwrap();
+            entered.lock().unwrap().take().unwrap().send(()).unwrap();
+            allowed.lock().unwrap().recv().unwrap();
+            compute_partitioned_hunks(source, &partition, budget).map_err(|error| match error {
+                PartitionError::Source(error) => EngineError::Partition(error),
+                PartitionError::Stopped(reason) => engine_stop(reason),
+            })
+        });
+        let source = pair("fn a() { old(); }\n", "fn a() { new(); }\n");
+        let key = AnalysisKey {
+            old: source.old.identity(),
+            new: source.new.identity(),
+            matcher: MatcherKey::Declarations(SyntaxLanguage::Rust),
+        };
+        let (old, new) = handles(&engine, &source, SyntaxLanguage::Rust).await;
+        let mut pending = Box::pin(engine.compare_with_syntax(
+            source,
+            Some(old),
+            Some(new),
+            WorkPriority::Visible,
+        ));
+        tokio::select! {
+            _ = &mut pending => panic!("the admitted worker still holds its result"),
+            entered = entry => entered.unwrap(),
+        };
+        let ticket = engine.state.lock().unwrap().job[&key]
+            .schedule
+            .lock()
+            .unwrap()
+            .ticket
+            .clone();
+        drop(pending);
+        allow.send(()).unwrap();
+        ticket.completed().await;
+        assert!(engine.state.lock().unwrap().cache.get(key).is_none());
     }
 }

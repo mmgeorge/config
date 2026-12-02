@@ -1,7 +1,7 @@
-use tree_sitter::{Node, Parser};
+use tree_sitter::Parser;
 
 use super::declaration::declaration_surrogate;
-use super::{ConfigurationFormat, DeclarationOverview, SyntaxError, SyntaxLanguage};
+use super::{ConfigurationFormat, DeclarationOverview, LanguageSpec, SyntaxError};
 
 /// Locates a declaration body in the disposable inspection text.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -30,12 +30,9 @@ impl DeclarationFolding {
         }
         let language = DeclarationOverview::language(path)
             .ok_or_else(|| SyntaxError::Language(path.into()))?;
-        if !matches!(
-            language,
-            SyntaxLanguage::Rust | SyntaxLanguage::Typescript | SyntaxLanguage::Tsx
-        ) {
+        let Some(spec) = LanguageSpec::of(language) else {
             return Ok(Vec::new());
-        }
+        };
         let mut parser = Parser::new();
         parser
             .set_language(&language.grammar())
@@ -44,66 +41,43 @@ impl DeclarationFolding {
         let tree = parser
             .parse(&source, None)
             .ok_or_else(|| SyntaxError::Query("declaration fold parsing was cancelled".into()))?;
-        let mut folds = Vec::new();
-        collect(
-            tree.root_node(),
-            &text.lines().collect::<Vec<_>>(),
-            &mut folds,
-        );
-        Ok(folds)
-    }
-}
-
-fn collect(node: Node<'_>, lines: &[&str], folds: &mut Vec<DeclarationFold>) {
-    if matches!(
-        node.kind(),
-        "struct_item"
-            | "enum_item"
-            | "impl_item"
-            | "trait_item"
-            | "mod_item"
-            | "class_declaration"
-            | "abstract_class_declaration"
-            | "class"
-            | "interface_declaration"
-            | "enum_declaration"
-            | "internal_module"
-    ) && let Some(body) = node.child_by_field_name("body")
-    {
-        let start = body.start_position().row;
-        let end = body.end_position().row;
-        if start < end
-            && lines
-                .get(start)
-                .is_some_and(|line| line.trim_end().ends_with('{'))
-            && lines
-                .get(end)
-                .is_some_and(|line| line.trim_start().starts_with('}'))
-        {
-            let mut heading = node.start_position().row;
-            let mut preceding = node.prev_named_sibling();
-            while let Some(previous) = preceding {
-                if !matches!(
-                    previous.kind(),
-                    "attribute_item" | "line_comment" | "block_comment" | "comment"
-                ) || previous.end_position().row + 1 < heading
+        let offsets = std::iter::once(0)
+            .chain(source.match_indices('\n').map(|(offset, _)| offset + 1))
+            .collect::<Vec<_>>();
+        let lines = text.lines().collect::<Vec<_>>();
+        let entries =
+            super::structure::declarations(tree.root_node(), &source, language, &offsets, true);
+        let folds = entries
+            .into_iter()
+            .filter_map(|entry| {
+                let body = entry.body_bytes?;
+                let closed = entry.fold_closed?;
+                let row = |byte| {
+                    offsets
+                        .partition_point(|&offset| offset <= byte)
+                        .saturating_sub(1)
+                };
+                let start = row(body.start);
+                let end = row(body.end);
+                if start >= end
+                    || !lines
+                        .get(start)
+                        .is_some_and(|line| line.trim_end().ends_with('{'))
+                    || !lines
+                        .get(end)
+                        .is_some_and(|line| line.trim_start().starts_with(&spec.block_close))
                 {
-                    break;
+                    return None;
                 }
-                heading = previous.start_position().row;
-                preceding = previous.prev_named_sibling();
-            }
-            folds.push(DeclarationFold {
-                heading,
-                start,
-                end,
-                closed: node.kind() == "enum_item",
-                collapsed_suffix: format!("...{}", lines[end].trim_start()),
-            });
-        }
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        collect(child, lines, folds);
+                Some(DeclarationFold {
+                    heading: entry.start_line - 1,
+                    start,
+                    end,
+                    closed,
+                    collapsed_suffix: format!("...{}", lines[end].trim_start()),
+                })
+            })
+            .collect();
+        Ok(folds)
     }
 }

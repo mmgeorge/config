@@ -22,7 +22,7 @@ The transcript's Tree-sitter highlighter uses the installed Markdown highlight q
 
 The writer captures every attached window's cursor and viewport immediately before that commit and restores them in the same commit, so movement during preparation is included, and no snapshot crosses an asynchronous boundary. In Visual or Select mode it also captures the anchor and restores both endpoints with their type and direction, clamping each independently, so a replacement cannot extend a selection into appended rows. A replica with `preserve_topline` retains the top row's source identity separately from the cursor. Harness uses it so removing progress below the top row does not move an unchanged prompt down with the cursor.
 
-The replica's `before_commit` and `after_commit` callbacks run at that same boundary. Harness uses them to save outgoing timeline views and align status spacing, without overriding cursor restoration.
+The replica's `before_commit` callback runs at that same boundary. Harness uses it to save outgoing timeline views.
 
 Harness applies presentation-level navigation after successful transcript, status,
 and asynchronous Markdown decoration publication. Navigation checks the current

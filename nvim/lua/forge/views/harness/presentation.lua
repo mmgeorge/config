@@ -7,7 +7,6 @@ local diagnostic = require("forge.views.harness.diagnostic")
 local buffer_view = require("forge.buffer_view")
 local layout = require("forge.views.harness.layout")
 local exchange_preview_namespace = vim.api.nvim_create_namespace("forge.harness.exchange_preview")
-local submitted_prompt_namespace = vim.api.nvim_create_namespace("forge.harness.submitted_prompt")
 
 ---@class ForgeHarnessExchangePreview
 ---@field show fun(exchange_id: string?, height: integer)
@@ -84,49 +83,6 @@ function M.open(options, callback)
     return not owner.closed and host_owner_current()
       and client.host_is_accepting() and options.is_alive()
   end
-  local submitted_prompt
-  function owner.clear_submitted_prompt()
-    if not submitted_prompt then return end
-    submitted_prompt = nil
-    if vim.api.nvim_buf_is_valid(options.transcript_buffer) then
-      vim.api.nvim_buf_clear_namespace(options.transcript_buffer, submitted_prompt_namespace, 0, -1)
-    end
-  end
-  local function render_submitted_prompt(check_history)
-    if not submitted_prompt then return end
-    local transcript = owner.transcript
-    if check_history then
-      for _, block in pairs(transcript.block) do
-        if block.metadata.prompt_input_id == submitted_prompt.id then
-          owner.clear_submitted_prompt()
-          return
-        end
-      end
-    end
-    local row = vim.api.nvim_buf_line_count(transcript.buffer) - 1
-    vim.api.nvim_buf_set_extmark(transcript.buffer, submitted_prompt_namespace, row, 0, {
-      id = 1, virt_lines = submitted_prompt.lines, right_gravity = false,
-    })
-  end
-  ---Echo an idle send without changing the host-owned text, revision, or turn state.
-  ---@param message {id: string, text: string}
-  function owner.show_submitted_prompt(message)
-    if not alive() or owner.failure or not owner.ready or owner.selecting or owner.timeline_key ~= "main"
-      or submitted_prompt then return false end
-    local lines = {}
-    for index, line in ipairs(vim.split(message.text, "\n", { plain = true })) do
-      lines[index] = index == 1 and { { "● ", "ForgeHarnessPrompt" }, { line } } or { { "  " .. line } }
-    end
-    submitted_prompt = { id = message.id, lines = lines }
-    render_submitted_prompt()
-    for window in pairs(owner.views) do
-      if vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == options.transcript_buffer then
-        -- Include the preview below the last addressable row when the transcript fills the window.
-        layout.position_tail(options.transcript_buffer, window, vim.api.nvim_win_get_height(window))
-      end
-    end
-    return true
-  end
   local function notice(message)
     if options.notice then options.notice(message) end
   end
@@ -134,7 +90,6 @@ function M.open(options, callback)
   local flush_staging
   local flush_diff
   local function fail(message)
-    owner.clear_submitted_prompt()
     if startup then startup.finish("failed", { error = tostring(message) }) end
     local previous = owner.failure
     owner.failure = tostring(message) .. (owner.session_missing and ". The Harness session no longer exists."
@@ -406,7 +361,6 @@ function M.open(options, callback)
       owner.timeline_view[owner.save_timeline] = saved
       owner.save_timeline = nil
     end,
-    after_commit = function() render_submitted_prompt(true) end,
     recover = function() recovery(owner.transcript) end })
   local status_options = {
     transcript = owner.transcript, transcript_window = options.transcript_window,
@@ -1272,7 +1226,6 @@ function M.open(options, callback)
       if failure then notice(failure) flush_staging() settle(failure) return end
       owner.save_timeline = owner.timeline_key
       owner.timeline_key, owner.restore_timeline = target, target
-      owner.clear_submitted_prompt()
       flush_staging()
       owner.sync()
       settle(nil)
@@ -1305,7 +1258,6 @@ function M.open(options, callback)
 
   function owner.close(close_options)
     if owner.closed then return true end
-    owner.clear_submitted_prompt()
     if startup then startup.finish("closed_before_redraw") end
     local collected = not host_owner_current()
       or not vim.api.nvim_buf_is_valid(options.composer_buffer) or not vim.api.nvim_buf_is_valid(options.transcript_buffer)

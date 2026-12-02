@@ -112,11 +112,13 @@ impl ReferenceContext {
                     focused: None,
                 },
                 &source.declaration_syntax,
-                forge_diff::syntax::DeclarationFilter::ALL,
-                None,
-                &HashSet::new(),
                 None,
                 None,
+                super::design_review::ReviewSelection {
+                    filter: forge_diff::syntax::DeclarationFilter::ALL,
+                    revealed: &HashSet::new(),
+                    body: None,
+                },
             )?
         } else {
             super::review_projection::project(

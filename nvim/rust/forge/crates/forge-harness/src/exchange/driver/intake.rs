@@ -689,35 +689,29 @@ impl ExchangeDriver {
                     }
                 }
             }
+            OwnerEvent::CommandStorageFailed(reason) => {
+                trace.record(
+                    session,
+                    "exchange.command.storage_failed",
+                    serde_json::json!({
+                        "update_step": step, "reason": reason,
+                    }),
+                );
+                self.commands.retention_failed(trace, session, step);
+            }
             OwnerEvent::Command {
-                intent,
+                request,
                 task_admission,
                 messages: output,
                 reply,
             } => {
-                let (received_id, received_command) = match intent.as_ref() {
-                    #[cfg(test)]
-                    CommandIntent::Fresh { id, command } => (id, command),
-                    CommandIntent::Identified(request) => (&request.id, &request.command),
-                };
+                let request = *request;
                 trace.record(session, "exchange.command.received", serde_json::json!({
-                    "command_id":received_id.as_str(),"command":received_command.name(),"update_step":step,
+                    "command_id":request.id.as_str(),"command":request.command.name(),"update_step":step,
                 }));
                 if let Some(output) = output {
                     *messages = Some(output);
                 }
-                #[cfg(not(test))]
-                let CommandIntent::Identified(request) = *intent;
-                #[cfg(test)]
-                let request = match *intent {
-                    CommandIntent::Identified(request) => request,
-                    #[cfg(test)]
-                    CommandIntent::Fresh { id, command } => CommandRequest {
-                        id,
-                        command,
-                        input_control: InputControl::AtExecution,
-                    },
-                };
                 let observed = if self
                     .pending_plan_acceptance
                     .as_ref()

@@ -1343,9 +1343,7 @@ impl ClaudeSessionState {
                 if update {
                     let event = AdapterActivity::Thread {
                         thread_id: operation.sink.scope().thread_id().clone(),
-                        event: ThreadEvent::CompactionUpdated(Box::new(
-                            operation.compaction.clone(),
-                        )),
+                        event: ThreadEvent::compaction_updated(operation.compaction.clone()),
                     };
                     operation.sink.activity_writer().send_wait(event).await?;
                 }

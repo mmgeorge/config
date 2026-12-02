@@ -13,8 +13,8 @@ T["thought_uses_space_after_controls"] = function()
     } } },
   } } } }
   local full = hint.compose(snapshot, {}, commands, 120)
-  MiniTest.expect.equality(full.lines, { "  Working · 42s · <C-c> interrupt │ Reviewing 界界界 diagnostics" })
-  local control = "  Working · 42s · <C-c> interrupt"
+  MiniTest.expect.equality(full.lines, { "  Working · 42s · <C-c> cancel │ Reviewing 界界界 diagnostics" })
+  local control = "  Working · 42s · <C-c> cancel"
   local width = vim.fn.strdisplaywidth(control .. " │ Reviewing 界…")
   local narrow = hint.compose(snapshot, {}, commands, width)
   MiniTest.expect.equality(narrow.lines, { control .. " │ Reviewing 界…" })
@@ -25,7 +25,7 @@ T["thought_uses_space_after_controls"] = function()
   MiniTest.expect.equality(snapshot.block[1].text[2], "Reviewing 界界界 diagnostics")
 end
 
-T["terminal_count_joins_primary_status"] = function()
+T["status_omits_running_terminal_counts"] = function()
   local commands = require("forge.shared.view_command_set").new()
   local hint = require("forge.views.harness.status_hint")
   local snapshot = { block = { { text = { "Working · 42s", "└─ Checking" },
@@ -33,12 +33,9 @@ T["terminal_count_joins_primary_status"] = function()
   local inventory = { supported = true, terminal = { { id = "a" }, { id = "b" }, { id = "c" } } }
   local context = { background_terminals = inventory }
   MiniTest.expect.equality(hint.compose(snapshot, context, commands).lines,
-    { "  Working · 42s · 3 terminals", "  └─ Checking" })
-  inventory.terminal = { { id = "a" } }
-  MiniTest.expect.equality(hint.compose({ block = {} }, context, commands).lines, { "  1 terminal" })
-  inventory.terminal = {}
-  MiniTest.expect.equality(hint.compose(snapshot, context, commands).lines,
     { "  Working · 42s", "  └─ Checking" })
+  inventory.terminal = { { id = "a" } }
+  MiniTest.expect.equality(hint.compose({ block = {} }, context, commands).lines, {})
 end
 
 
@@ -77,22 +74,21 @@ T["agent_thought_stays_on_its_row_and_clips_to_width"] = function()
   MiniTest.expect.equality(cramped.lines[2], "  └─ ⠋ 4s explorer │ 2/2 tools · 1.0 s")
 end
 
-T["notice_follows_the_status_row_ahead_of_staged_input"] = function()
+T["notice_follows_the_status_row_below_staged_input"] = function()
   local commands = require("forge.shared.view_command_set").new()
   local hint = require("forge.views.harness.status_hint")
   local snapshot = { block = {
-    { text = { "Paused" }, metadata = { status = { row = 0, animated = false } } },
-    { text = { "" } },
     { text = { "Queued follow-up inputs", "└─ Then summarize it" } },
+    { text = { "" } },
+    { text = { "Paused" }, metadata = { status = { row = 0, animated = false } } },
   } }
   local content = hint.compose(snapshot, { status_notice = { text = "Provider health is degraded" } }, commands, 80)
-  -- The notice explains the phase row, so staged input below it must not separate the two.
   MiniTest.expect.equality(content.lines, {
-    "  Paused", "  Provider health is degraded", "  ", "  Queued follow-up inputs", "  └─ Then summarize it",
+    "  Queued follow-up inputs", "  └─ Then summarize it", "  ", "  Paused", "  Provider health is degraded",
   })
   MiniTest.expect.equality(content.animated, nil)
   local animated = hint.compose(snapshot, { status_notice = { text = "Reconnecting", animated = true } }, commands, 80)
-  MiniTest.expect.equality(animated.animated, 1)
+  MiniTest.expect.equality(animated.animated, 4)
 end
 
 return T

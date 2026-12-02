@@ -28,4 +28,40 @@ T["recorded review retains argument boundaries and shared diff colors"] = functi
   MiniTest.expect.equality(vim.iter(content):any(function(row) return row.group == "ForgeAddBg" end), true)
 end
 
+T["multi-hunk diff content keeps its rows and highlight spans"] = function()
+  local source = table.concat({
+    "diff --git a/options.nu b/options.nu",
+    "--- a/options.nu",
+    "+++ b/options.nu",
+    "@@ -1,2 +1,3 @@",
+    " existing",
+    "+first",
+    " follows",
+    "@@ -8,2 +9,1 @@",
+    " before",
+    "-last",
+    "",
+  }, "\n")
+  local content = require("forge.views.harness.check_review").diff_content(source)
+  local function row(text, group, spans)
+    return { text = text, group = group, preformatted = true, spans = vim.tbl_map(function(span)
+      return { first = span[1], last = span[2], group = span[3] }
+    end, spans) }
+  end
+  local context = { { 0, 3, "ForgeContextLineNr" }, { 5, 8, "ForgeContextLineNr" } }
+  MiniTest.expect.equality(content, {
+    row("  1    1    existing", "ForgePickerText", context),
+    row("       2  + first", "ForgeAddBg", {
+      { 0, 3, "ForgeAddBg" }, { 3, 5, "ForgeAddBg" }, { 5, 8, "ForgeAddLineNr" },
+      { 8, 10, "ForgeAddBg" }, { 10, 11, "ForgeAddLineNr" }, { 11, 12, "ForgeAddBg" },
+    }),
+    row("  2    3    follows", "ForgePickerText", context),
+    row("  8    9    before", "ForgePickerText", context),
+    row("  9       - last", "ForgeDeleteBg", {
+      { 0, 3, "ForgeDeleteLineNr" }, { 3, 5, "ForgeDeleteBg" }, { 5, 8, "ForgeDeleteBg" },
+      { 8, 10, "ForgeDeleteBg" }, { 10, 11, "ForgeDeleteLineNr" }, { 11, 12, "ForgeDeleteBg" },
+    }),
+  })
+end
+
 return T

@@ -324,6 +324,7 @@ async fn cancelled_parent_ends_its_native_subagent_and_discards_later_output() -
             .execute_command(Command::CancelExchange(CancelExchangeRequest {
                 input: CancelledInputPolicy::Retain,
                 foreground: Default::default(),
+                steering: Vec::new(),
             }))
             .await?;
         tokio::time::timeout(BOUND, settle_exchanges(&controller, &session_id, 1))

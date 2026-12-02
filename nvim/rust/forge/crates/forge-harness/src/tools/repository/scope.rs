@@ -424,6 +424,7 @@ impl RepositoryToolScope {
         let analysis = self
             .diff
             .compare(DiffRequest {
+                matcher: forge_diff::engine::DiffMatcher::Lines,
                 source: SourcePair { old, new },
                 priority: WorkPriority::Foreground,
             })

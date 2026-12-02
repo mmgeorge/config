@@ -127,6 +127,6 @@ When refactoring legacy seams:
 
 1. **Avoid Blanket Token Renames:** Do not use global search-and-replace for seam accessors (such as replacing `owner.` with `M.`). Explicitly map each identifier to prevent shadowing loop variables or parameters.
 2. **Repoint Public Method References:** Ensure internal modules reference moved public methods via their new owning modules rather than the deprecated facade.
-3. **Preserve Test Override Seams:** Route calls to overridable test functions through the module table (`require("...git_data")._collect_items_from_git`) so test mocks and stubs remain active.
+3. **Preserve Test Override Seams:** Route calls to overridable test functions through the module table (`require("forge.git.git_data")._file_diff_and_flags_async`) so test mocks and stubs remain active.
 
 Verify changes with headless test runners and running Neovim RPC sessions as described in [live-nvim-rpc.md](live-nvim-rpc.md).

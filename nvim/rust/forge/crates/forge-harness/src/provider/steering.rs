@@ -155,9 +155,6 @@ pub struct SteerCommand {
     publish_input: bool,
     task_start: Option<crate::exchange::TaskStart>,
     agent_result: Option<forge_provider_api::forge::AgentResult>,
-    /// How the input reached the provider; `complete_with` marks a steer resent as a
-    /// continuation's prompt.
-    delivery: super::session_execution::AcceptedInputDelivery,
 }
 
 /// Defines the active-turn operation carried over the shared provider process.
@@ -270,25 +267,22 @@ impl SteeringLane {
             .as_ref()
             .and_then(SteeringInput::agent_result)
             .cloned();
-        sender
-            .sender
-            .try_send(SteerCommand {
-                _admission: admission,
-                text,
-                attachments,
-                submission: submission.clone(),
-                operation,
-                completion: Some(completion),
-                event_sink: None,
-                publish_input,
-                task_start,
-                agent_result,
-                delivery: super::session_execution::AcceptedInputDelivery::Steering,
-            })
-            .map_err(|_| not_admitted())?;
-        if let Some(submission) = submission {
+        let slot = sender.sender.try_reserve().map_err(|_| not_admitted())?;
+        if let Some(submission) = &submission {
             submission.mark_steering_queued();
         }
+        slot.send(SteerCommand {
+            _admission: admission,
+            text,
+            attachments,
+            submission,
+            operation,
+            completion: Some(completion),
+            event_sink: None,
+            publish_input,
+            task_start,
+            agent_result,
+        });
         response
             .await
             .context("active turn completed before steering input was acknowledged")?
@@ -389,8 +383,6 @@ impl SteerCommand {
         event_sink: HarnessEventSink,
     ) -> Result<(super::retry::RetryAttempt, Option<Self>)> {
         self.event_sink = Some(event_sink);
-        // The provider receives this input as the new invocation's prompt, not as steering.
-        self.delivery = super::session_execution::AcceptedInputDelivery::TurnPrompt;
         let mut operation = Box::pin(operation);
         let result = if let Some(submission) = &self.submission {
             let mut acceptance = submission.acceptance();
@@ -498,6 +490,17 @@ impl SteerCommand {
                     .submission
                     .clone()
                     .context("successful steering requires its journal receipt")?;
+                let record = receipt.record()?;
+                let (scope, delivery) = record
+                    .steering_target()
+                    .context("accepted steering has no recorded delivery target")?;
+                // A deferred input starts a successor invocation. Its journal, rather than
+                // the original receiver's sink, owns the accepted input's transcript boundary.
+                let event_sink = if event_sink.invocation_scope()? == scope {
+                    event_sink
+                } else {
+                    event_sink.successor_invocation_sink(scope)?
+                };
                 let presentation = match self.task_start.take() {
                     Some(start) => super::session_execution::InputPresentation::TaskStarted {
                         start,
@@ -506,18 +509,14 @@ impl SteerCommand {
                     None => {
                         use super::session_execution::InputPresentation;
                         InputPresentation::Message {
-                            turn: receipt.record()?.request.input.turn().clone(),
+                            turn: record.request.input.turn().clone(),
                             text: self.text.clone(),
-                            delivery: self.delivery,
+                            delivery,
                         }
                     }
                 };
                 event_sink
-                    .send_acceptance(
-                        event_sink.invocation_scope()?.clone(),
-                        receipt,
-                        presentation,
-                    )
+                    .send_acceptance(scope.clone(), receipt, presentation)
                     .await?;
                 Ok::<(), anyhow::Error>(())
             }

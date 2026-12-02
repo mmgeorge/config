@@ -71,11 +71,15 @@ Antigravity's `/skills` and `/mcp` show the current resource selection. Press `e
 
 The first startup of a recognized retired layout asks you to run `:ForgeHistoryClear`. The command clears retired history after its owners release it. It keeps a compatible `settings.db`, permission rules, and subagent profiles in place. It moves incompatible settings databases and older provider selection and logging files to `retired-settings/` inside the Harness data directory for manual recovery. If the current settings database needs to be created, Forge starts with defaults for the archived choices. The next Harness start reports the cutover once, in one editor. Later clears preserve `retired-settings/` along with active settings. An unknown layout or corrupt canonical database reports an error.
 
-`harness_session_log` reads newest-first and returns up to 1,000 complete entries
-per page by default. Its optional positive integer `limit` selects another page
-size. Follow `next_cursor` with the same arguments to read older records; the
-reader excludes later appends. The response byte budget does not split log pages
-or large entries. The first request reads only its batch, not the entire retained log.
+Use `harness_session_exchange_list` to follow the conversation or
+`harness_session_search` to find an exchange by prompt text. Then open its messages
+and activity with `harness_session_exchange`. Use the same session and exchange
+IDs in `harness_session_log` to read diagnostics from that exchange's time window.
+Combine this with exact event names in `events` or inclusive Unix millisecond
+bounds in `from_ms` and `to_ms`. The window also includes untagged session events.
+Each page contains up to `limit` complete matches, 1,000 by default. Follow
+`next_cursor` with the same arguments to read older records from the captured
+files. [Debugging Forge](../../contributing/forge/debugging.md#protocol-trace) covers log retention.
 
 Provider cleanup errors show the retained original cause separately from cleanup
 failures when available. Terminal protocol errors identify missing or invalid
@@ -151,6 +155,8 @@ Git actions continue to use native file identities and repository paths.
 
 Unfolding an unloaded file keeps its heading visible until the first diff chunk has
 syntax colors and hunk context. A syntax failure reports the error and still shows the diff.
+An expanded editable file's heading counts the additions and removals in Forge's loaded
+comparison. Those counts can change when matching by declaration exposes moved lines.
 
 Text LFS files show read-only line diffs without syntax highlighting or semantic
 declaration grouping. Forge resolves pointers from local LFS storage and supports
@@ -601,6 +607,8 @@ Rust code fences in the Harness transcript display four-space indentation levels
 as two spaces. Copying the code preserves its source indentation.
 
 Long prompts and responses fold to a preview of up to three display lines.
+Each exchange shows one answer. Earlier answers within that exchange appear as
+commentary, and an empty reply leaves the latest answer visible.
 Response previews omit trailing blank lines and keep blank lines between text.
 Prompts fold when sent, and the two latest prior responses stay open during the
 current exchange. Submitting another prompt folds the third-to-last response.
@@ -870,14 +878,13 @@ off to the next queued message, and that message keeps its status row until its 
 turn shows it in the conversation. A prompt sent while nothing is running goes straight
 to the conversation and never appears as a queued message. If Harness cannot start it
 within half a second, as during a stop or a provider restart, it appears in status,
-marked `[submitting]` until Harness confirms it, and stays there until its turn starts.
-A message queued with `Ctrl-Q` appears in status at once, and gains the same mark only if
-Harness has not confirmed it within half a second.
-Check progress, queued messages, pending steering,
-and local notices share the status split. Paused queues remain visible.
-Normal window cycling skips status. Its viewport stays fixed at the first row,
-including during mouse-wheel input. Use `oS` for a scrollable view of full status
-content that exceeds the available screen space.
+and stays there until its turn starts. A message queued with `Ctrl-Q` appears in status at
+once. Either queued row shows `[submitting]` only if the host has yet to acknowledge
+storing the command after half a second. Provider delivery can happen later.
+Pending steering and queued messages appear above **Working** and its spinner.
+Check progress and local notices share the status split. Paused queues remain visible.
+Normal window cycling skips status. The split keeps the phase indicator in view when
+the input sections are tall. Use `oS` for a scrollable view of the full status.
 Delivered messages remain in conversation history.
 Each entry previews only its first line on one display row, with an ellipsis when
 that line exceeds the available width. Editing opens the complete message in the
@@ -902,9 +909,7 @@ completed commentary explicitly.
 Shell-backed tool headings show the underlying command rather than the shell tool
 wrapper, both while running and after completion. Expanding the call retains its
 full arguments. Native tools such as `rg` keep their structured call headings.
-The live status line shows the current phase, elapsed time, and interrupt key.
-When background terminals are running, it includes their count, as in
-`Working · 42s · 3 terminals`.
+The live status line shows the current phase, elapsed time, and Cancel key.
 Elapsed time counts active execution, not wall-clock time: the timer stops while an
 approval or question popup waits for you and resumes when you answer, so the status line
 and the exchange's final duration can read lower than the time since you submitted the
@@ -919,8 +924,9 @@ within two seconds, Forge ends the provider's processes and starts the
 provider again before the next prompt runs. Forge also ends them at once when
 the stopped work includes child agents or background terminals, or a prompt the
 provider had not yet started. A prompt you send in the meantime waits for the
-provider. Checks can still be closing. An ordinary prompt sent
-while a task is paused runs as conversation. **Paused** appears while the
+provider. Checks can still be closing. A paused task stops automatic continuation.
+Prompts you send can still request work with the session's current permissions.
+Use `/task resume` to resume the task workflow. **Paused** appears while the
 session has no foreground work.
 On Windows, a Stop that ends the provider's processes on a Codex, Claude Code, or
 Antigravity turn also ends a shell command's own processes when the provider ran it through the Microsoft Store build of
@@ -931,13 +937,10 @@ that it could not confirm cleanup of the stopped work. A process the command had
 detached from its wrapper before the Stop can keep running.
 Interrupting a turn also stops a Copilot shell command that the turn is still waiting on,
 including the processes the command started, such as `nu -c "sleep 60sec"` under
-Copilot's PowerShell wrapper, and the command leaves the background-terminal count.
+Copilot's PowerShell wrapper.
 Steering does not stop it. A command started in the
-background, or one that outlasted its initial wait, keeps running across turns; stop
-it with `ot`.
-The background-terminal count in the status line follows provider updates, and Harness
-re-reads it when a turn settles and when `ot` opens its list, so the count matches the
-list `ot` shows.
+background, or one that outlasted its initial wait, keeps running across turns.
+Use `ot` to list or stop running background terminals.
 Thought headers show successful/total tools and append changed-file counts when
 nonzero. Repeated successful edits to one file count once. Individual tool errors
 and compaction details remain available in the expanded timeline.
@@ -1035,7 +1038,13 @@ under "Queued follow-up inputs", because the parent has no running turn to steer
 the children report, it steers into the turn that continues the parent with their
 results, or, if that turn has already ended, runs once after it as a follow-up. Either
 way, on every provider, the parent's report and the message both reach the transcript.
-`Ctrl-C` only interrupts active work. It never submits or steers the composer,
+`Ctrl-I` (**Interrupt**) appears while user steering is pending on the active root turn.
+It sends the provider's native interrupt and gives those steering messages priority
+over ordinary follow-ups as soon as the provider settles. Steering the provider
+already acknowledged and has yet to consume also moves to the next turn. The
+composer draft stays available, and the queue continues running.
+
+`Ctrl-C` (**Cancel**) only interrupts active work. It never submits or steers the composer,
 including while editing a queued message. Interrupting active work pauses the
 queue: drafts and queued follow-ups remain unsent, and the status split shows
 `Queued follow-up inputs · paused · <M-r> resume`, with the configured retry key. Press
@@ -1127,10 +1136,10 @@ transcript as the original message. If Harness restarts the exchange, it carries
 steering in the replacement request without adding a second row. Stopping the
 exchange does not start a replacement. Once the exchange settles and its heading folds,
 a steered message stays visible directly below that heading. An unsent message still waiting to steer moves to the paused queue. Explicitly
-queued messages remain visible while execution is paused or idle. When the main timeline
-is idle and nothing is queued, sending a prompt shows its text immediately. The
-recorded prompt replaces that preview without adding a second row. The preview
-does not mean the provider has started. The lower prompt buffer contains only the draft being edited.
+queued messages remain visible while execution is paused or idle. Sending a prompt
+clears the composer immediately. The prompt appears in the transcript as soon as
+the local host admits it into an exchange, while the provider may still be starting.
+The lower prompt buffer contains only the draft being edited.
 The prompt grows with visual wrapped rows up to its configured maximum height.
 Longer drafts scroll through wrapped rows without inserting newlines into the text.
 Queued prompts remain visible until accepted. A submitted prompt that the session

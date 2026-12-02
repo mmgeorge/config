@@ -1,9 +1,14 @@
 use std::collections::HashMap;
-use std::sync::OnceLock;
 
-use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator};
+use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
+
+use super::extract::{DeclarationFacts, attached_row};
+use super::imports::{ImportSet, ImportStatement};
+pub(super) use super::plan_surrogate::declaration_surrogate;
+use super::plan_surrogate::{PlanSurrogate, for_language};
 
 use super::{ConfigurationFormat, SyntaxError, SyntaxLanguage};
+use super::{LanguageCapability, LanguageSpec};
 
 #[cfg(test)]
 mod formatting_tests;
@@ -138,59 +143,40 @@ impl DeclarationOverview {
     }
     /// Admit source declarations and complete configuration documents independently of highlighting.
     pub fn supports(path: &str) -> bool {
-        Self::language(path).is_some() || ConfigurationFormat::for_path(path).is_some()
+        ConfigurationFormat::for_path(path).is_some() || Self::language(path).is_some()
     }
 
     /// Return the inspection filetype, including configuration without a bundled grammar.
     pub fn filetype(path: &str) -> &'static str {
         ConfigurationFormat::for_path(path)
             .map(ConfigurationFormat::name)
-            .or_else(|| Self::language(path).map(SyntaxLanguage::name))
+            .or_else(|| {
+                Self::language(path)
+                    .and_then(LanguageSpec::of)
+                    .map(|spec| spec.filetype.as_str())
+            })
             .unwrap_or("text")
     }
 
     /// Return the bundled highlighting language when one exists for an admitted path.
     pub fn language(path: &str) -> Option<SyntaxLanguage> {
-        match path.rsplit('.').next()? {
-            "rs" => Some(SyntaxLanguage::Rust),
-            "ts" | "mts" | "cts" => Some(SyntaxLanguage::Typescript),
-            "tsx" => Some(SyntaxLanguage::Tsx),
-            "lua" => Some(SyntaxLanguage::Lua),
-            "toml" => Some(SyntaxLanguage::Toml),
-            "json" | "jsonc" => Some(SyntaxLanguage::Json),
-            "yaml" | "yml" => Some(SyntaxLanguage::Yaml),
-            _ => None,
+        if let Some(format) = ConfigurationFormat::for_path(path) {
+            return match format {
+                ConfigurationFormat::Json | ConfigurationFormat::Jsonc => {
+                    Some(SyntaxLanguage::Json)
+                }
+                ConfigurationFormat::Toml => Some(SyntaxLanguage::Toml),
+                ConfigurationFormat::Yaml => Some(SyntaxLanguage::Yaml),
+                ConfigurationFormat::Xml | ConfigurationFormat::Gitignore => None,
+            };
         }
+        SyntaxLanguage::for_path(path)
+            .filter(|language| language.supports(LanguageCapability::PlanProjection))
     }
 
     /// Project source declarations while excluding executable bodies and initializers.
     pub fn extract(path: &str, source: &str) -> Result<String, SyntaxError> {
         Self::project(path, source, false)
-    }
-
-    /// Extract declarations and call evidence from one complete source parse.
-    pub fn extract_with_calls(
-        path: &str,
-        source: &str,
-    ) -> Result<(String, Vec<super::DeclarationCallable>), SyntaxError> {
-        if ConfigurationFormat::for_path(path).is_some() {
-            return Ok((Self::extract(path, source)?, Vec::new()));
-        }
-        let language = Self::language(path).ok_or_else(|| SyntaxError::Language(path.into()))?;
-        let mut parser = Parser::new();
-        parser
-            .set_language(&language.grammar())
-            .map_err(|error| SyntaxError::Query(error.to_string()))?;
-        let tree = parser.parse(source, None).ok_or(SyntaxError::Cancelled)?;
-        if tree.root_node().has_error() {
-            return Err(SyntaxError::Query(format!(
-                "invalid source syntax in {path}"
-            )));
-        }
-        Ok((
-            Self::project_tree(source, false, language, &tree)?,
-            super::DeclarationCalls::from_tree(source, language, &tree, false)?,
-        ))
     }
 
     fn project(path: &str, source: &str, formatted: bool) -> Result<String, SyntaxError> {
@@ -217,66 +203,71 @@ impl DeclarationOverview {
         Self::project_tree(source, formatted, language, &tree)
     }
 
-    fn query(language: SyntaxLanguage) -> Result<&'static Query, SyntaxError> {
-        static RUST: OnceLock<Result<Query, SyntaxError>> = OnceLock::new();
-        static TYPESCRIPT: OnceLock<Result<Query, SyntaxError>> = OnceLock::new();
-        static TSX: OnceLock<Result<Query, SyntaxError>> = OnceLock::new();
-        static LUA: OnceLock<Result<Query, SyntaxError>> = OnceLock::new();
-        let (cache, source) = match language {
-            SyntaxLanguage::Rust => (&RUST, include_str!("../../query/forge/rust/design.scm")),
-            SyntaxLanguage::Typescript => (
-                &TYPESCRIPT,
-                include_str!("../../query/forge/typescript/design.scm"),
-            ),
-            SyntaxLanguage::Tsx => (
-                &TSX,
-                include_str!("../../query/forge/typescript/design.scm"),
-            ),
-            SyntaxLanguage::Lua => (&LUA, include_str!("../../query/forge/lua/design.scm")),
-            _ => return Err(SyntaxError::Language(language.name().into())),
-        };
-        cache
-            .get_or_init(|| {
-                Query::new(&language.grammar(), source)
-                    .map_err(|error| SyntaxError::Query(error.to_string()))
-            })
-            .as_ref()
-            .map_err(Clone::clone)
-    }
-
     fn project_tree(
         source: &str,
         formatted: bool,
         language: SyntaxLanguage,
         tree: &tree_sitter::Tree,
     ) -> Result<String, SyntaxError> {
-        let query = Self::query(language)?;
+        let compiled = super::language::LanguageQueries::of(language)
+            .get(LanguageCapability::PlanProjection)
+            .ok_or_else(|| SyntaxError::Language(language.name().into()))?;
+        let query = &compiled.query;
         let mut cursor = QueryCursor::new();
-        let mut roles = HashMap::new();
-        let mut matches = cursor.matches(query, tree.root_node(), source.as_bytes());
+        let root = tree.root_node();
+        let mut design = HashMap::new();
+        let mut matches = cursor.matches(query, root, source.as_bytes());
         while let Some(matched) = matches.next() {
-            for capture in matched.captures() {
-                roles.insert(
-                    capture.node.id(),
-                    query.capture_names()[capture.index as usize],
-                );
+            if !compiled.accepts(matched, source.as_bytes()) {
+                continue;
+            }
+            let capture = |name| {
+                matched
+                    .captures()
+                    .iter()
+                    .find(|capture| query.capture_names()[capture.index as usize] == name)
+                    .map(|capture| capture.node)
+            };
+            for role in ["design.callable", "design.value"] {
+                if let Some(node) = capture(role) {
+                    let entry = design
+                        .entry(node.id())
+                        .or_insert_with(DesignCapture::default);
+                    entry.role = Some(role);
+                    entry.body = capture("design.body").or(entry.body);
+                    entry.value = capture("design.initializer").or(entry.value);
+                }
             }
         }
-        let mut walk = tree.root_node().walk();
-        let nodes = tree
-            .root_node()
-            .named_children(&mut walk)
-            .filter(|node| retained(node.kind(), language))
-            .collect::<Vec<_>>();
-        let output = if formatted {
-            format_group(&nodes, source, language, &roles, None)
-        } else {
-            nodes
+        let imports = ImportSet::extract(root, source, language);
+        let projection = Projection {
+            source,
+            facts: DeclarationFacts::read(root, source, language),
+            design,
+            imports: imports
+                .statement
                 .into_iter()
-                .map(|node| project_node(node, source, language, &roles, false))
-                .filter(|text| !text.trim().is_empty())
-                .collect::<Vec<_>>()
-                .join("\n")
+                .map(|entry| (entry.node.id(), entry))
+                .collect(),
+            surrogate: for_language(language),
+            spec: LanguageSpec::of(language)
+                .ok_or_else(|| SyntaxError::Language(language.name().into()))?,
+        };
+        let nodes =
+            root.named_children(&mut root.walk())
+                .filter(|node| {
+                    projection.facts.node.get(&node.id()).is_some_and(|record| {
+                        record.flag("trivia") || record.flag("projection.root")
+                    }) || projection
+                        .imports
+                        .get(&node.id())
+                        .is_some_and(|entry| entry.projection_group)
+                })
+                .collect::<Vec<_>>();
+        let output = if formatted {
+            projection.group(&nodes, None)
+        } else {
+            projection.unformatted(&nodes)
         };
         Ok(normalize(&output))
     }
@@ -720,207 +711,6 @@ fn collect_tokens(
     }
 }
 
-pub(super) fn declaration_surrogate(
-    language: SyntaxLanguage,
-    overview: &str,
-) -> Result<String, SyntaxError> {
-    let mut lua_parameter_end = std::collections::HashSet::new();
-    if language == SyntaxLanguage::Lua {
-        let mut parser = Parser::new();
-        parser
-            .set_language(&language.grammar())
-            .map_err(|error| SyntaxError::Query(error.to_string()))?;
-        let tree = parser.parse(overview, None).ok_or(SyntaxError::Cancelled)?;
-        let mut pending = vec![tree.root_node()];
-        while let Some(node) = pending.pop() {
-            if node.kind() == ")" && !node.is_missing() {
-                let end = node.end_position();
-                lua_parameter_end.insert((end.row, end.column));
-            }
-            let mut cursor = node.walk();
-            pending.extend(node.children(&mut cursor));
-        }
-    }
-    let mut lua_header = false;
-    let mut source = overview
-        .lines()
-        .enumerate()
-        .map(|(row, line)| {
-            let text = line.trim();
-            if lua_header
-                || (language == SyntaxLanguage::Lua
-                    && (text.starts_with("function ") || text.starts_with("local function ")))
-            {
-                if lua_parameter_end.contains(&(row, line.trim_end().len())) {
-                    lua_header = false;
-                    format!("{line} end\n")
-                } else {
-                    lua_header = true;
-                    format!("{line}\n")
-                }
-            } else if language == SyntaxLanguage::Lua
-                && ((text.starts_with("local ")
-                    && !text.contains('=')
-                    && text[6..]
-                        .chars()
-                        .all(|character| character.is_alphanumeric() || character == '_'))
-                    || (!text.is_empty()
-                        && text.chars().all(|character| {
-                            character.is_alphanumeric() || matches!(character, '_' | '.')
-                        })))
-            {
-                format!("{line} = nil\n")
-            } else {
-                format!("{line}\n")
-            }
-        })
-        .collect::<String>();
-    if matches!(language, SyntaxLanguage::Typescript | SyntaxLanguage::Tsx) {
-        let mut parser = Parser::new();
-        parser
-            .set_language(&language.grammar())
-            .map_err(|error| SyntaxError::Query(error.to_string()))?;
-        let tree = parser.parse(&source, None).ok_or(SyntaxError::Cancelled)?;
-        let mut pending = vec![tree.root_node()];
-        let mut insertions = Vec::new();
-        while let Some(node) = pending.pop() {
-            let mut cursor = node.walk();
-            if node.kind() == "arrow_function"
-                && node
-                    .child_by_field_name("body")
-                    .is_some_and(|body| body.is_missing())
-                && let Some(arrow) = node
-                    .children(&mut cursor)
-                    .find(|child| child.kind() == "=>")
-            {
-                insertions.push(arrow.end_byte());
-            }
-            if node.is_error() {
-                let children = node.children(&mut cursor).collect::<Vec<_>>();
-                let expression_context = node.parent().is_some_and(|parent| {
-                    matches!(
-                        parent.kind(),
-                        "lexical_declaration" | "class_body" | "export_statement"
-                    )
-                }) || children
-                    .iter()
-                    .any(|child| matches!(child.kind(), "const" | "let" | "var"))
-                    || (children.iter().any(|child| child.kind() == "export")
-                        && children.iter().any(|child| child.kind() == "default"));
-                if expression_context {
-                    insertions.extend(
-                        children
-                            .iter()
-                            .filter(|child| child.kind() == "=>")
-                            .map(|child| child.end_byte()),
-                    );
-                }
-                if children.iter().any(|child| child.kind() == "function")
-                    && let Some(parameters) = children
-                        .iter()
-                        .find(|child| child.kind() == "formal_parameters")
-                {
-                    let signature = children
-                        .iter()
-                        .find(|child| {
-                            child.kind() == "type_annotation"
-                                && child.start_byte() >= parameters.end_byte()
-                        })
-                        .unwrap_or(parameters);
-                    insertions.push(signature.end_byte());
-                }
-            }
-            pending.extend(
-                node.named_children(&mut cursor)
-                    .filter(|child| child.has_error()),
-            );
-        }
-        insertions.sort_unstable();
-        insertions.dedup();
-        for offset in insertions.into_iter().rev() {
-            source.insert_str(offset, " {}");
-        }
-    }
-    Ok(source)
-}
-
-fn format_group(
-    nodes: &[Node<'_>],
-    source: &str,
-    language: SyntaxLanguage,
-    roles: &HashMap<usize, &str>,
-    separator: Option<char>,
-) -> String {
-    let mut output = String::new();
-    let mut attachment = Vec::new();
-    let mut previous = "";
-    for node in nodes {
-        if matches!(
-            node.kind(),
-            "attribute_item"
-                | "inner_attribute_item"
-                | "line_comment"
-                | "block_comment"
-                | "comment"
-        ) {
-            attachment.push((
-                node.kind() == "attribute_item",
-                source[node.byte_range()].trim().to_owned(),
-            ));
-            continue;
-        }
-        let mut text = project_node(*node, source, language, roles, true)
-            .trim()
-            .to_owned();
-        if text.is_empty() {
-            continue;
-        }
-        let group = if matches!(
-            node.kind(),
-            "use_declaration" | "extern_crate_declaration" | "import_statement"
-        ) {
-            "import"
-        } else if matches!(
-            node.kind(),
-            "field_declaration"
-                | "enum_variant"
-                | "enum_assignment"
-                | "property_signature"
-                | "public_field_definition"
-        ) || separator == Some(',')
-        {
-            "field"
-        } else {
-            "declaration"
-        };
-        if !output.is_empty() {
-            output.push('\n');
-            if group == "declaration" || group != previous {
-                output.push('\n');
-            }
-        }
-        attachment.sort_by_key(|(attribute, _)| *attribute);
-        for (_, text) in attachment.drain(..) {
-            output.push_str(&text);
-            output.push('\n');
-        }
-        if let Some(separator) = separator
-            && !text.ends_with(separator)
-        {
-            text.push(separator);
-        }
-        output.push_str(&text);
-        previous = group;
-    }
-    for (_, text) in attachment {
-        if !output.is_empty() {
-            output.push('\n');
-        }
-        output.push_str(&text);
-    }
-    output
-}
-
 fn format_indentation(language: SyntaxLanguage, text: &str) -> Result<String, SyntaxError> {
     let surrogate = declaration_surrogate(language, text)?;
     let mut parser = Parser::new();
@@ -995,327 +785,211 @@ fn collect_layout(
     }
 }
 
-fn retained(kind: &str, language: SyntaxLanguage) -> bool {
-    match language {
-        SyntaxLanguage::Rust => matches!(
-            kind,
-            "function_item"
-                | "function_signature_item"
-                | "struct_item"
-                | "union_item"
-                | "enum_item"
-                | "trait_item"
-                | "impl_item"
-                | "mod_item"
-                | "type_item"
-                | "const_item"
-                | "static_item"
-                | "use_declaration"
-                | "extern_crate_declaration"
-                | "attribute_item"
-                | "inner_attribute_item"
-                | "line_comment"
-                | "block_comment"
-                | "foreign_mod_item"
-        ),
-        SyntaxLanguage::Typescript | SyntaxLanguage::Tsx => matches!(
-            kind,
-            "function_declaration"
-                | "function_signature"
-                | "generator_function_declaration"
-                | "class_declaration"
-                | "abstract_class_declaration"
-                | "interface_declaration"
-                | "enum_declaration"
-                | "type_alias_declaration"
-                | "lexical_declaration"
-                | "variable_declaration"
-                | "export_statement"
-                | "import_statement"
-                | "internal_module"
-                | "ambient_declaration"
-                | "comment"
-        ),
-        SyntaxLanguage::Lua => matches!(
-            kind,
-            "function_declaration"
-                | "variable_declaration"
-                | "assignment_statement"
-                | "function_call"
-                | "comment"
-                | "return_statement"
-        ),
-        _ => false,
-    }
+struct Projection<'source> {
+    source: &'source str,
+    facts: DeclarationFacts<'static, 'source>,
+    design: HashMap<usize, DesignCapture<'source>>,
+    imports: HashMap<usize, ImportStatement<'source>>,
+    surrogate: &'static dyn PlanSurrogate,
+    spec: &'static LanguageSpec,
 }
 
-fn project_node(
-    node: Node<'_>,
-    source: &str,
-    language: SyntaxLanguage,
-    roles: &HashMap<usize, &str>,
-    formatted: bool,
-) -> String {
-    let text = &source[node.byte_range()];
-    if node.kind() == "export_statement"
-        && let Some(value) = node.child_by_field_name("value")
-        && matches!(value.kind(), "arrow_function" | "function_expression")
-        && let Some(body) = value.child_by_field_name("body")
-    {
-        return format!(
-            "{}{}",
-            source[node.start_byte()..body.start_byte()].trim(),
-            if text.trim_end().ends_with(';') {
-                ";"
-            } else {
-                ""
-            },
-        );
-    }
-    if node.kind() == "export_statement"
-        && node.child_by_field_name("value").is_some_and(|value| {
-            !matches!(value.kind(), "function_expression" | "class" | "identifier")
-        })
-    {
-        return String::new();
-    }
-    if matches!(
-        node.kind(),
-        "class_static_block" | "macro_invocation" | "macro_definition" | "expression_statement"
-    ) {
-        return String::new();
-    }
-    if language == SyntaxLanguage::Lua {
-        if node.kind() == "return_statement" {
-            let value = text
-                .trim()
-                .strip_prefix("return ")
-                .unwrap_or_default()
-                .trim();
-            return if !value.is_empty()
-                && value
-                    .chars()
-                    .all(|character| character.is_alphanumeric() || character == '_')
-            {
-                text.into()
-            } else {
-                String::new()
-            };
-        }
-        if matches!(node.kind(), "variable_declaration" | "assignment_statement") {
-            let mut walk = node.walk();
-            let assignment = if node.kind() == "variable_declaration" {
-                node.named_children(&mut walk)
-                    .find(|child| child.kind() == "assignment_statement")
-            } else {
-                Some(node)
-            };
-            if let Some(assignment) = assignment {
-                let prefix = text
-                    .split_once('=')
-                    .map(|(prefix, _)| prefix.trim())
-                    .unwrap_or(text);
-                let mut walk = assignment.walk();
-                if let Some(expressions) = assignment
-                    .named_children(&mut walk)
-                    .find(|child| child.kind() == "expression_list")
+#[derive(Default)]
+struct DesignCapture<'source> {
+    role: Option<&'static str>,
+    body: Option<Node<'source>>,
+    value: Option<Node<'source>>,
+}
+
+impl Projection<'_> {
+    fn unformatted(&self, nodes: &[Node<'_>]) -> String {
+        let mut output = String::new();
+        let mut trivia_row = None;
+        for &node in nodes {
+            let text = self.node(node, false);
+            let text = text.trim_end_matches(['\r', '\n']);
+            if text.trim().is_empty() {
+                continue;
+            }
+            let trivia = self
+                .facts
+                .node
+                .get(&node.id())
+                .is_some_and(|record| record.flag("trivia"));
+            if !output.is_empty() {
+                output.push('\n');
+                if !trivia
+                    && trivia_row
+                        .is_some_and(|row| row < attached_row(node, self.source, self.spec))
                 {
-                    let mut walk = expressions.walk();
-                    if let Some(value) = expressions.named_children(&mut walk).next() {
-                        if !prefix.contains(',')
-                            && expressions.named_child_count() == 1
-                            && lua_literal_require(&source[value.byte_range()]).is_some()
-                        {
-                            return text.into();
-                        }
-                        let name = prefix.trim_start_matches("local ").trim();
-                        if value.kind() == "function_definition"
-                            && !name.contains(',')
-                            && let Some(parameters) = value.child_by_field_name("parameters")
-                        {
-                            return format!(
-                                "{}function {name}{}",
-                                if prefix.starts_with("local ") {
-                                    "local "
-                                } else {
-                                    ""
-                                },
-                                &source[parameters.byte_range()]
-                            );
-                        }
-                        if value.kind() == "table_constructor" && !name.contains(',') {
-                            let mut output = prefix.to_owned();
-                            project_lua_table(value, name, source, &mut output);
-                            return output;
-                        }
-                    }
+                    output.push('\n');
                 }
-                return prefix.into();
             }
+            output.push_str(text);
+            trivia_row = trivia.then(|| node.start_position().row);
         }
+        output
     }
-    if language == SyntaxLanguage::Lua && node.kind() == "function_call" {
-        return if lua_literal_require(text).is_some() {
-            text.into()
-        } else {
-            String::new()
-        };
-    }
-    if roles.get(&node.id()) == Some(&"design.callable") {
-        if language == SyntaxLanguage::Lua {
-            return node
-                .child_by_field_name("parameters")
-                .map(|parameters| {
-                    let header = &source[node.start_byte()..parameters.end_byte()];
-                    header.to_owned()
-                })
-                .unwrap_or_default();
-        }
-        if let Some(body) = node.child_by_field_name("body") {
-            return format!("{};", source[node.start_byte()..body.start_byte()].trim());
-        }
-    }
-    if roles.get(&node.id()) == Some(&"design.value")
-        || matches!(node.kind(), "enum_assignment" | "enum_variant")
-    {
-        if language == SyntaxLanguage::Lua {
-            if let Some((prefix, _)) = text.split_once('=') {
-                return prefix.trim_end().to_owned();
+
+    fn group(&self, nodes: &[Node<'_>], separator: Option<char>) -> String {
+        let mut output = String::new();
+        let mut attachment = Vec::new();
+        let mut previous = "";
+        for node in nodes {
+            let facts = self.facts.node.get(&node.id());
+            if facts.is_some_and(|record| record.flag("trivia")) {
+                attachment.push((
+                    node.start_position().row,
+                    facts.is_some_and(|record| record.flag("projection.attribute")),
+                    self.source[node.byte_range()].trim().to_owned(),
+                ));
+                continue;
             }
-        } else if let Some(value) = node.child_by_field_name("value") {
-            if matches!(value.kind(), "arrow_function" | "function_expression")
-                && let Some(body) = value.child_by_field_name("body")
+            let mut text = self.node(*node, true).trim().to_owned();
+            if text.is_empty() {
+                continue;
+            }
+            let group = if self
+                .imports
+                .get(&node.id())
+                .is_some_and(|entry| entry.projection_group)
             {
-                return source[node.start_byte()..body.start_byte()]
-                    .trim()
-                    .to_owned();
-            }
-            let prefix = source[node.start_byte()..value.start_byte()]
-                .trim_end()
-                .trim_end_matches('=')
-                .trim_end();
-            return format!(
-                "{}{}",
-                prefix,
-                if text.trim_end().ends_with(';') {
-                    ";"
-                } else {
-                    ""
+                "import"
+            } else if facts.is_some_and(|record| record.flag("projection.field"))
+                || separator == Some(',')
+            {
+                "field"
+            } else {
+                "declaration"
+            };
+            if !output.is_empty() {
+                output.push('\n');
+                if group == "declaration" || group != previous {
+                    output.push('\n');
                 }
+            }
+            let first_row = attached_row(*node, self.source, self.spec);
+            let attached = attachment.partition_point(|(row, _, _)| *row < first_row);
+            for (_, _, text) in attachment.drain(..attached) {
+                output.push_str(&text);
+                output.push('\n');
+            }
+            if attached > 0 {
+                output.push('\n');
+            }
+            attachment.sort_by_key(|(_, attribute, _)| *attribute);
+            for (_, _, text) in attachment.drain(..) {
+                output.push_str(&text);
+                output.push('\n');
+            }
+            if let Some(separator) = separator
+                && !text.ends_with(separator)
+            {
+                text.push(separator);
+            }
+            output.push_str(&text);
+            previous = group;
+        }
+        for (_, _, text) in attachment {
+            if !output.is_empty() {
+                output.push('\n');
+            }
+            output.push_str(&text);
+        }
+        output
+    }
+
+    fn node(&self, node: Node<'_>, formatted: bool) -> String {
+        let source = self.source;
+        let text = &source[node.byte_range()];
+        let facts = self.facts.node.get(&node.id());
+        let flag = |key| facts.is_some_and(|record| record.flag(key));
+        let capture = |key| facts.and_then(|record| record.capture(key));
+        let property = |key| facts.and_then(|record| record.property(key));
+
+        if let Some(value) =
+            self.surrogate
+                .synthesize(node, source, &self.facts, self.imports.get(&node.id()))
+        {
+            return value;
+        }
+        if flag("projection.drop") {
+            return String::new();
+        }
+        let terminal = if text.trim_end().ends_with(';') {
+            ";"
+        } else {
+            ""
+        };
+        if let Some(body) = capture("projection.body") {
+            return format!(
+                "{}{terminal}",
+                source[node.start_byte()..body.start_byte()].trim()
             );
         }
-    }
-    if formatted && node.kind() == "ordered_field_declaration_list" {
-        let mut cursor = node.walk();
-        let mut position = node.start_byte() + 1;
-        let mut fields = Vec::new();
-        for child in node.children(&mut cursor) {
-            if child.kind() == "," || child.kind() == ")" {
-                let field = source[position..child.start_byte()].trim();
-                if !field.is_empty() {
-                    fields.push(format!(
-                        "{field}{}",
-                        if child.kind() == "," { "," } else { "" }
-                    ));
+        if flag("projection.default_value") && !flag("projection.literal_export") {
+            return String::new();
+        }
+        if let Some(design) = self.design.get(&node.id()) {
+            if design.role == Some("design.callable")
+                && let Some(body) = design.body
+            {
+                return format!("{};", source[node.start_byte()..body.start_byte()].trim());
+            }
+            if design.role == Some("design.value") {
+                if let Some(body) = design.body {
+                    return source[node.start_byte()..body.start_byte()]
+                        .trim()
+                        .to_owned();
                 }
-                position = child.end_byte();
+                if let Some(value) = design.value {
+                    let prefix = source[node.start_byte()..value.start_byte()]
+                        .trim_end()
+                        .trim_end_matches('=')
+                        .trim_end();
+                    return format!("{prefix}{terminal}");
+                }
             }
         }
-        return format!("(\n{}\n)", fields.join("\n"));
-    }
-    if formatted
-        && matches!(
-            node.kind(),
-            "declaration_list"
-                | "field_declaration_list"
-                | "enum_variant_list"
-                | "class_body"
-                | "object_type"
-                | "enum_body"
-                | "statement_block"
-        )
-    {
-        let separator = match node.kind() {
-            "field_declaration_list" | "enum_variant_list" | "enum_body" => Some(','),
-            "class_body" | "object_type" => Some(';'),
-            _ => None,
-        };
+        if formatted && flag("projection.tuple") {
+            let mut cursor = node.walk();
+            let mut position = node.start_byte() + 1;
+            let mut fields = Vec::new();
+            for child in node.children(&mut cursor) {
+                if child.kind() == "," || child.kind() == ")" {
+                    let field = source[position..child.start_byte()].trim();
+                    if !field.is_empty() {
+                        let comma = if child.kind() == "," { "," } else { "" };
+                        fields.push(format!("{field}{comma}"));
+                    }
+                    position = child.end_byte();
+                }
+            }
+            return format!("(\n{}\n)", fields.join("\n"));
+        }
+        if formatted && flag("projection.group") {
+            let separator = property("projection.group").and_then(|token| token.chars().next());
+            let contents = self.group(
+                &node.named_children(&mut node.walk()).collect::<Vec<_>>(),
+                separator,
+            );
+            return if contents.is_empty() {
+                "{}".into()
+            } else {
+                format!("{{\n{contents}\n}}")
+            };
+        }
+        let mut result = String::new();
+        let mut position = node.start_byte();
         let mut walk = node.walk();
-        let nodes = node.named_children(&mut walk).collect::<Vec<_>>();
-        let contents = format_group(&nodes, source, language, roles, separator);
-        return if contents.is_empty() {
-            "{}".into()
-        } else {
-            format!("{{\n{contents}\n}}")
-        };
-    }
-    let mut result = String::new();
-    let mut position = node.start_byte();
-    let mut walk = node.walk();
-    for child in node.named_children(&mut walk) {
-        result.push_str(&source[position..child.start_byte()]);
-        result.push_str(&project_node(child, source, language, roles, formatted));
-        position = child.end_byte();
-    }
-    result.push_str(&source[position..node.end_byte()]);
-    result
-}
-
-fn project_lua_table(table: Node<'_>, owner: &str, source: &str, output: &mut String) {
-    let mut walk = table.walk();
-    for field in table.named_children(&mut walk) {
-        if field.kind() == "comment" {
-            output.push('\n');
-            output.push_str(&source[field.byte_range()]);
-            continue;
+        for child in node.named_children(&mut walk) {
+            result.push_str(&source[position..child.start_byte()]);
+            result.push_str(&self.node(child, formatted));
+            position = child.end_byte();
         }
-        if field.kind() != "field" {
-            continue;
-        }
-        let Some(name) = field.child_by_field_name("name") else {
-            continue;
-        };
-        if name.kind() != "identifier" {
-            continue;
-        }
-        let binding = format!("{owner}.{}", &source[name.byte_range()]);
-        output.push('\n');
-        match field.child_by_field_name("value") {
-            Some(value) if value.kind() == "function_definition" => {
-                if let Some(parameters) = value.child_by_field_name("parameters") {
-                    output.push_str(&format!(
-                        "function {binding}{}",
-                        &source[parameters.byte_range()]
-                    ));
-                }
-            }
-            Some(value) if value.kind() == "table_constructor" => {
-                output.push_str(&binding);
-                project_lua_table(value, &binding, source, output);
-            }
-            _ => output.push_str(&binding),
-        }
+        result.push_str(&source[position..node.end_byte()]);
+        result
     }
-}
-
-fn lua_literal_require(source: &str) -> Option<&str> {
-    let argument = source.trim().strip_prefix("require")?.trim_start();
-    let (argument, parenthesized) = match argument.strip_prefix('(') {
-        Some(argument) => (argument.trim_start(), true),
-        None => (argument, false),
-    };
-    let quote = argument.chars().next()?;
-    if !matches!(quote, '\'' | '"') {
-        return None;
-    }
-    let (module, rest) = argument[1..].split_once(quote)?;
-    let rest = rest.trim();
-    (if parenthesized {
-        rest == ")"
-    } else {
-        rest.is_empty()
-    })
-    .then_some(module)
 }
 
 fn normalize(text: &str) -> String {
@@ -1324,4 +998,56 @@ fn normalize(text: &str) -> String {
         result.push('\n');
     }
     result
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn admission_and_projection_preserve_complete_configuration() {
+        for (path, source, filetype, language) in [
+            (".gitignore", "# Keep\n!/src\n", "gitignore", None),
+            ("app.csproj", "<Project/>\r\n", "xml", None),
+            (
+                "settings.jsonc",
+                "// note\n{ \"enabled\": true, }\n",
+                "jsonc",
+                Some(SyntaxLanguage::Json),
+            ),
+            (
+                "tsconfig.json",
+                "// note\n{}\n",
+                "jsonc",
+                Some(SyntaxLanguage::Json),
+            ),
+            (
+                "Cargo.toml",
+                "[package]\nname = 'sample'\n",
+                "toml",
+                Some(SyntaxLanguage::Toml),
+            ),
+            (
+                "settings.yml",
+                "options:\n  enabled: true\n",
+                "yaml",
+                Some(SyntaxLanguage::Yaml),
+            ),
+        ] {
+            assert!(DeclarationOverview::supports(path));
+            assert_eq!(DeclarationOverview::filetype(path), filetype);
+            assert_eq!(DeclarationOverview::language(path), language);
+            assert_eq!(DeclarationOverview::extract(path, source).unwrap(), source);
+        }
+        let error = DeclarationOverview::extract("app.csproj", "<Project>").unwrap_err();
+        assert!(
+            matches!(error, SyntaxError::Query(message) if message.contains("invalid xml configuration"))
+        );
+        assert!(DeclarationOverview::supports("component.tsx"));
+        assert_eq!(
+            DeclarationOverview::filetype("component.tsx"),
+            "typescriptreact"
+        );
+        assert!(!DeclarationOverview::supports("component.js"));
+    }
 }

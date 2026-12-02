@@ -43,7 +43,7 @@ pub(super) fn decode_command(request: &Request) -> Result<CommandRequest> {
     };
     Ok(CommandRequest {
         id,
-        command: Command::ConfigureSession(ConfigurationChange::Settings(patch)),
+        command: Command::ConfigureSession(ConfigurationChange::Settings(Box::new(patch))),
         input_control: InputControl::AtExecution,
     })
 }

@@ -3612,10 +3612,11 @@ impl Driver {
                     let mut result = async {
                         if is_continuation
                             && let Some(receipt) = &receipt
-                            && receipt
-                                .record()
-                                .map_err(crate::provider::submission::journal_failure)?
-                                .has_steering_target()
+                            && (*receipt.steering_queued().borrow()
+                                || receipt
+                                    .record()
+                                    .map_err(crate::provider::submission::journal_failure)?
+                                    .has_steering_target())
                         {
                             let fallback_scope = scope.clone();
                             receipt

@@ -228,8 +228,12 @@ T["settings"] = function()
   assert(row_count > 22, "compound settings have not been split into individual rows")
   for _, section in ipairs({ "Main model", "Background model" }) do
     local rows = vim.tbl_filter(function(row) return row.section == section end, instance.spec.page_list[1].option_list)
-    assert(rows[#rows - 1].label == "Compact" and rows[#rows].label == "Threshold",
-      "model section must end with Compact and Threshold")
+    local compact_end = #rows
+    if section == "Main model" then
+      eq(rows[#rows].label, "Jumplist")
+      compact_end = compact_end - 1
+    end
+    eq({ rows[compact_end - 1].label, rows[compact_end].label }, { "Compact", "Threshold" })
   end
   local context_row, context_field = find("main-context")
   eq({ context_row.section, context_row.label, context_field.value },

@@ -193,6 +193,9 @@ fn tree_blob(
 
 fn diff_command(local: &gix::Repository) -> Result<Command> {
     let mut command = Command::new("git");
+    // A pinned comparison only reads tree objects. Starting a filesystem monitor would also
+    // keep the owned process group alive after diff-tree exits.
+    command.args(["-c", "core.fsmonitor=false"]);
     command
         .args([
             "--no-lazy-fetch",

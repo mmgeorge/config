@@ -262,7 +262,8 @@ mod tests {
             .filter(|row| row.contains("method=\"session.send\""))
             .collect();
         assert_eq!(requests.len(), 6);
-        for (pair, outcome) in requests.chunks_exact(2).zip(["error", "ok", "ok"]) {
+        let (pairs, _) = requests.as_chunks::<2>();
+        for (pair, outcome) in pairs.iter().zip(["error", "ok", "ok"]) {
             assert!(pair[0].contains("provider.request.started"), "{pair:?}");
             assert!(pair[1].contains("provider.request.finished"), "{pair:?}");
             assert!(

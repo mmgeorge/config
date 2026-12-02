@@ -1,0 +1,128 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
+use std::path::Path;
+
+use forge_diff::syntax::{
+    DeclarationCalls, DeclarationContract, DeclarationFilter, DeclarationIndex,
+    DeclarationOverview, DeclarationVisibility, ReviewDeclarationInventory,
+};
+
+const RUST: &str = concat!(
+    "/// Job metadata.\npub struct Job<T: Trait> {\n    pub value: T,\n    hidden: bool,\n}\n",
+    "pub trait Trait { type Key; fn key(&self) -> Self::Key; }\n",
+    "impl<T: Trait> Job<T> {\n    pub fn submit(&self, value: T) -> bool { true }\n}\n",
+    "impl<T: Trait> Trait for Job<T> { type Key = T; fn key(&self) -> T { todo!() } }\n",
+    "#[cfg(test)]\nmod tests { fn example() {} }\n",
+    "pub use a::{b, c::{d as e, self}, *};\n",
+);
+const TYPESCRIPT: &str = concat!(
+    "/// <reference path=\"./globals.d.ts\" />\n",
+    "import Default, { Value as Input } from \"./source\";\n",
+    "export interface Shape { area(): number; value: Input; }\n",
+    "export class Circle implements Shape {\n",
+    "  private radius = 0;\n  value: Input;\n  area(): number { return 0; }\n}\n",
+    "export type Keys<T> = { [K in keyof T]: T[K] };\n",
+    "export const update = (item: Default): Input => item.value;\n",
+);
+const LUA: &str = concat!(
+    "local source = require(\"source\")\n",
+    "local M = { version = 1, run = function(value) return value end }\n",
+    "---@param count number\n",
+    "function M:apply(count) return source.apply(count) end\n",
+    "local function hidden() end\nreturn M\n",
+);
+
+#[test]
+fn declaration_consumers_match_recordings() {
+    let mut output = String::new();
+    for (path, source, changed) in [
+        (
+            "job.rs",
+            RUST,
+            RUST.replace("-> bool", "-> usize")
+                .replace("{ true }", "{ 1 }"),
+        ),
+        (
+            "shape.ts",
+            TYPESCRIPT,
+            TYPESCRIPT.replace("area(): number", "area(): bigint"),
+        ),
+        (
+            "module.lua",
+            LUA,
+            LUA.replace("apply(count)", "apply(count, flags)"),
+        ),
+    ] {
+        let before = DeclarationOverview::extract(path, source).unwrap();
+        let after = DeclarationOverview::extract(path, &changed).unwrap();
+        writeln!(output, "{path}\nprojection:\n{before}").unwrap();
+        let filters = DeclarationVisibility::analyze_modes(path, &before).unwrap();
+        for filter in DeclarationFilter::modes() {
+            let visibility = &filters[filter.index()];
+            let replacement = visibility.replacement.iter().collect::<BTreeMap<_, _>>();
+            writeln!(output, "{filter:?}: {:?} {replacement:?}", visibility.rows).unwrap();
+        }
+        let expected_contract = DeclarationContract::parse(path, &before).unwrap();
+        let actual_contract = DeclarationContract::parse(path, &after).unwrap();
+        for change in expected_contract.changes(&actual_contract) {
+            writeln!(
+                output,
+                "contract: {:?} {:?} {:?} {:?}",
+                change.identity, change.message, change.expected, change.observed
+            )
+            .unwrap();
+        }
+        let expected_inventory =
+            ReviewDeclarationInventory::parse(path, &before, HashMap::new()).unwrap();
+        let actual_inventory =
+            ReviewDeclarationInventory::parse(path, &after, HashMap::new()).unwrap();
+        writeln!(
+            output,
+            "counts: {:?}",
+            expected_inventory.counts(&actual_inventory)
+        )
+        .unwrap();
+        for callable in DeclarationCalls::extract(path, &before, true).unwrap() {
+            writeln!(output, "callable: {callable:?}").unwrap();
+        }
+    }
+    assert_recorded("declaration-consumers.txt", &output);
+}
+
+#[test]
+fn full_declaration_index_matches_recording() {
+    let mut output = String::new();
+    for (path, source) in [
+        (
+            "job.rs",
+            concat!(
+                "#![no_implicit_prelude]\n",
+                "use root::Direct;\nuse a::{b,c};\nuse a::{b,c::{d as e,self},*};\n",
+                "#[derive(derive_macro::Name)]\npub struct Job<T: Trait> { pub value: T }\n",
+                "pub macro example($item:expr) {}\n",
+            ),
+        ),
+        ("shape.ts", TYPESCRIPT),
+        ("module.lua", LUA),
+    ] {
+        let index = DeclarationIndex::extract(path, source).unwrap();
+        writeln!(output, "{path}\n{index:#?}").unwrap();
+    }
+    assert_recorded("declaration-index.txt", &output);
+}
+
+fn assert_recorded(name: &str, actual: &str) {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/declarations")
+        .join(name);
+    if std::fs::read_to_string(&fixture).is_ok_and(|expected| expected == actual) {
+        return;
+    }
+    let candidate = tempfile::tempdir().unwrap().keep().join(name);
+    std::fs::write(&candidate, actual).unwrap();
+    panic!(
+        "Recording differs: compare {} with {}",
+        fixture.display(),
+        candidate.display()
+    );
+}

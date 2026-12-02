@@ -26,6 +26,8 @@ Typing sends no request. `<C-s>` or `:w` captures the exact native field text as
 
 Opening a PR keeps the current buffer until the title, metadata, and description are ready. Files, checks, conversation, and commits then load concurrently, and a failed section shows its diagnostic without hiding the others. Lua keeps at most eight PR documents with their buffers. Reopening shows retained text immediately and refreshes clean fields while keeping local edits.
 
+Commentable PR files use the line matcher. GitHub interprets inline targets against its patch for the reviewed revision. A declaration comparison could display a moved line as a removal and offer a left-side target where the remote patch treats that line as context. Changing the PR matcher would require validating the side and line of each target against that revision's remote patch.
+
 Rust validates reviewer names before any field write, so a bad reviewer request cannot cause a partial save. GitHub has no reviewer-operation identity, so recovery closes the unknown operation after observing the current reviewer set.
 
 ## Comments

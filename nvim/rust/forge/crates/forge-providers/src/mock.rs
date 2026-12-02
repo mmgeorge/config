@@ -1469,7 +1469,7 @@ impl MockProvider {
         sink.activity_writer()
             .send_wait(AdapterActivity::Thread {
                 thread_id: session.binding.thread_id.clone(),
-                event: ThreadEvent::CompactionUpdated(Box::new(result.clone())),
+                event: ThreadEvent::compaction_updated(result.clone()),
             })
             .await?;
         let result = forge_provider_api::CompactionResult {

@@ -1,0 +1,10 @@
+filetype = "javascript"
+path_separator = "."
+name_separator = ["."]
+default_visibility = "private"
+doc_line_prefix = ["///","/**","*"]
+signature_trim_suffix = []
+comment_line_prefix = ["///","//"]
+block_close = "}"
+block_open = "{"
+keyword = "break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface package private protected public await"

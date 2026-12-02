@@ -2,7 +2,7 @@ use super::*;
 use forge_buffer::block::{BlockMetadata, SourceAnchor};
 use forge_diff::{
     display::{ChunkLimits, DisplayCursor, DisplayState},
-    engine::{DiffEngine, DiffRequest},
+    engine::DiffEngine,
     source::{Representation, SourcePair, SourceSide, SourceVersion},
     source_projection::{SourceDiffElement, SourceDiffProjection},
     syntax::{SyntaxEngine, SyntaxLanguage, SyntaxRequest},
@@ -428,13 +428,6 @@ impl WalkthroughService {
             None
         };
         if let Some(pair) = pair {
-            let analysis = diff
-                .compare(DiffRequest {
-                    source: pair,
-                    priority: WorkPriority::Visible,
-                })
-                .await
-                .map_err(|failure| anyhow::anyhow!("Walkthrough diff unavailable: {failure:?}"))?;
             let side = if old_side {
                 SourceSide::Old
             } else {
@@ -445,13 +438,13 @@ impl WalkthroughService {
             if let Some(language) = SyntaxLanguage::for_path(&change.path.display_label()) {
                 let (old, new) = tokio::join!(
                     syntax.analyze(SyntaxRequest {
-                        source: analysis.source().old.clone(),
+                        source: pair.old.clone(),
                         language,
                         priority: WorkPriority::Visible,
                         deadline: None
                     }),
                     syntax.analyze(SyntaxRequest {
-                        source: analysis.source().new.clone(),
+                        source: pair.new.clone(),
                         language,
                         priority: WorkPriority::Visible,
                         deadline: None
@@ -470,6 +463,15 @@ impl WalkthroughService {
                     )?,
                 }
             }
+            let analysis = diff
+                .compare_with_syntax(
+                    pair,
+                    old_syntax.clone(),
+                    new_syntax.clone(),
+                    WorkPriority::Visible,
+                )
+                .await
+                .map_err(|failure| anyhow::anyhow!("Walkthrough diff unavailable: {failure:?}"))?;
             let presenter = forge_diff::presentation::DiffPresenter::new(Default::default());
             excerpt.projection = Some(SourceDiffProjection::new(
                 analysis.clone(),

@@ -300,14 +300,7 @@ impl LspService {
         let language = forge_diff::syntax::SyntaxLanguage::for_path(path)
             .context("unsupported source language")?;
         ensure!(
-            matches!(
-                language,
-                forge_diff::syntax::SyntaxLanguage::Rust
-                    | forge_diff::syntax::SyntaxLanguage::Typescript
-                    | forge_diff::syntax::SyntaxLanguage::Tsx
-                    | forge_diff::syntax::SyntaxLanguage::Javascript
-                    | forge_diff::syntax::SyntaxLanguage::Lua
-            ),
+            language.supports(forge_diff::syntax::LanguageCapability::Declarations),
             "unsupported structural language"
         );
         let request = forge_diff::syntax::SyntaxRequest {
@@ -327,7 +320,7 @@ impl LspService {
             _ = lifetime.changed() => anyhow::bail!("LSP request is no longer active"),
         };
         scope.check()?;
-        let declarations: Vec<_> = handle.declarations().into_iter().map(|declaration| json!({
+        let declarations: Vec<_> = handle.declarations().iter().map(|declaration| json!({
             "name":declaration.name,"kind":declaration.kind,"signature":declaration.signature,
             "visibility":declaration.visibility,"line":declaration.line,"column":declaration.column,
             "start_line":declaration.start_line,"end_line":declaration.end_line,"parent":declaration.parent,"depth":declaration.depth,

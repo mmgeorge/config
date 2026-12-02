@@ -18,12 +18,35 @@ Info records method, request and operation identities, outcome, and duration. Th
 Info, Warn, and Error serialize enqueue operations through a short in-memory critical section; file I/O remains on the writer thread. Trace producers may yield under contention, and all levels remain best-effort when the existing bounded queue saturates. The log viewer's header reports `N records lost` for records the writer failed to keep, a full queue or a failed encoding, rather than treating missing diagnostics as execution failure. `TraceWriter::record` does not count a Trace record that yielded to another producer or a record from a logging period that a clear or level change ended: both are designed omissions, and counting them made an ordinary Trace session report dozens of losses. The aggregate log's `trace.loss` record still totals every cause, including `contention_count`.
 
 The aggregate `harness-trace.jsonl` and per-session `logs/<session-id>.jsonl` files keep one logical JSON record per line, with `timestamp_ms`, `session_id`, `event`, and `payload`. Severity and diagnostic context live in the payload. Session files rotate at 100 MiB and retain ten older segments; large logical records use the existing chunk envelopes across segments. The
-`harness_session_log` tool exposes only allowlisted diagnostic metadata and reads
-up to 1,000 complete entries per page by default, newest-first, with a positive
-`limit` override. Log pages are not split by the response byte budget. Its cursor keeps
-the captured file extents and excludes later appends. Rotation renames the retained
-files so an open cursor can finish reading its original segments. The aggregate
-file starts over at its 100 MiB threshold without keeping an older segment.
+`harness_session_log` tool exposes only allowlisted diagnostic metadata. It scans
+the captured segments in reverse write order and applies `from_ms`, `to_ms`,
+`events`, and `exchange_id` before counting entries toward the page limit.
+Timestamp bounds are inclusive Unix milliseconds. Records can arrive out of
+timestamp order, so a narrow interval can still require scanning older segments.
+An exchange filter uses the exchange's recorded time window and skips records
+explicitly tagged to another exchange. Untagged records in the window can include
+concurrent session work.
+
+Start with `harness_session_exchange_list` to read the conversation in order, or
+`harness_session_search` to find an exchange by prompt text. Open the matching
+exchange with `harness_session_exchange` to inspect its messages and activity.
+Then use the same session and exchange IDs with `harness_session_log`, for example
+with `events: ["exchange.turn.waiting", "exchange.turn.wait_stalled", "exchange.turn.completion_forwarded"]`.
+
+`exchange.turn.waiting` records a change in the foreground wait at Trace. If
+the same wait persists for 30 seconds, `exchange.turn.wait_stalled` records it
+once at Info with the elapsed time. Both events include the foreground work ID
+and the exchange and turn IDs when available. They report the admission or
+finalization phase, native completion and collection state, running and staged
+work, publication queues, and check and question waits. The reminder records
+diagnostics without cancelling the turn.
+
+Each page contains up to 1,000 complete matching entries by default. A positive
+`limit` overrides that count. Log pages keep complete entries regardless of the
+response byte budget. Pass the same filters and limit with `next_cursor`. The cursor
+keeps the captured file extents and excludes later appends. Rotation renames the
+retained files so an open cursor can finish reading its original segments. The
+aggregate file starts over at its 100 MiB threshold.
 
 `/log open` and `:ForgeHarnessLog` show the current session file in a read-only tab, which opens in Normal mode even though `/log open` is typed in an Insert-mode composer. `/log clear` empties only that file and its segments. `/log none|error|warn|info|trace` sets the level directly. The saved setting takes precedence over the Lua `log_level` default. Legacy `enabled: true` and `false` settings migrate to Trace and None respectively; malformed or unsupported settings fail explicitly without replacing the file. Plan edits carry one `operation_id` across `harness-perf.log` and the session trace, and their timing records never contain plan text.
 

@@ -6071,7 +6071,7 @@ mod retained_recovery_tests {
         let mut observed = Vec::new();
         while let Some(envelope) = events.try_next().unwrap() {
             if let ProviderEvent::Thread {
-                event: forge_provider_api::ThreadEvent::CompactionUpdated(compaction),
+                event: forge_provider_api::ThreadEvent::CompactionUpdated { compaction, .. },
                 ..
             } = envelope.event
             {

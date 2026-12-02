@@ -24,11 +24,11 @@ Two grammars have their own process. The repository-owned Algorithm grammar live
 1. **Record the current selection.** Note the Cargo package or manifest entry, its revision, and every query consumer.
 2. **Update the dependency.** Change the crate version or Git revision and refresh the lockfile. For a local exception, copy only the manifest-listed files and license from one pinned revision. Never hand-edit generated parser tables.
 3. **Check the runtime mapping.** Verify the Rust language entry point and `SyntaxLanguage` mapping. Update the Tree-sitter runtime only when required, then verify every grammar against it.
-4. **Reconcile queries and extraction.** Compare `node-types.json` and grammar fields with native queries, Neovim overrides, and the language branches under `src/syntax/`.
-5. **Refresh hashes.** Update only entries whose bytes changed, then run the inventory check from the repository root. A digest mismatch names the exact file. A `Source has no owner` diagnostic is an unrelated inventory entry, so resolve it separately.
+4. **Reconcile queries and extraction.** Compare `node-types.json` and grammar fields with the native queries and Neovim overrides. Review the declaration recordings for changed names, signatures, visibility, and extents.
+5. **Refresh hashes.** Update only entries whose bytes changed, then run the command below from the repository root outside Harness. The script names the asset if a file is missing or its digest differs.
 
    ```nu
-   nu nvim/tools/check_forge_migration.nu
+   nu nvim/tools/check_forge_assets.nu
    ```
 
 6. **Run targeted tests.** Exercise syntax, injections, extraction, formatting, and source mapping for the language, and add a regression fixture for each intentional change. Nushell, Bash, Zsh, and PowerShell also supply shell approval analysis, so run the `permissions::` tests and confirm unresolved commands stay rejected.

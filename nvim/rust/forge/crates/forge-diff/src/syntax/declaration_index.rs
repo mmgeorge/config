@@ -1,9 +1,15 @@
 //! Scope and reference extraction shared by declaration validation and navigation.
 
-use super::{DeclarationOverview, DeclarationPosition, SyntaxError, SyntaxLanguage};
-use std::collections::HashMap;
+use super::extract::DeclarationFacts;
+use super::imports::{ImportSet, ImportStatement, ModuleStatement};
+use super::language::LanguageQueries;
+use super::{
+    DeclarationOverview, DeclarationPosition, LanguageCapability, LanguageSpec, SyntaxError,
+    SyntaxLanguage,
+};
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
-use tree_sitter::{Node, Parser};
+use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
 
 /// Accessibility attached to a declaration or re-export.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -44,34 +50,6 @@ pub struct DeclarationSymbol {
     pub conditional: bool,
     pub global: bool,
     pub parameter: bool,
-    /// Field layout of a Rust struct or enum variant, absent for every other declaration.
-    pub field_shape: Option<FieldShape>,
-}
-
-/// How a Rust struct or enum variant is constructed, which decides whether a construction
-/// names its fields or passes them by position.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FieldShape {
-    /// `struct Player { speed: f32 }`, constructed with `field = value` arguments.
-    Named,
-    /// `struct Velocity(Vec2);`, constructed with positional arguments.
-    Tuple,
-    /// `struct Marker;`, constructed without arguments.
-    Unit,
-}
-
-/// Classify a struct or variant by its body node, leaving other declarations unshaped.
-fn field_shape(node: Node<'_>) -> Option<FieldShape> {
-    if !matches!(node.kind(), "struct_item" | "enum_variant") {
-        return None;
-    }
-    Some(
-        match node.child_by_field_name("body").map(|body| body.kind()) {
-            Some("ordered_field_declaration_list") => FieldShape::Tuple,
-            Some("field_declaration_list") => FieldShape::Named,
-            _ => FieldShape::Unit,
-        },
-    )
 }
 
 /// One identifier path used by a declaration, excluding executable bodies.
@@ -132,11 +110,8 @@ pub struct DeclarationIndex {
     pub member_owner: Vec<DeclarationMemberOwner>,
     pub external_module: bool,
     pub incomplete: bool,
-    pub no_std: bool,
     pub no_implicit_prelude: bool,
-    pub library_reference: Vec<String>,
     pub path_reference: Vec<String>,
-    pub type_reference: Vec<String>,
 }
 
 /// Separates parser work from the declaration walk without retaining source contents.
@@ -159,13 +134,7 @@ impl DeclarationIndex {
     ) -> Result<(Self, DeclarationIndexTiming), SyntaxError> {
         let language = DeclarationOverview::language(path)
             .ok_or_else(|| SyntaxError::Language(path.into()))?;
-        if !matches!(
-            language,
-            SyntaxLanguage::Rust
-                | SyntaxLanguage::Typescript
-                | SyntaxLanguage::Tsx
-                | SyntaxLanguage::Lua
-        ) {
+        if !language.supports(LanguageCapability::References) {
             return Err(SyntaxError::Language(path.into()));
         }
         let started = Instant::now();
@@ -174,16 +143,12 @@ impl DeclarationIndex {
             .set_language(&language.grammar())
             .map_err(|error| SyntaxError::Query(error.to_string()))?;
         let mut tree = parser.parse(source, None).ok_or(SyntaxError::Cancelled)?;
-        if language == SyntaxLanguage::Rust
-            && tree.root_node().has_error()
-            && source.contains("pub macro")
+        if let Some(projection) =
+            super::plan_surrogate::for_language(language).repair_index(source, tree.root_node())
         {
-            let mut projection = source.as_bytes().to_vec();
-            if project_public_macros(tree.root_node(), source, &mut projection) {
-                tree = parser
-                    .parse(&projection, None)
-                    .ok_or(SyntaxError::Cancelled)?;
-            }
+            tree = parser
+                .parse(&projection, None)
+                .ok_or(SyntaxError::Cancelled)?;
         }
         let parse = started.elapsed();
         let started = Instant::now();
@@ -191,51 +156,21 @@ impl DeclarationIndex {
             incomplete: tree.root_node().has_error(),
             ..Self::default()
         };
-        if language == SyntaxLanguage::Lua {
-            let surrogate;
-            let source = if tree.root_node().has_error() {
-                surrogate = super::declaration::declaration_surrogate(language, source)?;
-                tree = parser
-                    .parse(&surrogate, None)
-                    .ok_or(SyntaxError::Cancelled)?;
-                surrogate.as_str()
-            } else {
-                source
-            };
-            lua_imports(tree.root_node(), source, &mut index);
-            lua_symbols(tree.root_node(), source, &mut index, &[]);
-            return Ok((
-                index,
-                DeclarationIndexTiming {
-                    parse,
-                    extract: started.elapsed(),
-                },
-            ));
-        }
-        index.external_module = children(tree.root_node())
-            .iter()
-            .any(|node| matches!(node.kind(), "import_statement" | "export_statement"));
-        index.no_std = source.lines().any(|line| line.trim() == "#![no_std]");
-        index.no_implicit_prelude = source
-            .lines()
-            .any(|line| line.trim() == "#![no_implicit_prelude]");
-        if language != SyntaxLanguage::Rust {
-            for line in source
-                .lines()
-                .filter(|line| line.trim_start().starts_with("///"))
-            {
-                for (attribute, destination) in [
-                    ("lib", &mut index.library_reference),
-                    ("path", &mut index.path_reference),
-                    ("types", &mut index.type_reference),
-                ] {
-                    if let Some(value) = quoted_attribute(line, attribute) {
-                        destination.push(value);
-                    }
-                }
-            }
-        }
-        walk(tree.root_node(), source, language, &mut index);
+        let surrogate;
+        let source = if super::plan_surrogate::for_language(language).repairs_index_source()
+            && tree.root_node().has_error()
+        {
+            surrogate = super::plan_surrogate::declaration_surrogate(language, source)?;
+            tree = parser
+                .parse(&surrogate, None)
+                .ok_or(SyntaxError::Cancelled)?;
+            surrogate.as_str()
+        } else {
+            source
+        };
+        let root = tree.root_node();
+        let evidence = IndexEvidence::load(root, source, language, &mut index)?;
+        walk(root, source, &evidence, &mut index);
         Ok((
             index,
             DeclarationIndexTiming {
@@ -246,306 +181,716 @@ impl DeclarationIndex {
     }
 }
 
-fn lua_imports(root: Node<'_>, source: &str, index: &mut DeclarationIndex) {
-    for statement in children(root) {
-        if !matches!(
-            statement.kind(),
-            "variable_declaration" | "assignment_statement" | "function_call"
-        ) {
-            continue;
-        }
-        let text = contents(statement, source);
-        let Some(call) = text.find("require") else {
-            continue;
-        };
-        let prefix = text[..call].trim_end();
-        if statement.kind() == "function_call" && !prefix.is_empty() {
-            continue;
-        }
-        if statement.kind() != "function_call" && !prefix.ends_with('=') {
-            continue;
-        }
-        if call > 0
-            && (text.as_bytes()[call - 1].is_ascii_alphanumeric()
-                || text.as_bytes()[call - 1] == b'_')
-        {
-            continue;
-        }
-        let tail = text[call + "require".len()..].trim_start();
-        let Some(tail) = tail.strip_prefix('(').map(str::trim_start) else {
-            continue;
-        };
-        let Some(quote) = tail
-            .chars()
-            .next()
-            .filter(|quote| matches!(quote, '\'' | '"'))
-        else {
-            continue;
-        };
-        let Some((module, rest)) = tail[1..].split_once(quote) else {
-            continue;
-        };
-        if !rest.trim_start().starts_with(')') {
-            continue;
-        }
-        index.import.push(DeclarationImport {
-            scope: Vec::new(),
-            path: Vec::new(),
-            source: Some(module.into()),
-            alias: text[..call]
-                .split_once('=')
-                .map(|(binding, _)| binding.trim().trim_start_matches("local ").trim())
-                .filter(|binding| {
-                    !binding.is_empty()
-                        && binding
-                            .chars()
-                            .all(|character| character.is_alphanumeric() || character == '_')
-                })
-                .map(str::to_owned),
-            glob: false,
-            namespace: false,
-            export: false,
-            visibility: SymbolVisibility::Private,
-            position: position(statement),
-            conditional: false,
-        });
+#[derive(Default)]
+struct IndexRecord<'tree> {
+    property: HashMap<&'static str, (usize, Option<&'static str>)>,
+    capture: HashMap<&'static str, (usize, Node<'tree>)>,
+    base: Vec<Node<'tree>>,
+}
+
+impl<'tree> IndexRecord<'tree> {
+    fn flag(&self, key: &str) -> bool {
+        self.property.contains_key(key)
+    }
+
+    fn property(&self, key: &str) -> Option<&'static str> {
+        self.property.get(key).and_then(|(_, value)| *value)
+    }
+
+    fn capture(&self, key: &str) -> Option<Node<'tree>> {
+        self.capture.get(key).map(|(_, node)| *node)
     }
 }
 
-fn lua_symbols(root: Node<'_>, source: &str, index: &mut DeclarationIndex, scope: &[String]) {
-    let mut local = std::collections::HashSet::new();
-    let mut exported = std::collections::HashSet::new();
-    for statement in children(root) {
-        if statement.kind() == "return_statement"
-            && let Some(value) = children(statement)
-                .into_iter()
-                .find(|child| child.kind() == "expression_list")
-        {
-            for name in children(value)
-                .into_iter()
-                .filter(|child| child.kind() == "identifier")
-            {
-                exported.insert(contents(name, source).to_owned());
+struct IndexEvidence<'tree> {
+    declaration: DeclarationFacts<'static, 'tree>,
+    node: HashMap<usize, IndexRecord<'tree>>,
+    import: HashMap<usize, ImportStatement<'tree>>,
+    module: HashMap<usize, ModuleStatement<'tree>>,
+    local: HashSet<&'tree str>,
+    exported: HashSet<&'tree str>,
+    spec: &'static LanguageSpec,
+    global_file: bool,
+    qualified_bindings: bool,
+}
+
+impl<'tree> IndexEvidence<'tree> {
+    fn load(
+        root: Node<'tree>,
+        source: &'tree str,
+        language: SyntaxLanguage,
+        index: &mut DeclarationIndex,
+    ) -> Result<Self, SyntaxError> {
+        let query = LanguageQueries::of(language)
+            .get(LanguageCapability::References)
+            .ok_or_else(|| SyntaxError::Language(language.name().into()))?;
+        let spec = LanguageSpec::of(language)
+            .ok_or_else(|| SyntaxError::Language(language.name().into()))?;
+        let mut cursor = QueryCursor::new();
+        cursor.set_match_limit(u32::MAX);
+        let mut matches = cursor.matches(&query.query, root, source.as_bytes());
+        let mut record = HashMap::<usize, IndexRecord<'tree>>::new();
+        let mut local = HashSet::new();
+        let mut exported = HashSet::new();
+        while let Some(matched) = matches.next() {
+            if !query.accepts(matched, source.as_bytes()) {
+                continue;
             }
-        }
-        if statement.kind() == "variable_declaration" {
-            for assignment in children(statement) {
-                if let Some(variables) = children(assignment)
-                    .into_iter()
-                    .find(|child| child.kind() == "variable_list")
-                {
-                    for name in children(variables)
-                        .into_iter()
-                        .filter(|child| child.kind() == "identifier")
-                    {
-                        local.insert(contents(name, source).to_owned());
+            let pattern = matched.pattern_index;
+            let captures = matched.captures();
+            let name = |capture: &tree_sitter::QueryCapture<'_>| {
+                query.query.capture_names()[capture.index as usize]
+            };
+            for capture in captures {
+                let node = capture.node;
+                let key = name(capture);
+                match key {
+                    "index.local_name" => {
+                        local.insert(contents(node, source));
                     }
+                    "index.export_name" => {
+                        exported.insert(contents(node, source));
+                    }
+                    "reference.type" | "reference.value" | "reference.macro" | "index.path" => {
+                        record
+                            .entry(node.id())
+                            .or_default()
+                            .property
+                            .insert(key, (pattern, None));
+                    }
+                    "index" | "symbol" | "scope" | "member" => {
+                        let evidence = record.entry(node.id()).or_default();
+                        evidence.property.insert(key, (pattern, None));
+                        for setting in query.query.property_settings(pattern) {
+                            let key = setting.key.as_ref();
+                            if evidence
+                                .property
+                                .get(key)
+                                .is_none_or(|(previous, _)| *previous <= pattern)
+                            {
+                                evidence
+                                    .property
+                                    .insert(key, (pattern, setting.value.as_deref()));
+                            }
+                        }
+                        for item in captures {
+                            let detail = name(item);
+                            if detail == "reference.base" {
+                                if !evidence.base.contains(&item.node) {
+                                    evidence.base.push(item.node);
+                                }
+                            } else if detail.contains('.')
+                                && evidence
+                                    .capture
+                                    .get(detail)
+                                    .is_none_or(|(previous, _)| *previous <= pattern)
+                            {
+                                evidence.capture.insert(detail, (pattern, item.node));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
-    }
-    lua_symbol_walk(root, source, index, scope, &local, &exported)
-}
-
-fn lua_symbol_walk(
-    node: Node<'_>,
-    source: &str,
-    index: &mut DeclarationIndex,
-    scope: &[String],
-    local: &std::collections::HashSet<String>,
-    exported: &std::collections::HashSet<String>,
-) {
-    let mut pending = vec![node];
-    while let Some(node) = pending.pop() {
-        if node.kind() == "function_declaration" {
-            if let Some(name) = node.child_by_field_name("name") {
-                let parts = contents(name, source)
-                    .replace(':', ".")
-                    .split('.')
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>();
-                let Some(member) = parts.last() else {
-                    continue;
-                };
-                let mut owner = scope.to_vec();
-                owner.extend(parts[..parts.len() - 1].iter().cloned());
-                if parts.len() > 1 {
-                    let path = parts[..parts.len() - 1].to_vec();
-                    index.reference.push(DeclarationReference {
-                        length: path.join(".").len(),
-                        path,
-                        position: position(name),
-                        scope: scope.to_vec(),
-                        value_namespace: true,
-                        macro_namespace: false,
-                        conditional: false,
-                    });
-                }
-                let private = contents(node, source).trim_start().starts_with("local ")
-                    || parts
-                        .first()
-                        .is_some_and(|root| local.contains(root) && !exported.contains(root));
-                index.symbol.push(DeclarationSymbol {
-                    role: DeclarationRole::Callable,
-                    external_entry: false,
-                    property: false,
-                    name: member.clone(),
-                    scope: owner,
-                    position: DeclarationPosition {
-                        line: position(name).line,
-                        column: position(name).column + contents(name, source).len() as u32
-                            - member.len() as u32,
-                    },
-                    visibility: if private {
-                        SymbolVisibility::Private
-                    } else {
-                        SymbolVisibility::Public
-                    },
-                    type_namespace: false,
-                    value_namespace: true,
-                    macro_namespace: false,
-                    conditional: false,
-                    global: !private,
-                    parameter: false,
-                    field_shape: None,
-                });
+        let root_record = record.get(&root.id());
+        let qualified_bindings = root_record.is_some_and(|entry| entry.flag("qualified_bindings"));
+        let global_file = root_record.is_some_and(|entry| entry.flag("global_file"));
+        let imports = ImportSet::extract(root, source, language);
+        index.external_module = root.named_children(&mut root.walk()).any(|child| {
+            record
+                .get(&child.id())
+                .is_some_and(|facts| facts.flag("external_module"))
+        });
+        let mut header = record
+            .iter()
+            .filter_map(|(id, facts)| facts.capture("index.header").map(|node| (*id, node, facts)))
+            .collect::<Vec<_>>();
+        header.sort_unstable_by_key(|(_, node, _)| node.start_byte());
+        for (_, node, facts) in header {
+            if facts.flag("no_implicit_prelude") {
+                index.no_implicit_prelude = true;
             }
-            continue;
-        }
-        if node.kind() == "return_statement" {
-            for expression in children(node)
-                .into_iter()
-                .filter(|child| child.kind() == "expression_list")
-                .flat_map(children)
-                .filter(|child| child.kind() == "identifier")
+            if facts.flag("path_reference")
+                && let Some(value) = quoted_attribute(contents(node, source), "path")
             {
-                index.reference.push(DeclarationReference {
-                    path: vec![contents(expression, source).into()],
-                    position: position(expression),
-                    length: contents(expression, source).len(),
-                    scope: scope.to_vec(),
-                    value_namespace: true,
-                    macro_namespace: false,
-                    conditional: false,
-                });
+                index.path_reference.push(value);
             }
-            continue;
         }
-        if node.kind() == "variable_list"
-            && node
-                .parent()
-                .is_some_and(|parent| parent.kind() == "assignment_statement")
-        {
-            for name in children(node)
-                .into_iter()
-                .filter(|child| matches!(child.kind(), "identifier" | "dot_index_expression"))
+        let mut import = HashMap::new();
+        for entry in imports.statement {
+            if qualified_bindings
+                && entry.node.parent() == Some(root)
+                && entry.origin.is_some()
+                && entry.indexed_literal
             {
-                let name_text = contents(name, source);
-                if index
-                    .import
-                    .iter()
-                    .any(|import| import.alias.as_deref() == Some(name_text))
-                {
-                    continue;
-                }
-                let mut parts = name_text.split('.').map(str::to_owned).collect::<Vec<_>>();
-                let member = parts.pop().unwrap();
-                let root = parts.first().map(String::as_str).unwrap_or(&member);
-                let public = !local.contains(root) || exported.contains(root);
-                index.symbol.push(DeclarationSymbol {
-                    role: if parts.is_empty() {
-                        DeclarationRole::Value
-                    } else {
-                        DeclarationRole::Property
-                    },
-                    external_entry: false,
-                    property: !parts.is_empty(),
-                    name: member.clone(),
-                    scope: scope.iter().cloned().chain(parts).collect(),
-                    position: DeclarationPosition {
-                        line: position(name).line,
-                        column: position(name).column + name_text.len() as u32
-                            - member.len() as u32,
-                    },
-                    visibility: if public {
-                        SymbolVisibility::Public
-                    } else {
-                        SymbolVisibility::Private
-                    },
-                    type_namespace: false,
-                    value_namespace: true,
-                    macro_namespace: false,
-                    conditional: false,
-                    global: public,
-                    parameter: false,
-                    field_shape: None,
-                });
+                append_imports(index, &entry, &[], false);
             }
-            continue;
+            import.insert(entry.node.id(), entry);
         }
-        pending.extend(children(node).into_iter().rev());
+        Ok(Self {
+            declaration: DeclarationFacts::read(root, source, language),
+            node: record,
+            import,
+            module: imports
+                .module
+                .into_iter()
+                .map(|entry| (entry.node.id(), entry))
+                .collect(),
+            local,
+            exported,
+            spec,
+            qualified_bindings,
+            global_file,
+        })
     }
 }
 
-fn declaration_role(kind: &str) -> DeclarationRole {
-    match kind {
-        "function_item"
-        | "function_signature_item"
-        | "function_declaration"
-        | "function_signature"
-        | "method_definition"
-        | "method_signature" => DeclarationRole::Callable,
-        "field_declaration" | "public_field_definition" | "property_signature" => {
-            DeclarationRole::Property
-        }
-        "struct_item"
-        | "enum_item"
-        | "trait_item"
-        | "type_item"
-        | "class_declaration"
-        | "abstract_class_declaration"
-        | "interface_declaration"
-        | "type_alias_declaration"
-        | "enum_declaration"
-        | "associated_type" => DeclarationRole::Type,
-        "mod_item" | "internal_module" | "module" => DeclarationRole::Module,
-        "enum_variant" => DeclarationRole::Variant,
-        "type_parameter"
-        | "constrained_type_parameter"
-        | "optional_type_parameter"
-        | "mapped_type_clause" => DeclarationRole::Binding,
+fn role(value: Option<&str>, callable: bool) -> DeclarationRole {
+    if callable {
+        return DeclarationRole::Callable;
+    }
+    match value {
+        Some("function" | "method") => DeclarationRole::Callable,
+        Some("type" | "interface") => DeclarationRole::Type,
+        Some("module") => DeclarationRole::Module,
+        Some("variant") => DeclarationRole::Variant,
+        Some("field") => DeclarationRole::Property,
+        Some("binding") => DeclarationRole::Binding,
         _ => DeclarationRole::Value,
     }
 }
 
-fn declaration_entry(node: Node<'_>, attributes: &str) -> bool {
-    let normalized = attributes
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .collect::<String>();
-    if normalized.split("#[").skip(1).any(|attribute| {
-        let name = attribute.split(['(', ']']).next().unwrap_or_default();
-        matches!(
+fn visibility(value: Option<&str>) -> SymbolVisibility {
+    match value {
+        Some("public" | "pub") => SymbolVisibility::Public,
+        Some("parent" | "pub(super)") => SymbolVisibility::Parent,
+        Some("private" | "pub(self)") | None => SymbolVisibility::Private,
+        _ => SymbolVisibility::Crate,
+    }
+}
+
+fn append_imports(
+    index: &mut DeclarationIndex,
+    import: &ImportStatement<'_>,
+    scope: &[String],
+    conditional: bool,
+) {
+    if import.display_only {
+        return;
+    }
+    let visibility = if import.export {
+        SymbolVisibility::Public
+    } else {
+        visibility(import.visibility.as_deref())
+    };
+    for leaf in &import.leaf {
+        index.import.push(DeclarationImport {
+            scope: scope.to_vec(),
+            path: leaf.path.clone(),
+            source: import.origin.clone(),
+            alias: leaf.alias.clone(),
+            glob: leaf.glob,
+            namespace: leaf.namespace,
+            export: import.export || import.qualified && visibility != SymbolVisibility::Private,
+            visibility,
+            position: leaf.position,
+            conditional,
+        });
+    }
+}
+
+#[derive(Default)]
+struct DeclarationFrame<'tree> {
+    node: Option<Node<'tree>>,
+    scope: Vec<String>,
+    attributes: String,
+    ordinal: usize,
+    exported: bool,
+    conditional: bool,
+    global: bool,
+    external_attribute: bool,
+    external_owner: bool,
+    only_references: bool,
+}
+
+fn walk(root: Node<'_>, source: &str, evidence: &IndexEvidence<'_>, index: &mut DeclarationIndex) {
+    let mut pending = vec![DeclarationFrame {
+        node: Some(root),
+        ..Default::default()
+    }];
+    while let Some(frame) = pending.pop() {
+        let node = frame.node.expect("a pending frame has a node");
+        let scope = &frame.scope;
+        let conditional = frame.conditional;
+        let metadata = evidence.node.get(&node.id());
+        let declaration = evidence.declaration.node.get(&node.id());
+        let flag = |key| metadata.is_some_and(|record| record.flag(key));
+        let property = |key| metadata.and_then(|record| record.property(key));
+        let capture = |key| metadata.and_then(|record| record.capture(key));
+        index.incomplete |= flag("incomplete");
+        if flag("opaque") {
+            continue;
+        }
+        if flag("attribute") {
+            rust_attribute(node, source, scope, conditional, index);
+            continue;
+        }
+        if flag("global_wrapper") {
+            pending.extend(
+                children(node)
+                    .into_iter()
+                    .rev()
+                    .map(|child| DeclarationFrame {
+                        node: Some(child),
+                        conditional,
+                        global: true,
+                        ..Default::default()
+                    }),
+            );
+            continue;
+        }
+
+        if let Some(import) = evidence.import.get(&node.id())
+            && !evidence.qualified_bindings
+        {
+            append_imports(index, import, scope, conditional);
+            let exported = flag("export");
+            if let Some(declaration) = capture("index.exported") {
+                pending.push(DeclarationFrame {
+                    node: Some(declaration),
+                    scope: scope.clone(),
+                    exported,
+                    conditional,
+                    global: frame.global,
+                    external_owner: frame.external_owner,
+                    ..Default::default()
+                });
+            } else if flag("external_module") {
+                pending.extend(
+                    children(node)
+                        .into_iter()
+                        .rev()
+                        .filter(|child| {
+                            !evidence
+                                .node
+                                .get(&child.id())
+                                .is_some_and(|facts| facts.flag("inline_import_syntax"))
+                        })
+                        .map(|child| DeclarationFrame {
+                            node: Some(child),
+                            scope: scope.clone(),
+                            exported,
+                            conditional,
+                            global: frame.global,
+                            external_owner: frame.external_owner,
+                            ..Default::default()
+                        }),
+                );
+            }
+            continue;
+        }
+
+        if let Some(reference) = capture("index.reference_value").or_else(|| {
+            (flag("reference.type") || flag("reference.value") || flag("reference.macro"))
+                .then_some(node)
+        }) {
+            let text = contents(reference, source);
+            index.reference.push(reference_for(
+                reference,
+                text,
+                scope,
+                evidence.spec,
+                flag("reference.value") || flag("explicit_reference"),
+                flag("reference.macro"),
+                conditional,
+            ));
+            continue;
+        }
+        if flag("explicit_reference") {
+            index.incomplete = true;
+            continue;
+        }
+        if frame.only_references && metadata.is_none() {
+            pending.extend(
+                children(node)
+                    .into_iter()
+                    .rev()
+                    .map(|child| DeclarationFrame {
+                        node: Some(child),
+                        scope: scope.clone(),
+                        conditional,
+                        only_references: true,
+                        ..Default::default()
+                    }),
+            );
+            continue;
+        }
+
+        let mut nested = scope.clone();
+        let name_node = capture("symbol.name").or_else(|| {
+            if evidence.qualified_bindings || flag("ignore_declaration") || frame.only_references {
+                return None;
+            }
+            let record = declaration?;
+            record.declaration()?;
+            record.name()
+        });
+        if flag("qualified_name")
+            && let Some(name) = name_node
+        {
+            qualified_symbol(
+                evidence,
+                metadata.expect("qualified name evidence"),
+                name,
+                source,
+                scope,
+                index,
+            );
+        } else if let Some(name) = name_node {
+            let text = contents(name, source).trim_matches(['\'', '"']);
+            if evidence.global_file && text == "global" {
+                nested.clear();
+            } else if flag("enum_member") {
+                index.symbol.push(DeclarationSymbol {
+                    role: DeclarationRole::Variant,
+                    external_entry: false,
+                    property: true,
+                    name: text.into(),
+                    scope: scope.clone(),
+                    position: position(name),
+                    visibility: SymbolVisibility::Public,
+                    type_namespace: false,
+                    value_namespace: true,
+                    macro_namespace: false,
+                    conditional,
+                    global: false,
+                    parameter: false,
+                });
+                continue;
+            } else {
+                let declaration_role = property("role")
+                    .or_else(|| declaration.and_then(|facts| facts.property("role")));
+                let role = role(
+                    declaration_role,
+                    declaration_role == Some("binding")
+                        && declaration.is_some_and(|record| record.flag("callable")),
+                );
+                let public_macro = flag("public_macro");
+                let parameter = flag("parameter");
+                let member_visibility = flag("index.member_visibility");
+                let hidden_member = flag("index.private_member")
+                    || declaration.is_some_and(|record| record.flag("inspection.restricted"));
+                let visibility = match property("index.visibility") {
+                    Some(value) => visibility(Some(value)),
+                    None if member_visibility && hidden_member => SymbolVisibility::Private,
+                    None if member_visibility || frame.exported => SymbolVisibility::Public,
+                    None => SymbolVisibility::Private,
+                };
+                if flag("member") {
+                    index.member_owner.push(member_owner(
+                        metadata.expect("member owner evidence"),
+                        evidence,
+                        source,
+                        scope,
+                        text,
+                        conditional,
+                    ));
+                }
+                index.symbol.push(DeclarationSymbol {
+                    role,
+                    external_entry: frame.external_attribute || frame.external_owner,
+                    property: role == DeclarationRole::Property,
+                    name: text.into(),
+                    scope: scope.clone(),
+                    position: position(name),
+                    visibility,
+                    type_namespace: flag("type_namespace") && !public_macro,
+                    value_namespace: flag("value_namespace") && !public_macro,
+                    macro_namespace: flag("macro_namespace") || public_macro,
+                    conditional,
+                    global: !flag("opaque_after_symbol")
+                        && (frame.global
+                            || evidence.global_file && !index.external_module && scope.is_empty()),
+                    parameter,
+                });
+                if flag("named_scope") {
+                    nested.push(text.into());
+                }
+            }
+        }
+
+        if flag("opaque_after_symbol") {
+            continue;
+        }
+        if let Some(module) = evidence.module.get(&node.id()) {
+            index.module.push(DeclarationModule {
+                scope: scope.clone(),
+                name: contents(module.name, source).to_owned(),
+                path: quoted_attribute(&frame.attributes, "path"),
+                inline: module.body.is_some(),
+                conditional,
+            });
+        }
+        let self_owner = capture("index.owner");
+        if let Some(owner) = self_owner {
+            nested.push(
+                contents(owner, source)
+                    .split('<')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned(),
+            );
+        }
+        if let Some(synthetic) =
+            property("synthetic").or_else(|| flag("synthetic_kind").then(|| node.kind()))
+        {
+            nested.push(synthetic_scope(frame.ordinal, synthetic));
+        }
+        if flag("self_binding") {
+            index.symbol.push(DeclarationSymbol {
+                role: DeclarationRole::Binding,
+                external_entry: false,
+                property: false,
+                name: "Self".into(),
+                scope: nested.clone(),
+                position: position(self_owner.unwrap_or(node)),
+                visibility: SymbolVisibility::Private,
+                type_namespace: true,
+                macro_namespace: false,
+                value_namespace: false,
+                conditional,
+                global: false,
+                parameter: true,
+            });
+        }
+
+        let mut preceding = String::new();
+        let mut preceding_conditional = false;
+        let mut preceding_entry = false;
+        let mut sibling_count = HashMap::new();
+        let mut work = Vec::new();
+        let child_exported = if flag("namespace_scope") {
+            node.parent().is_some_and(|parent| {
+                evidence
+                    .node
+                    .get(&parent.id())
+                    .is_some_and(|record| record.flag("ambient_scope"))
+            })
+        } else {
+            frame.exported
+        };
+        let child_global = frame.global
+            || evidence.global_file
+                && name_node.is_some_and(|name| contents(name, source) == "global");
+        let external_owner = match property("external_owner") {
+            Some(owner) => owner == "always",
+            None => frame.external_owner && !flag("boundary"),
+        };
+        for child in children(node) {
+            let count = sibling_count.entry(child.kind()).or_insert(0);
+            let ordinal = *count;
+            *count += 1;
+            let child_facts = evidence.node.get(&child.id());
+            if child_facts.is_some_and(|record| record.flag("attribute")) {
+                work.push(DeclarationFrame {
+                    node: Some(child),
+                    scope: nested.clone(),
+                    ordinal,
+                    conditional,
+                    exported: frame.exported,
+                    global: frame.global,
+                    external_owner,
+                    ..Default::default()
+                });
+                preceding.push_str(contents(child, source));
+                preceding_conditional |=
+                    child_facts.is_some_and(|record| record.flag("conditional"));
+                preceding_entry |= child_facts.is_some_and(|record| record.flag("external_entry"));
+                continue;
+            }
+            if evidence
+                .declaration
+                .node
+                .get(&child.id())
+                .is_some_and(|record| record.flag("trivia"))
+                && !child_facts.is_some_and(|record| record.flag("no_implicit_prelude"))
+            {
+                continue;
+            }
+            let attributes = std::mem::take(&mut preceding);
+            let attribute_conditional = std::mem::take(&mut preceding_conditional);
+            let external_attribute = std::mem::take(&mut preceding_entry);
+            if name_node == Some(child) || capture("index.omit") == Some(child) {
+                continue;
+            }
+            let child_scope = if capture("index.outer_scope") == Some(child) {
+                scope
+            } else {
+                &nested
+            };
+            work.push(DeclarationFrame {
+                node: Some(child),
+                scope: child_scope.clone(),
+                attributes,
+                ordinal,
+                exported: child_exported,
+                conditional: conditional || attribute_conditional,
+                global: child_global,
+                external_attribute,
+                external_owner,
+                only_references: frame.only_references || flag("only_references"),
+            });
+        }
+        pending.extend(work.into_iter().rev());
+    }
+}
+
+fn qualified_symbol(
+    evidence: &IndexEvidence<'_>,
+    metadata: &IndexRecord<'_>,
+    name: Node<'_>,
+    source: &str,
+    scope: &[String],
+    index: &mut DeclarationIndex,
+) {
+    let text = contents(name, source);
+    if metadata.flag("assignment_binding")
+        && index
+            .import
+            .iter()
+            .any(|import| import.alias.as_deref() == Some(text))
+    {
+        return;
+    }
+    let normalized = evidence
+        .spec
+        .name_separator
+        .iter()
+        .fold(text.to_owned(), |text, separator| {
+            text.replace(separator, &evidence.spec.path_separator)
+        });
+    let mut owner = normalized
+        .split(&evidence.spec.path_separator)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let member = owner
+        .pop()
+        .expect("a qualified name has at least one segment");
+    let root = owner.first().unwrap_or(&member);
+    let private = metadata.property("index.visibility") == Some("private")
+        || evidence.local.contains(root.as_str()) && !evidence.exported.contains(root.as_str());
+    let property = metadata.flag("assignment_binding") && !owner.is_empty();
+    let role = if property {
+        DeclarationRole::Property
+    } else {
+        role(metadata.property("role"), false)
+    };
+    if metadata.flag("owner_reference") && !owner.is_empty() {
+        index.reference.push(reference_for(
             name,
-            "test" | "bench" | "proc_macro" | "proc_macro_attribute" | "proc_macro_derive"
-        ) || name.ends_with("::test")
-    }) {
-        return true;
+            &owner.join(&evidence.spec.path_separator),
+            scope,
+            evidence.spec,
+            true,
+            false,
+            false,
+        ));
     }
-    let mut parent = node.parent();
-    while let Some(owner) = parent {
-        if matches!(owner.kind(), "trait_item" | "interface_declaration") {
-            return true;
+    let mut position = position(name);
+    position.column += (text.len() - member.len()) as u32;
+    index.symbol.push(DeclarationSymbol {
+        role,
+        external_entry: false,
+        property,
+        name: member,
+        scope: scope.iter().cloned().chain(owner).collect(),
+        position,
+        visibility: if private {
+            SymbolVisibility::Private
+        } else {
+            SymbolVisibility::Public
+        },
+        type_namespace: false,
+        value_namespace: metadata.flag("value_namespace"),
+        macro_namespace: false,
+        conditional: false,
+        global: !private,
+        parameter: false,
+    });
+}
+
+fn member_owner(
+    record: &IndexRecord<'_>,
+    evidence: &IndexEvidence<'_>,
+    source: &str,
+    scope: &[String],
+    name: &str,
+    conditional: bool,
+) -> DeclarationMemberOwner {
+    let mut incomplete = record.flag("incomplete");
+    let mut targets = record.base.clone();
+    targets.sort_unstable_by_key(|node| node.start_byte());
+    let mut base = Vec::new();
+    for target in targets {
+        if target.is_extra() {
+            continue;
         }
-        if owner.kind() == "impl_item" {
-            return owner.child_by_field_name("trait").is_some();
+        let marker = evidence.node.get(&target.id());
+        if marker.is_some_and(|marker| marker.flag("inline_base")) {
+            continue;
         }
-        if matches!(owner.kind(), "function_item" | "method_definition") {
-            return false;
+        let name = marker
+            .and_then(|marker| marker.capture("index.base_name"))
+            .unwrap_or(target);
+        if evidence
+            .node
+            .get(&name.id())
+            .is_none_or(|marker| !marker.flag("index.path"))
+        {
+            incomplete = true;
+            continue;
         }
-        parent = owner.parent();
+        base.push(reference_for(
+            name,
+            contents(name, source),
+            scope,
+            evidence.spec,
+            false,
+            false,
+            conditional,
+        ));
     }
-    false
+    DeclarationMemberOwner {
+        scope: scope.iter().cloned().chain([name.to_owned()]).collect(),
+        base,
+        incomplete,
+    }
+}
+
+fn reference_for(
+    node: Node<'_>,
+    text: &str,
+    scope: &[String],
+    spec: &LanguageSpec,
+    value_namespace: bool,
+    macro_namespace: bool,
+    conditional: bool,
+) -> DeclarationReference {
+    DeclarationReference {
+        path: text
+            .split(&spec.path_separator)
+            .map(str::trim)
+            .map(str::to_owned)
+            .collect(),
+        position: position(node),
+        length: text.len(),
+        scope: scope.to_vec(),
+        value_namespace,
+        macro_namespace,
+        conditional,
+    }
 }
 
 fn children(node: Node<'_>) -> Vec<Node<'_>> {
@@ -576,752 +921,6 @@ fn quoted_attribute(text: &str, name: &str) -> Option<String> {
         return None;
     }
     Some(rest[1..].split(quote).next()?.into())
-}
-
-fn visibility(node: Node<'_>, source: &str, exported: bool, rust: bool) -> SymbolVisibility {
-    if !rust {
-        if matches!(
-            node.kind(),
-            "method_definition"
-                | "method_signature"
-                | "public_field_definition"
-                | "property_signature"
-        ) {
-            return if children(node).iter().any(|child| {
-                child.kind() == "accessibility_modifier"
-                    && matches!(contents(*child, source), "private" | "protected")
-            }) || node
-                .child_by_field_name("name")
-                .is_some_and(|name| name.kind() == "private_property_identifier")
-            {
-                SymbolVisibility::Private
-            } else {
-                SymbolVisibility::Public
-            };
-        }
-        return if exported {
-            SymbolVisibility::Public
-        } else {
-            SymbolVisibility::Private
-        };
-    }
-    let text = children(node)
-        .into_iter()
-        .find(|child| child.kind() == "visibility_modifier")
-        .map(|child| contents(child, source))
-        .unwrap_or("");
-    match text {
-        "pub" => SymbolVisibility::Public,
-        "pub(crate)" => SymbolVisibility::Crate,
-        "pub(self)" => SymbolVisibility::Private,
-        "pub(super)" => SymbolVisibility::Parent,
-        "" => SymbolVisibility::Private,
-        _ => SymbolVisibility::Crate,
-    }
-}
-
-fn member_owner(
-    node: Node<'_>,
-    source: &str,
-    language: SyntaxLanguage,
-    scope: &[String],
-    name: &str,
-    conditional: bool,
-) -> Option<DeclarationMemberOwner> {
-    let mut base = Vec::new();
-    let mut incomplete = false;
-    match node.kind() {
-        "type_alias_declaration" | "type_item" => {
-            if let Some(value) = node
-                .child_by_field_name("value")
-                .or_else(|| node.child_by_field_name("type"))
-            {
-                if value.kind() != "object_type" {
-                    base.push(value);
-                }
-            } else {
-                incomplete = true;
-            }
-        }
-        "interface_declaration" => {
-            for clause in children(node)
-                .into_iter()
-                .filter(|child| child.kind() == "extends_type_clause")
-            {
-                base.extend(children(clause));
-            }
-        }
-        "class_declaration" | "abstract_class_declaration" => {
-            for heritage in children(node)
-                .into_iter()
-                .filter(|child| child.kind() == "class_heritage")
-            {
-                for clause in children(heritage)
-                    .into_iter()
-                    .filter(|child| child.kind() == "extends_clause")
-                {
-                    if let Some(value) = clause.child_by_field_name("value").or_else(|| {
-                        children(clause)
-                            .into_iter()
-                            .find(|child| child.kind() != "type_arguments")
-                    }) {
-                        base.push(value);
-                    } else {
-                        incomplete = true;
-                    }
-                }
-            }
-        }
-        _ => return None,
-    }
-    let mut reference = Vec::new();
-    for mut target in base.into_iter().filter(|target| !target.is_extra()) {
-        if matches!(
-            target.kind(),
-            "generic_type" | "generic_type_with_turbofish"
-        ) {
-            if let Some(name) = target
-                .child_by_field_name("name")
-                .or_else(|| target.child_by_field_name("type"))
-            {
-                target = name;
-            } else {
-                incomplete = true;
-                continue;
-            }
-        }
-        if !matches!(
-            target.kind(),
-            "identifier"
-                | "type_identifier"
-                | "nested_type_identifier"
-                | "scoped_type_identifier"
-                | "scoped_identifier"
-                | "member_expression"
-        ) {
-            incomplete = true;
-            continue;
-        }
-        let text = contents(target, source);
-        let path = text
-            .split(if language == SyntaxLanguage::Rust {
-                "::"
-            } else {
-                "."
-            })
-            .map(str::trim)
-            .map(str::to_owned)
-            .collect();
-        reference.push(DeclarationReference {
-            path,
-            position: position(target),
-            length: text.len(),
-            scope: scope.to_vec(),
-            value_namespace: false,
-            macro_namespace: false,
-            conditional,
-        });
-    }
-    let mut owner_scope = scope.to_vec();
-    owner_scope.push(name.to_owned());
-    Some(DeclarationMemberOwner {
-        scope: owner_scope,
-        base: reference,
-        incomplete,
-    })
-}
-
-struct DeclarationFrame<'tree> {
-    node: Node<'tree>,
-    scope: Vec<String>,
-    attributes: String,
-    ordinal: usize,
-    exported: bool,
-    conditional: bool,
-    global: bool,
-}
-
-fn walk(node: Node<'_>, source: &str, language: SyntaxLanguage, index: &mut DeclarationIndex) {
-    let mut pending = vec![DeclarationFrame {
-        node,
-        scope: Vec::new(),
-        attributes: String::new(),
-        ordinal: 0,
-        exported: false,
-        conditional: false,
-        global: false,
-    }];
-    while let Some(frame) = pending.pop() {
-        let DeclarationFrame {
-            node,
-            ref scope,
-            ref attributes,
-            ordinal,
-            exported,
-            conditional,
-            global,
-        } = frame;
-        let rust = language == SyntaxLanguage::Rust;
-        let kind = node.kind();
-        if rust && kind == "attribute_item" {
-            rust_attribute(node, source, scope, conditional, index);
-            continue;
-        }
-        let public_macro = rust
-            && kind == "function_item"
-            && contents(node, source)
-                .trim_start()
-                .starts_with("pub macro ");
-        if matches!(
-            kind,
-            "block"
-                | "comment"
-                | "line_comment"
-                | "block_comment"
-                | "attribute_item"
-                | "inner_attribute_item"
-                | "decorator"
-        ) {
-            continue;
-        }
-        if kind == "statement_block"
-            && !node.parent().is_some_and(|parent| {
-                matches!(
-                    parent.kind(),
-                    "internal_module" | "module" | "ambient_declaration"
-                )
-            })
-        {
-            continue;
-        }
-        if kind == "ambient_declaration"
-            && contents(node, source)
-                .trim_start()
-                .starts_with("declare global")
-        {
-            pending.extend(
-                children(node)
-                    .into_iter()
-                    .rev()
-                    .map(|node| DeclarationFrame {
-                        node,
-                        scope: Vec::new(),
-                        attributes: String::new(),
-                        ordinal: 0,
-                        exported: false,
-                        conditional,
-                        global: true,
-                    }),
-            );
-            continue;
-        }
-        if kind == "macro_invocation" {
-            index.incomplete = true;
-            continue;
-        }
-        if kind == "use_declaration" {
-            if let Some(argument) = node.child_by_field_name("argument") {
-                rust_import(
-                    argument,
-                    source,
-                    scope,
-                    &[],
-                    visibility(node, source, exported, true),
-                    conditional,
-                    index,
-                );
-            }
-            continue;
-        }
-        if !rust && matches!(kind, "import_statement" | "export_statement") {
-            if contents(node, source).trim_start().starts_with("export =")
-                || children(node)
-                    .iter()
-                    .any(|child| child.kind() == "import_require_clause")
-            {
-                index.incomplete = true;
-            }
-            typescript_import(node, source, scope, conditional, index);
-            if let Some(declaration) = node.child_by_field_name("declaration") {
-                pending.push(DeclarationFrame {
-                    node: declaration,
-                    scope: scope.clone(),
-                    attributes: String::new(),
-                    ordinal: 0,
-                    exported: kind == "export_statement",
-                    conditional,
-                    global,
-                });
-                continue;
-            }
-            pending.extend(
-                children(node)
-                    .into_iter()
-                    .rev()
-                    .filter(|child| {
-                        !matches!(
-                            child.kind(),
-                            "import_clause"
-                                | "export_clause"
-                                | "namespace_export"
-                                | "string"
-                                | "identifier"
-                        )
-                    })
-                    .map(|node| DeclarationFrame {
-                        node,
-                        scope: scope.clone(),
-                        attributes: String::new(),
-                        ordinal: 0,
-                        exported: kind == "export_statement",
-                        conditional,
-                        global,
-                    }),
-            );
-            continue;
-        }
-        if kind == "extern_crate_declaration" {
-            if let Some(name) = node.child_by_field_name("name") {
-                index.import.push(DeclarationImport {
-                    scope: scope.to_vec(),
-                    path: vec![contents(name, source).into()],
-                    alias: node
-                        .child_by_field_name("alias")
-                        .map(|alias| contents(alias, source).into())
-                        .or_else(|| Some(contents(name, source).into())),
-                    source: None,
-                    glob: false,
-                    namespace: true,
-                    export: false,
-                    visibility: visibility(node, source, false, true),
-                    position: position(name),
-                    conditional,
-                });
-            }
-            continue;
-        }
-        let declaration = matches!(
-            kind,
-            "struct_item"
-                | "enum_item"
-                | "trait_item"
-                | "type_item"
-                | "function_item"
-                | "function_signature_item"
-                | "mod_item"
-                | "const_item"
-                | "static_item"
-                | "class_declaration"
-                | "abstract_class_declaration"
-                | "interface_declaration"
-                | "type_alias_declaration"
-                | "enum_declaration"
-                | "function_declaration"
-                | "function_signature"
-                | "internal_module"
-                | "module"
-                | "method_signature"
-                | "method_definition"
-                | "field_declaration"
-                | "public_field_definition"
-                | "property_signature"
-                | "associated_type"
-                | "type_parameter"
-                | "constrained_type_parameter"
-                | "optional_type_parameter"
-                | "variable_declarator"
-                | "mapped_type_clause"
-                | "enum_variant"
-        );
-        if !rust
-            && node
-                .parent()
-                .is_some_and(|parent| parent.kind() == "enum_body")
-            && matches!(kind, "property_identifier" | "string" | "enum_assignment")
-        {
-            let name = node.child_by_field_name("name").unwrap_or(node);
-            index.symbol.push(DeclarationSymbol {
-                role: DeclarationRole::Variant,
-                external_entry: false,
-                property: true,
-                name: contents(name, source).trim_matches(['\'', '"']).into(),
-                scope: scope.to_vec(),
-                position: position(name),
-                visibility: SymbolVisibility::Public,
-                type_namespace: false,
-                value_namespace: true,
-                macro_namespace: false,
-                conditional,
-                global: false,
-                parameter: false,
-                field_shape: None,
-            });
-            continue;
-        }
-        let mut nested = scope.to_vec();
-        let mut name_node = None;
-        if declaration {
-            name_node = node.child_by_field_name("name");
-            if let Some(name) = name_node {
-                let name_text = contents(name, source).trim_matches(['\'', '"']).to_owned();
-                if name_text == "global" && !rust {
-                    nested.clear();
-                } else {
-                    if let Some(owner) =
-                        member_owner(node, source, language, scope, &name_text, conditional)
-                    {
-                        index.member_owner.push(owner);
-                    }
-                    let parameter = matches!(
-                        kind,
-                        "type_parameter"
-                            | "constrained_type_parameter"
-                            | "optional_type_parameter"
-                            | "mapped_type_clause"
-                    );
-                    let type_namespace = matches!(
-                        kind,
-                        "struct_item"
-                            | "enum_item"
-                            | "trait_item"
-                            | "type_item"
-                            | "mod_item"
-                            | "class_declaration"
-                            | "abstract_class_declaration"
-                            | "interface_declaration"
-                            | "type_alias_declaration"
-                            | "enum_declaration"
-                            | "internal_module"
-                            | "associated_type"
-                    ) || parameter;
-                    index.symbol.push(DeclarationSymbol {
-                        role: if kind == "variable_declarator"
-                            && node.child_by_field_name("value").is_some_and(|value| {
-                                matches!(value.kind(), "arrow_function" | "function_expression")
-                            }) {
-                            DeclarationRole::Callable
-                        } else {
-                            declaration_role(kind)
-                        },
-                        external_entry: declaration_entry(node, attributes),
-                        property: matches!(
-                            kind,
-                            "field_declaration" | "public_field_definition" | "property_signature"
-                        ),
-                        name: name_text.clone(),
-                        scope: scope.to_vec(),
-                        position: position(name),
-                        visibility: if kind == "enum_variant" {
-                            SymbolVisibility::Public
-                        } else {
-                            visibility(node, source, exported, rust)
-                        },
-                        type_namespace: type_namespace && !public_macro,
-                        macro_namespace: public_macro || kind == "mod_item",
-                        value_namespace: !matches!(
-                            kind,
-                            "interface_declaration"
-                                | "type_alias_declaration"
-                                | "type_item"
-                                | "trait_item"
-                        ) && !parameter
-                            && !public_macro,
-                        conditional,
-                        global: global || !rust && !index.external_module && scope.is_empty(),
-                        parameter,
-                        field_shape: field_shape(node),
-                    });
-                    if matches!(
-                        kind,
-                        "struct_item"
-                            | "enum_item"
-                            | "trait_item"
-                            | "function_item"
-                            | "function_signature_item"
-                            | "mod_item"
-                            | "class_declaration"
-                            | "abstract_class_declaration"
-                            | "interface_declaration"
-                            | "enum_declaration"
-                            | "function_declaration"
-                            | "function_signature"
-                            | "internal_module"
-                            | "type_alias_declaration"
-                            | "type_item"
-                            | "method_signature"
-                            | "method_definition"
-                            | "property_signature"
-                            | "field_declaration"
-                            | "public_field_definition"
-                            | "variable_declarator"
-                            | "enum_variant"
-                    ) {
-                        nested.push(name_text);
-                    }
-                }
-            }
-        }
-        if matches!(
-            kind,
-            "function_type" | "constructor_type" | "conditional_type" | "index_signature"
-        ) {
-            nested.push(synthetic_scope(ordinal, node.kind()));
-        }
-        if kind == "infer_type"
-            && let Some(name) = children(node)
-                .into_iter()
-                .find(|child| child.kind() == "type_identifier")
-        {
-            index.symbol.push(DeclarationSymbol {
-                role: DeclarationRole::Binding,
-                external_entry: false,
-                property: false,
-                name: contents(name, source).into(),
-                scope: scope.to_vec(),
-                position: position(name),
-                visibility: SymbolVisibility::Private,
-                type_namespace: true,
-                macro_namespace: false,
-                value_namespace: false,
-                conditional,
-                global: false,
-                parameter: true,
-                field_shape: None,
-            });
-            continue;
-        }
-        if kind == "type_query" {
-            if let Some(target) = children(node)
-                .first()
-                .filter(|target| matches!(target.kind(), "identifier" | "member_expression"))
-            {
-                let text = contents(*target, source);
-                index.reference.push(DeclarationReference {
-                    path: text.split('.').map(str::to_owned).collect(),
-                    position: position(*target),
-                    length: text.len(),
-                    scope: scope.to_vec(),
-                    macro_namespace: false,
-                    value_namespace: true,
-                    conditional,
-                });
-            } else {
-                index.incomplete = true;
-            }
-            continue;
-        }
-        if kind == "mod_item"
-            && let Some(name) = name_node
-        {
-            index.module.push(DeclarationModule {
-                scope: scope.to_vec(),
-                name: contents(name, source).into(),
-                path: quoted_attribute(attributes, "path"),
-                inline: node.child_by_field_name("body").is_some(),
-                conditional,
-            });
-        }
-        if kind == "impl_item"
-            && let Some(owner) = node.child_by_field_name("type")
-        {
-            let owner_text = contents(owner, source)
-                .split('<')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_owned();
-            nested.push(owner_text);
-            nested.push(synthetic_scope(ordinal, "impl"));
-            index.symbol.push(DeclarationSymbol {
-                role: DeclarationRole::Binding,
-                external_entry: false,
-                property: false,
-                name: "Self".into(),
-                scope: nested.clone(),
-                position: position(owner),
-                visibility: SymbolVisibility::Private,
-                type_namespace: true,
-                macro_namespace: false,
-                value_namespace: false,
-                conditional,
-                global: false,
-                parameter: true,
-                field_shape: None,
-            });
-        }
-        if kind == "trait_item" {
-            index.symbol.push(DeclarationSymbol {
-                role: DeclarationRole::Binding,
-                external_entry: false,
-                property: false,
-                name: "Self".into(),
-                scope: nested.clone(),
-                position: position(node),
-                visibility: SymbolVisibility::Private,
-                type_namespace: true,
-                macro_namespace: false,
-                value_namespace: false,
-                conditional,
-                global: false,
-                parameter: true,
-                field_shape: None,
-            });
-        }
-        if matches!(
-            kind,
-            "scoped_type_identifier"
-                | "nested_type_identifier"
-                | "scoped_identifier"
-                | "primitive_type"
-                | "predefined_type"
-        ) || kind == "type_identifier"
-            || kind == "identifier"
-                && node
-                    .parent()
-                    .is_some_and(|parent| parent.kind() == "extends_clause")
-        {
-            let text = contents(node, source);
-            let path = text
-                .split(if rust { "::" } else { "." })
-                .map(|part| part.trim().to_owned())
-                .collect::<Vec<_>>();
-            index.reference.push(DeclarationReference {
-                path,
-                position: position(node),
-                length: text.len(),
-                scope: scope.to_vec(),
-                macro_namespace: false,
-                value_namespace: kind == "scoped_identifier" || kind == "identifier",
-                conditional,
-            });
-            continue;
-        }
-        let mut preceding = String::new();
-        let mut preceding_conditional = false;
-        let mut sibling_count = HashMap::new();
-        let mut child_cursor = node.walk();
-        let mut child_work = Vec::new();
-        for child in node.named_children(&mut child_cursor) {
-            let count = sibling_count.entry(child.kind()).or_insert(0);
-            let child_ordinal = *count;
-            *count += 1;
-            match child.kind() {
-                "attribute_item" if rust => {
-                    child_work.push(DeclarationFrame {
-                        node: child,
-                        scope: nested.clone(),
-                        attributes: String::new(),
-                        ordinal: child_ordinal,
-                        exported,
-                        conditional,
-                        global,
-                    });
-                    preceding.push_str(contents(child, source));
-                    preceding_conditional |= gates_declaration(child, source);
-                    continue;
-                }
-                "line_comment" | "block_comment" | "comment" => continue,
-                _ => {}
-            }
-            let attributes = std::mem::take(&mut preceding);
-            let attribute_conditional = std::mem::take(&mut preceding_conditional);
-            if name_node.is_some_and(|name| name.id() == child.id()) {
-                continue;
-            }
-            if matches!(
-                kind,
-                "variable_declarator"
-                    | "const_item"
-                    | "static_item"
-                    | "public_field_definition"
-                    | "enum_variant"
-            ) && node
-                .child_by_field_name("value")
-                .is_some_and(|value| value.id() == child.id())
-            {
-                continue;
-            }
-            if kind == "variable_declarator"
-                && node
-                    .child_by_field_name("name")
-                    .is_some_and(|name| name.id() == child.id())
-            {
-                continue;
-            }
-            let child_global =
-                global || !rust && name_node.is_some_and(|name| contents(name, source) == "global");
-            let child_exported = if !rust && matches!(kind, "internal_module" | "module") {
-                node.parent()
-                    .is_some_and(|parent| parent.kind() == "ambient_declaration")
-            } else {
-                exported
-            };
-            let child_scope = if kind == "conditional_type"
-                && node
-                    .child_by_field_name("alternative")
-                    .is_some_and(|alternative| alternative.id() == child.id())
-            {
-                scope
-            } else {
-                &nested
-            };
-            child_work.push(DeclarationFrame {
-                node: child,
-                scope: child_scope.to_vec(),
-                attributes,
-                ordinal: child_ordinal,
-                exported: child_exported,
-                conditional: conditional || attribute_conditional,
-                global: child_global,
-            });
-        }
-        pending.extend(child_work.into_iter().rev());
-    }
-}
-
-// Recover unsupported public macro signatures without shifting source coordinates.
-fn project_public_macros(node: Node<'_>, source: &str, projection: &mut [u8]) -> bool {
-    let mut changed = false;
-    let mut pending = vec![node];
-    while let Some(node) = pending.pop() {
-        if node.kind() == "identifier"
-            && contents(node, source) == "macro"
-            && source[..node.start_byte()].trim_end().ends_with("pub")
-        {
-            let tail = &source[node.end_byte()..];
-            let name_start = node.end_byte() + tail.len() - tail.trim_start().len();
-            let name_length = source[name_start..]
-                .bytes()
-                .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-                .count();
-            let name_end = name_start + name_length;
-            let tail = &source[name_end..];
-            let start = name_end + tail.len() - tail.trim_start().len();
-            if name_length > 0 && source.as_bytes().get(start) == Some(&b'(') {
-                let mut nesting = 0;
-                for (offset, byte) in source.as_bytes()[start..].iter().enumerate() {
-                    if *byte == b'(' {
-                        nesting += 1;
-                    }
-                    if *byte == b')' {
-                        nesting -= 1;
-                        if nesting == 0 {
-                            projection[node.byte_range()].copy_from_slice(b"fn   ");
-                            for byte in &mut projection[start + 1..start + offset] {
-                                if !matches!(*byte, b'\n' | b'\r') {
-                                    *byte = b' ';
-                                }
-                            }
-                            changed = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        pending.extend(children(node).into_iter().rev());
-    }
-    changed
 }
 
 // Derive names use Rust's macro namespace, independently of same-named traits.
@@ -1388,7 +987,6 @@ fn rust_attribute(
                     conditional,
                     global: false,
                     parameter: false,
-                    field_shape: None,
                 });
             }
         }
@@ -1397,195 +995,6 @@ fn rust_attribute(
 }
 
 // Only cfg gates the item. cfg_attr may add derives without removing its declaration.
-fn gates_declaration(node: Node<'_>, source: &str) -> bool {
-    node.kind() == "identifier" && contents(node, source) == "cfg"
-        || children(node)
-            .into_iter()
-            .any(|child| gates_declaration(child, source))
-}
-
 fn synthetic_scope(ordinal: usize, role: &str) -> String {
     format!("@{role}:{ordinal}")
-}
-
-fn rust_import(
-    node: Node<'_>,
-    source: &str,
-    scope: &[String],
-    prefix: &[String],
-    visibility: SymbolVisibility,
-    conditional: bool,
-    index: &mut DeclarationIndex,
-) {
-    match node.kind() {
-        "use_list" => {
-            for child in children(node) {
-                rust_import(child, source, scope, prefix, visibility, conditional, index);
-            }
-        }
-        "scoped_use_list" => {
-            let mut path = prefix.to_vec();
-            if let Some(root) = node.child_by_field_name("path") {
-                path.extend(
-                    contents(root, source)
-                        .split("::")
-                        .filter(|part| !part.is_empty())
-                        .map(str::to_owned),
-                );
-            }
-            if let Some(list) = node.child_by_field_name("list") {
-                rust_import(list, source, scope, &path, visibility, conditional, index);
-            }
-        }
-        _ => {
-            let argument = if matches!(node.kind(), "use_as_clause" | "use_wildcard") {
-                node.child_by_field_name("path").unwrap_or(node)
-            } else {
-                node
-            };
-            let text = contents(argument, source);
-            let mut path = prefix.to_vec();
-            path.extend(
-                text.split("::")
-                    .filter(|part| !part.is_empty())
-                    .map(str::to_owned),
-            );
-            let glob = node.kind() == "use_wildcard" || path.last().is_some_and(|part| part == "*");
-            if glob && path.last().is_some_and(|part| part == "*") {
-                path.pop();
-            }
-            if path.last().is_some_and(|part| part == "self") && path.len() > 1 {
-                path.pop();
-            }
-            let alias = node
-                .child_by_field_name("alias")
-                .map(|alias| contents(alias, source).into())
-                .or_else(|| if glob { None } else { path.last().cloned() });
-            index.import.push(DeclarationImport {
-                scope: scope.to_vec(),
-                path,
-                source: None,
-                alias,
-                glob,
-                namespace: false,
-                export: visibility != SymbolVisibility::Private,
-                visibility,
-                position: position(node),
-                conditional,
-            });
-        }
-    }
-}
-
-type TypescriptImport = (Vec<String>, Option<String>, bool, bool, DeclarationPosition);
-
-fn typescript_import(
-    node: Node<'_>,
-    source: &str,
-    scope: &[String],
-    conditional: bool,
-    index: &mut DeclarationIndex,
-) {
-    let origin = node.child_by_field_name("source").map(|origin| {
-        contents(origin, source)
-            .trim_matches(['\'', '"'])
-            .to_owned()
-    });
-    let export = node.kind() == "export_statement";
-    let mut imports = Vec::new();
-    fn gather(node: Node<'_>, source: &str, imports: &mut Vec<TypescriptImport>) {
-        match node.kind() {
-            "import_specifier" | "export_specifier" => {
-                if let Some(name) = node.child_by_field_name("name") {
-                    let original = contents(name, source).to_owned();
-                    let alias = node
-                        .child_by_field_name("alias")
-                        .map(|alias| contents(alias, source).into())
-                        .unwrap_or_else(|| original.clone());
-                    imports.push((vec![original], Some(alias), false, false, position(name)));
-                }
-            }
-            "namespace_import" | "namespace_export" => {
-                let alias = children(node)
-                    .into_iter()
-                    .find(|child| child.kind() == "identifier")
-                    .map(|child| contents(child, source).into());
-                imports.push((Vec::new(), alias, false, true, position(node)));
-            }
-            "import_clause" => {
-                for child in children(node) {
-                    if child.kind() == "identifier" {
-                        imports.push((
-                            vec!["default".into()],
-                            Some(contents(child, source).into()),
-                            false,
-                            false,
-                            position(child),
-                        ));
-                    } else {
-                        gather(child, source, imports);
-                    }
-                }
-            }
-            "import_statement" | "export_statement" | "named_imports" | "export_clause" => {
-                for child in children(node) {
-                    gather(child, source, imports);
-                }
-            }
-            _ => {}
-        }
-    }
-    gather(node, source, &mut imports);
-    if !export && origin.is_some() && imports.is_empty() {
-        imports.push((Vec::new(), None, false, false, position(node)));
-    }
-    if export && origin.is_some() && imports.is_empty() {
-        imports.push((Vec::new(), None, true, false, position(node)));
-    }
-    if export
-        && contents(node, source)
-            .trim_start()
-            .starts_with("export default")
-    {
-        if let Some(declaration) = node.child_by_field_name("declaration") {
-            if let Some(name) = declaration.child_by_field_name("name") {
-                imports.push((
-                    vec![contents(name, source).into()],
-                    Some("default".into()),
-                    false,
-                    false,
-                    position(name),
-                ));
-            }
-        } else if let Some(value) = node
-            .child_by_field_name("value")
-            .filter(|value| value.kind() == "identifier")
-        {
-            imports.push((
-                vec![contents(value, source).into()],
-                Some("default".into()),
-                false,
-                false,
-                position(value),
-            ));
-        }
-    }
-    for (path, alias, glob, namespace, location) in imports {
-        index.import.push(DeclarationImport {
-            scope: scope.to_vec(),
-            path,
-            source: origin.clone(),
-            alias,
-            glob,
-            namespace,
-            export,
-            visibility: if export {
-                SymbolVisibility::Public
-            } else {
-                SymbolVisibility::Private
-            },
-            position: location,
-            conditional,
-        });
-    }
 }

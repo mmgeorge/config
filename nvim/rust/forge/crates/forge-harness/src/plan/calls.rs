@@ -5,9 +5,9 @@ use crate::declaration::DeclarationDiagnosticKind;
 use anyhow::{Context, Result, ensure};
 use forge_diff::syntax::{
     AlgorithmReference, DeclarationCalls, DeclarationOverview, DeclarationPosition,
-    DeclarationPresentation, SyntaxError, algorithm_diff_reference, algorithm_diff_references,
-    algorithm_diff_source_for_highlighting, classify_algorithm_diff_line, validate_algorithm,
-    validate_algorithm_diff,
+    DeclarationPresentation, LanguageSpec, SyntaxError, SyntaxLanguage, algorithm_diff_reference,
+    algorithm_diff_references, algorithm_diff_source_for_highlighting,
+    classify_algorithm_diff_line, validate_algorithm, validate_algorithm_diff,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -307,7 +307,9 @@ pub(crate) fn resolve_algorithm_reference(
             position: *position,
         });
     }
-    let separator = if path.ends_with(".rs") { "::" } else { "." };
+    let separator = SyntaxLanguage::for_path(path)
+        .and_then(LanguageSpec::of)
+        .map_or(".", |spec| spec.path_separator.as_str());
     let capitalized = |name: &str| name.chars().next().is_some_and(char::is_uppercase);
     if !reference.last {
         return capitalized(&reference.segment).then(|| AlgorithmTarget::Reference {
@@ -472,17 +474,20 @@ pub(crate) fn insert(
     let mut behavior_row = BTreeMap::new();
     let mut body = BTreeMap::new();
     let mut declaration_row = BTreeMap::new();
-    let lua = path.ends_with(".lua");
+    let spec = DeclarationOverview::language(path)
+        .and_then(LanguageSpec::of)
+        .context("Declaration language has no signature layout")?;
     for (index, line) in text.lines().enumerate() {
         declaration_row.insert(index, source.len());
         let function_body = review && at.contains_key(&(index + 1));
-        output.push_str(if function_body && !lua {
+        output.push_str(if function_body && spec.block_open.is_some() {
             line.trim_end().trim_end_matches(';')
         } else {
             line
         });
-        if function_body && !lua {
-            output.push_str(" {");
+        if function_body && let Some(open) = &spec.block_open {
+            output.push(' ');
+            output.push_str(open);
         }
         output.push('\n');
         source.push(DeclarationPosition {
@@ -536,7 +541,7 @@ pub(crate) fn insert(
                             declaration: line.into(),
                         },
                     );
-                    output.push_str(&format!("{indent}{}\n", if lua { "end" } else { "}" }));
+                    output.push_str(&format!("{indent}{}\n", spec.block_close));
                     source.push(DeclarationPosition {
                         line: function.line,
                         column: function.column,

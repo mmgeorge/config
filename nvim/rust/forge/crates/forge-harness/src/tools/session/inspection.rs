@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::logs::LogSnapshot;
+use super::logs::{LogFilter, LogSnapshot};
 use super::page::InspectionPage;
 use crate::exchange::{Exchange, ExchangeNode, ExchangeOpening, ExchangeState, HistoryDisposition};
 use crate::permissions::{
@@ -12,11 +12,11 @@ use crate::permissions::{
 use crate::session::HarnessSession;
 use crate::settings::SettingsStore;
 use crate::storage::inspection::SessionReader;
-use crate::turn::{MessageDelivery, MessageKind, TurnItem};
+use crate::turn::{MessageDelivery, MessageKind, MessageState};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -77,6 +77,9 @@ struct Inspection {
     fields: Option<Vec<String>>,
     cursor: Option<String>,
     limit: Option<NonZeroUsize>,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    events: Option<Vec<String>>,
 }
 
 impl HarnessInspectionScope {
@@ -189,6 +192,11 @@ impl HarnessInspectionScope {
         ensure!(
             name == "harness_session_log" || input.limit.is_none(),
             "limit is only supported for session logs"
+        );
+        ensure!(
+            name == "harness_session_log"
+                || (input.from_ms.is_none() && input.to_ms.is_none() && input.events.is_none()),
+            "from_ms, to_ms and events are only supported for session logs"
         );
         if name == "harness_session_search" {
             ensure!(
@@ -323,18 +331,20 @@ impl HarnessInspectionScope {
                             .context("exchange_id is required")?,
                     )?;
                     page.push(exchange_summary(&exchange))?;
-                    // A finished exchange is summarized by its final answer. An unfinished one
-                    // has none yet, so its commentary is the only account of what it is doing.
-                    if !exchange.is_finished() {
-                        for turn in &exchange.turn {
-                            for message in turn.messages() {
-                                if message.kind() == MessageKind::Assistant
-                                    && message.delivery() != MessageDelivery::Final
-                                    && !message.text().trim().is_empty()
-                                {
-                                    page.push(json!({"kind":"commentary","turn_id":turn.id(),
-                                        "text":message.text()}))?;
-                                }
+                    let response = exchange.response().map(|(_, message)| message);
+                    for turn in &exchange.turn {
+                        for message in turn.messages() {
+                            let earlier_answer = message.delivery() == MessageDelivery::Final
+                                && message.state() != MessageState::Interrupted
+                                && !response.is_some_and(|answer| std::ptr::eq(answer, message));
+                            let live_commentary = !exchange.is_finished()
+                                && message.delivery() != MessageDelivery::Final;
+                            if message.kind() == MessageKind::Assistant
+                                && (earlier_answer || live_commentary)
+                                && !message.text().trim().is_empty()
+                            {
+                                page.push(json!({"kind":"commentary","turn_id":turn.id(),
+                                    "text":message.text()}))?;
                             }
                         }
                     }
@@ -420,7 +430,7 @@ impl HarnessInspectionScope {
                         }
                     }
                 }
-                "harness_session_log" => self.logs(&session, &mut page, input.limit)?,
+                "harness_session_log" => self.logs(&reader, &session, &mut page, input)?,
                 _ => anyhow::bail!("unknown Harness inspection tool"),
             }
         }
@@ -510,16 +520,24 @@ impl HarnessInspectionScope {
     /// Retain finite log segments for incremental reads of at most the requested entry count.
     fn logs(
         &self,
+        reader: &SessionReader,
         session: &HarnessSession,
         page: &mut InspectionPage,
-        limit: Option<NonZeroUsize>,
+        input: Inspection,
     ) -> Result<()> {
+        let exchange = input
+            .exchange_id
+            .as_deref()
+            .map(|id| reader.exchange(&session.id, id))
+            .transpose()?;
+        let filter = LogFilter::new(input.from_ms, input.to_ms, input.events, exchange.as_ref())?;
         self.trace.flush()?;
         let current = PathBuf::from(self.trace.session_status(&session.id).path);
-        if let Some(snapshot) = LogSnapshot::open(&current)? {
+        if let Some(snapshot) = LogSnapshot::open(&current, filter)? {
             page.attach_log(
                 snapshot,
-                limit
+                input
+                    .limit
                     .unwrap_or(NonZeroUsize::new(1000).expect("default log page size is positive")),
             );
         } else {
@@ -548,36 +566,12 @@ fn conversation(exchange: &Exchange) -> Vec<Value> {
         }
     };
     let mut messages = vec![opening];
-    let mut seen = HashSet::new();
+    let response = exchange.response();
     for node in &exchange.node_list {
-        match node {
-            ExchangeNode::ExchangeInput { prompt } => {
-                messages.push(json!({"role":"user","text":prompt.text,"intent":prompt.intent}))
-            }
-            ExchangeNode::TurnContent {
-                turn_id,
-                item: TurnItem::Message { id },
-                ..
-            } => {
-                if let Some(message) = exchange
-                    .turn
-                    .iter()
-                    .find(|turn| turn.id() == turn_id)
-                    .and_then(|turn| turn.messages().iter().find(|message| message.id() == id))
-                    && message.kind() == MessageKind::Assistant
-                    && message.delivery() == MessageDelivery::Final
-                {
-                    seen.insert(id.as_str());
-                    messages.push(json!({"role":"assistant","text":message.text()}));
-                }
-            }
-            _ => {}
-        }
-    }
-    for message in exchange.turn.iter().flat_map(|turn| turn.messages()) {
-        if message.kind() == MessageKind::Assistant
-            && message.delivery() == MessageDelivery::Final
-            && !seen.contains(message.id())
+        if let ExchangeNode::ExchangeInput { prompt } = node {
+            messages.push(json!({"role":"user","text":prompt.text,"intent":prompt.intent}));
+        } else if let Some((answer, message)) = response
+            && answer.id() == node.id()
         {
             messages.push(json!({"role":"assistant","text":message.text()}));
         }
@@ -591,14 +585,7 @@ fn exchange_summary(exchange: &Exchange) -> Value {
     if exchange.state() != ExchangeState::Complete {
         value["state"] = json!(exchange.state());
     }
-    if !exchange
-        .turn
-        .iter()
-        .flat_map(|turn| turn.messages())
-        .any(|message| {
-            message.kind() == MessageKind::Assistant && message.delivery() == MessageDelivery::Final
-        })
-    {
+    if exchange.response().is_none() {
         value["final_answer_available"] = json!(false);
     }
     value

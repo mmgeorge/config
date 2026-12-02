@@ -338,7 +338,7 @@ fn model_change() -> Result<Command> {
     let patch: SessionConfigurationPatch =
         serde_json::from_value(json!({"model":"fixture-model-next"}))?;
     Ok(Command::ConfigureSession(ConfigurationChange::Settings(
-        patch,
+        Box::new(patch),
     )))
 }
 
@@ -347,6 +347,7 @@ fn cancel() -> Command {
     Command::CancelExchange(CancelExchangeRequest {
         input: CancelledInputPolicy::RestoreIfUnconsumed,
         foreground: Default::default(),
+        steering: Vec::new(),
     })
 }
 

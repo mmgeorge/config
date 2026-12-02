@@ -3497,7 +3497,7 @@ async fn manual_compaction_reports_the_host_operation_identity() {
     let mut observed = Vec::new();
     while let Some(envelope) = opened.events.try_next().unwrap() {
         if let forge_provider_api::ProviderEvent::Thread {
-            event: forge_provider_api::ThreadEvent::CompactionUpdated(compaction),
+            event: forge_provider_api::ThreadEvent::CompactionUpdated { compaction, .. },
             ..
         } = envelope.event
         {

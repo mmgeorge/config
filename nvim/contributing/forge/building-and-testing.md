@@ -20,3 +20,5 @@ For an explicit release build, use `rust-build-release` or `:ForgeBuildRelease`.
 Lua tests that launch Forge require a current executable. `lua-host-test` declares `rust-build` as a prerequisite; `lua-test` runs without it.
 
 Use `rust-test` for Rust tests and [Editor tests](editor-tests.md) for Lua selection and fixtures. See [Verification by area](verification-by-area.md) for targeted coverage and [Check adapter integration](extending-project-checks.md#check-adapter-process-integration) for runner and process tests.
+
+Run `lua-language-check` with a standalone Lua language server and a scratch directory outside the checkout. The runner loads Neovim's installed API definitions, sibling Lua modules, and available plugin definitions into the check configuration in that directory. It checks both Forge's source and fixtures.

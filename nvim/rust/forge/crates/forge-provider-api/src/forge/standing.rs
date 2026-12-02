@@ -179,7 +179,7 @@ pub enum Task {
     Execute(ExecuteTask),
     /// A Goal task is pursuing an objective.
     Goal(GoalTask),
-    /// A task exists but is paused, so the turn answers the user without working on it.
+    /// Context for a paused task whose automatic continuation is suspended.
     Paused(PausedTask),
 }
 
@@ -253,9 +253,6 @@ const PLAN_INPUT_RULE: &str = "Treat each user message during this task as input
 /// Completion rule for a Goal task.
 const GOAL_RULE: &str = "Continue working until the goal is complete. Report completion with goal_complete only when all required work is done, or a concrete blocker with goal_blocked when no allowed progress remains.";
 
-/// Rule for a turn while the session's task is paused.
-const PAUSED_RULE: &str = "This task is paused. Answer the user's message without working on the task: do not continue, complete, block, or clear it. The task stays the session's task, and the user resumes it with /task resume.";
-
 /// Text for a turn without an active task.
 const NO_TASK: &str = "No Harness task is active for this turn. Do not start, clear, or complete a task, and earlier task instructions no longer apply.";
 
@@ -314,7 +311,6 @@ impl Task {
                     ],
                 );
                 writer.element("objective", &[], &paused.objective);
-                writer.text(PAUSED_RULE);
                 writer.close();
             }
         }

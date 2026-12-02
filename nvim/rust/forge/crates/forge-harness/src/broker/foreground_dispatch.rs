@@ -83,6 +83,8 @@ enum AdmissionCollection {
     Failed(ForegroundCollection),
 }
 
+#[derive(Clone, Copy, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 enum AdmissionPhase {
     Begin,
     Waiting,
@@ -100,7 +102,61 @@ enum AdmissionPhase {
     Prepared,
 }
 
+/// Owner-local metadata for diagnosing admission, native, and settlement waits.
+#[derive(Default, Eq, PartialEq, serde::Serialize)]
+pub(crate) struct TurnWaitDetails {
+    exchange_id: Option<String>,
+    turn_id: Option<forge_provider_api::TurnId>,
+    admission_phase: Option<AdmissionPhase>,
+    finalization_phase: Option<foreground_finalization::FinalizationPhase>,
+    native_open: bool,
+    native_completion_observed: bool,
+    native_result_parked: bool,
+    collection_requested: bool,
+    pending_observations: usize,
+    observation_publication_in_flight: bool,
+}
+
 impl TurnTransaction {
+    /// Capture the current wait using only state owned by the exchange driver.
+    pub(crate) fn wait_details(&self) -> TurnWaitDetails {
+        match self {
+            Self::Admitting(admission) => {
+                let staged = admission.staged_interaction.as_ref();
+                TurnWaitDetails {
+                    exchange_id: staged.map(|staged| staged.exchange.id.clone()),
+                    turn_id: staged
+                        .and_then(|staged| staged.reservation.as_ref())
+                        .map(|reservation| reservation.scope.turn_id.clone()),
+                    admission_phase: Some(admission.phase),
+                    collection_requested: admission.collection.is_some(),
+                    ..TurnWaitDetails::default()
+                }
+            }
+            Self::Running { transaction, .. } | Self::Finalizing { transaction, .. } => {
+                let latest_turn = transaction.state.interaction.turn.last();
+                TurnWaitDetails {
+                    exchange_id: Some(transaction.state.interaction.id.clone()),
+                    turn_id: Some(latest_turn.map_or_else(
+                        || transaction.state.scope.turn_id.clone(),
+                        |turn| turn.provider().scope.turn_id.clone(),
+                    )),
+                    finalization_phase: transaction.finalization.as_ref().map(|work| work.phase()),
+                    native_open: transaction.native_open,
+                    native_completion_observed: latest_turn
+                        .is_some_and(|turn| turn.completed().is_some()),
+                    native_result_parked: transaction.native_ready_parked
+                        || transaction.native_ready_awaits_children,
+                    collection_requested: transaction.collection.is_some(),
+                    pending_observations: transaction.pending_session_observations.len(),
+                    observation_publication_in_flight: transaction.observation_publication_in_flight,
+                    ..TurnWaitDetails::default()
+                }
+            }
+            Self::Done(_) | Self::Transitioning => TurnWaitDetails::default(),
+        }
+    }
+
     /// Get whether the owner has revoked admission for this foreground's invocation work.
     pub(crate) fn collection_requested(&self) -> bool {
         match self {
@@ -959,7 +1015,6 @@ impl HarnessBroker {
                 self.provider.descriptor().kind,
             )?,
         };
-        let input_message_id = submission.record()?.input_message_id;
         let user_admission = match admission {
             Some(admission)
                 if matches!(
@@ -979,15 +1034,8 @@ impl HarnessBroker {
             Some(_) | None => None,
         };
         let admission = user_admission.as_ref().or(admission);
-        let (exchange, new_runtime, events, effects) = self.stage_admit_interaction(
-            text,
-            mode,
-            admission,
-            input_message_id,
-            selected,
-            input.turn().restarted_steering_ids(),
-            submission.id(),
-        )?;
+        let (exchange, new_runtime, events, effects) =
+            self.stage_admit_interaction(text, mode, admission, selected, &input, &submission)?;
         Ok(StagedInteraction {
             exchange,
             new_runtime,
@@ -2810,10 +2858,7 @@ mod tests {
         Ok(())
     }
 
-    /// A user message while a goal is paused names that goal and says it is paused.
-    ///
-    /// The turn ran as plain chat with `<task kind="none">`, so the model answered that no
-    /// Harness task was active while the editor showed `goal · work · paused`.
+    /// A work request while a goal is paused receives the goal's status as context.
     #[test]
     fn user_message_during_a_paused_goal_names_the_paused_goal() -> Result<()> {
         let workspace = super::super::test::repository();
@@ -2846,7 +2891,7 @@ mod tests {
             Request {
                 id: 1,
                 method: "session.prompt.submit".into(),
-                params: json!({"text":"What is left to do?"}),
+                params: json!({"text":"Remove the obsolete migration inventory."}),
             },
             sink,
         )?
@@ -2854,10 +2899,8 @@ mod tests {
             unreachable!()
         };
         let staged = broker.normalize_foreground_interaction(&mut admission)?;
-        let request = broker.provider_request(
-            crate::provider::ProviderInput::from_user_text("What is left to do?"),
-            staged.mode,
-        )?;
+        assert_eq!(staged.mode, PromptMode::Chat);
+        let request = broker.provider_request(staged.input, staged.mode)?;
         let sections = request.standing_sections();
         let rendered = forge_provider_api::forge::render(
             &forge_provider_api::forge::TurnContext {
@@ -2867,19 +2910,16 @@ mod tests {
                 agent: None,
                 task: sections.task,
             },
-            &forge_provider_api::forge::TurnInput::user(forge_provider_api::PromptInput::Text(
-                String::new(),
-            )),
+            request.input.turn(),
             forge_provider_api::forge::ContextChannel::UserMessage,
         )
         .lead;
         assert!(
-            rendered.contains("<task kind=\"goal\" state=\"paused\">")
-                && rendered.contains("Ship the paused feature"),
-            "{rendered}"
-        );
-        assert!(
-            !rendered.contains("No Harness task is active"),
+            rendered.contains(concat!(
+                "<task kind=\"goal\" state=\"paused\">\n",
+                "<objective>\nShip the paused feature\n</objective>\n",
+                "</task>"
+            )),
             "{rendered}"
         );
         Ok(())

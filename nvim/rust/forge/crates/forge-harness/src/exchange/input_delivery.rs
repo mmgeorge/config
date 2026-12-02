@@ -702,7 +702,7 @@ impl InputDeliveryRun {
                     )
                     && submission
                         .retire_prepared_for_queue()
-                        .map_err(|error| OperationFailure::InputReconciliation(error))?
+                        .map_err(OperationFailure::InputReconciliation)?
                         == crate::provider::submission::SubmissionRetirement::Cancelled
                 {
                     // Capture no new queue binding before retiring an attempt the adapter never saw.

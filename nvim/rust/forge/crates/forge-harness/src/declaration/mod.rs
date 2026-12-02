@@ -9,7 +9,7 @@ use crate::plan::DeclarationDesign;
 use anyhow::Result;
 use forge_diff::syntax::{
     DeclarationIndex, DeclarationIndexTiming, DeclarationPosition, DeclarationReference,
-    DeclarationSymbol, SymbolVisibility,
+    DeclarationSymbol, LanguageSpec, SymbolVisibility, SyntaxLanguage,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -209,9 +209,31 @@ impl DeclarationValidation {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ResolverStrategy {
+    Cargo,
+    SourceModule,
+}
+
+impl ResolverStrategy {
+    fn for_path(path: &str) -> Self {
+        match SyntaxLanguage::for_path(path) {
+            Some(SyntaxLanguage::Rust) => Self::Cargo,
+            _ => Self::SourceModule,
+        }
+    }
+}
+
+fn path_separator(path: &str) -> &'static str {
+    SyntaxLanguage::for_path(path)
+        .and_then(LanguageSpec::of)
+        .map_or(".", |spec| spec.path_separator.as_str())
+}
+
 #[derive(Clone)]
 struct IndexedFile {
     path: PathBuf,
+    strategy: ResolverStrategy,
     index: Arc<DeclarationIndex>,
     original: Option<Arc<DeclarationIndex>>,
     package: String,
@@ -495,9 +517,11 @@ impl DeclarationResolver {
                 self.changed
                     .contains(&path.to_string_lossy().replace('\\', "/"))
             });
+        let strategy = ResolverStrategy::for_path(&path.to_string_lossy());
         self.file.insert(
             path.clone(),
             IndexedFile {
+                strategy,
                 path: path.clone(),
                 index,
                 original: None,
@@ -506,7 +530,7 @@ impl DeclarationResolver {
                 proposed,
             },
         );
-        if !package.is_empty() {
+        if strategy == ResolverStrategy::Cargo {
             self.module
                 .insert((package.into(), module.to_vec()), path.clone());
         }
@@ -706,7 +730,7 @@ impl DeclarationResolver {
                     // Namespace imports require a module, not a same-named declaration.
                     path.push("*".into());
                 }
-                let result = if file.package.is_empty() {
+                let result = if file.strategy == ResolverStrategy::SourceModule {
                     let result =
                         self.resolve_ts_import(&file, import, &path, false, &mut HashSet::new());
                     if matches!(result, DeclarationResolution::Invalid { .. }) {
@@ -746,7 +770,7 @@ impl DeclarationResolver {
                         result
                     }
                 };
-                let result = if import.export && !file.package.is_empty() {
+                let result = if import.export && file.strategy == ResolverStrategy::Cargo {
                     self.exported_resolution(result, import.visibility)
                 } else {
                     result
@@ -834,7 +858,7 @@ impl DeclarationResolver {
                 .filter(|import| import.position.line == line && import.position.column <= column)
                 .max_by_key(|import| import.position.column)
             {
-                return if file.package.is_empty() {
+                return if file.strategy == ResolverStrategy::SourceModule {
                     self.resolve_ts_import(&file, import, &import.path, false, &mut HashSet::new())
                 } else {
                     self.resolve_rust_path(
@@ -924,7 +948,7 @@ impl DeclarationResolver {
         owner: &str,
         name: &str,
     ) -> DeclarationResolution {
-        let separator = if path.ends_with(".rs") { "::" } else { "." };
+        let separator = path_separator(path);
         let parts = name.split(separator).map(str::to_owned).collect::<Vec<_>>();
         let Some((member, container)) = parts
             .split_last()
@@ -954,7 +978,9 @@ impl DeclarationResolver {
                     .get(Path::new(&destination.path))
                     .is_some_and(|file| {
                         file.index.symbol.iter().any(|symbol| {
-                            (symbol.property || !path.ends_with(".rs") && symbol.value_namespace)
+                            (symbol.property
+                                || ResolverStrategy::for_path(path) != ResolverStrategy::Cargo
+                                    && symbol.value_namespace)
                                 && symbol.position.line == destination.line
                                 && symbol.position.column == destination.column
                         })
@@ -971,7 +997,7 @@ impl DeclarationResolver {
         self.property_member(
             &destination,
             member,
-            path.ends_with(".rs"),
+            ResolverStrategy::for_path(path) == ResolverStrategy::Cargo,
             &mut HashMap::new(),
         )
     }
@@ -1070,7 +1096,7 @@ impl DeclarationResolver {
         ) {
             return result;
         }
-        let separator = if path.ends_with(".rs") { "::" } else { "." };
+        let separator = path_separator(path);
         self.type_target(
             path,
             &owner
@@ -1164,7 +1190,7 @@ impl DeclarationResolver {
         else {
             return false;
         };
-        let separator = if relative.ends_with(".rs") { "::" } else { "." };
+        let separator = path_separator(&relative);
         let returned = self.type_target(
             &relative,
             &owner
@@ -1188,11 +1214,18 @@ impl DeclarationResolver {
         let Some(file) = self.file.get(&absolute).cloned() else {
             return unverified("caller has no declaration index");
         };
-        let separator = if path.ends_with(".rs") { "::" } else { "." };
+        let separator = path_separator(path);
         let name = name.split("::<").next().unwrap_or(name);
         let reference = DeclarationReference {
             path: name
-                .replace(':', if path.ends_with(".rs") { ":" } else { "." })
+                .replace(
+                    ':',
+                    if file.strategy == ResolverStrategy::Cargo {
+                        ":"
+                    } else {
+                        "."
+                    },
+                )
                 .split(separator)
                 .map(str::to_owned)
                 .collect(),
@@ -1217,7 +1250,7 @@ impl DeclarationResolver {
                 }),
             _ => false,
         };
-        if !path.ends_with(".rs")
+        if file.strategy != ResolverStrategy::Cargo
             || matches!(result, DeclarationResolution::Ambiguous { .. })
             || matches!(result, DeclarationResolution::Resolved { .. }) && !property
             || reference.path.len() < 2
@@ -1274,7 +1307,7 @@ impl DeclarationResolver {
         if reference.path.iter().any(|part| part.contains(['<', '>'])) {
             return unverified("qualified or dependent types require semantic evidence");
         }
-        if file.package.is_empty() {
+        if file.strategy == ResolverStrategy::SourceModule {
             return self.resolve_ts(file, reference, &mut HashSet::new());
         }
         let scope = joined(&file.module, &reference.scope);

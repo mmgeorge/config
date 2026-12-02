@@ -1,7 +1,10 @@
----@class ForgeViewCommandAction
+---@class ForgeViewCommandOptions
+---@field enabled? fun(context: table): boolean
+---@field bind_while_disabled? boolean
+
+---@class ForgeViewCommandAction: ForgeViewCommandOptions
 ---@field id string
 ---@field run fun(context: table)
----@field enabled? fun(context: table): boolean
 
 ---@class ForgeViewCommandSet
 ---@field action_by_id table<string, ForgeViewCommandAction>
@@ -19,10 +22,11 @@ end
 ---@param set ForgeViewCommandSet
 ---@param id string
 ---@param run fun(context: table)
----@param opts? { enabled?: fun(context: table): boolean }
+---@param opts? ForgeViewCommandOptions
 function M.register(set, id, run, opts)
   if not set.action_by_id[id] then set.order[#set.order + 1] = id end
-  set.action_by_id[id] = { id = id, run = run, enabled = opts and opts.enabled or nil }
+  set.action_by_id[id] = { id = id, run = run, enabled = opts and opts.enabled or nil,
+    bind_while_disabled = opts and opts.bind_while_disabled or nil }
 end
 
 --- Unregister a view command so unsupported capabilities disappear from hints and help.

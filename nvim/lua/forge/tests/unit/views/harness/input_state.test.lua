@@ -629,6 +629,14 @@ T["steer_text_stays_unchanged_after_the_notice_delay"] = function()
   eq(texts(state.queue), { "Confirmed follow-up", "Unanswered follow-up" })
   timers.fire(input.submission_notice_delay_ms)
   eq(texts(state.queue), { "Confirmed follow-up", "[submitting] Unanswered follow-up" })
+  local draft = state.input.drafts[1]
+  input.received(state, { id = draft.id, operation_id = "another-operation" })
+  eq(texts(state.queue), { "Confirmed follow-up", "[submitting] Unanswered follow-up" })
+  input.received(state, { id = draft.id, operation_id = draft.operation_id })
+  eq(texts(state.queue), { "Confirmed follow-up", "Unanswered follow-up" })
+  eq(draft.draft_state, "pending")
+  fixture.commit()
+  eq(#state.input.drafts, 0)
 end
 
 -- A prompt the owner claimed for its own turn is shown by that turn's exchange. Staging it as a

@@ -194,11 +194,13 @@ pub(crate) fn project(
                 focused,
             },
             &source.declaration_syntax,
-            source.filter,
             source.trace.as_ref(),
-            &source.revealed,
             source.files.as_ref(),
-            None,
+            super::design_review::ReviewSelection {
+                filter: source.filter,
+                revealed: &source.revealed,
+                body: None,
+            },
         )
         .and_then(|(mut block, mut target)| {
             if let Some(review) = &source.execution_review {

@@ -228,6 +228,20 @@ impl ChildWrapper for JobObjectChild {
 		terminate_job(self.job_port.job, 1)
 	}
 
+	fn wait_with_job_cleanup(
+		&mut self,
+	) -> Pin<Box<dyn Future<Output = Result<ExitStatus>> + Send + '_>> {
+		if self.collection.is_some() {
+			return self.wait();
+		}
+		Box::pin(async {
+			let status = self.inner.wait().await?;
+			self.start_kill()?;
+			self.collect_start(status)?;
+			self.wait().await
+		})
+	}
+
 	#[cfg_attr(feature = "tracing", instrument(level = "debug", skip(self)))]
 	fn wait(&mut self) -> Pin<Box<dyn Future<Output = Result<ExitStatus>> + Send + '_>> {
 		Box::pin(async {

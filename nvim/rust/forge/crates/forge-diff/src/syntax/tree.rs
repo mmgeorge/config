@@ -30,10 +30,15 @@ pub struct SyntaxRange {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SyntaxFamily {
     Highlight,
-    Local,
     Injection,
     Context,
 }
+
+pub(super) const PARSE_QUERY: [(SyntaxFamily, &str); 3] = [
+    (SyntaxFamily::Highlight, "highlights"),
+    (SyntaxFamily::Context, "diff_context"),
+    (SyntaxFamily::Injection, "injections"),
+];
 
 #[derive(Clone, Debug)]
 pub struct SyntaxCapture {
@@ -61,6 +66,7 @@ pub struct SyntaxHandle(pub(super) Arc<ParsedSyntax>);
 
 pub(super) struct ParsedSyntax {
     pub(super) source: SourceVersion,
+    pub(super) declaration: OnceLock<Arc<[super::SourceDeclaration]>>,
     language: SyntaxLanguage,
     capture: Vec<SyntaxCapture>,
     index: Vec<CaptureIndex>,
@@ -144,6 +150,7 @@ pub(super) fn parse(
     budget.check().map_err(stop_error)?;
     let parsed = ParsedSyntax {
         source,
+        declaration: OnceLock::new(),
         language,
         capture: Vec::new(),
         index: Vec::new(),
@@ -281,12 +288,7 @@ impl ParseSession<'_> {
         let tree_index = self.parsed.tree.len();
         self.parsed.tree.push(tree.clone());
         let mut injection: Vec<(usize, String, Vec<SyntaxRange>)> = Vec::new();
-        for (family, kind) in [
-            (SyntaxFamily::Highlight, "highlights"),
-            (SyntaxFamily::Local, "locals"),
-            (SyntaxFamily::Context, "diff_context"),
-            (SyntaxFamily::Injection, "injections"),
-        ] {
+        for (family, kind) in PARSE_QUERY {
             let query = language_query(language, kind)?;
             let mut cursor = QueryCursor::new();
             cursor.set_match_limit(u32::MAX);
@@ -524,7 +526,7 @@ impl ParseSession<'_> {
 
 fn language_query(language: SyntaxLanguage, kind: &str) -> Result<Arc<LanguageQuery>, SyntaxError> {
     type Slot = OnceLock<Result<Arc<LanguageQuery>, SyntaxError>>;
-    static QUERY: OnceLock<Vec<[Slot; 4]>> = OnceLock::new();
+    static QUERY: OnceLock<Vec<[Slot; 3]>> = OnceLock::new();
     let cache = QUERY.get_or_init(|| {
         SyntaxLanguage::ALL
             .iter()
@@ -537,9 +539,8 @@ fn language_query(language: SyntaxLanguage, kind: &str) -> Result<Arc<LanguageQu
         .unwrap();
     let family = match kind {
         "highlights" => 0,
-        "locals" => 1,
-        "injections" => 2,
-        _ => 3,
+        "injections" => 1,
+        _ => 2,
     };
     cache[index][family]
         .get_or_init(|| {

@@ -14,16 +14,93 @@ use super::input_delivery::{InputDeliveryOffer, SteeringDeliveryOffer};
 use super::input_readiness::{InputOfferError, InputReadiness};
 #[cfg(test)]
 use super::input_receipts::{InputReceiptError, InputReceiptFact};
-use super::journal::{CommandJournalError, CommandRecord};
-use super::queue::{CommandQueue, CommandReply};
+use super::journal::{CommandJournal, CommandJournalError, CommandRecord};
+use super::queue::{CommandQueue, CommandReply, QueueAvailability};
 use crate::broker::DispatchResult;
 
 /// Submit caller intent and normalized facts to the session's persistent exchange owner.
 /// A dropped response waiter never owns or cancels admitted work.
 pub(crate) struct ExchangeOwner {
     sender: mpsc::Sender<OwnerEvent>,
+    intake: Arc<CommandIntake>,
     child_sender: Arc<std::sync::OnceLock<crate::agent::AgentCommandSender>>,
     shutdown_retry: Arc<tokio::sync::Notify>,
+}
+
+/// Serialize durable command admission and mailbox handoff independently of turn execution.
+pub(super) struct CommandIntake {
+    journal: std::sync::Mutex<Option<CommandJournal>>,
+    sender: mpsc::WeakSender<OwnerEvent>,
+    availability: tokio::sync::watch::Receiver<QueueAvailability>,
+    session_id: String,
+}
+
+impl CommandIntake {
+    pub(super) fn submit(
+        &self,
+        request: CommandRequest,
+        task_admission: Option<tokio::sync::OwnedSemaphorePermit>,
+        messages: Option<MessageSender>,
+        reply: CommandReply,
+    ) -> Result<Option<forge_protocol::message::SessionEvent>, ExecuteCommandError> {
+        let mut journal = self
+            .journal
+            .lock()
+            .map_err(|_| ExecuteCommandError::OutcomeUncommitted)?;
+        match *self.availability.borrow() {
+            QueueAvailability::Open => {}
+            QueueAvailability::Closing => return Err(ExecuteCommandError::OwnerClosed),
+            QueueAvailability::StorageUnavailable => {
+                return Err(ExecuteCommandError::OutcomeUncommitted);
+            }
+        }
+        let sender = self
+            .sender
+            .upgrade()
+            .ok_or(ExecuteCommandError::OwnerClosed)?;
+        let permit = sender.try_reserve().map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => ExecuteCommandError::QueueFull,
+            mpsc::error::TrySendError::Closed(_) => ExecuteCommandError::OwnerClosed,
+        })?;
+        let record = match journal
+            .as_mut()
+            .ok_or(ExecuteCommandError::OutcomeUncommitted)?
+            .admit(&request)
+        {
+            Ok(record) => record,
+            Err(CommandJournalError::IdentityConflict) => {
+                return Err(ExecuteCommandError::IdentityConflict);
+            }
+            Err(error) => {
+                *journal = None;
+                permit.send(OwnerEvent::CommandStorageFailed(error.to_string()));
+                return Err(ExecuteCommandError::OutcomeUncommitted);
+            }
+        };
+        let receipt = match &request.command {
+            Command::Input(super::command::InputCommand::Submit(input))
+                if messages.is_some() && record.completion().is_none() =>
+            {
+                Some(forge_protocol::message::SessionEvent {
+                    session_id: self.session_id.clone(),
+                    event: "input_received".into(),
+                    payload: serde_json::json!({
+                        "operation_id": request.id.as_str(),
+                        "id": input.id.as_str(),
+                        "sequence": record.sequence,
+                    }),
+                })
+            }
+            _ => None,
+        };
+        permit.send(OwnerEvent::Command {
+            request: Box::new(request),
+            task_admission,
+            messages,
+            reply,
+        });
+        Ok(receipt)
+    }
 }
 
 /// Submit scoped question facts without keeping the session owner alive through its own tool contexts.
@@ -223,15 +300,22 @@ impl ExchangeOwner {
     ) -> Result<(Self, ExchangeDriver), CommandJournalError> {
         let commands = CommandQueue::open(root, session)?;
         let (sender, receiver) = mpsc::channel(OWNER_QUEUE_CAPACITY);
+        let intake = Arc::new(CommandIntake {
+            journal: std::sync::Mutex::new(Some(CommandJournal::open(root, session)?)),
+            sender: sender.downgrade(),
+            availability: commands.admission_state(),
+            session_id: session.to_owned(),
+        });
         let shutdown_retry = Arc::new(tokio::sync::Notify::new());
         let child_sender = Arc::new(std::sync::OnceLock::new());
         Ok((
             Self {
                 sender,
+                intake: intake.clone(),
                 child_sender: child_sender.clone(),
                 shutdown_retry: shutdown_retry.clone(),
             },
-            ExchangeDriver::new(receiver, child_sender, shutdown_retry, commands),
+            ExchangeDriver::new(receiver, child_sender, shutdown_retry, commands, intake),
         ))
     }
 
@@ -244,8 +328,15 @@ impl ExchangeOwner {
     ) -> Result<CommandResult, ExecuteCommandError> {
         let id = CommandId::new(uuid::Uuid::new_v4().to_string())
             .expect("generated command UUID is nonempty");
-        self.submit_command(CommandIntent::Fresh { id, command }, None)
-            .await
+        self.submit_command(
+            CommandRequest {
+                id,
+                command,
+                input_control: super::command::InputControl::AtExecution,
+            },
+            None,
+        )
+        .await
     }
 
     /// Observe automatic question admission in tests without adding a caller command or owning its work.
@@ -272,8 +363,7 @@ impl ExchangeOwner {
         request: CommandRequest,
         messages: MessageSender,
     ) -> Result<CommandResult, ExecuteCommandError> {
-        self.submit_command(CommandIntent::Identified(request), Some(messages))
-            .await
+        self.submit_command(request, Some(messages)).await
     }
 
     /// Query retained results independently of the active command and its response waiter.
@@ -296,14 +386,10 @@ impl ExchangeOwner {
     /// Submit bounded caller intake without exposing tickets to ordinary callers.
     async fn submit_command(
         &self,
-        intent: CommandIntent,
+        request: CommandRequest,
         messages: Option<MessageSender>,
     ) -> Result<CommandResult, ExecuteCommandError> {
-        let (id, command) = match &intent {
-            #[cfg(test)]
-            CommandIntent::Fresh { id, command } => (id, command),
-            CommandIntent::Identified(request) => (&request.id, &request.command),
-        };
+        let (id, command) = (&request.id, &request.command);
         let task_admission = if matches!(command, Command::Agent(command) if command.creates_task())
             && self.command_status(id.clone()).await?.is_none()
         {
@@ -319,18 +405,14 @@ impl ExchangeOwner {
             None
         };
         let (reply, response) = oneshot::channel();
-        self.sender
-            .try_send(OwnerEvent::Command {
-                intent: Box::new(intent),
-                task_admission,
-                messages,
-                reply,
-            })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => ExecuteCommandError::QueueFull,
-                mpsc::error::TrySendError::Closed(_) => ExecuteCommandError::OwnerClosed,
-            })?;
+        let receipt = self
+            .intake
+            .submit(request, task_admission, messages.clone(), reply)?;
         crate::admission::complete();
+        if let (Some(output), Some(receipt)) = (messages, receipt) {
+            // Losing a transport observer never withdraws a durable command.
+            let _ = output.send_control_event(receipt).await;
+        }
         response
             .await
             .map_err(|_| ExecuteCommandError::ObservationLost)?
@@ -620,8 +702,9 @@ pub(super) enum OwnerEvent {
         messages: Option<MessageSender>,
         reply: oneshot::Sender<Result<Option<crate::input::InputUpdate>, InputReceiptError>>,
     },
+    CommandStorageFailed(String),
     Command {
-        intent: Box<CommandIntent>,
+        request: Box<CommandRequest>,
         task_admission: Option<tokio::sync::OwnedSemaphorePermit>,
         messages: Option<MessageSender>,
         reply: CommandReply,

@@ -1486,6 +1486,8 @@ struct SessionController {
     submission_store: Arc<crate::provider::submission::SubmissionStore>,
     input_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     input_stopping: AtomicBool,
+    /// Ready is terminal for this session's native fork. Ordinary input reads it without the broker.
+    provider_fork_ready: AtomicBool,
     /// Name the automatic plan acceptance whose stop was last reported, so input admission
     /// reports a journaled acceptance it will not resubmit once rather than on every pass.
     stopped_plan_acceptance: std::sync::Mutex<Option<String>>,
@@ -1648,6 +1650,10 @@ impl SessionController {
             submission_store: broker.submission_store.clone(),
             input_task: Mutex::new(None),
             input_stopping: AtomicBool::new(false),
+            provider_fork_ready: AtomicBool::new(matches!(
+                broker.provider_fork_state(),
+                ProviderForkState::Ready
+            )),
             #[cfg(test)]
             initialization_fails: AtomicBool::new(false),
             trace: broker.trace.clone(),
@@ -2371,6 +2377,9 @@ impl SessionControllerRegistry {
         controller: &Arc<SessionController>,
         message_sink: &MessageSender,
     ) -> Result<()> {
+        if controller.provider_fork_ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let provider_fork_state = controller.broker.lock().await.provider_fork_state();
         match provider_fork_state {
             ProviderForkState::Ready => return Ok(()),
@@ -2541,6 +2550,9 @@ fn spawn_provider_fork(
         let completion = {
             let mut broker = child_controller.broker.lock().await;
             broker.complete_provider_fork(result).map(|event| {
+                if matches!(broker.provider_fork_state(), ProviderForkState::Ready) {
+                    child_controller.provider_fork_ready.store(true, Ordering::Release);
+                }
                 let mut events = vec![event];
                 match broker.provider_fork_status_events() {
                     Ok(status_events) => events.extend(status_events),
@@ -2859,7 +2871,11 @@ async fn route_request(
     // A submission, retry, or queue resume can start delivery, so it recovers a closed or
     // uncertain provider generation first, as a prompt does. A resumed queue in a session
     // loaded with an uncertain configuration otherwise waits for a later submission.
-    let starts_delivery = if method == RuntimeMethod::SessionInputApply {
+    let starts_delivery = if method == RuntimeMethod::SessionInputApply
+        && (!controller.provider_fork_ready.load(Ordering::Acquire)
+            || controller.observer.session_events().is_closed()
+            || controller.task_controller.configuration_is_uncertain())
+    {
         let operation: crate::input::InputOperation =
             crate::codec::from_value(request.params.clone())?;
         matches!(

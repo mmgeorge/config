@@ -1808,7 +1808,7 @@ impl Exchange {
     /// A steer the provider refused before dispatch is resent as the next invocation's prompt.
     /// The model reads that prompt when its turn starts. Mark it consumed on acceptance and
     /// place it before the turn's content, even when the acknowledgement follows streaming
-    /// output. An echo that arrived first supplies its own row position.
+    /// output. An earlier echo is consumed once at the same turn boundary.
     pub(crate) fn append_dispatched_input(
         &mut self,
         invocation: &forge_provider_api::InvocationScope,
@@ -1926,18 +1926,28 @@ impl Exchange {
             .filter(|node| matches!(node, ExchangeNode::ExchangeInput { .. }))
             .count()
             + 1;
-        let follow_up_at_ms = if steering.is_some()
+        let follow_up_at_ms = if submission_id.is_some()
             && matches!(
                 &intent,
                 InputIntent::User {
                     content: crate::input::UserInputContent::UserText { .. }
                 }
             ) {
-            anchor.and_then(|position| {
-                self.follow_up_anchors
-                    .get(self.node_list[position].id())
-                    .copied()
-            })
+            if dispatched_invocation.is_some() {
+                let boundary = dispatched_position
+                    .into_iter()
+                    .chain(anchor)
+                    .min()
+                    .unwrap_or(self.node_list.len());
+                self.follows_completed_response(&self.node_list[..boundary], None)
+                    .then_some(now_ms)
+            } else {
+                anchor.and_then(|position| {
+                    self.follow_up_anchors
+                        .get(self.node_list[position].id())
+                        .copied()
+                })
+            }
         } else {
             None
         };
@@ -1959,7 +1969,12 @@ impl Exchange {
             Some(position) => {
                 let id = self.node_list[position].id();
                 self.follow_up_anchors.remove(id);
-                self.node_list[position] = node;
+                if let Some(start) = dispatched_position.filter(|start| *start < position) {
+                    self.node_list.remove(position);
+                    self.node_list.insert(start, node);
+                } else {
+                    self.node_list[position] = node;
+                }
             }
             None => self
                 .node_list
@@ -2155,6 +2170,54 @@ impl Exchange {
         })
     }
 
+    /// Decide whether a confirmed user input opens a new conversation section. A
+    /// dispatched prompt uses the prefix before its turn, even if output arrived first.
+    fn follows_completed_response(
+        &self,
+        prefix: &[ExchangeNode],
+        native_turn: Option<&str>,
+    ) -> bool {
+        let mut next_input_is_check = false;
+        for node in prefix.iter().rev() {
+            if self.follow_up_anchors.contains_key(node.id()) {
+                return false;
+            }
+            match node {
+                ExchangeNode::ExchangeInput { prompt } => {
+                    if prompt.follow_up_at_ms.is_some() {
+                        return false;
+                    }
+                    next_input_is_check = matches!(
+                        &prompt.intent,
+                        InputIntent::User {
+                            content: crate::input::UserInputContent::CheckResult { .. }
+                        }
+                    );
+                }
+                ExchangeNode::TurnContent {
+                    turn_id,
+                    item: crate::turn::TurnItem::Message { id },
+                    ..
+                } if native_turn.is_none_or(|owner| owner == turn_id.as_str())
+                    && self
+                        .turn
+                        .iter()
+                        .find(|turn| turn.id() == turn_id)
+                        .and_then(|turn| turn.messages().iter().find(|message| message.id() == id))
+                        .is_some_and(|message| {
+                            message.role() == Some(forge_provider_api::AgentMessageRole::Response)
+                                && message.state() == crate::turn::MessageState::Completed
+                                && !message.text().trim().is_empty()
+                        }) =>
+                {
+                    return !next_input_is_check;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Apply one native consumption report for a journaled submission.
     ///
     /// An acknowledged input of the reporting invocation becomes consumed at the current tail,
@@ -2170,32 +2233,8 @@ impl Exchange {
         now_ms: i64,
     ) -> Option<ExchangeInput> {
         let invocation = self.turn[turn_index].provider().scope.clone();
-        let follows_response = self
-            .node_list
-            .iter()
-            .rev()
-            .find_map(|node| match node {
-                ExchangeNode::ExchangeInput { prompt } if prompt.follow_up_at_ms.is_some() => {
-                    Some(false)
-                }
-                node if self.follow_up_anchors.contains_key(node.id()) => Some(false),
-                ExchangeNode::TurnContent {
-                    turn_id,
-                    item: crate::turn::TurnItem::Message { id },
-                    ..
-                } if turn_id == self.turn[turn_index].id() => self.turn[turn_index]
-                    .messages()
-                    .iter()
-                    .find(|message| message.id() == id)
-                    .filter(|message| {
-                        message.role() == Some(forge_provider_api::AgentMessageRole::Response)
-                            && message.state() == crate::turn::MessageState::Completed
-                            && !message.text().trim().is_empty()
-                    })
-                    .map(|_| !self.response_continues_with_checks(node)),
-                _ => None,
-            })
-            .unwrap_or(false);
+        let follows_response =
+            self.follows_completed_response(&self.node_list, Some(self.turn[turn_index].id()));
         for node in &mut self.node_list {
             if let ExchangeNode::ExchangeInput { prompt } = node
                 && prompt.restarted_submission.as_ref() == Some(submission)
@@ -2805,13 +2844,13 @@ mod test {
         assert!(exchange.observe_event(&original_finished, 3).unwrap());
 
         let continuation = running_turn(&mut exchange, "continuation", 4);
-        let continuation_response = crate::turn::test_support::message(
+        let continuation_commentary = crate::turn::test_support::message(
             &continuation,
-            "continuation-response",
-            Some(AgentMessageRole::Response),
-            "Continuation response",
+            "continuation-progress",
+            Some(AgentMessageRole::Commentary),
+            "Checking the next request",
         );
-        assert!(exchange.observe_event(&continuation_response, 5).unwrap());
+        assert!(exchange.observe_event(&continuation_commentary, 5).unwrap());
         let continuation_row = displayed(&exchange)[1].clone();
         let prompt = exchange
             .append_dispatched_input(
@@ -2825,9 +2864,25 @@ mod test {
             .unwrap();
 
         assert_eq!(prompt.consumption, InputConsumption::Consumed);
+        assert_eq!(prompt.follow_up_at_ms, Some(6));
         assert_eq!(
             displayed(&exchange),
             [original_row, prompt.id, continuation_row]
+        );
+        let sections: Vec<_> = exchange.conversation_exchanges().collect();
+        assert_eq!(sections.len(), 2);
+        assert_eq!(
+            sections[0].response().unwrap().1.text(),
+            "Original response"
+        );
+        assert_eq!(sections[1].prompt, "Prefer the short form");
+        assert!(sections[1].response().is_none());
+        assert!(
+            sections[1]
+                .turn
+                .iter()
+                .flat_map(|turn| turn.messages())
+                .any(|message| message.text() == "Checking the next request")
         );
     }
 

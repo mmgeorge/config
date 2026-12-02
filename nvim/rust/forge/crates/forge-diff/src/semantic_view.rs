@@ -1,11 +1,12 @@
 //! Exact-source declaration changes retain raw edit identity independently of display mode.
 
-use crate::declaration_change::{DeclarationBoundary, match_declarations};
+use crate::declaration_change::{DeclarationBoundary, declaration_evidence, match_declarations};
 use crate::display::DisplayRow;
 use crate::raw::{RawDiff, RawHunkId};
 use crate::source::{SourceError, SourcePair};
-use crate::syntax::{DeclarationVisibility, SourceDeclaration, SyntaxHandle, SyntaxLanguage};
+use crate::syntax::{DeclarationVisibility, SourceDeclaration, SyntaxHandle};
 use crate::view::DiffVisibility;
+use crate::workers::WorkBudget;
 use std::collections::BTreeSet;
 use std::ops::Range;
 
@@ -23,7 +24,7 @@ pub struct DeclarationChange {
 
 /// Declaration evidence derived from an existing syntax handle without reparsing.
 pub struct DeclarationInventory {
-    pub declaration: Vec<SourceDeclaration>,
+    pub declaration: std::sync::Arc<[SourceDeclaration]>,
     pub identity: Vec<String>,
     pub public_rows: Vec<bool>,
     /// Unique deepest semantic declaration per physical source row. Ambiguous rows stay raw.
@@ -309,36 +310,13 @@ impl SourceComparison {
 impl DeclarationInventory {
     fn from_syntax(syntax: Option<&SyntaxHandle>) -> Self {
         let declaration = syntax.map(SyntaxHandle::declarations).unwrap_or_default();
-        let mut identity = Vec::<String>::with_capacity(declaration.len());
-        for entry in &declaration {
-            let parent = entry.parent.map_or("", |parent| identity[parent].as_str());
-            identity.push(format!("{parent}/{}:{}", entry.kind, entry.name));
-        }
-        let mut semantic = Vec::with_capacity(declaration.len());
-        let mut executable = Vec::with_capacity(declaration.len());
+        let (identity, semantic) = declaration_evidence(&declaration, &WorkBudget::new(0, None))
+            .expect("unbounded declaration classification cannot be stopped");
         let mut private_scope = Vec::with_capacity(declaration.len());
-        for entry in &declaration {
-            let inside_callable = entry.parent.is_some_and(|parent| executable[parent]);
-            executable.push(entry.callable || inside_callable);
-            let classified = entry.syntax_valid
-                && (!inside_callable
-                    || entry.callable
-                    || !matches!(
-                        entry.kind.as_str(),
-                        "variable_declarator"
-                            | "variable_declaration"
-                            | "assignment_statement"
-                            | "field"
-                    ));
-            semantic.push(classified);
-            let entry_point = syntax
-                .is_some_and(|syntax| syntax.language() == SyntaxLanguage::Rust)
-                && entry.parent.is_none()
-                && entry.callable
-                && entry.name == "main";
+        for (index, entry) in declaration.iter().enumerate() {
             private_scope.push(
                 entry.parent.is_some_and(|parent| private_scope[parent])
-                    || classified && entry.visibility == "private" && !entry_point,
+                    || semantic[index] && entry.visibility == "private" && !entry.entry,
             );
         }
         let mut public_rows = syntax

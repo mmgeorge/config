@@ -203,6 +203,9 @@ pub struct BlockMetadata {
     pub source_anchor: Option<SourceAnchor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<StatusPresentation>,
+    /// User steering messages staged for the active turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steering_input_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Node state is published atomically with this heading's materialized text.
     pub node: Option<crate::node::NodeState>,

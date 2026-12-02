@@ -1109,7 +1109,6 @@ impl StatusService {
                 .map(|file| (file.record.path.clone(), observed(file)))
                 .collect();
             let mut source_statistics = HashMap::new();
-            let mut source_analysis = HashMap::new();
             for path in affected {
                 if document
                     .local_path
@@ -1125,6 +1124,7 @@ impl StatusService {
                             let analysis = self
                                 .diff
                                 .compare(DiffRequest {
+                                    matcher: forge_diff::engine::DiffMatcher::Lines,
                                     source,
                                     priority: WorkPriority::Foreground,
                                 })
@@ -1143,9 +1143,6 @@ impl StatusService {
                                 observed.change.unstaged_stats = statistics;
                             }
                             source_statistics.insert((path.clone(), section), statistics);
-                            if loaded.contains_key(path) {
-                                source_analysis.insert((path.clone(), section), analysis);
-                            }
                         }
                     }
                     observation.insert(path.clone(), observed);
@@ -1224,32 +1221,34 @@ impl StatusService {
                 {
                     continue;
                 }
-                let analysis =
-                    match source_analysis.remove(&(file.record.path.clone(), file.section)) {
-                        Some(analysis) => analysis,
-                        None => self
-                            .diff
-                            .compare(DiffRequest {
-                                source,
-                                priority: WorkPriority::Foreground,
-                            })
-                            .await
-                            .map_err(|error| {
-                                anyhow::anyhow!("optimistic diff unavailable: {error:?}")
-                            })?,
-                    };
+                let language = crate::source::diff_language(&file.record.path, &source);
+                let cached = |source: &SourceVersion| {
+                    syntax
+                        .iter()
+                        .find(|handle| {
+                            handle.source_identity() == source.identity()
+                                && Some(handle.language()) == language
+                        })
+                        .cloned()
+                };
+                let old_syntax = cached(&source.old);
+                let new_syntax = cached(&source.new);
+                let analysis = self
+                    .diff
+                    .compare_with_syntax(
+                        source,
+                        old_syntax.clone(),
+                        new_syntax.clone(),
+                        WorkPriority::Foreground,
+                    )
+                    .await
+                    .map_err(|error| anyhow::anyhow!("optimistic diff unavailable: {error:?}"))?;
                 let (id, mut file) = entry.remove_entry();
                 let result = async {
                     let previous_view = file.source_view.take();
                     reset_body(&mut document, &mut file)?;
-                    file.old_syntax = syntax
-                        .iter()
-                        .find(|syntax| syntax.source_identity() == analysis.source().old.identity())
-                        .cloned();
-                    file.new_syntax = syntax
-                        .iter()
-                        .find(|syntax| syntax.source_identity() == analysis.source().new.identity())
-                        .cloned();
+                    file.old_syntax = old_syntax;
+                    file.new_syntax = new_syntax;
                     let counts = analysis.line_counts();
                     let stats = LineStats::Exact {
                         added: counts.added,
@@ -1310,6 +1309,29 @@ impl StatusService {
         Ok(updates)
     }
 
+    /// Publish revised counts as an inventory update without changing the file generation.
+    pub(crate) fn publish_body_statistics(
+        &self,
+        document: &mut StatusDocument,
+        before: &crate::StatusSnapshot,
+        selection: SelectionVersion,
+        started: Instant,
+    ) -> Result<()> {
+        document.revision = document.revision.next()?;
+        remember(document, selection);
+        let _ = self.mutation.event.send(Arc::new(StatusUpdate {
+            document: document.id.clone(),
+            delta: crate::reconcile::delta(before, &document.snapshot()),
+            body: Vec::new(),
+            operation_id: 0,
+            phase: "statistics",
+            diagnostic: Vec::new(),
+            elapsed_us: started.elapsed().as_micros(),
+            resync: false,
+        }));
+        Ok(())
+    }
+
     pub(crate) fn queue_context(&self, document: &mut StatusDocument) {
         for file in document.file.values_mut() {
             if file.context_requested
@@ -1318,10 +1340,11 @@ impl StatusService {
             {
                 continue;
             }
-            let (Some(language), Some(analysis)) = (
-                crate::source::diff_language(&file.record.path, file.projection.analysis()),
-                file.projection.analysis().cloned(),
-            ) else {
+            let Some(analysis) = file.projection.analysis().cloned() else {
+                continue;
+            };
+            let source = analysis.source().clone();
+            let Some(language) = crate::source::diff_language(&file.record.path, &source) else {
                 continue;
             };
             file.context_requested = true;
@@ -1350,24 +1373,38 @@ impl StatusService {
                     }
                 };
                 let ((old, old_diagnostic), (new, new_diagnostic)) = tokio::join!(
-                    parse(analysis.source().old.clone(), old),
-                    parse(analysis.source().new.clone(), new)
+                    parse(source.old.clone(), old),
+                    parse(source.new.clone(), new)
                 );
                 let diagnostic = old_diagnostic.into_iter().chain(new_diagnostic).collect();
-                if let Err(error) = service
-                    .adopt_context(
-                        &document,
-                        PreparedContext {
-                            file_id,
-                            generation,
-                            analysis,
-                            old,
-                            new,
-                            diagnostic,
-                            started,
-                        },
-                    )
-                    .await
+                let prepared = async {
+                    let analysis = service
+                        .diff
+                        .compare_with_syntax(
+                            source,
+                            old.clone(),
+                            new.clone(),
+                            WorkPriority::Visible,
+                        )
+                        .await
+                        .map_err(|error| anyhow::anyhow!("context diff unavailable: {error:?}"))?;
+                    service
+                        .adopt_context(
+                            &document,
+                            PreparedContext {
+                                file_id,
+                                generation,
+                                analysis,
+                                old,
+                                new,
+                                diagnostic,
+                                started,
+                            },
+                        )
+                        .await
+                }
+                .await;
+                if let Err(error) = prepared
                     && let Ok(snapshot) = service.snapshot(&document).await
                 {
                     let _ = service.mutation.event.send(Arc::new(StatusUpdate {
@@ -2193,4 +2230,219 @@ fn apply_prediction(state: &mut WorktreeJournal, target: &MutationTarget) -> Res
     }
     state.projected.insert(path, projection);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{fixture, input};
+    use forge_diff::engine::DiffEngine;
+    use forge_git::test_support::{lfs_pointer, set_config, stage_and_commit};
+
+    fn version(bytes: &[u8]) -> SourceVersion {
+        SourceVersion::new(
+            bytes.to_vec(),
+            forge_diff::source::Representation::GitCanonical,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn adopted_context_requires_the_file_generation_and_both_sources() {
+        let (directory, service, diff, _) = fixture().await;
+        let id = DocumentId("adopt-context".into());
+        let snapshot = service
+            .open(id.clone(), directory.path().to_owned())
+            .await
+            .unwrap();
+        let delivery = service
+            .demand(input(&snapshot, "sample.txt", 1, "demand"))
+            .await
+            .unwrap();
+        assert_eq!(delivery.state, crate::BodyState::Ready);
+        let owner = service.get(&id).unwrap();
+        let (file_id, generation, analysis, before) = {
+            let document = owner.lock().await;
+            let file = document
+                .file
+                .values()
+                .find(|file| file.record.path.display_label() == "sample.txt")
+                .unwrap();
+            (
+                file.id,
+                file.generation,
+                file.projection.analysis().unwrap().clone(),
+                document.snapshot(),
+            )
+        };
+        for (submitted_generation, source, matched) in [
+            (generation + 1, analysis.source().clone(), false),
+            (
+                generation,
+                SourcePair {
+                    old: version(b"previous bytes\n"),
+                    new: analysis.source().new.clone(),
+                },
+                false,
+            ),
+            (
+                generation,
+                SourcePair {
+                    old: analysis.source().old.clone(),
+                    new: version(b"later bytes\n"),
+                },
+                false,
+            ),
+            (generation, analysis.source().clone(), true),
+        ] {
+            let comparison = diff
+                .compare_with_syntax(source, None, None, WorkPriority::Visible)
+                .await
+                .unwrap();
+            service
+                .adopt_context(
+                    &id,
+                    PreparedContext {
+                        file_id,
+                        generation: submitted_generation,
+                        analysis: comparison,
+                        old: None,
+                        new: None,
+                        diagnostic: Vec::new(),
+                        started: Instant::now(),
+                    },
+                )
+                .await
+                .unwrap();
+            let current = service.snapshot(&id).await.unwrap();
+            if matched {
+                assert_eq!(current.revision, before.revision.next().unwrap());
+            } else {
+                assert_eq!(current, before);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn late_invalidation_fences_repository_sources_but_accepts_predictions() {
+        use forge_diff::workers::{WorkBudget, WorkPriority};
+
+        for (use_prepared, lfs, prediction) in [
+            (true, false, false),
+            (false, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let (directory, mut service, _, _) = fixture().await;
+            let root = directory.path();
+            let path = if lfs {
+                let path = "sample-lfs.txt";
+                let (pointer, _) = lfs_pointer(&root.join(".git/lfs"), b"previous content\n");
+                std::fs::write(
+                    root.join(".gitattributes"),
+                    "sample-lfs.txt filter=lfs -text\n",
+                )
+                .unwrap();
+                std::fs::write(root.join(path), pointer).unwrap();
+                stage_and_commit(root, &[".gitattributes", path], "LFS body source");
+                set_config(root, "filter \"lfs\"", "process", "");
+                set_config(root, "filter \"lfs\"", "clean", "");
+                std::fs::write(root.join(path), "updated content\n").unwrap();
+                path
+            } else {
+                "sample.txt"
+            };
+            let snapshot = service
+                .open(DocumentId("late-invalidation".into()), root.to_owned())
+                .await
+                .unwrap();
+            let owner = service.get(&snapshot.document).unwrap();
+            let (repository, record, section, prepared, projected) = {
+                let document = owner.lock().await;
+                let file = document
+                    .file
+                    .values()
+                    .find(|file| file.record.path.display_label() == path)
+                    .unwrap();
+                (
+                    Arc::clone(&document.repository),
+                    file.record.clone(),
+                    file.section,
+                    use_prepared.then(|| file.prepared.clone().expect("prepared body source")),
+                    prediction.then(|| {
+                        let old = version(b"predicted index\n");
+                        ProjectedIndex {
+                            original: ObservedPath {
+                                change: file.record.clone(),
+                                worktree: file.stamp.clone(),
+                                origin: file.origin_stamp.clone(),
+                                analysis: Default::default(),
+                            },
+                            index: IndexSource::Captured(old.clone()),
+                            mode: 0o100644,
+                            worktree: Some(version(b"predicted worktree\n")),
+                            head: Some(old),
+                        }
+                    }),
+                )
+            };
+            // The independent engine has at most four workers and room to admit the body.
+            // Pause those workers until the comparison has completed source acquisition.
+            service.diff = DiffEngine::new(Default::default(), 6);
+            let pool = service.diff.analysis_pool();
+            let mut release = Vec::new();
+            for _ in 0..4 {
+                let (sender, held) = std::sync::mpsc::channel::<()>();
+                pool.submit(
+                    WorkPriority::Foreground,
+                    WorkBudget::new(0, None),
+                    move |_| {
+                        let _ = held.recv();
+                    },
+                )
+                .unwrap();
+                release.push(sender);
+            }
+            let mut pending = tokio::spawn({
+                let repository = Arc::clone(&repository);
+                async move {
+                    service
+                        .load(
+                            &repository,
+                            &record,
+                            section,
+                            prepared.as_ref(),
+                            projected.as_ref(),
+                        )
+                        .await
+                }
+            });
+            tokio::select! {
+                _ = async {
+                    while pool.usage().admitted_jobs == release.len() {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+                result = &mut pending => panic!("body finished before comparison admission: {:?}", result.is_ok()),
+            }
+            repository.invalidate().unwrap();
+            drop(release);
+            let result = pending.await.unwrap();
+            if prediction {
+                assert_eq!(
+                    result.unwrap().0.source().new.text(),
+                    "predicted worktree\n"
+                );
+            } else {
+                let error = result.err().expect("late body result must be rejected");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("status body source generation changed"),
+                    "{error:#}"
+                );
+            }
+            assert_eq!(owner.lock().await.snapshot(), snapshot);
+        }
+    }
 }

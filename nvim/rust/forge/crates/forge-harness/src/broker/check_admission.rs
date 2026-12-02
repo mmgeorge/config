@@ -92,7 +92,7 @@ pub(crate) enum AutomaticCheckAction {
     Run(Box<AutomaticCheckRun>),
     /// Deliver a blocked-check diagnostic before returning the completed result.
     Publish {
-        update: super::publication::SessionUpdate,
+        update: Box<super::publication::SessionUpdate>,
         result: (Value, Vec<SessionEvent>),
     },
     Repair {
@@ -367,7 +367,7 @@ impl HarnessBroker {
             tx.result.0["automatic_checks"] = json!({"run_id":run.id,"blocked":reason});
             if self.event_sink.is_some() {
                 return Ok(AutomaticCheckAction::Publish {
-                    update,
+                    update: Box::new(update),
                     result: std::mem::take(&mut tx.result),
                 });
             }

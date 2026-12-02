@@ -70,6 +70,102 @@ impl Fixture {
     }
 }
 
+/// Find an exchange by prompt, then page its matching diagnostics across retained segments.
+#[test]
+fn session_log_filters_before_paging_and_keeps_the_captured_log() -> Result<()> {
+    use std::io::Write;
+
+    let fixture = Fixture::new()?;
+    let search = fixture.invoke(
+        "harness_session_search",
+        json!({"query": "Recover deletion"}),
+    )?;
+    let exchange_id = search["items"][0]["exchange_id"]
+        .as_str()
+        .context("missing exchange")?;
+    assert_eq!(exchange_id, "exchange");
+    let log = PathBuf::from(fixture.scope.trace.session_status("current").path);
+    std::fs::create_dir_all(log.parent().context("missing log directory")?)?;
+    let record = |timestamp_ms: i64, event: &str, payload: Value| json!({"timestamp_ms":timestamp_ms,"session_id":"current","event":event,"payload":payload});
+    let old = record(
+        0,
+        "provider.started",
+        json!({"exchange_id":exchange_id,"turn_id":"one"}),
+    );
+    let newest = record(
+        1,
+        "provider.stopped",
+        json!({"turn_id":"two","text":"private body"}),
+    );
+    std::fs::write(
+        log.with_extension("jsonl.1"),
+        format!("{}\n{old}\n", record(-1, "provider.started", json!({}))),
+    )?;
+    std::fs::write(
+        &log,
+        format!(
+            "{newest}\n{}\n{}\n{}\n{}\n",
+            record(
+                1,
+                "provider.started",
+                json!({"data":{"exchange_id":"another"}})
+            ),
+            record(2, "provider.stopped", json!({})),
+            record(1, "provider.stopped.detail", json!({})),
+            record(-1, "provider.stopped", json!({})),
+        ),
+    )?;
+
+    let mut args = json!({
+        "exchange_id": exchange_id, "from_ms": -10, "to_ms": 10,
+        "events": ["provider.started", "provider.stopped"], "limit": 1,
+    });
+    let first = fixture.invoke("harness_session_log", args.clone())?;
+    assert_eq!(
+        first["items"],
+        json!([crate::trace::inspection_record(&newest)])
+    );
+    args["cursor"] = first["next_cursor"].clone();
+    let mut changed = args.clone();
+    changed["to_ms"] = json!(1);
+    assert!(fixture.invoke("harness_session_log", changed).is_err());
+    writeln!(
+        std::fs::OpenOptions::new().append(true).open(&log)?,
+        "{newest}"
+    )?;
+    let next = fixture.invoke("harness_session_log", args)?;
+    assert_eq!(
+        next["items"],
+        json!([crate::trace::inspection_record(&old)])
+    );
+    assert!(next.get("next_cursor").is_none());
+
+    // Explicit bounds also work without an exchange, and both bounds are inclusive.
+    let instant = fixture.invoke("harness_session_log", json!({"from_ms": 2, "to_ms": 2}))?;
+    assert_eq!(instant["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(instant["items"][0]["timestamp_ms"], 2);
+    Ok(())
+}
+
+/// Reject invalid queries even when the session has no retained diagnostics.
+#[test]
+fn session_log_rejects_invalid_filters_and_foreign_exchanges() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let other = session("other", fixture.workspace.path());
+    let mut store = SqliteStore::open(fixture.root.path())?;
+    store.save_session(&other)?;
+    store.save_exchange(&exchange(&other, "other-exchange", "Another session"))?;
+    for (args, message) in [
+        (json!({"from_ms": 5, "to_ms": 2}), "from_ms"),
+        (json!({"events": [" "]}), "event name"),
+        (json!({"exchange_id": "other-exchange"}), "selected session"),
+    ] {
+        let error = fixture.invoke("harness_session_log", args).unwrap_err();
+        assert!(format!("{error:#}").contains(message), "{error:#}");
+    }
+    Ok(())
+}
+
 #[test]
 fn search_respects_workspace_read_boundary_and_explicit_denials() -> Result<()> {
     let mut fixture = Fixture::new()?;

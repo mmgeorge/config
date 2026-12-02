@@ -167,9 +167,7 @@ impl CompactionMonitor {
                         .activity_writer()
                         .send_wait(AdapterActivity::Thread {
                             thread_id: sink.scope().thread_id().clone(),
-                            event: forge_provider_api::ThreadEvent::CompactionUpdated(Box::new(
-                                update,
-                            )),
+                            event: forge_provider_api::ThreadEvent::compaction_updated(update),
                         })
                         .await
                     {

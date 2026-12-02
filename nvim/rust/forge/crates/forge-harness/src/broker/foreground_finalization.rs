@@ -42,8 +42,9 @@ pub(crate) struct ForegroundFinalization {
     collection: Option<ForegroundCollection>,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum FinalizationPhase {
+#[derive(Clone, Copy, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum FinalizationPhase {
     Effects,
     EffectsRequested,
     AwaitingPublication,
@@ -67,6 +68,11 @@ enum FinalizationPhase {
 }
 
 impl ForegroundFinalization {
+    /// Identify the finalization step currently waiting for a signal.
+    pub(super) fn phase(&self) -> FinalizationPhase {
+        self.phase
+    }
+
     /// Capture a collection transition authorized by the exchange owner before reading native termination.
     pub(crate) fn set_collection(&mut self, disposition: ForegroundCollection) {
         self.collection = Some(disposition);
@@ -1756,7 +1762,7 @@ impl HarnessBroker {
                 finalization.check_result = Some(result);
                 finalization.phase = FinalizationPhase::CheckDiagnostic;
                 let delivery =
-                    self.prepare_provider_delivery(AppliedProviderEvent::Update(update))?;
+                    self.prepare_provider_delivery(AppliedProviderEvent::Update(*update))?;
                 Ok(ForegroundAction::Effect(
                     ForegroundJob::FinalResponsePublication(delivery),
                 ))

@@ -45,7 +45,10 @@ local input_state = require("forge.views.harness.input_state")
 ---@field content ForgeStagedContent
 
 ---@class ForgeQueuedPrompt
+---@field id string
 ---@field text string
+---@field saved_text? string Last submitted edit, retained until the host publishes it.
+---@field revision? integer Revision reported by the host, absent for local drafts.
 ---@field purpose? table
 ---@field config? table
 ---@field attachments? ForgeAttachmentSelection[]
@@ -66,6 +69,7 @@ local input_state = require("forge.views.harness.input_state")
 ---@field delivered_entry? ForgeQueuedPrompt Entry that settled while its draft was open.
 ---@field failure? string Reservation failure awaiting recovery.
 ---@field failure_entry? ForgeQueuedPrompt Entry whose reservation failed.
+---@field commit? fun() Commit deferred until all reservations settle.
 
 ---@param queue (string|ForgeQueuedPrompt)[]
 ---@param entry ForgeQueuedPrompt
@@ -116,8 +120,8 @@ local function reserve(state, edit, entry)
       elseif failure and edit.delivered_entry ~= entry then
         edit.failure, edit.failure_entry = failure, entry
       end
-      if edit.commit and not next(edit.reserving) then
-        local commit = edit.commit
+      local commit = edit.commit
+      if commit and not next(edit.reserving) then
         edit.commit = nil
         commit()
       end
@@ -336,9 +340,7 @@ end
 
 ---Mark the reserved entry in the status split without changing queued payloads.
 ---
----`[submitting]` reports a queued submission that is slow to settle. An entry that
----`input_state` marks `settling` was submitted within the notice delay and is drawn without them,
----so a submission the host confirms and claims promptly never shows a label for one frame.
+---A queued draft shows `[submitting]` after the notice delay until Forge confirms durable intake.
 ---@param state table
 ---@param draft? string
 ---@return ForgeStagedInput[]
@@ -350,7 +352,9 @@ function M.staging(state, draft, entries)
     local failure_notice
     if edit and entry == edit.entry then text = "[editing] " .. (draft or edit.drafts[entry] or queued_text(entry))
     elseif entry.local_only and entry.draft_state == "pending" then
-      if entries ~= state.pending_steer and not entry.settling then text = "[submitting] " .. text end
+      if entries ~= state.pending_steer and not entry.settling and not entry.received then
+        text = "[submitting] " .. text
+      end
     elseif entry.resend_of and entry.delivery == "queued" then
       text = "[delivery unknown · queued for resend] " .. text
     elseif entry.error then

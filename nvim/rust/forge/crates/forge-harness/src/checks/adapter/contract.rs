@@ -44,6 +44,9 @@ pub enum AdapterError {
     /// A supervised command exceeded the owner's absolute deadline.
     #[error("adapter command exceeded its execution deadline")]
     Timeout,
+    /// No check output or progress arrived before the inactivity deadline.
+    #[error("critical timeout: check produced no output or progress for 60 seconds")]
+    InactivityTimeout,
     /// The owner cancelled execution.
     #[error("adapter run cancelled")]
     Cancelled,

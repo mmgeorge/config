@@ -240,10 +240,10 @@ local function host_write_request(id, method, params, session_id)
   end
 end
 
----@return ForgeHarnessProviderDescriptor
+---@return {kind: string, command: string[], permission_note: string}
 local function session_provider_descriptor()
   local harness_config = config.options.harness
-  local provider = harness_config.provider
+  local provider = assert(harness_config.provider, "Harness provider was not selected")
   local configured = M.provider_map()[provider]
   assert(configured, "Unknown Harness provider: " .. tostring(provider))
   return {
@@ -964,14 +964,14 @@ local function host_spawn(binary, callback, launch_token, lease)
   end
   spawn_started = vim.uv.hrtime()
   local ok, process_or_error = pcall(process_launcher, command, options, on_exit)
-  if not ok then
+  if not ok or not process_or_error then
     if lease then pcall(lease.release) end
     host_finish_start(callback, nil, "Failed to start Harness broker: " .. tostring(process_or_error))
     return
   end
   process = process_or_error
   client.process = process
-  require("forge.startup_log").write("host.spawned", { pid = process.pid, generation = generation,
+  require("forge.startup_log").write("host.spawned", { pid = process_or_error.pid, generation = generation,
     elapsed_ms = math.floor((vim.uv.hrtime() - spawn_started) / 1e6) })
   host_send_initialize(callback)
 end
@@ -1128,7 +1128,7 @@ function M.generation_get_config(selection)
   local selected = session.harness.session
   local provider = selection and selection.provider or selected and selected.provider or harness_config.provider
   local configured = M.provider_map()[provider]
-  if not configured then return nil, "Unknown Harness provider: " .. tostring(provider) end
+  if not provider or not configured then return nil, "Unknown Harness provider: " .. tostring(provider) end
   selection = selection or (config.options.background_generation or {})[provider]
   if selection and (type(selection) ~= "table" or type(selection.model) ~= "string" or vim.trim(selection.model) == "") then
     return nil, "Invalid Background-generation model for provider: " .. provider

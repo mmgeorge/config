@@ -397,6 +397,15 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
     controller.attach_session_events(&message_sink).await?;
     open_root_binding_through_first_prompt(&controller, &provider, &owner, &message_sink).await?;
     let broker_guard = controller.broker.lock().await;
+    let exchange = SqliteStore::read_only(&controller.data_root)?
+        .latest_exchange(&session_id)?
+        .context("settled exchange missing")?;
+    let turn = exchange
+        .turn
+        .last()
+        .context("settled provider turn missing")?
+        .provider()
+        .clone();
     // Ordering and non-blocking intake need only a few distinct observations; saturation of
     // the intake bound is covered by the overflow test below.
     let diagnostic_count = 16;
@@ -410,7 +419,7 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
             .send_wait(forge_provider_api::AdapterActivity::Thread {
                 // The sink rejects a compaction whose thread differs from its envelope.
                 thread_id: thread_id.clone(),
-                event: forge_provider_api::ThreadEvent::CompactionUpdated(Box::new(Compaction {
+                event: forge_provider_api::ThreadEvent::compaction_updated(Compaction {
                     id: "durable-observation".into(),
                     thread_id: thread_id.as_str().into(),
                     state: CompactionState::Completed,
@@ -422,7 +431,25 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
                         context_tokens_after: Some(25),
                         ..Default::default()
                     },
-                })),
+                }),
+            })
+            .await?;
+        provider_sink
+            .register_observed_turn(turn.clone())?
+            .send_wait(forge_provider_api::AdapterActivity::Thread {
+                thread_id: turn.thread_id,
+                event: forge_provider_api::ThreadEvent::CompactionUpdated {
+                    turn_id: Some(turn.turn_id),
+                    compaction: Box::new(Compaction {
+                        id: "late-turn-compaction".into(),
+                        thread_id: thread_id.as_str().into(),
+                        state: CompactionState::Completed,
+                        manual: false,
+                        started_at_ms: None,
+                        completed_at_ms: Some(20),
+                        result: CompactionResult::default(),
+                    }),
+                },
             })
             .await?;
         for sequence in 0..diagnostic_count {
@@ -478,7 +505,8 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
         Ok::<_, anyhow::Error>(())
     }
     .await?;
-    let stored = SqliteStore::read_only(&controller.data_root)?.list_session_event(&session_id)?;
+    let store = SqliteStore::read_only(&controller.data_root)?;
+    let stored = store.list_session_event(&session_id)?;
     let compaction = stored
         .iter()
         .find_map(|record| match &record.detail {
@@ -493,6 +521,41 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
     assert_eq!(compaction.state, CompactionState::Completed);
     assert_eq!(compaction.result.context_tokens_before, Some(100));
     assert_eq!(compaction.result.context_tokens_after, Some(25));
+    assert!(
+        !stored.iter().any(|record| matches!(
+            &record.detail, crate::timeline::SessionEventKind::Compaction { compaction }
+            if compaction.id == "late-turn-compaction"
+        ))
+    );
+    let exchange = store
+        .load_exchange(&exchange.id)?
+        .context("compaction owner missing")?;
+    assert!(
+        exchange.node_list.iter().any(|node| matches!(
+            node, crate::exchange::ExchangeNode::Compaction { compaction, .. }
+            if compaction.id == "late-turn-compaction"
+        ))
+    );
+    let mut display = crate::buffer::identity::DisplayRegistry::default();
+    for expanded in [false, true] {
+        let projection = crate::buffer::projection::project(
+            crate::buffer::projection::ProjectionSource::Exchange(&exchange),
+            &forge_buffer::width::WidthProfile::default(),
+            20,
+            false,
+            &std::collections::HashMap::from([(format!("{}:exchange", exchange.id), expanded)]),
+            &std::collections::HashMap::new(),
+            &mut display,
+        )?;
+        let visible = crate::buffer::sections::preview(projection.entry)?;
+        assert_eq!(
+            visible
+                .block
+                .iter()
+                .any(|block| block.text.rows().any(|row| row.contains("Context compacted"))),
+            expanded
+        );
+    }
     drop(session_sink);
     Ok(())
 }

@@ -17,10 +17,12 @@ use forge_buffer::{
 };
 use forge_diff::{
     engine::{DiffEngine, DiffRequest},
+    source::Representation,
     syntax::{SyntaxEngine, SyntaxHandle, SyntaxRequest},
     workers::WorkPriority,
 };
 use forge_git::{
+    snapshot::LineStats,
     store::RepositoryStore,
     writer::{
         DiscardSource, GitWriteAction, GitWriteService, GitWriteTicket, PatchDirection, PatchTarget,
@@ -726,6 +728,7 @@ impl StatusService {
             );
             let repository = Arc::clone(&document.repository);
             drop(document);
+            let started = Instant::now();
             let loaded = self
                 .load(
                     &repository,
@@ -741,6 +744,35 @@ impl StatusService {
                 "status demand document closed"
             );
             document = owner.lock().await;
+            let statistics = loaded.as_ref().ok().and_then(|(analysis, _, _, _)| {
+                let source = analysis.source();
+                if source.old.identity().representation == Representation::DisplayOnly
+                    || source.new.identity().representation == Representation::DisplayOnly
+                {
+                    return None;
+                }
+                let counts = analysis.line_counts();
+                Some(LineStats::Exact {
+                    added: counts.added,
+                    deleted: counts.deleted,
+                })
+            });
+            let changed_statistics = statistics.is_some_and(|statistics| {
+                document.file.get(&file_id).is_some_and(|file| {
+                    let previous = if file.section == StatusSection::Staged {
+                        file.record.staged_stats
+                    } else {
+                        file.record.unstaged_stats
+                    };
+                    previous != statistics
+                })
+            });
+            let before_statistics = changed_statistics.then(|| {
+                (
+                    document.snapshot(),
+                    crate::mutation::SelectionVersion::capture(&document),
+                )
+            });
             let file = document
                 .file
                 .get_mut(&file_id)
@@ -756,6 +788,9 @@ impl StatusService {
             );
             match loaded {
                 Ok((analysis, old_syntax, new_syntax, diagnostic)) => {
+                    if let Some(statistics) = statistics {
+                        file.retain_statistics(statistics);
+                    }
                     file.source_view =
                         Some(forge_diff::source_projection::SourceDiffProjection::new(
                             analysis.clone(),
@@ -782,6 +817,9 @@ impl StatusService {
                         crate::document::SourceProjection::Failed(format!("{error:#}"))
                     };
                 }
+            }
+            if let Some((before, selection)) = before_statistics {
+                self.publish_body_statistics(&mut document, &before, selection, started)?;
             }
             drop(lease);
         }
@@ -956,6 +994,7 @@ impl StatusService {
                 let analysis = self
                     .diff
                     .compare(DiffRequest {
+                        matcher: forge_diff::engine::DiffMatcher::Lines,
                         source,
                         priority: WorkPriority::Visible,
                     })
@@ -1437,35 +1476,18 @@ impl StatusService {
         Option<String>,
     )> {
         let generation = repository.generation();
-        let (analysis, _kind) = if let Some(projected) = projected {
-            let (source, kind) = projected.sources(self, repository, section).await?;
-            let analysis = self
-                .diff
-                .compare(DiffRequest {
-                    source,
-                    priority: WorkPriority::Visible,
-                })
-                .await
-                .map_err(|error| anyhow::anyhow!("predicted diff unavailable: {error:?}"))?;
-            (analysis, kind)
+        let source = if let Some(projected) = projected {
+            projected.sources(self, repository, section).await?.0
         } else {
-            crate::source::analysis(
-                &self.store,
-                repository,
-                record,
-                section,
-                prepared,
-                &self.diff,
-            )
-            .await?
+            crate::source::body_sources(&self.store, repository, record, section, prepared).await?
         };
         let (old_syntax, new_syntax, diagnostic) =
-            if let Some(language) = crate::source::diff_language(&record.path, Some(&analysis)) {
+            if let Some(language) = crate::source::diff_language(&record.path, &source) {
                 let ((old_syntax, old_diagnostic), (new_syntax, new_diagnostic)) = tokio::join!(
                     optional_syntax(
                         &self.syntax,
                         SyntaxRequest {
-                            source: analysis.source().old.clone(),
+                            source: source.old.clone(),
                             language,
                             priority: WorkPriority::Visible,
                             deadline: None,
@@ -1474,7 +1496,7 @@ impl StatusService {
                     optional_syntax(
                         &self.syntax,
                         SyntaxRequest {
-                            source: analysis.source().new.clone(),
+                            source: source.new.clone(),
                             language,
                             priority: WorkPriority::Visible,
                             deadline: None,
@@ -1493,6 +1515,16 @@ impl StatusService {
             } else {
                 (None, None, None)
             };
+        let analysis = self
+            .diff
+            .compare_with_syntax(
+                source,
+                old_syntax.clone(),
+                new_syntax.clone(),
+                WorkPriority::Visible,
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("diff unavailable: {error:?}"))?;
         ensure!(
             projected.is_some() || generation == repository.generation(),
             "status body source generation changed"

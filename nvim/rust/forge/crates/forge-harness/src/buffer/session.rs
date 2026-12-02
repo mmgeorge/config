@@ -1801,8 +1801,7 @@ fn refresh_activity<'source>(
             now_ms,
             show_token_usage,
             &open.transcript.document,
-            &open.sections.nodes.choice,
-            &open.sections.nodes.tool,
+            &open.sections.nodes,
             &open.display,
         )? {
             blocks.push(block);
@@ -2626,6 +2625,17 @@ fn update_staging_block(open: &mut OpenPresentation) -> Result<()> {
             text: forge_buffer::text::BufferText::from_rows(rows)?,
             metadata: Default::default(),
         };
+        block.metadata.steering_input_ids = steering
+            .iter()
+            .filter(|value| {
+                !value.failed
+                    && matches!(
+                        value.content,
+                        crate::input::UserInputContent::UserText { .. }
+                    )
+            })
+            .filter_map(|value| value.id.clone())
+            .collect();
         block
             .metadata
             .decoration

@@ -274,10 +274,30 @@ impl CommandJournal {
     ) -> Result<CommandRecord, CommandJournalError> {
         let mut connection = self.history()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        append_core_record(
+            &transaction,
+            &self.session,
+            &CoreRecord::CommandReceived {
+                command: request.id.clone(),
+                kind: CoreCommandKind::from(&request.command),
+            },
+        )?;
         if let Some(previous) = read_record(&transaction, &self.session, request.id.as_str())? {
             if serde_json::to_vec(&previous.request)? != serde_json::to_vec(request)? {
+                append_core_record(
+                    &transaction,
+                    &self.session,
+                    &CoreRecord::CommandResponded {
+                        command: request.id.clone(),
+                        outcome: CoreOutcome::response(&Err(
+                            super::command::ExecuteCommandError::IdentityConflict,
+                        )),
+                    },
+                )?;
+                transaction.commit()?;
                 return Err(CommandJournalError::IdentityConflict);
             }
+            transaction.commit()?;
             return Ok(previous);
         }
         let previous: i64 = transaction.query_row(
@@ -837,7 +857,7 @@ mod tests {
             journal.lookup(&request.id)?.unwrap().state,
             CommandState::Queued { revision: 1 }
         ));
-        assert_eq!(core_records(&journal)?.len(), 1);
+        assert_eq!(core_records(&journal)?.len(), 2);
         journal
             .history()?
             .execute_batch("DROP TRIGGER reject_core")?;
@@ -852,12 +872,12 @@ mod tests {
             journal.lookup(&request.id)?.unwrap().state,
             CommandState::Active { revision: 2, .. }
         ));
-        assert_eq!(core_records(&journal)?.len(), 2);
+        assert_eq!(core_records(&journal)?.len(), 3);
         journal
             .history()?
             .execute_batch("DROP TRIGGER reject_core")?;
         journal.finish(&request.id, Err(CommandFailure::Interrupted))?;
-        assert_eq!(core_records(&journal)?.len(), 4);
+        assert_eq!(core_records(&journal)?.len(), 5);
         Ok(())
     }
 
@@ -888,6 +908,55 @@ mod tests {
                 })),
             },
         }
+    }
+
+    #[tokio::test]
+    async fn queued_input_and_steering_receive_durable_receipts_before_execution()
+    -> anyhow::Result<()> {
+        use super::super::command::ExecuteCommandError;
+        use super::super::owner::ExchangeOwner;
+        use forge_protocol::message::SessionEvent;
+
+        let root = tempfile::tempdir()?;
+        let _input = input_queue(root.path())?;
+        let (owner, _unpolled_driver) = ExchangeOwner::channel(root.path(), "session")?;
+        let journal = CommandJournal::open(root.path(), "session")?;
+        let (output, mut frames) = forge_protocol::outbound::channel();
+        let queued = CommandRequest::from_input(operation())?;
+        let steer = CommandRequest::from_steering(serde_json::json!({
+            "operation_id": "steer-command", "input_id": "steer", "text": "new detail"
+        }))?;
+
+        for (request, input, sequence) in [
+            (&queued, "input", 1_u64),
+            (&steer, "steer", 2),
+            (&queued, "input", 1),
+        ] {
+            let mut completion =
+                std::pin::pin!(owner.execute_identified(request.clone(), output.clone()));
+            assert!(futures_util::poll!(completion.as_mut()).is_pending());
+            let receipt: SessionEvent = serde_json::from_slice(frames.try_recv()?.bytes())?;
+            assert_eq!(receipt.session_id, "session");
+            assert_eq!(receipt.event, "input_received");
+            assert_eq!(
+                receipt.payload,
+                serde_json::json!({
+                    "operation_id": request.id.as_str(), "id": input, "sequence": sequence
+                })
+            );
+            let retained = journal.lookup(&request.id)?.unwrap();
+            assert_eq!(retained.sequence, sequence);
+            assert!(matches!(retained.state, CommandState::Queued { .. }));
+        }
+        let conflict = CommandRequest::from_steering(serde_json::json!({
+            "operation_id": "steer-command", "input_id": "steer", "text": "different text"
+        }))?;
+        assert!(matches!(
+            owner.execute_identified(conflict, output).await,
+            Err(ExecuteCommandError::IdentityConflict)
+        ));
+        assert!(frames.try_recv().is_err());
+        Ok(())
     }
 
     /// Commit acceptance and completion together; duplicate identity cannot change the request.

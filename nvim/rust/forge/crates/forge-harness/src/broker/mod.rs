@@ -64,7 +64,7 @@ mod foreground_start;
 mod foreground_step;
 mod foreground_workspace;
 use foreground_dispatch::ForegroundAdmission;
-pub(crate) use foreground_dispatch::{DispatchStage, TurnTransaction};
+pub(crate) use foreground_dispatch::{DispatchStage, TurnTransaction, TurnWaitDetails};
 pub mod publication;
 use publication::{SessionUpdate, TimelineUpdate};
 mod check_admission;
@@ -7205,7 +7205,7 @@ impl HarnessBroker {
             } => {
                 // An acceptance belongs to this exchange's input, not to one invocation: a steer
                 // the provider refused is resent as a successor's prompt, and that continuation's
-                // receipt is published under the exchange's first invocation. Any invocation this
+                // receipt is published under the successor invocation. Any invocation this
                 // owner admitted for the exchange is this foreground's own.
                 anyhow::ensure!(
                     scope == transaction.state.scope
@@ -8785,7 +8785,7 @@ impl HarnessBroker {
                     Ok(AppliedProviderEvent::None)
                 }
                 ProviderEvent::Thread {
-                    event: forge_provider_api::ThreadEvent::CompactionUpdated(compaction),
+                    event: forge_provider_api::ThreadEvent::CompactionUpdated { compaction, .. },
                     ..
                 } => Ok(
                     match self.apply_compaction_observation(
@@ -9249,7 +9249,7 @@ impl HarnessBroker {
                 receipt.mark_input_presented();
                 // Consumption remains independent of presentation: typed answers are visible on
                 // acceptance, while this notification still reports only consumed prompts.
-                let prompt = prompt.consumption.is_consumed().then_some(prompt);
+                let prompt = prompt.consumption.is_consumed().then(|| Box::new(prompt));
                 effects.push(self.prepare_live_interaction(
                     SessionUpdate::Timeline {
                         update: TimelineUpdate::Node { prompt },
@@ -9450,7 +9450,7 @@ impl HarnessBroker {
             effects.push(self.prepare_live_interaction(
                 SessionUpdate::Timeline {
                     update: TimelineUpdate::Node {
-                        prompt: Some(prompt),
+                        prompt: Some(Box::new(prompt)),
                     },
                 },
                 interaction,
@@ -9525,7 +9525,11 @@ impl HarnessBroker {
                 if existing.id == compaction.id && existing.thread_id == compaction.thread_id)
                 });
         if owns_other_exchange || owns_session_event {
-            self.retain_external_compaction(compaction, now_ms)?;
+            self.retain_external_compaction(
+                compaction,
+                provider_event.scope().invocation(),
+                now_ms,
+            )?;
             let patch = self.reconcile_timeline()?;
             return Ok(Some(patch));
         }
@@ -10824,6 +10828,7 @@ impl HarnessBroker {
     fn retain_external_compaction(
         &mut self,
         mut compaction: crate::provider::Compaction,
+        scope: Option<&crate::provider::InvocationScope>,
         now_ms: i64,
     ) -> Result<()> {
         if compaction.state == crate::provider::CompactionState::Running
@@ -10859,6 +10864,21 @@ impl HarnessBroker {
                 }
                 record
             } else {
+                // The observer can receive a turn's first compaction event after its foreground
+                // has released the inbox. The retained invocation still owns that event.
+                if let Some(scope) = scope
+                    && let Some(mut exchange) = self.store.load_provider_exchange(
+                        &self.session.id,
+                        &crate::provider::TurnAddress {
+                            scope: scope.clone(),
+                            thread_id: scope.thread_id.clone(),
+                            turn_id: scope.turn_id.clone(),
+                        },
+                    )?
+                {
+                    exchange.observe_compaction(compaction, now_ms);
+                    return self.store.save_exchange(&exchange);
+                }
                 SessionEventRecord {
                     id: format!(
                         "{}:compaction:{}:{}",
@@ -11026,10 +11046,14 @@ impl HarnessBroker {
                     return Ok(Vec::new());
                 }
                 ProviderEvent::Thread {
-                    event: forge_provider_api::ThreadEvent::CompactionUpdated(compaction),
+                    event: forge_provider_api::ThreadEvent::CompactionUpdated { compaction, .. },
                     ..
                 } => {
-                    self.retain_external_compaction((**compaction).clone(), now_ms)?;
+                    self.retain_external_compaction(
+                        (**compaction).clone(),
+                        scope.invocation(),
+                        now_ms,
+                    )?;
                     let patch = self.reconcile_timeline()?;
                     return Ok(if patch.is_empty() {
                         Vec::new()

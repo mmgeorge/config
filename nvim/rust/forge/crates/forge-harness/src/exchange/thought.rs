@@ -1,5 +1,7 @@
 use super::{CommentarySource, Exchange, ExchangeEntry, ExchangeNode};
-use crate::turn::{Message, ToolCall, ToolState, Turn, TurnItem, TurnOutcome, TurnState};
+use crate::turn::{
+    Message, MessageState, ToolCall, ToolState, Turn, TurnItem, TurnOutcome, TurnState,
+};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 
@@ -58,14 +60,19 @@ pub(crate) struct ExchangeContentView<'source> {
 }
 
 impl<'source> ExchangeContentView<'source> {
-    /// Take the check runs of every commentary in this view for one owner to draw elsewhere.
+    /// Take checks through the first response turn for the exchange's results row.
     ///
     /// A commentary left with no text and no tool activity no longer has anything to draw, so
     /// its part leaves the view rather than drawing an empty placeholder.
-    pub fn take_checks(&mut self) -> Vec<&'source crate::checks::CheckRun> {
+    pub fn take_checks(&mut self, result_turns: &[Turn]) -> Vec<&'source crate::checks::CheckRun> {
         let mut checks = Vec::new();
         for commentary in &mut self.commentary {
-            checks.extend(std::mem::take(&mut commentary.checks));
+            if commentary
+                .turn
+                .is_none_or(|owner| result_turns.iter().any(|turn| turn.id() == owner.id()))
+            {
+                checks.append(&mut commentary.checks);
+            }
         }
         let commentary = &self.commentary;
         self.part.retain(|part| match part {
@@ -93,7 +100,41 @@ impl<'source> ExchangeContentView<'source> {
 }
 
 impl Exchange {
-    /// Identify a provider response that stays in the activity when checks continue the exchange.
+    /// Select the latest visible answer by transcript order. Empty yields and interrupted drafts
+    /// leave the previous answer in place.
+    pub(crate) fn response(&self) -> Option<(&ExchangeNode, &Message)> {
+        self.response_from(self.node_list.iter())
+    }
+
+    /// Select the response among the nodes owned by a conversation or question branch.
+    pub(crate) fn response_from<'source>(
+        &'source self,
+        nodes: impl DoubleEndedIterator<Item = &'source ExchangeNode>,
+    ) -> Option<(&'source ExchangeNode, &'source Message)> {
+        nodes.rev().find_map(|node| {
+            let ExchangeNode::TurnContent {
+                turn_id,
+                item: TurnItem::Message { id },
+                ..
+            } = node
+            else {
+                return None;
+            };
+            let message = self
+                .turn
+                .iter()
+                .find(|turn| turn.id() == turn_id)?
+                .messages()
+                .iter()
+                .find(|message| message.id() == id)?;
+            (message.role() == Some(forge_provider_api::AgentMessageRole::Response)
+                && message.state() != MessageState::Interrupted
+                && !message.text().trim().is_empty())
+            .then_some((node, message))
+        })
+    }
+
+    /// Identify the check continuation boundary for activity placement and native follow-ups.
     pub(crate) fn response_continues_with_checks(&self, node: &ExchangeNode) -> bool {
         self.node_list
             .iter()
@@ -312,6 +353,7 @@ impl Exchange {
         ordered.sort_by_key(|(position, _)| *position);
         // Group visible activity after filtering. Persisted ownership can end at a check input
         // whose row the reader never sees, including in exchanges saved before this projection.
+        let response = self.response().map(|(node, _)| node.id());
         let mut owner: Option<usize> = None;
         let mut initial_heading_available = include_initial;
         for (_, part) in ordered {
@@ -343,7 +385,7 @@ impl Exchange {
                                 ..
                             } => {
                                 initial_heading_available = false;
-                                if !self.response_continues_with_checks(node) {
+                                if response == Some(node.id()) {
                                     owner = None;
                                 }
                             }

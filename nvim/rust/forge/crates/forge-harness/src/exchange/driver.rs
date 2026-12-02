@@ -82,6 +82,7 @@ pub(crate) struct ExchangeDriver {
     child_sender: Arc<std::sync::OnceLock<crate::agent::AgentCommandSender>>,
     shutdown_retry: Arc<tokio::sync::Notify>,
     commands: CommandQueue,
+    intake: Arc<super::owner::CommandIntake>,
     execution_state: ExecutionState,
     failure_reason: Option<String>,
     configuration_attempt: Option<ConfigurationAttempt>,
@@ -113,7 +114,7 @@ struct ConfigurationAttempt {
 
 /// Retain an unchanged configuration intent until later actual availability can be revalidated.
 struct DeferredConfiguration {
-    patch: super::command::SessionConfigurationPatch,
+    patch: Box<super::command::SessionConfigurationPatch>,
     after: Option<crate::provider::session_execution::NativeAvailabilityReceipt>,
 }
 
@@ -167,12 +168,14 @@ impl ExchangeDriver {
         child_sender: Arc<std::sync::OnceLock<crate::agent::AgentCommandSender>>,
         shutdown_retry: Arc<tokio::sync::Notify>,
         commands: CommandQueue,
+        intake: Arc<super::owner::CommandIntake>,
     ) -> Self {
         Self {
             receiver,
             child_sender,
             shutdown_retry,
             commands,
+            intake,
             execution_state: ExecutionState::Ready,
             failure_reason: None,
             configuration_attempt: None,
@@ -893,15 +896,6 @@ fn configuration_waits_for_child(error: &crate::provider::ProviderError) -> bool
     }
 }
 
-pub(super) enum CommandIntent {
-    #[cfg(test)]
-    Fresh {
-        id: CommandId,
-        command: Command,
-    },
-    Identified(CommandRequest),
-}
-
 enum InputDeliveryTarget {
     Foreground,
     Steering(super::command::InputId),
@@ -1325,11 +1319,14 @@ fn publish_activity(
     foreground_id: Option<uuid::Uuid>,
     reason: Option<String>,
     messages: Option<&MessageSender>,
-    services: &OwnerServices,
-    trace: &TraceStore,
-    session: &str,
-    step: u64,
+    context: OwnerUpdateContext<'_>,
 ) -> Result<()> {
+    let OwnerUpdateContext {
+        services,
+        trace,
+        session,
+        step,
+    } = context;
     let previous = services
         .observer
         .activity
@@ -2065,6 +2062,7 @@ struct ActiveTurn {
     collection_signals: VecDeque<ForegroundSignal>,
     staged_effects: VecDeque<ForegroundJob>,
     publication_drain_requested: bool,
+    wait_trace: Option<wake::ForegroundWaitTrace>,
     /// The reducer finished the turn while work it started earlier was still running.
     settled: bool,
     handoff: TurnDispatch,
@@ -2098,6 +2096,7 @@ impl ActiveTurn {
             staged_effects: VecDeque::new(),
             publication_job: JoinSet::new(),
             publication_drain_requested: false,
+            wait_trace: None,
             settled: false,
             handoff: TurnDispatch::NotStarted,
             updates,

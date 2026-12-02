@@ -95,12 +95,14 @@ pub(super) fn render(document: &PlanDocument) -> Result<RenderedPlan> {
     } = rows(
         document,
         &HashMap::new(),
-        DeclarationFilter::default(),
         false,
         None,
-        &HashSet::new(),
         None,
-        None,
+        ReviewSelection {
+            filter: DeclarationFilter::default(),
+            revealed: &HashSet::new(),
+            body: None,
+        },
     )?;
     let markdown = block
         .iter()
@@ -194,17 +196,28 @@ pub(super) struct FileBody<'a> {
     pub first_line: u32,
 }
 
+/// Visibility and file scope of a declaration review projection.
+#[derive(Clone, Copy)]
+pub(super) struct ReviewSelection<'a> {
+    /// Filters for declarations and imports.
+    pub filter: DeclarationFilter,
+    /// Source positions explicitly revealed by the reviewer.
+    pub revealed: &'a HashSet<(String, String, u32)>,
+    /// Requested file subtree, or `None` for the full review.
+    pub body: Option<FileBody<'a>>,
+}
+
+/// Project a declaration review and its navigation targets for the requested scope.
 pub(super) fn project(
     document: &PlanDocument,
     width: &WidthProfile,
     annotations: ReviewAnnotationView<'_>,
     syntax: &HashMap<(String, String), super::review_source::ReviewSyntax>,
-    filter: DeclarationFilter,
     trace: Option<&ReviewTrace>,
-    revealed: &HashSet<(String, String, u32)>,
     files: Option<&super::review_files::ReviewFiles>,
-    body: Option<FileBody<'_>>,
+    selection: ReviewSelection<'_>,
 ) -> Result<(Vec<BufferBlock>, HashMap<TargetId, PlanNavigationAnchor>)> {
+    let ReviewSelection { filter, body, .. } = selection;
     let ReviewAnnotationView {
         annotation,
         revision,
@@ -217,7 +230,7 @@ pub(super) fn project(
         contextual,
         skipped,
         mut walkthrough,
-    } = rows(document, syntax, filter, true, trace, revealed, files, body)?;
+    } = rows(document, syntax, true, trace, files, selection)?;
     let check_rows = if body.is_none() {
         review_checks(document.design.as_ref(), Some(width))?
     } else {
@@ -716,13 +729,16 @@ fn walkthrough_positions(
 fn rows(
     document: &PlanDocument,
     syntax: &HashMap<(String, String), super::review_source::ReviewSyntax>,
-    filter: DeclarationFilter,
     inspection: bool,
     trace: Option<&ReviewTrace>,
-    revealed: &HashSet<(String, String, u32)>,
     files: Option<&super::review_files::ReviewFiles>,
-    body: Option<FileBody<'_>>,
+    selection: ReviewSelection<'_>,
 ) -> Result<DesignReviewRows> {
+    let ReviewSelection {
+        filter,
+        revealed,
+        body,
+    } = selection;
     let design = document
         .design
         .as_ref()
@@ -2299,7 +2315,7 @@ fn declaration_folds(
         // Retain annotated declarations in the native fold model so jumps can open ancestors.
         if walkthrough_targets
             .iter()
-            .any(|&target| opening <= target && target < closing)
+            .any(|&target| opening <= target && target <= closing)
         {
             block[opening]
                 .metadata
@@ -2687,6 +2703,7 @@ mod tests {
             })
         };
         let blocks = vec![
+            row("plan:section:changes", "Changes")?,
             row("declaration", "fn open();")?,
             row("spacer:1", "")?,
             row("spacer:2", "")?,
@@ -2694,6 +2711,8 @@ mod tests {
             row("spacer:3", "")?,
             super::walkthrough_anchor(1)?,
             row("spacer:4", "")?,
+            row("plan:section:changes:separator", "")?,
+            row("plan:section:tests", "Tests")?,
         ];
         let kept = super::filtered_blocks(blocks, &super::HashSet::new(), true, false)?;
         assert_eq!(
@@ -2701,11 +2720,15 @@ mod tests {
                 .map(|block| block.id.0.as_str())
                 .collect::<Vec<_>>(),
             [
+                "plan:section:changes",
                 "declaration",
                 "spacer:1",
                 "plan:walkthrough:1",
                 "spacer:3",
-                "plan:walkthrough:2"
+                "plan:walkthrough:2",
+                "spacer:4",
+                "plan:section:changes:separator",
+                "plan:section:tests",
             ]
         );
         Ok(())

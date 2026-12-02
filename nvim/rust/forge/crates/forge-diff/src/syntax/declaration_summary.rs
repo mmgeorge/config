@@ -1,5 +1,7 @@
+use super::extract::DeclarationFacts;
+use super::imports::ImportSet;
 use super::{DeclarationCalls, DeclarationOverview, SourceDeclaration};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use tree_sitter::{Node, Parser};
 
 /// Declaration tokens and authored behavior grouped by lexical owner.
@@ -39,15 +41,43 @@ impl ReviewDeclarationInventory {
             .map(|_| DeclarationTokens::default())
             .collect();
         let mut result = Self::default();
-        let mut next = 0;
-        collect_tokens(
-            root,
-            &source,
-            &entries,
-            &mut next,
-            &mut Vec::new(),
-            &mut contents,
-        );
+        let facts = DeclarationFacts::read(root, &source, language);
+        let ignored = ImportSet::extract(root, &source, language)
+            .statement
+            .into_iter()
+            .filter(|entry| entry.skip_summary)
+            .map(|entry| entry.node.id())
+            .collect();
+        let signature_start = facts
+            .node
+            .values()
+            .filter_map(|record| {
+                let node = record.declaration()?;
+                let start = record.capture("summary.signature_start")?;
+                Some((node.end_byte(), start.start_byte()))
+            })
+            .collect();
+        let mut collector = TokenCollector {
+            facts,
+            ignored,
+            entries: &entries,
+            next: 0,
+            active: Vec::new(),
+            contents: &mut contents,
+            source: &source,
+            signature_start,
+        };
+        collector.visit(root);
+        let by_name: HashMap<_, _> = collector
+            .facts
+            .node
+            .values()
+            .filter_map(|record| {
+                let node = record.declaration()?;
+                let name = record.name()?;
+                Some(((node.start_position().row + 1, name.start_byte()), record))
+            })
+            .collect();
 
         if !behaviors.is_empty() {
             let by_position: HashMap<_, _> = entries
@@ -62,7 +92,7 @@ impl ReviewDeclarationInventory {
                     Some(((entry.line as u32, column as u32), index))
                 })
                 .collect::<Option<_>>()?;
-            for callable in DeclarationCalls::from_tree(&source, language, &tree, true).ok()? {
+            for callable in DeclarationCalls::from_tree(&source, language, &tree).ok()? {
                 if let Some((kind, text)) = behaviors.remove(callable.owner.as_str()) {
                     let index = *by_position.get(&(callable.line, callable.column))?;
                     contents[index].content.push_str(kind);
@@ -78,22 +108,21 @@ impl ReviewDeclarationInventory {
         for (entry, content) in entries.iter().zip(contents) {
             let scope = entry.parent.map_or("", |index| identities[index].as_str());
             // Several distinct trait implementations may belong to the same Rust type.
-            let name = if entry.kind == "impl_item" {
+            let name = if entry.signature_identity {
                 &content.implementation_signature
             } else {
                 &entry.name
             };
             let kind = if entry.callable {
                 "callable"
-            } else if matches!(
-                entry.kind.as_str(),
-                "enum_assignment" | "property_identifier"
-            ) {
-                "enum_member"
-            } else if entry.kind == "associated_type" {
-                "type_item"
             } else {
-                &entry.kind
+                let start = lines[entry.line - 1];
+                source[start..]
+                    .char_indices()
+                    .nth(entry.column - 1)
+                    .and_then(|(offset, _)| by_name.get(&(entry.range_start_line, start + offset)))
+                    .and_then(|facts| facts.property("summary.identity"))
+                    .unwrap_or(&entry.kind)
             };
             let identity = format!("{scope}/{kind}:{name}");
             identities.push(identity.clone());
@@ -153,74 +182,76 @@ impl ReviewDeclarationInventory {
     }
 }
 
-/// Assign semantic tokens to their innermost declaration. Comments and imports have no delta.
-fn collect_tokens(
-    node: Node<'_>,
-    source: &str,
-    entries: &[SourceDeclaration],
-    next: &mut usize,
-    active: &mut Vec<usize>,
-    contents: &mut [DeclarationTokens],
-) {
-    if node.start_byte() == node.end_byte()
-        || node.kind().contains("comment")
-        || matches!(
-            node.kind(),
-            "use_declaration" | "import_statement" | "import_alias"
-        )
-        || (node.kind() == "attribute_item"
-            && node
-                .named_child(0)
-                .and_then(|attribute| attribute.named_child(0))
-                .is_some_and(|name| &source[name.byte_range()] == "doc"))
-    {
-        return;
-    }
-    if node.child_count() != 0 && !node.kind().contains("string") {
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            collect_tokens(child, source, entries, next, active, contents);
-        }
-        return;
-    }
-    while *next < entries.len() && entries[*next].source_bytes.start <= node.start_byte() {
-        active.push(*next);
-        *next += 1;
-    }
-    while active
-        .last()
-        .is_some_and(|index| entries[*index].source_bytes.end <= node.start_byte())
-    {
-        active.pop();
-    }
-    // Member separators belong to the surrounding grammar, not to a second changed declaration.
-    if matches!(node.kind(), "," | ";")
-        && node.parent().is_some_and(|parent| {
-            matches!(
-                parent.kind(),
-                "field_declaration_list"
-                    | "enum_variant_list"
-                    | "enum_body"
-                    | "interface_body"
-                    | "class_body"
-                    | "object_type"
-                    | "table_constructor"
-            )
-        })
-    {
-        return;
-    }
-    if let Some(&index) = active.last() {
-        let tokens = &mut contents[index];
-        let text = source[node.byte_range()].trim_end();
-        tokens.content.push_str(text);
-        tokens.content.push('\0');
-        if entries[index].kind == "impl_item"
-            && node.end_byte() <= entries[index].signature_bytes.end
-            && (node.kind() == "impl" || !tokens.implementation_signature.is_empty())
+/// Assign semantic tokens to their innermost declaration.
+struct TokenCollector<'source, 'output> {
+    facts: DeclarationFacts<'static, 'source>,
+    ignored: HashSet<usize>,
+    signature_start: HashMap<usize, usize>,
+    entries: &'output [SourceDeclaration],
+    next: usize,
+    active: Vec<usize>,
+    contents: &'output mut [DeclarationTokens],
+    source: &'source str,
+}
+
+impl TokenCollector<'_, '_> {
+    fn visit(&mut self, node: Node<'_>) {
+        if node.start_byte() == node.end_byte()
+            || node.kind().contains("comment")
+            || self.ignored.contains(&node.id())
+            || self
+                .facts
+                .node
+                .get(&node.id())
+                .is_some_and(|facts| facts.flag("summary.ignore"))
         {
-            tokens.implementation_signature.push_str(text);
-            tokens.implementation_signature.push('\0');
+            return;
+        }
+        if node.child_count() != 0 && !node.kind().contains("string") {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                self.visit(child);
+            }
+            return;
+        }
+        while self.next < self.entries.len()
+            && self.entries[self.next].source_bytes.start <= node.start_byte()
+        {
+            self.active.push(self.next);
+            self.next += 1;
+        }
+        while self
+            .active
+            .last()
+            .is_some_and(|index| self.entries[*index].source_bytes.end <= node.start_byte())
+        {
+            self.active.pop();
+        }
+        if matches!(node.kind(), "," | ";")
+            && node.parent().is_some_and(|parent| {
+                self.facts
+                    .node
+                    .get(&parent.id())
+                    .is_some_and(|facts| facts.flag("summary.separators"))
+            })
+        {
+            return;
+        }
+        if let Some(&index) = self.active.last() {
+            let tokens = &mut self.contents[index];
+            let text = self.source[node.byte_range()].trim_end();
+            tokens.content.push_str(text);
+            tokens.content.push('\0');
+            if self.entries[index].signature_identity
+                && node.end_byte() <= self.entries[index].signature_bytes.end
+                && self
+                    .signature_start
+                    .get(&self.entries[index].source_bytes.end)
+                    .is_some_and(|start| node.start_byte() >= *start)
+            {
+                tokens.implementation_signature.push_str(text);
+                tokens.implementation_signature.push('\0');
+            }
         }
     }
 }

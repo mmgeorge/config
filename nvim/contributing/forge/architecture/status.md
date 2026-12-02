@@ -15,7 +15,9 @@ its buffer and pin, so picker teardown cannot remove the Status mount. A failed
 initial load closes its new tab only while it still contains the untouched opening
 buffer in its sole window.
 
-Expanding a file sends its handle through `StatusInput`. Rust acquires the source lazily and returns `BodyDelivery`, with a first body snapshot followed by patches under the body's own document identity. Initial demand waits for Tree-sitter analysis, so syntax arrives with the first chunk, and a parse failure returns the plain diff with a diagnostic.
+Expanding a file sends its handle through `StatusInput`. Rust acquires the source lazily and returns `BodyDelivery`, with a first body snapshot followed by patches under the body's own document identity. Initial demand gets the two verified sources, parses them, and requests a declaration comparison when their syntax handles support it. A parse failure returns a line diff with a diagnostic. After comparing, the service checks the repository generation for freshly read, prepared, and LFS sources. Projected index sources keep their own admission path.
+
+Collapsed file headers start with line counts from the Git statistics pass. Loading an editable file body updates the header from its actual comparison. When staging publishes a predicted index before its syntax is ready, the immediate body can use the line matcher. The background syntax task computes the supported declaration comparison before adopting the new body and counts under the document lock. Adoption verifies the file generation and both source identities. A hunk keeps its identity when both matchers produce the same edit.
 
 LFS-marked files use locally resolved text payloads rather than canonical pointers. Status bypasses cached pointer comparisons, skips syntax parsing and semantic declaration grouping, and keeps those diffs read-only. Stage, unstage, and discard reject LFS selections before publishing predicted edits, including collapsed files and selections spanning ordinary and LFS files. Missing or invalid payloads remain visible diagnostics; loading a diff never downloads content.
 

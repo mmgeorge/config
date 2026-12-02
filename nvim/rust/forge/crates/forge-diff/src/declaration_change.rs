@@ -5,6 +5,10 @@ use std::ops::Range;
 
 use crate::raw::LineAnchor;
 use crate::source::SourceError;
+use crate::syntax::{
+    LanguageCapability, SourceDeclaration, SourceDeclarationRole, SyntaxError, SyntaxHandle,
+};
+use crate::workers::{WorkBudget, WorkStop};
 
 /// Borrowed declaration identity and zero-based, end-exclusive presentation extent.
 /// Identities include lexical ownership and exclude occurrence ordinals.
@@ -161,4 +165,150 @@ fn unique_index<'source>(
             .or_insert(Some(position));
     }
     index
+}
+
+/// Cut source comparisons at paired declarations inside matching owners.
+pub struct DeclarationPartition {
+    /// Ordered zero-based boundaries on both sides of the source pair.
+    pub anchors: Vec<LineAnchor>,
+}
+
+impl DeclarationPartition {
+    /// Pair only well-formed semantic declarations and their directly paired children.
+    pub fn between(
+        old: &SyntaxHandle,
+        new: &SyntaxHandle,
+        budget: &WorkBudget,
+    ) -> Result<Option<Self>, SyntaxError> {
+        budget.check().map_err(syntax_stop)?;
+        let language = old.language();
+        if language != new.language() || !language.supports(LanguageCapability::Declarations) {
+            return Ok(None);
+        }
+        let (old, new) = (Boundaries::of(old, budget)?, Boundaries::of(new, budget)?);
+        let mut anchors = Vec::new();
+        enum Pending {
+            Siblings(Option<usize>, Option<usize>),
+            Boundary(LineAnchor),
+        }
+        let mut pending = vec![Pending::Siblings(None, None)];
+        while let Some(work) = pending.pop() {
+            budget.check().map_err(syntax_stop)?;
+            match work {
+                Pending::Boundary(anchor) => {
+                    if anchors.last() != Some(&anchor) {
+                        anchors.push(anchor);
+                    }
+                }
+                Pending::Siblings(old_parent, new_parent) => {
+                    let (before, old_index) = old.children(old_parent);
+                    let (after, new_index) = new.children(new_parent);
+                    for pair in ordered_declarations(&before, &after).into_iter().rev() {
+                        let left = &before[pair.old_index].lines;
+                        let right = &after[pair.new_index].lines;
+                        pending.extend([
+                            Pending::Boundary(LineAnchor {
+                                old: left.end,
+                                new: right.end,
+                            }),
+                            Pending::Siblings(
+                                Some(old_index[pair.old_index]),
+                                Some(new_index[pair.new_index]),
+                            ),
+                            Pending::Boundary(LineAnchor {
+                                old: left.start,
+                                new: right.start,
+                            }),
+                        ]);
+                    }
+                }
+            }
+        }
+        Ok((!anchors.is_empty()).then_some(Self { anchors }))
+    }
+}
+
+struct Boundaries {
+    declarations: std::sync::Arc<[SourceDeclaration]>,
+    identity: Vec<String>,
+    children: Vec<Vec<usize>>,
+}
+
+impl Boundaries {
+    fn of(syntax: &SyntaxHandle, budget: &WorkBudget) -> Result<Self, SyntaxError> {
+        let declarations = syntax.declarations_with_budget(budget)?;
+        let (identity, semantic) =
+            declaration_evidence(&declarations, budget).map_err(syntax_stop)?;
+        let mut children = vec![Vec::new(); declarations.len() + 1];
+        for (index, declaration) in declarations.iter().enumerate() {
+            budget.check().map_err(syntax_stop)?;
+            if semantic[index] {
+                children[declaration.parent.unwrap_or(declarations.len())].push(index);
+            }
+        }
+        Ok(Self {
+            declarations,
+            identity,
+            children,
+        })
+    }
+
+    fn children(&self, parent: Option<usize>) -> (Vec<DeclarationBoundary<'_>>, Vec<usize>) {
+        let bounds = parent.map(|parent| {
+            let declaration = &self.declarations[parent];
+            declaration.start_line - 1..declaration.end_line
+        });
+        self.children[parent.unwrap_or(self.declarations.len())]
+            .iter()
+            .filter_map(|&index| {
+                let declaration = &self.declarations[index];
+                let mut lines = declaration.start_line - 1..declaration.end_line;
+                if let Some(bounds) = &bounds {
+                    lines.start = lines.start.max(bounds.start);
+                    lines.end = lines.end.min(bounds.end);
+                }
+                (lines.start < lines.end).then(|| {
+                    (
+                        DeclarationBoundary {
+                            identity: &self.identity[index],
+                            signature: declaration.range_start_line - 1,
+                            lines,
+                        },
+                        index,
+                    )
+                })
+            })
+            .unzip()
+    }
+}
+
+/// Build the same lexical identities and semantic admission used by source display and partitioning.
+pub(crate) fn declaration_evidence(
+    declarations: &[SourceDeclaration],
+    budget: &WorkBudget,
+) -> Result<(Vec<String>, Vec<bool>), WorkStop> {
+    let mut identity = Vec::<String>::with_capacity(declarations.len());
+    let mut semantic = Vec::with_capacity(declarations.len());
+    let mut executable = Vec::with_capacity(declarations.len());
+    for entry in declarations {
+        budget.check()?;
+        let parent = entry.parent.map_or("", |parent| identity[parent].as_str());
+        identity.push(format!("{parent}/{}:{}", entry.kind, entry.name));
+        let inside_callable = entry.parent.is_some_and(|parent| executable[parent]);
+        executable.push(entry.callable || inside_callable);
+        semantic.push(
+            entry.syntax_valid
+                && (!inside_callable
+                    || entry.callable
+                    || entry.role != SourceDeclarationRole::Binding && !entry.nested_binding),
+        );
+    }
+    Ok((identity, semantic))
+}
+
+fn syntax_stop(stop: WorkStop) -> SyntaxError {
+    match stop {
+        WorkStop::Cancelled => SyntaxError::Cancelled,
+        WorkStop::Deadline => SyntaxError::Deadline,
+    }
 }

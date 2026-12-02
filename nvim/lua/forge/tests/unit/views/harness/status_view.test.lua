@@ -24,18 +24,70 @@ T["status_transitions_preserve_transcript_rows_and_reserve_idle_space"] = functi
   })
   MiniTest.finally(function() pcall(status.close, status) end)
   local function publish(rows)
-    status.snapshot = { block = #rows > 0 and { { text = rows, metadata = {} } } or {} }
+    local phase = rows[1] and vim.startswith(rows[1], "Working") and { row = 0, animated = true } or nil
+    status.snapshot = { block = #rows > 0 and { { text = rows, metadata = { status = phase } } } or {} }
     status:render()
   end
+  local function shown()
+    return vim.api.nvim_buf_get_lines(status.buffer, 0, -1, false)
+  end
+  local function spinner_row()
+    local mark = vim.api.nvim_buf_get_extmark_by_id(status.buffer, status.animation_namespace, 1, {})
+    return mark[1]
+  end
   publish({ "Working", "Check one", "Check two", "Check three" })
+  eq(vim.api.nvim_win_get_height(status.window), 4)
+  eq(spinner_row(), 0)
+  local status_window = status.window
   vim.api.nvim_win_call(window, function() vim.fn.winrestview({ lnum = 50, topline = 44 }) end)
   local before = vim.fn.line("w0", window)
-  for _, rows in ipairs({ { "Working", "Check one" }, {}, { "Working" }, {}, { "Questions", "Choose a model" } }) do
-    publish(rows)
+  for _, case in ipairs({
+    { { "Working" }, { "", "  Working" }, 1 },
+    { { "Working", "Check one" }, { "  Working", "  Check one" }, 0 },
+    { { "Working" }, { "", "  Working" }, 1 },
+    { {}, { "", "" } },
+    { { "Questions", "Choose a model" }, { "  Questions", "  Choose a model" } },
+  }) do
+    publish(case[1])
+    eq(shown(), case[2])
+    eq(spinner_row(), case[3])
     eq(vim.fn.line("w0", window), before)
+    eq(status.window, status_window)
     eq(vim.api.nvim_win_get_height(status.window), 2)
     eq(vim.api.nvim_get_current_win(), composer)
   end
+  local wrapped = "Working" .. (" more"):rep(math.ceil(vim.api.nvim_win_get_width(status.window) / 5))
+  publish({ wrapped })
+  eq(shown(), { "  " .. wrapped })
+  eq(spinner_row(), 0)
+  eq(vim.api.nvim_win_get_height(status.window), 2)
+end
+
+T["status_view_keeps_the_spinner_visible_below_wrapped_staging"] = function()
+  vim.o.columns, vim.o.lines = 60, 40
+  local layout = require("forge.views.harness.layout")
+  local transcript_buffer, transcript_window, _, composer_window = layout.open("status-staging-overflow")
+  local status = require("forge.views.harness.status_view").new({
+    transcript = { document = "status-staging-overflow", buffer = transcript_buffer },
+    transcript_window = transcript_window, composer_window = composer_window,
+    alive = function() return true end, notice = error, recover = function() end,
+  })
+  MiniTest.finally(function() pcall(status.close, status) end)
+  local staged = { "Steering active turn" }
+  for _ = 1, 8 do staged[#staged + 1] = "• " .. ("pending steer "):rep(7) end
+  status.snapshot = { block = {
+    { text = staged },
+    { text = { "" } },
+    { text = { "Working" }, metadata = { status = { row = 0, animated = true } } },
+  } }
+  status:render()
+  local working = assert(buffer.find_row(status.buffer, "Working"))
+  local spinner = vim.api.nvim_buf_get_extmark_by_id(status.buffer, status.animation_namespace, 1, {})
+  eq(spinner[1], working - 1)
+  local top = vim.fn.line("w0", status.window)
+  local height = vim.api.nvim_win_text_height(status.window, { start_row = top - 1, end_row = working - 1 }).all
+  eq(top > 1 and top < working and height <= vim.api.nvim_win_get_height(status.window), true)
+  eq(vim.api.nvim_get_current_win(), composer_window)
 end
 
 T["check_tree_spinners_share_clock_and_retire_completed_marks"] = function()
@@ -162,7 +214,7 @@ T["harness_status_view"] = function()
   assert(vim.api.nvim_get_current_win() ~= view.window)
   vim.cmd("wincmd w")
   assert(vim.api.nvim_get_current_win() == composer_window, vim.inspect({current=vim.api.nvim_get_current_win(),status=view.window,composer=composer_window,windows=vim.api.nvim_tabpage_list_wins(0)}))
-  assert(table.concat(view.content.lines, "\n"):find("<C%-c> interrupt"))
+  assert(table.concat(view.content.lines, "\n"):find("<C-c> cancel", 1, true))
   local window = view.window
   local height = vim.api.nvim_win_get_height(window)
   vim.api.nvim_win_call(window, function()

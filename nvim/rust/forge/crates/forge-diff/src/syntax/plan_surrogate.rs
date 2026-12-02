@@ -1,0 +1,369 @@
+use tree_sitter::{Node, Parser};
+
+use super::extract::DeclarationFacts;
+use super::imports::ImportStatement;
+use super::{SyntaxError, SyntaxLanguage};
+
+/// Provide the syntax repairs that run before a complete declaration tree exists.
+pub(super) trait PlanSurrogate: Sync {
+    fn signature_source(
+        &self,
+        language: SyntaxLanguage,
+        overview: &str,
+    ) -> Result<String, SyntaxError>;
+
+    fn repair_index(&self, _source: &str, _root: Node<'_>) -> Option<String> {
+        None
+    }
+
+    fn repairs_index_source(&self) -> bool {
+        false
+    }
+
+    fn synthesize(
+        &self,
+        _node: Node<'_>,
+        _source: &str,
+        _records: &DeclarationFacts<'_, '_>,
+        _import: Option<&ImportStatement<'_>>,
+    ) -> Option<String> {
+        None
+    }
+}
+
+pub(super) fn for_language(language: SyntaxLanguage) -> &'static dyn PlanSurrogate {
+    match language {
+        SyntaxLanguage::Lua => &Lua,
+        SyntaxLanguage::Typescript | SyntaxLanguage::Tsx => &TypeScript,
+        _ => &Rust,
+    }
+}
+
+pub(super) fn declaration_surrogate(
+    language: SyntaxLanguage,
+    overview: &str,
+) -> Result<String, SyntaxError> {
+    for_language(language).signature_source(language, overview)
+}
+
+struct Rust;
+
+impl PlanSurrogate for Rust {
+    fn signature_source(&self, _: SyntaxLanguage, overview: &str) -> Result<String, SyntaxError> {
+        Ok(normalize_lines(overview))
+    }
+
+    fn repair_index(&self, source: &str, root: Node<'_>) -> Option<String> {
+        if !root.has_error() || !source.contains("pub macro") {
+            return None;
+        }
+        let mut projection = source.as_bytes().to_vec();
+        project_public_macros(root, source, &mut projection)
+            .then(|| String::from_utf8(projection).expect("macro replacement preserves UTF-8"))
+    }
+}
+
+struct TypeScript;
+
+impl PlanSurrogate for TypeScript {
+    fn signature_source(
+        &self,
+        language: SyntaxLanguage,
+        overview: &str,
+    ) -> Result<String, SyntaxError> {
+        let mut source = normalize_lines(overview);
+        let mut parser = Parser::new();
+        parser
+            .set_language(&language.grammar())
+            .map_err(|error| SyntaxError::Query(error.to_string()))?;
+        let tree = parser.parse(&source, None).ok_or(SyntaxError::Cancelled)?;
+        let mut pending = vec![tree.root_node()];
+        let mut insertions = Vec::new();
+        while let Some(node) = pending.pop() {
+            let mut cursor = node.walk();
+            if node.kind() == "arrow_function"
+                && node
+                    .child_by_field_name("body")
+                    .is_some_and(|body| body.is_missing())
+                && let Some(arrow) = node
+                    .children(&mut cursor)
+                    .find(|child| child.kind() == "=>")
+            {
+                insertions.push(arrow.end_byte());
+            }
+            if node.is_error() {
+                let children = node.children(&mut cursor).collect::<Vec<_>>();
+                let expression_context = node.parent().is_some_and(|parent| {
+                    matches!(
+                        parent.kind(),
+                        "lexical_declaration" | "class_body" | "export_statement"
+                    )
+                }) || children
+                    .iter()
+                    .any(|child| matches!(child.kind(), "const" | "let" | "var"))
+                    || (children.iter().any(|child| child.kind() == "export")
+                        && children.iter().any(|child| child.kind() == "default"));
+                if expression_context {
+                    insertions.extend(
+                        children
+                            .iter()
+                            .filter(|child| child.kind() == "=>")
+                            .map(|child| child.end_byte()),
+                    );
+                }
+                if children.iter().any(|child| child.kind() == "function")
+                    && let Some(parameters) = children
+                        .iter()
+                        .find(|child| child.kind() == "formal_parameters")
+                {
+                    let signature = children
+                        .iter()
+                        .find(|child| {
+                            child.kind() == "type_annotation"
+                                && child.start_byte() >= parameters.end_byte()
+                        })
+                        .unwrap_or(parameters);
+                    insertions.push(signature.end_byte());
+                }
+            }
+            pending.extend(
+                node.named_children(&mut cursor)
+                    .filter(|child| child.has_error()),
+            );
+        }
+        insertions.sort_unstable();
+        insertions.dedup();
+        for offset in insertions.into_iter().rev() {
+            source.insert_str(offset, " {}");
+        }
+        Ok(source)
+    }
+}
+
+struct Lua;
+
+impl PlanSurrogate for Lua {
+    fn repairs_index_source(&self) -> bool {
+        true
+    }
+
+    fn signature_source(
+        &self,
+        language: SyntaxLanguage,
+        overview: &str,
+    ) -> Result<String, SyntaxError> {
+        let mut lua_parameter_end = std::collections::HashSet::new();
+        let mut parser = Parser::new();
+        parser
+            .set_language(&language.grammar())
+            .map_err(|error| SyntaxError::Query(error.to_string()))?;
+        let tree = parser.parse(overview, None).ok_or(SyntaxError::Cancelled)?;
+        let mut pending = vec![tree.root_node()];
+        while let Some(node) = pending.pop() {
+            if node.kind() == ")" && !node.is_missing() {
+                let end = node.end_position();
+                lua_parameter_end.insert((end.row, end.column));
+            }
+            let mut cursor = node.walk();
+            pending.extend(node.children(&mut cursor));
+        }
+        let mut lua_header = false;
+        let source = overview
+            .lines()
+            .enumerate()
+            .map(|(row, line)| {
+                let text = line.trim();
+                if lua_header
+                    || text.starts_with("function ")
+                    || text.starts_with("local function ")
+                {
+                    if lua_parameter_end.contains(&(row, line.trim_end().len())) {
+                        lua_header = false;
+                        format!("{line} end\n")
+                    } else {
+                        lua_header = true;
+                        format!("{line}\n")
+                    }
+                } else if (text.starts_with("local ")
+                    && !text.contains('=')
+                    && text[6..]
+                        .chars()
+                        .all(|character| character.is_alphanumeric() || character == '_'))
+                    || (!text.is_empty()
+                        && text.chars().all(|character| {
+                            character.is_alphanumeric() || matches!(character, '_' | '.')
+                        }))
+                {
+                    format!("{line} = nil\n")
+                } else {
+                    format!("{line}\n")
+                }
+            })
+            .collect::<String>();
+        Ok(source)
+    }
+
+    fn synthesize(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        records: &DeclarationFacts<'_, '_>,
+        import: Option<&ImportStatement<'_>>,
+    ) -> Option<String> {
+        let record = records.node.get(&node.id())?;
+        let text = &source[node.byte_range()];
+        if record.flag("projection.return") {
+            let value = text
+                .trim()
+                .strip_prefix("return ")
+                .unwrap_or_default()
+                .trim();
+            return Some(
+                if !value.is_empty()
+                    && value
+                        .chars()
+                        .all(|character| character.is_alphanumeric() || character == '_')
+                {
+                    text.into()
+                } else {
+                    String::new()
+                },
+            );
+        }
+        if record.flag("projection.invocation") {
+            return Some(if import.is_some_and(|import| import.origin.is_some()) {
+                text.into()
+            } else {
+                String::new()
+            });
+        }
+        if record.flag("projection.callable") {
+            return Some(
+                record
+                    .capture("projection.parameters")
+                    .map_or_else(String::new, |parameters| {
+                        source[node.start_byte()..parameters.end_byte()].to_owned()
+                    }),
+            );
+        }
+        let assignment = record.capture("projection.assignment")?;
+        let details = records.node.get(&assignment.id())?;
+        let prefix = text
+            .split_once('=')
+            .map_or(text, |(prefix, _)| prefix.trim());
+        if !prefix.contains(',') {
+            if import.is_some_and(|import| import.origin.is_some()) {
+                return Some(text.into());
+            }
+            let name = prefix.trim_start_matches("local ").trim();
+            if let Some(parameters) = details.capture("projection.parameters") {
+                let keyword = if prefix.starts_with("local ") {
+                    "local "
+                } else {
+                    ""
+                };
+                return Some(format!(
+                    "{keyword}function {name}{}",
+                    &source[parameters.byte_range()]
+                ));
+            }
+            if let Some(table) = details.capture("projection.table") {
+                let mut output = prefix.to_owned();
+                project_lua_table(table, name, source, records, &mut output);
+                return Some(output);
+            }
+        }
+        Some(prefix.into())
+    }
+}
+
+fn project_lua_table(
+    table: Node<'_>,
+    owner: &str,
+    source: &str,
+    records: &DeclarationFacts<'_, '_>,
+    output: &mut String,
+) {
+    let mut walk = table.walk();
+    for field in table.named_children(&mut walk) {
+        let Some(record) = records.node.get(&field.id()) else {
+            continue;
+        };
+        if record.flag("trivia") {
+            output.push('\n');
+            output.push_str(&source[field.byte_range()]);
+            continue;
+        }
+        let Some(name) = record.capture("projection.field_name") else {
+            continue;
+        };
+        let binding = format!("{owner}.{}", &source[name.byte_range()]);
+        output.push('\n');
+        if let Some(parameters) = record.capture("projection.parameters") {
+            output.push_str(&format!(
+                "function {binding}{}",
+                &source[parameters.byte_range()]
+            ));
+        } else if !record.flag("projection.callable") {
+            output.push_str(&binding);
+            if let Some(table) = record.capture("projection.table") {
+                project_lua_table(table, &binding, source, records, output);
+            }
+        }
+    }
+}
+
+fn normalize_lines(overview: &str) -> String {
+    let mut source = String::with_capacity(overview.len());
+    for line in overview.lines() {
+        source.push_str(line);
+        source.push('\n');
+    }
+    source
+}
+
+// Recover unsupported public macro signatures without shifting source coordinates.
+fn project_public_macros(node: Node<'_>, source: &str, projection: &mut [u8]) -> bool {
+    let mut changed = false;
+    let mut pending = vec![node];
+    while let Some(node) = pending.pop() {
+        if node.kind() == "identifier"
+            && &source[node.byte_range()] == "macro"
+            && source[..node.start_byte()].trim_end().ends_with("pub")
+        {
+            let tail = &source[node.end_byte()..];
+            let name_start = node.end_byte() + tail.len() - tail.trim_start().len();
+            let name_length = source[name_start..]
+                .bytes()
+                .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                .count();
+            let name_end = name_start + name_length;
+            let tail = &source[name_end..];
+            let start = name_end + tail.len() - tail.trim_start().len();
+            if name_length > 0 && source.as_bytes().get(start) == Some(&b'(') {
+                let mut nesting = 0;
+                for (offset, byte) in source.as_bytes()[start..].iter().enumerate() {
+                    if *byte == b'(' {
+                        nesting += 1;
+                    }
+                    if *byte == b')' {
+                        nesting -= 1;
+                        if nesting == 0 {
+                            projection[node.byte_range()].copy_from_slice(b"fn   ");
+                            for byte in &mut projection[start + 1..start + offset] {
+                                if !matches!(*byte, b'\n' | b'\r') {
+                                    *byte = b' ';
+                                }
+                            }
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let mut cursor = node.walk();
+        pending.extend(node.named_children(&mut cursor));
+    }
+    changed
+}

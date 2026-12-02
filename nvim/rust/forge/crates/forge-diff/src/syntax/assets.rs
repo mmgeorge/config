@@ -182,896 +182,698 @@ pub(crate) struct QueryAsset {
     pub language: &'static str,
     pub kind: &'static str,
     pub origin: &'static str,
+    #[cfg(test)]
+    pub path: &'static str,
     pub text: &'static str,
 }
 
+/// Embedded constants for source languages with declaration capabilities.
+pub(super) const LANGUAGE_SPEC_ASSET: &[(SyntaxLanguage, &str)] = &[
+    (
+        SyntaxLanguage::Rust,
+        include_str!("../../query/forge/rust/language.toml"),
+    ),
+    (
+        SyntaxLanguage::Typescript,
+        include_str!("../../query/forge/typescript/language.toml"),
+    ),
+    (
+        SyntaxLanguage::Tsx,
+        include_str!("../../query/forge/tsx/language.toml"),
+    ),
+    (
+        SyntaxLanguage::Javascript,
+        include_str!("../../query/forge/javascript/language.toml"),
+    ),
+    (
+        SyntaxLanguage::Lua,
+        include_str!("../../query/forge/lua/language.toml"),
+    ),
+];
+
 pub(crate) const QUERY_ASSET: &[QueryAsset] = &[
+    QueryAsset {
+        language: "rust",
+        kind: "references",
+        origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/rust/references.scm",
+        text: include_str!("../../query/forge/rust/references.scm"),
+    },
+    QueryAsset {
+        language: "typescript",
+        kind: "references",
+        origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/typescript/references.scm",
+        text: include_str!("../../query/forge/typescript/references.scm"),
+    },
+    QueryAsset {
+        language: "tsx",
+        kind: "references",
+        origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/tsx/references.scm",
+        text: include_str!("../../query/forge/tsx/references.scm"),
+    },
+    QueryAsset {
+        language: "lua",
+        kind: "references",
+        origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/lua/references.scm",
+        text: include_str!("../../query/forge/lua/references.scm"),
+    },
+    QueryAsset {
+        language: "rust",
+        kind: "imports",
+        origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/rust/imports.scm",
+        text: include_str!("../../query/forge/rust/imports.scm"),
+    },
+    QueryAsset {
+        language: "ecma",
+        kind: "imports",
+        origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/ecma/imports.scm",
+        text: include_str!("../../query/forge/ecma/imports.scm"),
+    },
+    QueryAsset {
+        language: "lua",
+        kind: "imports",
+        origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/lua/imports.scm",
+        text: include_str!("../../query/forge/lua/imports.scm"),
+    },
+    QueryAsset {
+        language: "typescript",
+        kind: "imports",
+        origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/typescript/imports.scm",
+        text: include_str!("../../query/forge/typescript/imports.scm"),
+    },
+    QueryAsset {
+        language: "tsx",
+        kind: "imports",
+        origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/tsx/imports.scm",
+        text: include_str!("../../query/forge/tsx/imports.scm"),
+    },
+    QueryAsset {
+        language: "javascript",
+        kind: "imports",
+        origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/javascript/imports.scm",
+        text: include_str!("../../query/forge/javascript/imports.scm"),
+    },
+    QueryAsset {
+        language: "rust",
+        kind: "declarations",
+        origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/rust/declarations.scm",
+        text: include_str!("../../query/forge/rust/declarations.scm"),
+    },
+    QueryAsset {
+        language: "lua",
+        kind: "declarations",
+        origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/lua/declarations.scm",
+        text: include_str!("../../query/forge/lua/declarations.scm"),
+    },
+    QueryAsset {
+        language: "ecma",
+        kind: "declarations",
+        origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/ecma/declarations.scm",
+        text: include_str!("../../query/forge/ecma/declarations.scm"),
+    },
+    QueryAsset {
+        language: "javascript",
+        kind: "declarations",
+        origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/javascript/declarations.scm",
+        text: include_str!("../../query/forge/javascript/declarations.scm"),
+    },
+    QueryAsset {
+        language: "typescript",
+        kind: "declarations",
+        origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/typescript/declarations.scm",
+        text: include_str!("../../query/forge/typescript/declarations.scm"),
+    },
+    QueryAsset {
+        language: "tsx",
+        kind: "declarations",
+        origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/tsx/declarations.scm",
+        text: include_str!("../../query/forge/tsx/declarations.scm"),
+    },
+    QueryAsset {
+        language: "tsx",
+        kind: "design",
+        origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/tsx/design.scm",
+        text: include_str!("../../query/forge/tsx/design.scm"),
+    },
+    QueryAsset {
+        language: "rust",
+        kind: "design",
+        origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/rust/design.scm",
+        text: include_str!("../../query/forge/rust/design.scm"),
+    },
+    QueryAsset {
+        language: "typescript",
+        kind: "design",
+        origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/typescript/design.scm",
+        text: include_str!("../../query/forge/typescript/design.scm"),
+    },
+    QueryAsset {
+        language: "lua",
+        kind: "design",
+        origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/lua/design.scm",
+        text: include_str!("../../query/forge/lua/design.scm"),
+    },
     QueryAsset {
         language: "algorithm",
         kind: "highlights",
         origin: "forge",
+        #[cfg(test)]
+        path: "query/local/algorithm/highlights.scm",
         text: include_str!("../../query/local/algorithm/highlights.scm"),
     },
     QueryAsset {
         language: "python",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/python/highlights.scm",
         text: include_str!("../../query/upstream/python/highlights.scm"),
-    },
-    QueryAsset {
-        language: "python",
-        kind: "locals",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/python/locals.scm"),
     },
     QueryAsset {
         language: "python",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/python/injections.scm",
         text: include_str!("../../query/upstream/python/injections.scm"),
     },
     QueryAsset {
         language: "javascript",
         kind: "diff_context",
         origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/javascript/diff_context.scm",
         text: include_str!("../../query/forge/javascript/diff_context.scm"),
     },
     QueryAsset {
         language: "python",
         kind: "diff_context",
         origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/python/diff_context.scm",
         text: include_str!("../../query/forge/python/diff_context.scm"),
     },
     QueryAsset {
         language: "rust",
         kind: "diff_context",
         origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/rust/diff_context.scm",
         text: include_str!("../../query/forge/rust/diff_context.scm"),
-    },
-    QueryAsset {
-        language: "rust",
-        kind: "diff_inventory",
-        origin: "forge",
-        text: include_str!("../../query/forge/rust/diff_inventory.scm"),
     },
     QueryAsset {
         language: "slang",
         kind: "diff_context",
         origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/slang/diff_context.scm",
         text: include_str!("../../query/forge/slang/diff_context.scm"),
     },
     QueryAsset {
         language: "tsx",
         kind: "diff_context",
         origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/tsx/diff_context.scm",
         text: include_str!("../../query/forge/tsx/diff_context.scm"),
-    },
-    QueryAsset {
-        language: "tsx",
-        kind: "diff_inventory",
-        origin: "forge",
-        text: include_str!("../../query/forge/tsx/diff_inventory.scm"),
     },
     QueryAsset {
         language: "typescript",
         kind: "diff_context",
         origin: "forge",
+        #[cfg(test)]
+        path: "query/forge/typescript/diff_context.scm",
         text: include_str!("../../query/forge/typescript/diff_context.scm"),
     },
     QueryAsset {
-        language: "typescript",
-        kind: "diff_inventory",
-        origin: "forge",
-        text: include_str!("../../query/forge/typescript/diff_inventory.scm"),
-    },
-    QueryAsset {
-        language: "json",
-        kind: "parent",
-        origin: "repository",
-        text: include_str!("../../query/repository/json/parent.scm"),
-    },
-    QueryAsset {
-        language: "lua",
-        kind: "parent",
-        origin: "repository",
-        text: include_str!("../../query/repository/lua/parent.scm"),
-    },
-    QueryAsset {
-        language: "rust",
-        kind: "aerial",
-        origin: "repository",
-        text: include_str!("../../query/repository/rust/aerial.scm"),
-    },
-    QueryAsset {
         language: "rust",
         kind: "highlights",
         origin: "repository",
+        #[cfg(test)]
+        path: "query/repository/rust/highlights.scm",
         text: include_str!("../../query/repository/rust/highlights.scm"),
     },
     QueryAsset {
-        language: "rust",
-        kind: "parent",
-        origin: "repository",
-        text: include_str!("../../query/repository/rust/parent.scm"),
-    },
-    QueryAsset {
-        language: "rust",
-        kind: "textobjects",
-        origin: "repository",
-        text: include_str!("../../query/repository/rust/textobjects.scm"),
-    },
-    QueryAsset {
-        language: "tsx",
-        kind: "parent",
-        origin: "repository",
-        text: include_str!("../../query/repository/tsx/parent.scm"),
-    },
-    QueryAsset {
-        language: "tsx",
-        kind: "textobjects",
-        origin: "repository",
-        text: include_str!("../../query/repository/tsx/textobjects.scm"),
-    },
-    QueryAsset {
-        language: "typescript",
-        kind: "aerial",
-        origin: "repository",
-        text: include_str!("../../query/repository/typescript/aerial.scm"),
-    },
-    QueryAsset {
         language: "typescript",
         kind: "highlights",
         origin: "repository",
+        #[cfg(test)]
+        path: "query/repository/typescript/highlights.scm",
         text: include_str!("../../query/repository/typescript/highlights.scm"),
     },
     QueryAsset {
-        language: "typescript",
-        kind: "parent",
-        origin: "repository",
-        text: include_str!("../../query/repository/typescript/parent.scm"),
-    },
-    QueryAsset {
-        language: "typescript",
-        kind: "textobjects",
-        origin: "repository",
-        text: include_str!("../../query/repository/typescript/textobjects.scm"),
-    },
-    QueryAsset {
-        language: "wesl",
-        kind: "highlights",
-        origin: "repository",
-        text: include_str!("../../query/repository/wesl/highlights.scm"),
-    },
-    QueryAsset {
-        language: "c",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/c/folds.scm"),
-    },
-    QueryAsset {
         language: "c",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/c/highlights.scm",
         text: include_str!("../../query/upstream/c/highlights.scm"),
-    },
-    QueryAsset {
-        language: "c",
-        kind: "indents",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/c/indents.scm"),
     },
     QueryAsset {
         language: "c",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/c/injections.scm",
         text: include_str!("../../query/upstream/c/injections.scm"),
-    },
-    QueryAsset {
-        language: "c",
-        kind: "locals",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/c/locals.scm"),
-    },
-    QueryAsset {
-        language: "c_sharp",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/c_sharp/folds.scm"),
     },
     QueryAsset {
         language: "c_sharp",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/c_sharp/highlights.scm",
         text: include_str!("../../query/upstream/c_sharp/highlights.scm"),
     },
     QueryAsset {
         language: "c_sharp",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/c_sharp/injections.scm",
         text: include_str!("../../query/upstream/c_sharp/injections.scm"),
-    },
-    QueryAsset {
-        language: "c_sharp",
-        kind: "locals",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/c_sharp/locals.scm"),
-    },
-    QueryAsset {
-        language: "cpp",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/cpp/folds.scm"),
     },
     QueryAsset {
         language: "cpp",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/cpp/highlights.scm",
         text: include_str!("../../query/upstream/cpp/highlights.scm"),
     },
     QueryAsset {
         language: "cpp",
-        kind: "indents",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/cpp/indents.scm"),
-    },
-    QueryAsset {
-        language: "cpp",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/cpp/injections.scm",
         text: include_str!("../../query/upstream/cpp/injections.scm"),
-    },
-    QueryAsset {
-        language: "cpp",
-        kind: "locals",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/cpp/locals.scm"),
-    },
-    QueryAsset {
-        language: "css",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/css/folds.scm"),
     },
     QueryAsset {
         language: "css",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/css/highlights.scm",
         text: include_str!("../../query/upstream/css/highlights.scm"),
     },
     QueryAsset {
         language: "css",
-        kind: "indents",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/css/indents.scm"),
-    },
-    QueryAsset {
-        language: "css",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/css/injections.scm",
         text: include_str!("../../query/upstream/css/injections.scm"),
     },
     QueryAsset {
         language: "cue",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/cue/folds.scm"),
-    },
-    QueryAsset {
-        language: "cue",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/cue/highlights.scm",
         text: include_str!("../../query/upstream/cue/highlights.scm"),
     },
     QueryAsset {
         language: "cue",
-        kind: "indents",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/cue/indents.scm"),
-    },
-    QueryAsset {
-        language: "cue",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/cue/injections.scm",
         text: include_str!("../../query/upstream/cue/injections.scm"),
-    },
-    QueryAsset {
-        language: "cue",
-        kind: "locals",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/cue/locals.scm"),
-    },
-    QueryAsset {
-        language: "ecma",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/ecma/folds.scm"),
     },
     QueryAsset {
         language: "ecma",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/ecma/highlights.scm",
         text: include_str!("../../query/upstream/ecma/highlights.scm"),
     },
     QueryAsset {
         language: "ecma",
-        kind: "indents",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/ecma/indents.scm"),
-    },
-    QueryAsset {
-        language: "ecma",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/ecma/injections.scm",
         text: include_str!("../../query/upstream/ecma/injections.scm"),
-    },
-    QueryAsset {
-        language: "ecma",
-        kind: "locals",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/ecma/locals.scm"),
-    },
-    QueryAsset {
-        language: "glsl",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/glsl/folds.scm"),
     },
     QueryAsset {
         language: "glsl",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/glsl/highlights.scm",
         text: include_str!("../../query/upstream/glsl/highlights.scm"),
     },
     QueryAsset {
         language: "glsl",
-        kind: "indents",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/glsl/indents.scm"),
-    },
-    QueryAsset {
-        language: "glsl",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/glsl/injections.scm",
         text: include_str!("../../query/upstream/glsl/injections.scm"),
     },
     QueryAsset {
-        language: "glsl",
-        kind: "locals",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/glsl/locals.scm"),
-    },
-    QueryAsset {
-        language: "hlsl",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/hlsl/folds.scm"),
-    },
-    QueryAsset {
-        language: "hlsl",
-        kind: "highlights",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/hlsl/highlights.scm"),
-    },
-    QueryAsset {
-        language: "hlsl",
-        kind: "indents",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/hlsl/indents.scm"),
-    },
-    QueryAsset {
-        language: "hlsl",
-        kind: "injections",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/hlsl/injections.scm"),
-    },
-    QueryAsset {
-        language: "hlsl",
-        kind: "locals",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/hlsl/locals.scm"),
-    },
-    QueryAsset {
-        language: "html",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/html/folds.scm"),
-    },
-    QueryAsset {
         language: "html",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/html/highlights.scm",
         text: include_str!("../../query/upstream/html/highlights.scm"),
     },
     QueryAsset {
         language: "html",
-        kind: "indents",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/html/indents.scm"),
-    },
-    QueryAsset {
-        language: "html",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/html/injections.scm",
         text: include_str!("../../query/upstream/html/injections.scm"),
     },
     QueryAsset {
-        language: "html",
-        kind: "locals",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/html/locals.scm"),
-    },
-    QueryAsset {
         language: "html_tags",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/html_tags/highlights.scm",
         text: include_str!("../../query/upstream/html_tags/highlights.scm"),
     },
     QueryAsset {
-        language: "html_tags",
-        kind: "indents",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/html_tags/indents.scm"),
-    },
-    QueryAsset {
-        language: "html_tags",
-        kind: "injections",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/html_tags/injections.scm"),
-    },
-    QueryAsset {
-        language: "javascript",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/javascript/folds.scm"),
-    },
-    QueryAsset {
         language: "javascript",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/javascript/highlights.scm",
         text: include_str!("../../query/upstream/javascript/highlights.scm"),
     },
     QueryAsset {
         language: "javascript",
-        kind: "indents",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/javascript/indents.scm"),
-    },
-    QueryAsset {
-        language: "javascript",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/javascript/injections.scm",
         text: include_str!("../../query/upstream/javascript/injections.scm"),
     },
     QueryAsset {
-        language: "javascript",
-        kind: "locals",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/javascript/locals.scm"),
-    },
-    QueryAsset {
-        language: "json",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/json/folds.scm"),
-    },
-    QueryAsset {
         language: "json",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/json/highlights.scm",
         text: include_str!("../../query/upstream/json/highlights.scm"),
     },
     QueryAsset {
-        language: "json",
-        kind: "indents",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/json/indents.scm"),
-    },
-    QueryAsset {
-        language: "json",
-        kind: "locals",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/json/locals.scm"),
-    },
-    QueryAsset {
-        language: "jsx",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/jsx/folds.scm"),
-    },
-    QueryAsset {
         language: "jsx",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/jsx/highlights.scm",
         text: include_str!("../../query/upstream/jsx/highlights.scm"),
     },
     QueryAsset {
         language: "jsx",
-        kind: "indents",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/jsx/indents.scm"),
-    },
-    QueryAsset {
-        language: "jsx",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/jsx/injections.scm",
         text: include_str!("../../query/upstream/jsx/injections.scm"),
-    },
-    QueryAsset {
-        language: "latex",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/latex/folds.scm"),
     },
     QueryAsset {
         language: "latex",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/latex/highlights.scm",
         text: include_str!("../../query/upstream/latex/highlights.scm"),
     },
     QueryAsset {
         language: "latex",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/latex/injections.scm",
         text: include_str!("../../query/upstream/latex/injections.scm"),
     },
     QueryAsset {
         language: "lua",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/lua/folds.scm"),
-    },
-    QueryAsset {
-        language: "lua",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/lua/highlights.scm",
         text: include_str!("../../query/upstream/lua/highlights.scm"),
     },
     QueryAsset {
         language: "lua",
-        kind: "indents",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/lua/indents.scm"),
-    },
-    QueryAsset {
-        language: "lua",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/lua/injections.scm",
         text: include_str!("../../query/upstream/lua/injections.scm"),
-    },
-    QueryAsset {
-        language: "lua",
-        kind: "locals",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/lua/locals.scm"),
-    },
-    QueryAsset {
-        language: "markdown",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/markdown/folds.scm"),
     },
     QueryAsset {
         language: "markdown",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/markdown/highlights.scm",
         text: include_str!("../../query/upstream/markdown/highlights.scm"),
-    },
-    QueryAsset {
-        language: "markdown",
-        kind: "indents",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/markdown/indents.scm"),
     },
     QueryAsset {
         language: "markdown",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/markdown/injections.scm",
         text: include_str!("../../query/upstream/markdown/injections.scm"),
     },
     QueryAsset {
         language: "markdown_inline",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/markdown_inline/highlights.scm",
         text: include_str!("../../query/upstream/markdown_inline/highlights.scm"),
     },
     QueryAsset {
         language: "markdown_inline",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/markdown_inline/injections.scm",
         text: include_str!("../../query/upstream/markdown_inline/injections.scm"),
     },
     QueryAsset {
         language: "nu",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/nu/folds.scm"),
-    },
-    QueryAsset {
-        language: "nu",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/nu/highlights.scm",
         text: include_str!("../../query/upstream/nu/highlights.scm"),
     },
     QueryAsset {
         language: "nu",
-        kind: "indents",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/nu/indents.scm"),
-    },
-    QueryAsset {
-        language: "nu",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/nu/injections.scm",
         text: include_str!("../../query/upstream/nu/injections.scm"),
     },
     QueryAsset {
         language: "query",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/query/folds.scm"),
-    },
-    QueryAsset {
-        language: "query",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/query/highlights.scm",
         text: include_str!("../../query/upstream/query/highlights.scm"),
     },
     QueryAsset {
         language: "query",
-        kind: "indents",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/query/indents.scm"),
-    },
-    QueryAsset {
-        language: "query",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/query/injections.scm",
         text: include_str!("../../query/upstream/query/injections.scm"),
-    },
-    QueryAsset {
-        language: "query",
-        kind: "locals",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/query/locals.scm"),
-    },
-    QueryAsset {
-        language: "rust",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/rust/folds.scm"),
     },
     QueryAsset {
         language: "rust",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/rust/highlights.scm",
         text: include_str!("../../query/upstream/rust/highlights.scm"),
     },
     QueryAsset {
         language: "rust",
-        kind: "indents",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/rust/indents.scm"),
-    },
-    QueryAsset {
-        language: "rust",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/rust/injections.scm",
         text: include_str!("../../query/upstream/rust/injections.scm"),
-    },
-    QueryAsset {
-        language: "rust",
-        kind: "locals",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/rust/locals.scm"),
-    },
-    QueryAsset {
-        language: "slang",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/slang/folds.scm"),
     },
     QueryAsset {
         language: "slang",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/slang/highlights.scm",
         text: include_str!("../../query/upstream/slang/highlights.scm"),
     },
     QueryAsset {
         language: "slang",
-        kind: "indents",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/slang/indents.scm"),
-    },
-    QueryAsset {
-        language: "slang",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/slang/injections.scm",
         text: include_str!("../../query/upstream/slang/injections.scm"),
-    },
-    QueryAsset {
-        language: "slang",
-        kind: "locals",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/slang/locals.scm"),
-    },
-    QueryAsset {
-        language: "toml",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/toml/folds.scm"),
     },
     QueryAsset {
         language: "toml",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/toml/highlights.scm",
         text: include_str!("../../query/upstream/toml/highlights.scm"),
     },
     QueryAsset {
         language: "toml",
-        kind: "indents",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/toml/indents.scm"),
-    },
-    QueryAsset {
-        language: "toml",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/toml/injections.scm",
         text: include_str!("../../query/upstream/toml/injections.scm"),
-    },
-    QueryAsset {
-        language: "toml",
-        kind: "locals",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/toml/locals.scm"),
-    },
-    QueryAsset {
-        language: "tsx",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/tsx/folds.scm"),
     },
     QueryAsset {
         language: "tsx",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/tsx/highlights.scm",
         text: include_str!("../../query/upstream/tsx/highlights.scm"),
     },
     QueryAsset {
         language: "tsx",
-        kind: "indents",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/tsx/indents.scm"),
-    },
-    QueryAsset {
-        language: "tsx",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/tsx/injections.scm",
         text: include_str!("../../query/upstream/tsx/injections.scm"),
-    },
-    QueryAsset {
-        language: "tsx",
-        kind: "locals",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/tsx/locals.scm"),
-    },
-    QueryAsset {
-        language: "typescript",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/typescript/folds.scm"),
     },
     QueryAsset {
         language: "typescript",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/typescript/highlights.scm",
         text: include_str!("../../query/upstream/typescript/highlights.scm"),
     },
     QueryAsset {
         language: "typescript",
-        kind: "indents",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/typescript/indents.scm"),
-    },
-    QueryAsset {
-        language: "typescript",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/typescript/injections.scm",
         text: include_str!("../../query/upstream/typescript/injections.scm"),
-    },
-    QueryAsset {
-        language: "typescript",
-        kind: "locals",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/typescript/locals.scm"),
-    },
-    QueryAsset {
-        language: "vim",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/vim/folds.scm"),
     },
     QueryAsset {
         language: "vim",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/vim/highlights.scm",
         text: include_str!("../../query/upstream/vim/highlights.scm"),
     },
     QueryAsset {
         language: "vim",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/vim/injections.scm",
         text: include_str!("../../query/upstream/vim/injections.scm"),
-    },
-    QueryAsset {
-        language: "vim",
-        kind: "locals",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/vim/locals.scm"),
     },
     QueryAsset {
         language: "vimdoc",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/vimdoc/highlights.scm",
         text: include_str!("../../query/upstream/vimdoc/highlights.scm"),
     },
     QueryAsset {
         language: "vimdoc",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/vimdoc/injections.scm",
         text: include_str!("../../query/upstream/vimdoc/injections.scm"),
     },
     QueryAsset {
         language: "wgsl",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/wgsl/folds.scm"),
-    },
-    QueryAsset {
-        language: "wgsl",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/wgsl/highlights.scm",
         text: include_str!("../../query/upstream/wgsl/highlights.scm"),
     },
     QueryAsset {
         language: "wgsl",
-        kind: "indents",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/wgsl/indents.scm"),
-    },
-    QueryAsset {
-        language: "wgsl",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/wgsl/injections.scm",
         text: include_str!("../../query/upstream/wgsl/injections.scm"),
-    },
-    QueryAsset {
-        language: "yaml",
-        kind: "folds",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/yaml/folds.scm"),
     },
     QueryAsset {
         language: "yaml",
         kind: "highlights",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/yaml/highlights.scm",
         text: include_str!("../../query/upstream/yaml/highlights.scm"),
-    },
-    QueryAsset {
-        language: "yaml",
-        kind: "indents",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/yaml/indents.scm"),
     },
     QueryAsset {
         language: "yaml",
         kind: "injections",
         origin: "upstream",
+        #[cfg(test)]
+        path: "query/upstream/yaml/injections.scm",
         text: include_str!("../../query/upstream/yaml/injections.scm"),
-    },
-    QueryAsset {
-        language: "yaml",
-        kind: "locals",
-        origin: "upstream",
-        text: include_str!("../../query/upstream/yaml/locals.scm"),
     },
 ];

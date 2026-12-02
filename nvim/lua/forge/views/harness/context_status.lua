@@ -20,11 +20,12 @@ function M.segment(context_usage, policy)
   local remaining_percent = tonumber(context_usage.remaining_percent)
   local size = tonumber(context_usage.size)
   if not remaining_percent or not size or size <= 0 then return nil end
-  local threshold = policy and policy.enabled and policy.threshold_tokens
-  local compact = type(threshold) == "number" and threshold > 0 and threshold < size
-  if compact then
+  local threshold = policy and policy.enabled and policy.threshold_tokens or nil
+  local compact = false
+  if type(threshold) == "number" and threshold > 0 and threshold < size then
     size = threshold
     remaining_percent = math.floor(100 * math.max(0, size - context_usage.used) / size + 0.5)
+    compact = true
   end
   return {
     {

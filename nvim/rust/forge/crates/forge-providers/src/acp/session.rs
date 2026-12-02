@@ -1429,7 +1429,7 @@ impl AcpSessionState {
                     drop(compaction_map);
                     self.emit(AdapterActivity::Thread {
                         thread_id: self.event_scope().await?.thread_id().clone(),
-                        event: ThreadEvent::CompactionUpdated(Box::new(compaction)),
+                        event: ThreadEvent::compaction_updated(compaction),
                     })
                     .await?;
                 } else {
@@ -1463,7 +1463,7 @@ impl AcpSessionState {
                         drop(compaction_map);
                         self.emit(AdapterActivity::Thread {
                             thread_id: self.event_scope().await?.thread_id().clone(),
-                            event: ThreadEvent::CompactionUpdated(Box::new(compaction)),
+                            event: ThreadEvent::compaction_updated(compaction),
                         })
                         .await?;
                     }

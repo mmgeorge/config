@@ -339,6 +339,7 @@ mod tests {
         };
         let (_cancel, receiver) = watch::channel(false);
         let processes = AdapterProcesses::new(
+            crate::checks::CheckCategory::Format,
             receiver,
             Instant::now() + std::time::Duration::from_secs(10),
             fixture.path().join("format.log"),

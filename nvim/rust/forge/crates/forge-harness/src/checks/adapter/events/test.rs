@@ -250,8 +250,9 @@ impl TestEventSink {
             | AdapterError::Selection(_)
             | AdapterError::Storage(_)
             | AdapterError::Process(_)
+            | AdapterError::InactivityTimeout
             | AdapterError::Timeout => {
-                self.error.get_or_insert_with(|| error.to_string());
+                super::common::record_execution_failure(&mut self.error, error);
             }
         }
     }
@@ -745,6 +746,30 @@ mod tests {
             assert_eq!(result.cases[0].status, Some(CaseStatus::Passed));
             assert_eq!(result.cases[1].status, None);
         }
+    }
+
+    #[test]
+    fn inactivity_after_the_final_case_fails_the_check_and_retains_its_results() {
+        let mut sink = sink();
+        events(
+            &mut sink,
+            &[
+                r#"{"event":"plan","cases":["done"]}"#,
+                r#"{"event":"finished","id":"done","status":"passed"}"#,
+                r#"{"event":"error","message":"runner teardown failed"}"#,
+                r#"{"event":"complete"}"#,
+            ],
+        );
+        sink.failure(&AdapterError::InactivityTimeout);
+        let result = sink.finish(None, false);
+        assert_eq!(result.state(), CheckState::Failed);
+        assert_eq!(result.cases[0].status, Some(CaseStatus::Passed));
+        assert_eq!(
+            result.error.as_deref(),
+            Some(
+                "critical timeout: check produced no output or progress for 60 seconds\nrunner teardown failed"
+            )
+        );
     }
 
     #[test]

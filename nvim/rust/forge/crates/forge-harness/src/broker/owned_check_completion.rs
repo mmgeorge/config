@@ -115,7 +115,7 @@ impl OwnedCheckCompletion {
                 self.worker = Some(tokio::spawn(async move {
                     OwnedCheckResult::Published(
                         async {
-                            sink.send_wait(update).await?;
+                            sink.send_wait(*update).await?;
                             Ok(result)
                         }
                         .await,

@@ -3,14 +3,11 @@
 -- `nvim ... -l nvim/lua/forge/tests/support/minitest_shard.lua <test file> [case]`, with the pinned
 -- mini.test checkout on 'runtimepath', and runs shards in parallel with one another.
 --
--- mini.test executes cases through `vim.schedule` and has no per-case deadline, so this script
--- keeps the event loop running until the reporter finishes, arms a five-second deadline for each
--- case as it starts, and exits with the shard's status. A case that blocks the event loop never lets
--- the deadline fire; the runner's outer kill bounds that case instead.
+-- Report case starts to the runner. It owns the deadline and must see the live shard when
+-- it collects the process tree, including any nested Neovim or Forge host.
 local test_path, case_name = arg[1], arg[2]
 assert(test_path, "usage: minitest_shard.lua <test file> [case]")
 
-local case_deadline_ms = 5000
 local MiniTest = require("mini.test")
 -- An empty script path keeps mini.test from sourcing a project `scripts/minitest.lua` instead.
 MiniTest.setup({ script_path = "", silent = true })
@@ -49,7 +46,6 @@ if #cases == 0 then
   os.exit(1)
 end
 
-local deadline = assert(vim.uv.new_timer())
 local event_reporter
 if vim.env.FORGE_TEST_EVENTS then
   local event_path = vim.env.FORGE_TEST_EVENTS
@@ -74,17 +70,10 @@ local reporter = {
         assert(file:write(vim.json.encode({ case = label, index = case_number })))
         assert(file:close())
       end
-      deadline:start(case_deadline_ms, 0, function()
-        if event_reporter then event_reporter:timeout() end
-        io.stdout:write(("\nTimed out after %d ms in case %s\n"):format(case_deadline_ms, label))
-        io.stdout:flush()
-        os.exit(124)
-      end)
     end
     stdout_reporter.update(case_number)
   end,
   finish = function()
-    deadline:stop()
     stdout_reporter.finish()
     finished = true
   end,

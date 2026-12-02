@@ -10,6 +10,7 @@ local display_text = require("forge.render.display_text")
 ---@field background_terminals? table
 ---@field recap? table
 ---@field questions? ForgeQuestionView
+---@field can_interrupt_steering? fun(): boolean
 
 ---Compose complete status text without mutating the native snapshot.
 ---@param snapshot table
@@ -20,11 +21,8 @@ local display_text = require("forge.render.display_text")
 function M.compose(snapshot, context, commands, width)
   local content = { lines = {}, highlights = {}, spinners = {} }
   local inventory = context.background_terminals
-  local count = inventory and inventory.supported and #(inventory.terminal or {}) or 0
   local terminal_notice = inventory and inventory.unavailable and "Terminal status unavailable"
     or inventory and inventory.starting and "Terminal status: starting" or nil
-  local terminal_count = not terminal_notice and count > 0
-    and ("%d terminal%s"):format(count, count == 1 and "" or "s") or nil
   local pending_questions = {}
   for _, question in ipairs((context.questions or {}).questions or {}) do
     if question.resolution.kind == "pending" then pending_questions[#pending_questions + 1] = question end
@@ -32,7 +30,7 @@ function M.compose(snapshot, context, commands, width)
   local questions_drawn = false
   local function hints(surface)
     local text = {}
-    for _, entry in ipairs(keymaps.view_hint_entries("harness", commands, {}, surface)) do
+    for _, entry in ipairs(keymaps.view_hint_entries("harness", commands, context, surface)) do
       text[#text + 1] = entry.key .. " " .. entry.label
     end
     return table.concat(text, " · ")
@@ -93,11 +91,8 @@ function M.compose(snapshot, context, commands, width)
         rendered_rows[index] = row
         append(line, "ForgeTimelineStatus")
         if type(status) == "table" and index == status.row + 1 then
+          content.phase_row = row
           if status.animated then content.animated = row else content.waiting = row end
-          if terminal_count then
-            content.lines[row + 1] = content.lines[row + 1] .. " · " .. terminal_count
-            terminal_count = nil
-          end
           local surface = status.hint
           if surface == "question" and #pending_questions > 0 then surface = "pending_question" end
           local suffix = type(surface) == "string" and hints(surface .. "_status") or ""
@@ -180,8 +175,7 @@ function M.compose(snapshot, context, commands, width)
         end
       end
     end
-    -- The notice explains the phase row, so it follows that block. Appended after every block,
-    -- it sat below the staged input and moved whenever a queued row came or went.
+    -- Keep the notice beside the phase block it explains.
     if type(status) == "table" then append_notice() end
   end
   append_notice()
@@ -193,12 +187,7 @@ function M.compose(snapshot, context, commands, width)
   if context.message_notice then append(context.message_notice.text, context.message_notice.failed and "ForgeHarnessToolFailure" or "ForgeStatusHint") end
   if context.restore_recovery then append("Restore interrupted. Open Harness undo to continue or recover pre-restore files.", "ErrorMsg") end
   if context.rename_status then append(context.rename_status, "ForgeStatusHint") end
-  if terminal_count then
-    local suffix = hints("terminal_status")
-    append(terminal_count .. (suffix ~= "" and " · " .. suffix or ""), "ForgeStatusHint")
-  elseif terminal_notice then
-    append(terminal_notice, "ForgeStatusHint")
-  end
+  if terminal_notice then append(terminal_notice, "ForgeStatusHint") end
   if context.recap then
     local text = context.recap.loading and "Loading..." or context.recap.text
     if text then append("Recap: " .. text, "ForgeHarnessRecap") end

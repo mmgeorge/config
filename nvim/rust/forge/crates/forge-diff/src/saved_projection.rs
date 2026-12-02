@@ -2,7 +2,7 @@
 
 use crate::{
     display::{ChunkLimits, DisplayHunk, DisplayRow, DisplaySource, RowKind},
-    engine::{DiffEngine, DiffRequest, EngineError},
+    engine::{DiffEngine, EngineError},
     file_header::FileChange,
     patch::{PatchFile, PatchHunk, UnifiedPatch},
     presentation::{
@@ -353,17 +353,14 @@ impl SavedDiffProjection {
         let Some(source) = self.pending_source(key) else {
             return Ok(None);
         };
-        let analysis = diff
-            .compare(DiffRequest {
-                source: source.clone(),
-                priority,
-            })
-            .await?;
         let mut before = None;
         let mut after = None;
         let mut diagnostic = None;
         if let Some(language) = self.path(key).and_then(SyntaxLanguage::for_path) {
-            for (source, target) in [(source.old, &mut before), (source.new, &mut after)] {
+            for (source, target) in [
+                (source.old.clone(), &mut before),
+                (source.new.clone(), &mut after),
+            ] {
                 match syntax
                     .analyze(SyntaxRequest {
                         source,
@@ -381,6 +378,9 @@ impl SavedDiffProjection {
                 }
             }
         }
+        let analysis = diff
+            .compare_with_syntax(source, before.clone(), after.clone(), priority)
+            .await?;
         Ok(Some(SavedFileAnalysis {
             key: key.into(),
             projection: SourceDiffProjection::new(analysis, before, after, Default::default()),

@@ -143,6 +143,12 @@ impl TimelineStream {
         let target = self.entry_list[index]
             .exchange_mut(&exchange.id)
             .expect("indexed exchange");
+        // A change of answer can also change the previous answer's marker and section.
+        if target.response().map(|(node, _)| node.id())
+            != exchange.response().map(|(node, _)| node.id())
+        {
+            return Ok(None);
+        }
         if !target.turn.iter().any(|turn| {
             turn.provider() == address
                 && turn.messages().iter().any(|existing| {

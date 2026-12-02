@@ -49,7 +49,7 @@ async fn foreground_steers_wait_for_prior_publication() -> Result<()> {
     else {
         anyhow::bail!("the provider did not schedule native steering");
     };
-    assert!(futures_util::poll!(Box::pin(transaction.next()).as_mut()).is_pending());
+    assert!(futures_util::poll!(std::pin::pin!(transaction.next())).is_pending());
     flight.publication.as_ref().unwrap().notify_one();
     let ForegroundSignal::UserInput(input) = transaction.next().await? else {
         anyhow::bail!("the owner did not release the next steer");
@@ -452,7 +452,7 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
         let (broker, result) = running.await?;
         result?;
         let exchange = broker.store.list_exchange(&broker.session.id)?;
-        assert_eq!(exchange.len(), 1, "steering created a second exchange");
+        assert_eq!(exchange.len(), 1, "continuation created a second execution record");
         assert_eq!(exchange[0].node_list.iter().filter(|node| matches!(node,
             crate::exchange::ExchangeNode::ExchangeInput { prompt } if prompt.text == label && prompt.id == "boundary-message")).count(), 1);
         assert_eq!(*provider.input.lock().unwrap(), ["initial request".to_owned(), wire_input.clone()]);
@@ -474,6 +474,25 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
                 .any(|message| message.id() == id && message.text() == answer)
         }).expect("the continuation answered the steer");
         assert!(input_position < answer_position, "the steer's row follows the answer to it");
+        let original_position = exchange[0].node_list.iter().position(|node| {
+            let crate::exchange::ExchangeNode::TurnContent { turn_id, item: crate::turn::TurnItem::Message { id }, .. } = node else {
+                return false;
+            };
+            exchange[0].turn.iter().filter(|turn| turn.id() == turn_id).flat_map(|turn| turn.messages())
+                .any(|message| message.id() == id && message.text() == "handled initial request")
+        }).expect("the original turn answered before continuation");
+        assert!(original_position < input_position, "continuation input moved before the original answer");
+        let sections: Vec<_> = exchange[0].conversation_exchanges().collect();
+        if matches!(&prompt.intent, crate::exchange::InputIntent::User {
+            content: crate::input::UserInputContent::UserText { .. }
+        }) {
+            assert_eq!(sections.len(), 2);
+            assert_eq!(sections[0].response().unwrap().1.text(), "handled initial request");
+            assert_eq!(sections[1].prompt, label);
+        } else {
+            assert_eq!(sections.len(), 1, "a check result opened a conversation exchange");
+        }
+        assert_eq!(sections.last().unwrap().response().unwrap().1.text(), answer);
         Ok::<(), anyhow::Error>(())
     }.await
 }
@@ -734,7 +753,7 @@ async fn steered_publications(
             } = update
             {
                 match prompt {
-                    Some(prompt) => prompts.push(prompt),
+                    Some(prompt) => prompts.push(*prompt),
                     None => acknowledgements += 1,
                 }
             }

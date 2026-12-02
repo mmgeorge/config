@@ -472,6 +472,7 @@ impl SlowCollectionFixture {
             .execute_command(Command::CancelExchange(CancelExchangeRequest {
                 input: CancelledInputPolicy::RestoreIfUnconsumed,
                 foreground: Default::default(),
+                steering: Vec::new(),
             }))
             .await?;
         ensure!(
@@ -518,6 +519,7 @@ impl SlowCollectionFixture {
             .execute_command(Command::CancelExchange(CancelExchangeRequest {
                 input: CancelledInputPolicy::RestoreIfUnconsumed,
                 foreground: Default::default(),
+                steering: Vec::new(),
             }))
             .await
             .context("restoring cancellation failed")?;
@@ -1959,6 +1961,7 @@ async fn stop_removes_an_unclassified_streamed_reply_from_the_transcript() -> Re
             .execute_command(Command::CancelExchange(CancelExchangeRequest {
                 input: CancelledInputPolicy::RestoreIfUnconsumed,
                 foreground: Default::default(),
+                steering: Vec::new(),
             }))
             .await?;
         let CommandOutcome::Cancelled(CancellationOutcome::Cancelled { exchange }) = result.outcome

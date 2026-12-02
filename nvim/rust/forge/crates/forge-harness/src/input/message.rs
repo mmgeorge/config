@@ -181,6 +181,16 @@ impl InputMessage {
         self.intent == InputIntent::Auto && matches!(self.purpose, InputPurpose::User)
     }
 
+    /// Identify a user steer the queue can still retain or return to the next turn.
+    pub(crate) fn is_pending_steering(&self) -> bool {
+        self.is_direct_prompt()
+            && match self.delivery() {
+                InputDelivery::Queued => self.reservation().is_none(),
+                InputDelivery::Delivering => self.route() == Some(InputRoute::Steering),
+                InputDelivery::Accepted | InputDelivery::Failed | InputDelivery::Unknown => false,
+            }
+    }
+
     /// Create the first committed revision for input reserved in a workflow transaction.
     pub(crate) fn admitted(draft: InputDraft) -> Self {
         let mut message = Self::queued(draft);

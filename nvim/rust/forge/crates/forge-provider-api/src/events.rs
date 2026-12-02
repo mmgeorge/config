@@ -534,7 +534,7 @@ impl ProviderEventSink {
         }
         if let ProviderEvent::Thread {
             thread_id,
-            event: crate::ThreadEvent::CompactionUpdated(compaction),
+            event: crate::ThreadEvent::CompactionUpdated { compaction, .. },
         } = event
             && compaction.thread_id != thread_id.as_str()
         {
@@ -543,6 +543,10 @@ impl ProviderEventSink {
             ));
         }
         let (thread, turn) = match event {
+            ProviderEvent::Thread {
+                thread_id,
+                event: crate::ThreadEvent::CompactionUpdated { turn_id, .. },
+            } => (Some(thread_id), turn_id.as_ref()),
             ProviderEvent::Thread { thread_id, .. } => (Some(thread_id), None),
             ProviderEvent::Turn {
                 thread_id, turn_id, ..

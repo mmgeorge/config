@@ -1874,6 +1874,7 @@ impl CheckSupervisor {
             stop: Some(stop),
             collected: false,
         };
+        let watchdog = super::watchdog::CheckWatchdog::new();
         let result = async {
             let mut output = tokio::fs::File::create(&run.commands[index].output).await?;
             let mut stdout_file = tokio::fs::File::create(&run.commands[index].stdout).await?;
@@ -1889,13 +1890,13 @@ impl CheckSupervisor {
                 tokio::select! {
                     result = stdout.read(&mut stdout_buffer), if !stdout_done => {
                         let bytes = result?; stdout_done = bytes == 0;
-                        if bytes > 0 { stdout_file.write_all(&stdout_buffer[..bytes]).await?; output.write_all(&stdout_buffer[..bytes]).await?;
+                        if bytes > 0 { watchdog.update(); stdout_file.write_all(&stdout_buffer[..bytes]).await?; output.write_all(&stdout_buffer[..bytes]).await?;
                             run.commands[index].output_bytes += bytes as u64; append_preview(&mut run.commands[index].preview, &stdout_buffer[..bytes]);
                             publication_deadline.get_or_insert_with(|| tokio::time::Instant::now() + std::time::Duration::from_millis(250)); }
                     },
                     result = stderr.read(&mut stderr_buffer), if !stderr_done => {
                         let bytes = result?; stderr_done = bytes == 0;
-                        if bytes > 0 { stderr_file.write_all(&stderr_buffer[..bytes]).await?; output.write_all(&stderr_buffer[..bytes]).await?;
+                        if bytes > 0 { watchdog.update(); stderr_file.write_all(&stderr_buffer[..bytes]).await?; output.write_all(&stderr_buffer[..bytes]).await?;
                             run.commands[index].output_bytes += bytes as u64; append_preview(&mut run.commands[index].preview, &stderr_buffer[..bytes]);
                             publication_deadline.get_or_insert_with(|| tokio::time::Instant::now() + std::time::Duration::from_millis(250)); }
                     },
@@ -1938,6 +1939,9 @@ impl CheckSupervisor {
         };
         let result = tokio::select! {
             biased;
+            () = watchdog.expired() => Err(super::failure::CheckFailure::classified(
+                CheckState::Failed, super::adapter::AdapterError::InactivityTimeout,
+            )),
             result = result => result,
             () = tokio::time::sleep_until(deadline.instant()) => {
                 let timeout = CommandTimeout(deadline.timeout);
@@ -1979,6 +1983,7 @@ impl CheckSupervisor {
         deadline.check()?;
         let (stop, receiver) = tokio::sync::watch::channel(false);
         let processes = AdapterProcesses::new(
+            context.category,
             receiver,
             deadline.instant(),
             run.commands[index].output.clone(),
@@ -2013,6 +2018,7 @@ impl CheckSupervisor {
                     Err(error)
                 } else {
                     let operation = adapter.run(&adapter_context, &selection, &mut events);
+                    let operation = processes.watchdog.supervise(operation, &stop);
                     tokio::pin!(operation);
                     let mut interrupted = false;
                     loop {
@@ -2025,6 +2031,7 @@ impl CheckSupervisor {
                             changed = progress.changed() => {
                                 if changed.is_ok() {
                                     run.commands[index].adapter_progress = Some(super::adapter::AdapterProgress::Tests(progress.borrow_and_update().clone()));
+                                    processes.watchdog.update();
                                     if let Err(error) = self.update(&run.clone().into_record(), target.sink) {
                                         stop.send_replace(true);
                                         let _ = operation.as_mut().await;
@@ -2094,6 +2101,7 @@ impl CheckSupervisor {
                             }
                         }
                     };
+                    let operation = processes.watchdog.supervise(operation, &stop);
                     tokio::pin!(operation);
                     let mut interrupted = false;
                     loop {
@@ -2106,6 +2114,7 @@ impl CheckSupervisor {
                             changed = progress.changed() => {
                                 if changed.is_ok() {
                                     run.commands[index].adapter_progress = Some(AdapterProgress::Diagnostics(progress.borrow_and_update().clone()));
+                                    processes.watchdog.update();
                                     if let Err(error) = self.update(&run.clone().into_record(), target.sink) {
                                         stop.send_replace(true);
                                         let _ = operation.as_mut().await;
@@ -2190,6 +2199,7 @@ impl CheckSupervisor {
                             }
                         }
                     };
+                    let operation = processes.watchdog.supervise(operation, &stop);
                     tokio::pin!(operation);
                     let mut interrupted = false;
                     loop {
@@ -2202,6 +2212,7 @@ impl CheckSupervisor {
                             changed = progress.changed() => {
                                 if changed.is_ok() {
                                     run.commands[index].adapter_progress = Some(AdapterProgress::Format(progress.borrow_and_update().clone()));
+                                    processes.watchdog.update();
                                     if let Err(error) = self.update(&run.clone().into_record(), target.sink) {
                                         stop.send_replace(true);
                                         let _ = operation.as_mut().await;

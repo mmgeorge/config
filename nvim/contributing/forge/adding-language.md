@@ -8,7 +8,7 @@ All `crates/...` paths are relative to `nvim/rust/forge/`.
 
 ## Current support
 
-`DeclarationOverview::language` recognizes Rust, TypeScript (`.ts`, `.mts`, `.cts`), TSX, and Lua, alongside configuration formats. The broader `SyntaxLanguage` registry includes languages used only for rendering, so JavaScript rendering does not mean JavaScript plans work. Rust and TypeScript have saved-plan declaration resolution, and Lua has its own reference handling.
+Rust, TypeScript (`.ts`, `.mts`, `.cts`), TSX, and Lua provide declaration plans. JavaScript provides declarations for source inspection. Complete configuration documents enter planning through `ConfigurationFormat::for_path` and retain their original values and layout.
 
 ## Prerequisites
 
@@ -21,15 +21,15 @@ All `crates/...` paths are relative to `nvim/rust/forge/`.
 
 1. **Declare the capabilities.** List the extensions, Neovim filetypes, declaration forms, visibility rules, and which references stay unchecked.
 2. **Register the parser.** Add the upstream grammar crate to `crates/forge-diff/Cargo.toml`, at an exact revision if needed. Vendor only when a required patch or incompatible binding prevents using it directly, and record that in `crates/forge-diff/grammar/manifest.json`. Extend `SyntaxLanguage` in `crates/forge-diff/src/syntax/assets.rs` with names, aliases, path selection, grammar function, and `QUERY_ASSET` entries. [Updating Tree-sitter](updating-tree-sitter.md) covers query provenance.
-3. **Implement declaration projection.** Extend the adapters under `crates/forge-diff/src/syntax/`. Keep signatures, fields, imports, documentation, scopes, and visibility, and omit executable bodies. Do not assume a grammar's node names match another language's.
-4. **Implement reference extraction.** Extend `declaration_calls.rs` and `declaration_index.rs`. Keep each reference's original expression separate from its inferred name, and capture the referenced member token, not its receiver. Use one-based lines and zero-based UTF-8 byte columns. Test repeated occurrences, ambiguous receivers, and non-ASCII text.
+3. **Register declaration queries.** Add `language.toml` and `declarations.scm` under `crates/forge-diff/query/forge/<language>/`. Capture the declaration and its name, signature boundary, ownership, and visibility. Add `design.scm` when the language can project plans. Keep signatures, fields, imports, documentation, and scopes while omitting executable bodies. Record the resolved declaration list and check the query against the pinned grammar.
+4. **Register callable, import, and reference captures.** Record parameters and return types in `declarations.scm` and add `imports.scm` and `references.scm` for indexing. Capture the referenced member token and keep its original expression and inferred name separate. Use one-based lines and zero-based UTF-8 byte columns. Record the resulting index and test repeated occurrences, ambiguous receivers, and non-ASCII text.
 5. **Integrate saved-plan behavior.** Review `crates/forge-harness/src/declaration/` and `src/plan/`, including `calls.rs`, `references.rs`, `workspace_definition.rs`, and `conformance.rs`. Decide which internal references can be validated and which stay unverified. Do not use the current workspace as proof that a changed proposal is valid.
 6. **Verify LSP selection.** Check `DeclarationOverview::filetype` against the client's `filetypes` and workspace root. Extend the mapping in `nvim/lua/forge/views/plan_review/workspace_definition.lua` rather than adding another per-language adapter.
 7. **Add tests.** Cover a local declaration, a relative dependency, and a member-reference case in the Rust declaration tests, and add a case to `nvim/lua/forge/tests/integration/views/plan_review/plan_review.test.lua` when editor navigation changes.
 8. **Verify commit excerpts.** Exercise `SyntaxHandle::outline` against real source, and extend `src/runtime/commit_message/excerpt/tests.rs`. See [Commit-message excerpts](#commit-message-excerpts).
 9. **Verify the complete path.** Run the targeted Rust tests, then the adapter tests and the real host fixture. Confirm the editor selects the actual definition token and can return to the plan. Update the relevant architecture chapter.
 
-To add a language to the agent LSP tools, also extend `SourceDeclaration` extraction with identifier coordinates, declaration and body ranges, nesting, and visibility, and leave unknown visibility explicit. Verify with [the host fixture](verification-by-area.md#agent-lsp-tools).
+The agent LSP tools use the declaration query to get identifier coordinates, ranges, nesting, and visibility. Leave unknown visibility explicit and verify with [the host fixture](verification-by-area.md#agent-lsp-tools).
 
 ## Acceptance checks
 
@@ -60,7 +60,7 @@ Signature-aware coverage currently tests Rust, TypeScript, JavaScript, Lua, Pyth
 
 | Symptom | Check |
 | --- | --- |
-| Highlighting works, but plan capture skips the file | The declaration extension mapping is separate from the syntax registry. |
+| Highlighting works, but plan capture skips the file | Check the resolved plan projection query or the configuration format's admission rules. |
 | Excerpts omit signatures or include body text | Check `SyntaxHandle::outline` and the grammar's body and name fields. |
 | A query no longer matches | Compare the grammar's `node-types.json`, field names, and predicates. |
 | A jump selects a receiver instead of a member | Check extraction byte columns and LSP encoding conversion. |

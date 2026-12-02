@@ -1,3 +1,12 @@
+---@class HarnessStatusOptions
+---@field transcript table
+---@field transcript_window integer
+---@field composer_window? integer
+---@field alive fun(): boolean
+---@field notice fun(message: string)
+---@field recover fun(document: table)
+---@field refresh? fun()
+
 ---@class HarnessStatusView
 ---@field buffer integer
 ---@field window? integer
@@ -5,9 +14,10 @@
 ---@field snapshot? table
 ---@field context HarnessStatusContext
 ---@field commands ForgeViewCommandSet
----@field options table
+---@field options HarnessStatusOptions
 ---@field content? table
 ---@field content_width? integer
+---@field leading_rows integer Blank rows before the composed status in the split.
 ---@field namespace integer
 ---@field animation_namespace integer
 ---@field group integer
@@ -27,15 +37,16 @@ local position = require("forge.buffer_view")
 local spinner = require("forge.render.spinner")
 local hint = require("forge.views.harness.status_hint")
 local command_line_redraw = require("forge.infra.command_line_redraw")
+local minimum_height = 2
 local maximum_height = 12
 
----@param options {transcript: table, transcript_window: integer, composer_window?: integer, alive: fun(): boolean, notice: fun(message: string), recover: fun(document: table), refresh?: fun()}
+---@param options HarnessStatusOptions
 ---@return HarnessStatusView
 function StatusView.new(options)
   local self = setmetatable({ options = options, context = {}, commands = { action_by_id = {}, order = {} },
     buffer = vim.api.nvim_create_buf(false, true), namespace = vim.api.nvim_create_namespace(""),
     animation_namespace = vim.api.nvim_create_namespace(""),
-    closed = false, suspended = false }, StatusView)
+    closed = false, suspended = false, leading_rows = 0 }, StatusView)
   vim.bo[self.buffer].buftype = "nofile"
   vim.bo[self.buffer].bufhidden = "hide"
   vim.bo[self.buffer].swapfile = false
@@ -66,17 +77,28 @@ function StatusView.new(options)
   return self
 end
 
----Keep the owned status split at its origin without changing focus or other views.
+---Keep the phase visible in the owned status split without changing focus or other views.
 function StatusView:pin_view()
   local window = self.window
   if self.closed or not window or not vim.api.nvim_win_is_valid(window)
     or vim.api.nvim_win_get_buf(window) ~= self.buffer then return end
+  local height = vim.api.nvim_win_get_height(window)
+  local content = self.content or {}
+  local indicator_row = self.leading_rows + (content.animated or content.waiting or content.phase_row or 0)
+  -- Keep as many preceding input rows as fit alongside the first screen row of the indicator.
+  local first_row = math.max(0, indicator_row + 1 - height)
+  while first_row < indicator_row and vim.api.nvim_win_text_height(window, {
+    start_row = first_row, end_row = indicator_row, end_vcol = 1,
+  }).all > height do
+    first_row = first_row + 1
+  end
+  local row = first_row + 1
   vim.api.nvim_win_call(window, function()
     local view = vim.fn.winsaveview()
-    if view.lnum == 1 and view.col == 0 and view.coladd == 0 and view.topline == 1
+    if view.lnum == row and view.col == 0 and view.coladd == 0 and view.topline == row
       and view.topfill == 0 and view.leftcol == 0 and view.skipcol == 0 then return end
-    vim.fn.winrestview({ lnum = 1, col = 0, coladd = 0, curswant = 0,
-      topline = 1, topfill = 0, leftcol = 0, skipcol = 0 })
+    vim.fn.winrestview({ lnum = row, col = 0, coladd = 0, curswant = 0,
+      topline = row, topfill = 0, leftcol = 0, skipcol = 0 })
   end)
 end
 
@@ -128,18 +150,29 @@ function StatusView:render(context, commands)
   self.content_width = width
   ---Measure wrapped previews with the owning window's display options.
   local function compose()
-    return hint.compose(self.snapshot or { block = {} }, self.context, self.commands, width)
+    local content = hint.compose(self.snapshot or { block = {} }, self.context, self.commands, width)
+    local single_spinner = #content.lines == 1 and content.animated == 0
+      and vim.fn.strdisplaywidth(content.lines[1]) <= width
+    return { content = content, leading_rows = single_spinner and 1 or 0 }
   end
-  local content = valid_window and vim.api.nvim_win_call(window, compose) or compose()
-  if vim.deep_equal(content, self.content) then self:resize() return end
-  self.content = content
+  local display = valid_window and vim.api.nvim_win_call(window, compose) or compose()
+  local content, leading_rows = display.content, display.leading_rows
+  if leading_rows == self.leading_rows and vim.deep_equal(content, self.content) then self:resize() return end
+  self.content, self.leading_rows = content, leading_rows
+  local lines = content.lines
+  if leading_rows == 1 then
+    lines = { "", lines[1] }
+  elseif #lines == 0 then
+    lines = { "", "" }
+  end
   vim.bo[self.buffer].modifiable = true
-  vim.api.nvim_buf_set_lines(self.buffer, 0, -1, false, #content.lines > 0 and content.lines or { "" })
+  vim.api.nvim_buf_set_lines(self.buffer, 0, -1, false, lines)
   vim.bo[self.buffer].modifiable = false
   vim.api.nvim_buf_clear_namespace(self.buffer, self.namespace, 0, -1)
   for _, highlight in ipairs(content.highlights) do
-    vim.api.nvim_buf_set_extmark(self.buffer, self.namespace, highlight.row, highlight.column or 0,
-      { end_row = highlight.end_column and highlight.row or highlight.row + 1,
+    local row = highlight.row + leading_rows
+    vim.api.nvim_buf_set_extmark(self.buffer, self.namespace, row, highlight.column or 0,
+      { end_row = highlight.end_column and row or row + 1,
         end_col = highlight.end_column, hl_group = highlight.capture, hl_eol = highlight.end_column == nil,
         priority = highlight.column and 110 or 100 })
   end
@@ -153,24 +186,26 @@ function StatusView:update_animation()
   if not vim.api.nvim_buf_is_valid(self.buffer) then return end
   vim.api.nvim_buf_clear_namespace(self.buffer, self.animation_namespace, 0, -1)
   local content = self.content
+  local leading_rows = self.leading_rows
   local visible = not self.suspended and self.window and vim.api.nvim_win_is_valid(self.window)
   if content and content.waiting and visible then
-    vim.api.nvim_buf_set_extmark(self.buffer, self.animation_namespace, content.waiting, 0,
+    vim.api.nvim_buf_set_extmark(self.buffer, self.animation_namespace, content.waiting + leading_rows, 0,
       { id = 1, virt_text = { { "◷", "ForgeStatusHint" } }, virt_text_win_col = 0 })
   end
   if content and (content.animated or #(content.spinners or {}) > 0) and visible then
-    local timer = vim.uv.new_timer()
+    local timer, failure = vim.uv.new_timer()
+    if not timer then self.options.notice("Could not start the status animation timer: " .. tostring(failure)) return end
     -- A tick scheduled before this timer stopped must not overwrite the next state's icon.
     local function draw()
       if self.timer ~= timer or self.closed or self.suspended or not self.options.alive() then return end
       local frame = spinner.frame_at(vim.uv.now())
       if content.animated then
-        vim.api.nvim_buf_set_extmark(self.buffer, self.animation_namespace, content.animated, 0,
+        vim.api.nvim_buf_set_extmark(self.buffer, self.animation_namespace, content.animated + leading_rows, 0,
           { id = 1, virt_text = { { frame, "ForgeTimelineStatusSpinner" } }, virt_text_win_col = 0 })
       end
       local circle_frame = spinner.circle_frame_at(vim.uv.now())
       for index, marker in ipairs(content.spinners or {}) do
-        vim.api.nvim_buf_set_extmark(self.buffer, self.animation_namespace, marker.row, marker.column,
+        vim.api.nvim_buf_set_extmark(self.buffer, self.animation_namespace, marker.row + leading_rows, marker.column,
           { id = index + 1, virt_text = { { circle_frame, "ForgeStatusHint" } }, virt_text_pos = "overlay" })
       end
       command_line_redraw.request()
@@ -192,14 +227,16 @@ function StatusView:schedule_refresh(delay_ms)
     self.label_timer:close()
     self.label_timer = nil
   end
-  if self.closed or not self.options.refresh or type(delay_ms) ~= "number" then return end
-  local timer = vim.uv.new_timer()
+  local refresh = self.options.refresh
+  if self.closed or not refresh or type(delay_ms) ~= "number" then return end
+  local timer, failure = vim.uv.new_timer()
+  if not timer then self.options.notice("Could not start the status label timer: " .. tostring(failure)) return end
   self.label_timer = timer
   timer:start(math.max(0, math.ceil(delay_ms)), 0, vim.schedule_wrap(function()
     if self.label_timer ~= timer then return end
     self.label_timer = nil
     timer:close()
-    if not self.closed and self.options.alive() then self.options.refresh() end
+    if not self.closed and self.options.alive() then refresh() end
   end))
 end
 
@@ -270,7 +307,7 @@ function StatusView:resize()
     end
     local wanted = vim.api.nvim_win_text_height(self.window, { start_row = 0 }).all
     local available = vim.api.nvim_win_get_height(options.transcript_window) + vim.api.nvim_win_get_height(self.window) - 1
-    local height = math.max(1, math.min(math.max(2, wanted), available, maximum_height))
+    local height = math.max(1, math.min(math.max(minimum_height, wanted), available, maximum_height))
     if vim.api.nvim_win_get_height(self.window) ~= height then vim.api.nvim_win_set_height(self.window, height) end
     self:pin_view()
   end, debug.traceback)

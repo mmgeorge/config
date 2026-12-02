@@ -467,7 +467,9 @@ where
                     output.push('\n');
                 }
             }
-            accept(event)
+            accept(event)?;
+            processes.watchdog.update();
+            Ok(())
         });
         if !output.is_empty() {
             processes.log_append(&output).await?;

@@ -211,8 +211,10 @@ function M.table_guide(buffer, row)
   local session = sessions[buffer]
   if not session or not guides_enabled(buffer) then return end
   local location = require("forge.buffer").locate(session, row, 0)
-  local block = location and session.sequence.node[location.block]
-  local capture = block and guide_capture(session, block.entry)
+  if not location then return end
+  local block = session.sequence.node[location.block]
+  if not block then return end
+  local capture = guide_capture(session, block.entry)
   if capture then return capture, guide_is_last(session, block, location.position) end
 end
 
@@ -227,7 +229,7 @@ local function guide_ends_exchange(session, window, block, position, screen_row)
   for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(session.buffer, namespace, { row, 0 }, { row, -1 },
     { type = "virt_lines", details = true })) do
     local options = mark[4]
-    if options.virt_lines_leftcol and not options.virt_lines_above then return false end
+    if options and options.virt_lines_leftcol and not options.virt_lines_above then return false end
   end
   return true
 end

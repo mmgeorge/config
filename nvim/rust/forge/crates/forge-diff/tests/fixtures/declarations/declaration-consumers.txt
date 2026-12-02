@@ -1,0 +1,81 @@
+job.rs
+projection:
+/// Job metadata.
+pub struct Job<T: Trait> {
+    pub value: T,
+    hidden: bool,
+}
+pub trait Trait { type Key; fn key(&self) -> Self::Key; }
+impl<T: Trait> Job<T> {
+    pub fn submit(&self, value: T) -> bool;
+}
+impl<T: Trait> Trait for Job<T> { type Key = T; fn key(&self) -> T; }
+#[cfg(test)]
+mod tests { fn example(); }
+pub use a::{b, c::{d as e, self}, *};
+
+DeclarationFilter { public_only: false, show_imports: false, show_tests: false }: [true, true, true, true, true, true, true, true, true, true, false, false, false] {}
+DeclarationFilter { public_only: true, show_imports: false, show_tests: false }: [true, true, true, false, true, true, true, true, true, true, false, false, false] {}
+DeclarationFilter { public_only: false, show_imports: true, show_tests: false }: [true, true, true, true, true, true, true, true, true, true, false, false, true] {}
+DeclarationFilter { public_only: true, show_imports: true, show_tests: false }: [true, true, true, false, true, true, true, true, true, true, false, false, true] {}
+DeclarationFilter { public_only: false, show_imports: false, show_tests: true }: [true, true, true, true, true, true, true, true, true, true, true, true, false] {}
+DeclarationFilter { public_only: true, show_imports: false, show_tests: true }: [true, true, true, false, true, true, true, true, true, true, false, false, false] {}
+DeclarationFilter { public_only: false, show_imports: true, show_tests: true }: [true, true, true, true, true, true, true, true, true, true, true, true, true] {}
+DeclarationFilter { public_only: true, show_imports: true, show_tests: true }: [true, true, true, false, true, true, true, true, true, true, false, false, true] {}
+contract: "impl_item impl_item(impl type_parameters(< type_parameter(T trait_bounds(: Trait ))> )generic_type(Job type_arguments(< T > )))::function submit" "impl_item impl_item(impl type_parameters(< type_parameter(T trait_bounds(: Trait ))> )generic_type(Job type_arguments(< T > )))::function submit: expected function_signature_item(visibility_modifier(pub )fn submit parameters(( self_parameter(& self )parameter(value : T )) )-> bool ); observed function_signature_item(visibility_modifier(pub )fn submit parameters(( self_parameter(& self )parameter(value : T )) )-> usize )" "pub fn submit(&self, value: T) -> bool;" "pub fn submit(&self, value: T) -> usize;"
+counts: Some([0, 1, 0])
+callable: DeclarationCallable { owner: "Trait::key", line: 6, heading_line: 6, column: 31, end_line: 6, return_type: Some("Trait::Key"), binding: {"self": Some("Trait")}, binding_position: {"self": DeclarationPosition { line: 6, column: 36 }} }
+callable: DeclarationCallable { owner: "Job::submit", line: 8, heading_line: 8, column: 11, end_line: 8, return_type: Some("bool"), binding: {"self": Some("Job"), "value": Some("T")}, binding_position: {"self": DeclarationPosition { line: 8, column: 19 }, "value": DeclarationPosition { line: 8, column: 25 }} }
+callable: DeclarationCallable { owner: "Job::key", line: 10, heading_line: 10, column: 51, end_line: 10, return_type: Some("T"), binding: {"self": Some("Job")}, binding_position: {"self": DeclarationPosition { line: 10, column: 56 }} }
+callable: DeclarationCallable { owner: "tests::example", line: 12, heading_line: 12, column: 15, end_line: 12, return_type: None, binding: {}, binding_position: {} }
+shape.ts
+projection:
+/// <reference path="./globals.d.ts" />
+import Default, { Value as Input } from "./source";
+export interface Shape { area(): number; value: Input; }
+export class Circle implements Shape {
+  private radius;
+  value: Input;
+  area(): number;
+}
+export type Keys<T> = { [K in keyof T]: T[K] };
+export const update = (item: Default): Input =>;
+
+DeclarationFilter { public_only: false, show_imports: false, show_tests: false }: [false, false, true, true, true, true, true, true, true, true] {}
+DeclarationFilter { public_only: true, show_imports: false, show_tests: false }: [false, false, true, true, false, true, true, true, true, true] {}
+DeclarationFilter { public_only: false, show_imports: true, show_tests: false }: [true, true, true, true, true, true, true, true, true, true] {}
+DeclarationFilter { public_only: true, show_imports: true, show_tests: false }: [true, true, true, true, false, true, true, true, true, true] {}
+DeclarationFilter { public_only: false, show_imports: false, show_tests: true }: [false, false, true, true, true, true, true, true, true, true] {}
+DeclarationFilter { public_only: true, show_imports: false, show_tests: true }: [false, false, true, true, false, true, true, true, true, true] {}
+DeclarationFilter { public_only: false, show_imports: true, show_tests: true }: [true, true, true, true, true, true, true, true, true, true] {}
+DeclarationFilter { public_only: true, show_imports: true, show_tests: true }: [true, true, true, true, false, true, true, true, true, true] {}
+contract: "class_declaration Circle::method_signature area" "class_declaration Circle::method_signature area: expected method_signature(area formal_parameters(( ) )type_annotation(: predefined_type(number ))); observed method_signature(area formal_parameters(( ) )type_annotation(: bigint ))" "area(): number" "area(): bigint"
+contract: "interface_declaration Shape::method_signature area" "interface_declaration Shape::method_signature area: expected method_signature(area formal_parameters(( ) )type_annotation(: predefined_type(number ))); observed method_signature(area formal_parameters(( ) )type_annotation(: bigint ))" "area(): number" "area(): bigint"
+counts: Some([0, 2, 0])
+callable: DeclarationCallable { owner: "Shape.area", line: 3, heading_line: 3, column: 25, end_line: 3, return_type: Some("number"), binding: {"self": Some("Shape")}, binding_position: {} }
+callable: DeclarationCallable { owner: "Circle.area", line: 7, heading_line: 7, column: 2, end_line: 7, return_type: Some("number"), binding: {"self": Some("Circle")}, binding_position: {} }
+callable: DeclarationCallable { owner: "update", line: 10, heading_line: 10, column: 22, end_line: 10, return_type: Some("Input"), binding: {"item": Some(": Default")}, binding_position: {"item": DeclarationPosition { line: 10, column: 23 }} }
+module.lua
+projection:
+local source = require("source")
+local M
+M.version
+function M.run(value)
+---@param count number
+function M:apply(count)
+local function hidden()
+return M
+
+DeclarationFilter { public_only: false, show_imports: false, show_tests: false }: [false, true, true, true, true, true, true, true] {}
+DeclarationFilter { public_only: true, show_imports: false, show_tests: false }: [false, true, true, true, true, true, false, true] {}
+DeclarationFilter { public_only: false, show_imports: true, show_tests: false }: [true, true, true, true, true, true, true, true] {}
+DeclarationFilter { public_only: true, show_imports: true, show_tests: false }: [true, true, true, true, true, true, false, true] {}
+DeclarationFilter { public_only: false, show_imports: false, show_tests: true }: [false, true, true, true, true, true, true, true] {}
+DeclarationFilter { public_only: true, show_imports: false, show_tests: true }: [false, true, true, true, true, true, false, true] {}
+DeclarationFilter { public_only: false, show_imports: true, show_tests: true }: [true, true, true, true, true, true, true, true] {}
+DeclarationFilter { public_only: true, show_imports: true, show_tests: true }: [true, true, true, true, true, true, false, true] {}
+contract: "function M:apply" "function M:apply: expected function_declaration(function method_index_expression(M : apply )parameters(( count ) )end ); observed function_declaration(function method_index_expression(M : apply )parameters(( count flags ) )end )" "function M:apply(count) end" "function M:apply(count, flags) end"
+counts: Some([0, 1, 0])
+callable: DeclarationCallable { owner: "M.run", line: 4, heading_line: 4, column: 9, end_line: 4, return_type: None, binding: {"value": None}, binding_position: {"value": DeclarationPosition { line: 4, column: 15 }} }
+callable: DeclarationCallable { owner: "M:apply", line: 6, heading_line: 5, column: 9, end_line: 6, return_type: None, binding: {"count": Some("number")}, binding_position: {"count": DeclarationPosition { line: 6, column: 17 }} }
+callable: DeclarationCallable { owner: "hidden", line: 7, heading_line: 7, column: 15, end_line: 7, return_type: None, binding: {}, binding_position: {} }

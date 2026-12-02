@@ -1676,11 +1676,13 @@ impl ReadOnlyPlanReview {
                     focused: None,
                 },
                 &self.source.declaration_syntax,
-                self.source.filter,
                 self.source.trace.as_ref(),
-                &self.source.revealed,
                 self.source.files.as_ref(),
-                None,
+                super::design_review::ReviewSelection {
+                    filter: self.source.filter,
+                    revealed: &self.source.revealed,
+                    body: None,
+                },
             )?;
             let (selected, jump) = locate(&blocks, &targets)
                 .context("reference no longer has a display occurrence")?;
@@ -2786,15 +2788,17 @@ impl ReadOnlyPlanReview {
                 focused: None,
             },
             &self.source.declaration_syntax,
-            self.source.filter,
             self.source.trace.as_ref(),
-            &self.source.revealed,
             self.source.files.as_ref(),
-            Some(super::design_review::FileBody {
-                id: file,
-                path,
-                first_line: anchor.line,
-            }),
+            super::design_review::ReviewSelection {
+                filter: self.source.filter,
+                revealed: &self.source.revealed,
+                body: Some(super::design_review::FileBody {
+                    id: file,
+                    path,
+                    first_line: anchor.line,
+                }),
+            },
         )?;
         let body = forge_buffer::collapse::project(body, &self.source.collapse)?;
         ensure!(!body.is_empty(), "expanded plan file is missing");
@@ -3100,7 +3104,13 @@ mod tests {
         ] {
             let result = review_store
                 .walkthrough(&action(sequence, name, cursor, cursor_row)?, &syntax)
-                .await?;
+                .await
+                .with_context(|| {
+                    format!(
+                        "walkthrough action {sequence} targets step {}",
+                        destination + 1
+                    )
+                })?;
             assert_eq!(result["jump"]["block"], steps[destination].0);
             assert_eq!(result["walkthrough"]["step"], destination + 1);
             assert_eq!(result.get("patch").is_some(), loads);

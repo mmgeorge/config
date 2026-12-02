@@ -358,14 +358,64 @@ impl HarnessBroker {
         }
     }
 
+    /// Capture selected, acknowledged user steering that has yet to be consumed.
+    pub(crate) fn owner_steering_for_interrupt(
+        &mut self,
+        operation: &crate::exchange::command::CommandId,
+        inputs: &[crate::exchange::command::InputId],
+    ) -> Result<(Vec<crate::input::InputDraft>, Vec<SessionEvent>)> {
+        let events = self.drain_session_events()?;
+        let mut steering = Vec::new();
+        if let Some(exchange) = self.owner_current_exchange()? {
+            for prompt in exchange.awaiting_inputs().filter(|prompt| {
+                inputs.iter().any(|id| id.as_str() == prompt.id)
+                    && matches!(
+                        &prompt.intent,
+                        crate::exchange::InputIntent::User {
+                            content: crate::input::UserInputContent::UserText { .. }
+                        }
+                    )
+            }) {
+                let original = self
+                    .submission_store
+                    .latest_input(&self.session.id, &prompt.id)?
+                    .context(
+                        "acknowledged steering input is missing from its submission journal",
+                    )?;
+                let attachments = original
+                    .attachments()
+                    .iter()
+                    .map(|attachment| {
+                        serde_json::to_value(attachment.selection_for_redelivery(&prompt.text)?)
+                            .map_err(Into::into)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                steering.push(crate::input::InputDraft {
+                    id: format!("interrupt-steering:{}:{}", operation.as_str(), prompt.id),
+                    text: prompt.text.clone(),
+                    purpose: crate::input::InputPurpose::User,
+                    attachments,
+                    config: None,
+                    intent: crate::input::InputIntent::Auto,
+                });
+            }
+        }
+        Ok((steering, events))
+    }
+
     /// Commit explicit cancellation before collecting the retired invocation.
     pub(crate) fn owner_commit_stop(
         &mut self,
         restored_input: Option<&str>,
         unrecorded_provider_work: bool,
         child_parents: std::collections::HashSet<String>,
+        observe_pending: bool,
     ) -> Result<(CancellationOutcome, Vec<SessionEvent>)> {
-        let mut events = self.drain_session_events()?;
+        let mut events = if observe_pending {
+            self.drain_session_events()?
+        } else {
+            Vec::new()
+        };
         for parent in child_parents {
             self.cancel_observed_children_of(&parent);
         }

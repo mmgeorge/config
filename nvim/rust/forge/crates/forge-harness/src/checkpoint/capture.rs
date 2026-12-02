@@ -552,6 +552,7 @@ async fn checkpoint_diff_matching(
         };
         let diff = engine
             .compare(DiffRequest {
+                matcher: forge_diff::engine::DiffMatcher::Lines,
                 source: pair,
                 priority: WorkPriority::Foreground,
             })

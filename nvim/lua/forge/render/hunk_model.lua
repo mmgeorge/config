@@ -1,4 +1,4 @@
---- Parses hunk bodies and computes change regions, render items, context scopes, and
+--- Parses hunk bodies and computes change regions, render items, and
 --- boundary metadata for the diff renderer. Pure model: every function takes explicit
 --- inputs and returns data, holding no buffer or render state.
 ---@class ForgeHunkModelModule
@@ -13,27 +13,7 @@ local diff_parse = require("forge.render.diff_parse")
 local parse_hunk_body = diff_parse.parse_hunk_body
 local function hunk_add_gutter(...) return diff_render.hunk_add_gutter(...) end
 local function treesitter_line_segments(...) return syntax_engine().treesitter_line_segments(...) end
-local function hunk_context_scope_key(...) return syntax_engine().hunk_context_scope_key(...) end
-local function same_hunk_context_scope(...) return syntax_engine().same_hunk_context_scope(...) end
 local hunk_first_changed_current_line = diff_parse.hunk_first_changed_current_line
-local function hunk_line_visible_in_context_scope(...) return syntax_engine().hunk_line_visible_in_context_scope(...) end
-
---- Returns the innermost ancestor boundary descriptor from a Tree-sitter context record.
----@param context ForgeHunkTreeSitterContext|string? Syntax context descriptor or name.
----@return ForgeHunkBoundaryContext? boundary Innermost ancestor boundary descriptor, or nil.
-function M.context_ancestor_boundary(context)
-  if type(context) ~= "table" or type(context.ancestor_boundaries) ~= "table" then return nil end
-  return context.ancestor_boundaries[#context.ancestor_boundaries]
-end
-
---- Returns the lookup key string of the innermost ancestor boundary in a context.
----@param context ForgeHunkTreeSitterContext|string? Syntax context descriptor or name.
----@return string? key Unique boundary identifier key, or nil.
-function M.context_ancestor_key(context)
-  local boundary = M.context_ancestor_boundary(context)
-  return boundary and boundary.key or nil
-end
-
 --- Constructs a line filter predicate restricting visible context lines to the hunk's active change window.
 ---@param hunk ForgeParsedHunk Parsed diff hunk descriptor.
 ---@return fun(parsed_line: ForgeParsedHunkLine): boolean filter Filter predicate returning true for visible lines.
@@ -188,15 +168,6 @@ function M.render_item_changed_line_range(item, line_by_position)
   return first_line, last_line
 end
 
---- Tests whether a context scope interval includes the specified one-based line number.
----@param context ForgeHunkTreeSitterContext|string? Syntax context descriptor or name.
----@param line integer? One-based line number to test.
----@return boolean contains True if context spans the line.
-function M.context_contains_line(context, line)
-  if type(context) ~= "table" or not line then return true end
-  return line >= context.start_row + 1 and line <= context.end_row + 1
-end
-
 --- Computes the set of changed line numbers present in a hunk.
 ---@param hunk ForgeParsedHunk Parsed diff hunk descriptor.
 ---@param line_by_position? table<integer, integer> Mapping from hunk position to current line number.
@@ -230,56 +201,30 @@ function M.render_item_stats(item)
   return added, removed
 end
 
---- Groups adjacent changed render items into semantic change regions bounded by context scope.
+--- Groups adjacent changed render items into one region per hunk.
 ---@param render_items table[] Array of render items.
 ---@param line_by_position table<integer, integer> Mapping from hunk position to current line number.
----@param context_for_line fun(line: integer): ForgeHunkTreeSitterContext|string? Resolves Tree-sitter context for a line number.
 ---@return ForgeHunkChangeRegion[] regions Array of change region descriptor tables.
-function M.change_regions(render_items, line_by_position, context_for_line)
+function M.change_regions(render_items, line_by_position)
   local regions = {}
   local current_region = nil ---@type ForgeHunkChangeRegion?
   for item_index, item in ipairs(render_items or {}) do
     if M.render_item_changed(item) then
       local context_line = M.render_item_context_line(item, line_by_position)
-      local item_context = nil
-      if current_region
-        and type(current_region.context) == "table"
-        and M.context_contains_line(current_region.context, context_line) then
-        item_context = current_region.context
-      else
-        item_context = context_line and context_for_line(context_line) or nil
-      end
-      local context_key = hunk_context_scope_key(item_context)
       local changed_line, last_changed_line = M.render_item_changed_line_range(item, line_by_position)
       local added, removed = M.render_item_stats(item)
-      local can_merge = current_region ~= nil
-        and (
-          (
-            context_key ~= nil
-            and current_region.context_key == context_key
-            and M.context_contains_line(current_region.context, context_line)
-          )
-          or (
-            context_key == nil
-            and current_region.context_key == nil
-            and type(current_region.context) ~= "table"
-            and type(item_context) ~= "table"
-          )
-        )
-      if not can_merge then
+      if not current_region then
         current_region = {
           first_item = item_index,
           last_item = item_index,
           context_line = context_line,
-          context = item_context,
-          context_key = context_key,
           changed_line = changed_line or context_line,
           after_line = last_changed_line and (last_changed_line + 1) or context_line,
           added = added,
           removed = removed,
         }
         regions[#regions + 1] = current_region
-      elseif current_region then
+      else
         current_region.last_item = item_index
         if changed_line then current_region.changed_line = math.min(current_region.changed_line or changed_line, changed_line) end
         if last_changed_line then current_region.after_line = math.max(current_region.after_line or last_changed_line + 1, last_changed_line + 1) end
@@ -314,20 +259,6 @@ function M.virtual_header_parts(region, fallback_hunk)
     { " ", "ForgeHunkHeader" },
     { ("-%d"):format(removed or 0), "ForgeDeleteRange" },
   }
-end
-
---- Tests whether a hidden context line is a closing delimiter right after modified lines.
----@param parsed_line ForgeParsedHunkLine Parsed hunk line to inspect.
----@param previous_visible_changed boolean True if the previous visible line was changed.
----@param context ForgeHunkTreeSitterContext|string? Syntax context descriptor.
----@param visible_in_hunk? boolean True if line is visible in the raw hunk.
----@return boolean is_closing True if line is a closing delimiter.
-function M.hidden_closing_boundary_after_change(parsed_line, previous_visible_changed, context, visible_in_hunk)
-  if not previous_visible_changed then return false end
-  if parsed_line.prefix ~= " " or type(context) ~= "table" then return false end
-  if visible_in_hunk and hunk_line_visible_in_context_scope(parsed_line, context) then return false end
-  if not parsed_line.new_line then return false end
-  return parsed_line.code:match("^%s*[})%]]+[,;]?%s*$") ~= nil
 end
 
 --- Constructs a metadata descriptor table for a single diff line.
@@ -440,16 +371,6 @@ function M.context_padding_row(line_number, text, gutter, file, syntax, old_line
   return row
 end
 
---- Tests whether a source line contains informative context code rather than empty space or single closing braces.
----@param text string? Line text string.
----@return boolean is_useful True if line contains informative code text.
-function M.context_padding_line_is_useful(text)
-  if type(text) ~= "string" then return false end
-  if text:match("^%s*$") then return false end
-  if text:match("^%s*[})%]]+[,;]?%s*$") then return false end
-  return true
-end
-
 --- Tests whether a code line begins a new declaration or block scope.
 ---@param text string? Line text string.
 ---@return boolean starts_scope True if line matches common scope opening patterns.
@@ -473,88 +394,17 @@ end
 --- Collects candidate source context lines for padding before or after a change region.
 ---@param source_lines string[]? Full buffer source text lines.
 ---@param hunk ForgeParsedHunk Parsed diff hunk descriptor.
----@param context ForgeHunkTreeSitterContext|string? Syntax context descriptor.
 ---@param side "before"|"after" Padding direction relative to changes.
 ---@param occupied_lines? table<integer, boolean> Set of line numbers already visible in hunk.
 ---@param include_line? fun(parsed_line: ForgeParsedHunkLine): boolean Optional line filter predicate.
 ---@param bounds? { changed_line?: integer, after_line?: integer } Optional explicit region bounds.
 ---@return ForgeHunkContextPaddingLine[] padding_lines Array of context padding line descriptor tables.
-function M.context_padding_lines(source_lines, hunk, context, side, occupied_lines, include_line, bounds)
+function M.context_padding_lines(source_lines, hunk, side, occupied_lines, include_line, bounds)
   if type(source_lines) ~= "table" or #source_lines == 0 then return {} end
   occupied_lines = occupied_lines or M.current_line_set(hunk)
   bounds = bounds or {}
   local padding_lines = {}
   local padding_limit = M.context_padding_limit()
-  if type(context) == "table" then
-    local changed_line = bounds.changed_line or hunk_first_changed_current_line(hunk)
-    local after_line = bounds.after_line or M.after_current_line(hunk, include_line)
-    local path_rows = side == "before" and context.path_start_rows or context.path_end_rows
-    local sibling_rows = side == "before" and context.sibling_before_rows or context.sibling_after_rows
-    local seen_candidates = {}
-    local function collect_candidates(rows)
-      local candidates = {}
-      for _, line_number in ipairs(rows or {}) do
-        local is_scope_boundary = line_number == (context.start_row + 1) or line_number == (context.end_row + 1)
-        local eligible_before = side == "before" and line_number < changed_line
-        local eligible_after = side == "after" and line_number >= after_line
-        if not is_scope_boundary
-          and not occupied_lines[line_number]
-          and not seen_candidates[line_number]
-          and (eligible_before or eligible_after) then
-          seen_candidates[line_number] = true
-          candidates[#candidates + 1] = line_number
-        end
-      end
-      table.sort(candidates, function(left, right)
-        if side == "before" then return left > right end
-        return left < right
-      end)
-      return candidates
-    end
-    local candidates = {}
-    for _, line_number in ipairs(collect_candidates(path_rows)) do
-      if #candidates >= padding_limit then break end
-      candidates[#candidates + 1] = line_number
-    end
-    for _, line_number in ipairs(collect_candidates(sibling_rows)) do
-      if #candidates >= padding_limit then break end
-      candidates[#candidates + 1] = line_number
-    end
-    if #candidates == 0 then
-      local scope_start = context.start_row + 1
-      local scope_end = context.end_row + 1
-      if side == "before" then
-        local first_line = math.max(scope_start + 1, changed_line - padding_limit)
-        for line_number = changed_line - 1, first_line, -1 do
-          local is_scope_boundary = line_number == scope_start or line_number == scope_end
-          if is_scope_boundary or not M.context_padding_line_is_useful(source_lines[line_number]) then break end
-          if not occupied_lines[line_number] and not seen_candidates[line_number] then
-            seen_candidates[line_number] = true
-            candidates[#candidates + 1] = line_number
-          end
-        end
-      else
-        local last_line = math.min(scope_end - 1, after_line + padding_limit - 1)
-        for line_number = after_line, last_line do
-          local is_scope_boundary = line_number == scope_start or line_number == scope_end
-          if is_scope_boundary or not M.context_padding_line_is_useful(source_lines[line_number]) then break end
-          if not occupied_lines[line_number] and not seen_candidates[line_number] then
-            seen_candidates[line_number] = true
-            candidates[#candidates + 1] = line_number
-          end
-        end
-      end
-    end
-    table.sort(candidates)
-    for _, line_number in ipairs(candidates) do
-      padding_lines[#padding_lines + 1] = {
-        line_number = line_number,
-        text = source_lines[line_number] or "",
-      }
-    end
-    return padding_lines
-  end
-
   local first_line = nil
   local last_line = nil
   if side == "before" then
@@ -631,28 +481,6 @@ function M.annotate_padding_line_numbers(padding_lines, block)
   return padding_lines
 end
 
---- Collects the set of source text lines visible within a change region.
----@param region ForgeHunkChangeRegion Target change region.
----@param render_items table[] Array of render items.
----@param include_render_line fun(parsed_line: ForgeParsedHunkLine): boolean Line filter predicate.
----@return table<string, boolean> visible Set of visible code line strings.
-function M.region_visible_source_lines(region, render_items, include_render_line)
-  local visible = {}
-  for item_index = region.first_item, region.last_item do
-    local item = render_items[item_index]
-    if item then
-      for _, parsed_line in ipairs(M.render_item_backing_lines(item)) do
-        if (not include_render_line or include_render_line(parsed_line))
-          and (parsed_line.prefix == " " or parsed_line.prefix == "+" or parsed_line.prefix == "-") then
-          visible[parsed_line.code] = true
-        end
-      end
-      if item.kind == "replacement" and item.display_line then visible[item.display_line.code] = true end
-    end
-  end
-  return visible
-end
-
 --- Computes the set of changed line numbers present in a change region.
 ---@param region ForgeHunkChangeRegion Target change region.
 ---@param render_items table[] Array of render items.
@@ -703,37 +531,9 @@ function M.render_plans_should_merge(previous_plan, next_plan)
   if previous_plan.display_end and next_plan.display_start and next_plan.display_start <= previous_plan.display_end + 1 then
     return true
   end
-  if not M.contexts_related(previous_plan.region.context, next_plan.region.context) then return false end
   local gap = M.visible_plan_gap(previous_plan, next_plan)
   if gap and gap > 0 and type(previous_plan.source_lines) ~= "table" then return false end
   return gap ~= nil and gap >= 0 and gap <= M.context_bridge_limit()
-end
-
---- Tests whether old or new line numbers between two render positions are immediately adjacent.
----@param left_old integer? Preceding old line number.
----@param left_new integer? Preceding new line number.
----@param right_old integer? Subsequent old line number.
----@param right_new integer? Subsequent new line number.
----@return boolean adjacent True if old or new coordinates differ by exactly one.
-function M.render_coords_adjacent(left_old, left_new, right_old, right_new)
-  if left_old and right_old and right_old == left_old + 1 then return true end
-  if left_new and right_new and right_new == left_new + 1 then return true end
-  return false
-end
-
---- Tests whether two Tree-sitter contexts share identical scope or nested enclosing scope.
----@param left ForgeHunkTreeSitterContext|string? First context descriptor.
----@param right ForgeHunkTreeSitterContext|string? Second context descriptor.
----@return boolean related True if contexts share or nest scopes.
-function M.contexts_related(left, right)
-  if same_hunk_context_scope(left, right) then return true end
-  if type(left) ~= "table" or type(right) ~= "table" then return false end
-  local left_start = left.start_row + 1
-  local left_end = left.end_row + 1
-  local right_start = right.start_row + 1
-  local right_end = right.end_row + 1
-  return (right_start >= left_start and right_end <= left_end)
-    or (left_start >= right_start and left_end <= right_end)
 end
 
 --- Returns the maximum line gap allowed when bridging related context scopes into one plan (6).
@@ -769,50 +569,17 @@ function M.single_hidden_new_line(left_new, right_new)
   return nil
 end
 
---- Builds a single rendered context row for an omitted line bridging a small gap.
----@param source_lines string[]? Buffer source text lines.
----@param block ForgeParsedBlock Parent hunk block descriptor.
----@param line_number integer? Target line number.
----@param gutter ForgeGutterSpec Gutter layout configuration.
----@param file string? Optional file path identifier.
----@param syntax? ForgeTreeSitterSyntax Optional syntax engine state.
----@return table? row Rendered row chunk array, or nil.
-function M.single_hidden_context_row(source_lines, block, line_number, gutter, file, syntax)
-  if not line_number or type(source_lines) ~= "table" or not source_lines[line_number] then return nil end
-  local old_line = M.old_line_for_new_line(block and block.hunks or {}, line_number)
-  return M.context_padding_row(line_number, source_lines[line_number], gutter, file, syntax, old_line, line_number)
-end
-
---- Constructs a rendered context row for a 1-line gap if not already emitted or changed.
----@param source_lines string[]? Buffer source text lines.
----@param block ForgeParsedBlock Parent hunk block descriptor.
----@param left_new integer? Preceding new line number.
----@param right_new integer? Subsequent new line number.
----@param changed_lines table<integer, boolean> Set of changed line numbers.
----@param emitted_context_lines table<integer, boolean> Set of emitted context line numbers.
----@param gutter ForgeGutterSpec Gutter layout configuration.
----@param file string? Optional file path identifier.
----@param syntax? ForgeTreeSitterSyntax Optional syntax engine state.
----@return table? row Rendered row chunk array, or nil.
----@return integer? line_number Emitted line number, or nil.
-function M.single_hidden_context_gap_row(source_lines, block, left_new, right_new, changed_lines, emitted_context_lines, gutter, file, syntax)
-  local hidden_line = M.single_hidden_new_line(left_new, right_new)
-  if not hidden_line or emitted_context_lines[hidden_line] or changed_lines[hidden_line] then return nil, nil end
-  return M.single_hidden_context_row(source_lines, block, hidden_line, gutter, file, syntax), hidden_line
-end
-
 --- Returns the first visible old and new line coordinates rendered by a plan.
 ---@param plan ForgeHunkRenderPlan Target render plan.
----@param raw_context ForgeHunkTreeSitterContext|string? Syntax context descriptor.
 ---@return integer? old_line First visible old line number.
 ---@return integer? new_line First visible new line number.
-function M.first_visible_plan_coords(plan, raw_context)
+function M.first_visible_plan_coords(plan)
   local padding_line = plan.before_padding_lines and plan.before_padding_lines[1] or nil
   if padding_line then return padding_line.old_line, padding_line.new_line end
   for item_index = plan.region.first_item, plan.region.last_item do
     local item = plan.render_items[item_index]
     local parsed_line = M.render_item_line(item)
-    if item.kind == "replacement" or (plan.include_render_line(parsed_line) and hunk_line_visible_in_context_scope(parsed_line, raw_context)) then
+    if item.kind == "replacement" or plan.include_render_line(parsed_line) then
       return parsed_line.old_line, parsed_line.new_line
     end
   end
@@ -821,16 +588,15 @@ end
 
 --- Returns the last visible old and new line coordinates rendered by a plan.
 ---@param plan ForgeHunkRenderPlan Target render plan.
----@param raw_context ForgeHunkTreeSitterContext|string? Syntax context descriptor.
 ---@return integer? old_line Last visible old line number.
 ---@return integer? new_line Last visible new line number.
-function M.last_visible_plan_coords(plan, raw_context)
+function M.last_visible_plan_coords(plan)
   local padding_line = plan.after_padding_lines and plan.after_padding_lines[#plan.after_padding_lines] or nil
   if padding_line then return padding_line.old_line, padding_line.new_line end
   for item_index = plan.region.last_item, plan.region.first_item, -1 do
     local item = plan.render_items[item_index]
     local parsed_line = M.render_item_line(item)
-    if item.kind == "replacement" or (plan.include_render_line(parsed_line) and hunk_line_visible_in_context_scope(parsed_line, raw_context)) then
+    if item.kind == "replacement" or plan.include_render_line(parsed_line) then
       return parsed_line.old_line, parsed_line.new_line
     end
   end
@@ -842,8 +608,8 @@ end
 ---@param next_plan ForgeHunkRenderPlan Subsequent render plan.
 ---@return integer? gap Numeric line gap between plans, or nil.
 function M.visible_plan_gap(previous_plan, next_plan)
-  local previous_old_line, previous_new_line = M.last_visible_plan_coords(previous_plan, previous_plan.region.context)
-  local next_old_line, next_new_line = M.first_visible_plan_coords(next_plan, next_plan.region.context)
+  local previous_old_line, previous_new_line = M.last_visible_plan_coords(previous_plan)
+  local next_old_line, next_new_line = M.first_visible_plan_coords(next_plan)
   return M.render_coord_gap(previous_old_line, previous_new_line, next_old_line, next_new_line)
 end
 

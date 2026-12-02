@@ -302,57 +302,10 @@ impl StatusService {
         file: &mut FileTarget,
         rows: usize,
     ) -> Result<BodyDelivery> {
-        let mut diagnostic = Vec::new();
-        if let (Some(language), Some(analysis)) = (
-            crate::source::diff_language(&file.record.path, file.projection.analysis()),
-            file.projection.analysis(),
-        ) {
-            let parse = |source, cached: Option<SyntaxHandle>| async move {
-                if let Some(cached) = cached {
-                    (Some(cached), None)
-                } else {
-                    crate::service::optional_syntax(
-                        &self.syntax,
-                        forge_diff::syntax::SyntaxRequest {
-                            source,
-                            language,
-                            priority: WorkPriority::Visible,
-                            deadline: None,
-                        },
-                    )
-                    .await
-                }
-            };
-            let ((old, old_diagnostic), (new, new_diagnostic)) = tokio::join!(
-                parse(analysis.source().old.clone(), file.old_syntax.clone()),
-                parse(analysis.source().new.clone(), file.new_syntax.clone())
-            );
-            file.old_syntax = old;
-            file.new_syntax = new;
-            diagnostic.extend(old_diagnostic);
-            diagnostic.extend(new_diagnostic);
-            file.context_requested = true;
-        }
-        let analysis = file
-            .projection
-            .analysis()
-            .cloned()
-            .context("restored source analysis is unavailable")?;
         ensure!(
             file.body.is_none(),
             "source restoration requires a reset body"
         );
-        file.source_view = Some(match file.source_view.take() {
-            Some(previous) => {
-                previous.replace_source(analysis, file.old_syntax.clone(), file.new_syntax.clone())
-            }
-            None => SourceDiffProjection::new(
-                analysis,
-                file.old_syntax.clone(),
-                file.new_syntax.clone(),
-                Default::default(),
-            ),
-        });
         let work = SourcePreparation::capture(document, target.clone(), file)?;
         let prepared = self
             .prepare_source_view(
@@ -364,11 +317,7 @@ impl StatusService {
                 },
             )
             .await?;
-        let mut delivery = prepared.adopt_file(document, file);
-        if !diagnostic.is_empty() {
-            delivery.syntax_diagnostic = Some(diagnostic.join("\n"));
-        }
-        Ok(delivery)
+        Ok(prepared.adopt_file(document, file))
     }
 
     pub(crate) async fn demand_source_view(

@@ -1,0 +1,11 @@
+filetype = "lua"
+path_separator = "."
+name_separator = [".",":"]
+default_visibility = "unknown"
+doc_line_prefix = ["---"]
+signature_trim_suffix = ["end"]
+comment_line_prefix = ["---","--"]
+block_close = "end"
+inspection_public_by_default = true
+parameter_annotation_prefix = "---@param "
+keyword = "and break do else elseif end false for function goto if in local nil not or repeat return then true until while"

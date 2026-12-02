@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::exchange::command::{
-    CancelExchangeRequest, CancelledInputPolicy, Command, CommandId, CommandRequest, InputControl,
-    StopForeground,
+    CancelExchangeRequest, CancelledInputPolicy, Command, CommandFailure, CommandId,
+    CommandRequest, ExecuteCommandError, InputControl, InputId, StopForeground,
 };
 
 /// Recognize supported root cancellation aliases at the transport boundary.
@@ -34,7 +34,20 @@ pub(super) async fn apply(
         .filter(|value| !value.is_null())
         .map(|value| serde_json::from_value(value.clone()).context("invalid foreground_id"))
         .transpose()?;
-    let foreground = if let Some(run) = request.params.get("check_run_id").and_then(Value::as_str) {
+    let steering = if let Some(inputs) = request.params.get("steering_input_ids") {
+        let inputs: Vec<InputId> = serde_json::from_value(inputs.clone())?;
+        ensure!(
+            !inputs.is_empty(),
+            "interrupt requires pending steering identities"
+        );
+        inputs
+    } else {
+        Vec::new()
+    };
+    let interrupt = !steering.is_empty();
+    let foreground = if interrupt {
+        StopForeground::Exact(exact.context("steering interrupt requires an exact foreground_id")?)
+    } else if let Some(run) = request.params.get("check_run_id").and_then(Value::as_str) {
         StopForeground::Checks {
             foreground: exact,
             run: run.to_owned(),
@@ -66,7 +79,11 @@ pub(super) async fn apply(
         .execute_identified(
             CommandRequest {
                 id,
-                command: Command::CancelExchange(CancelExchangeRequest { input, foreground }),
+                command: Command::CancelExchange(CancelExchangeRequest {
+                    input,
+                    foreground,
+                    steering,
+                }),
                 input_control: InputControl::default(),
             },
             messages.clone(),
@@ -91,6 +108,13 @@ pub(super) async fn apply(
                     "input":input,
                 }),
             )?
+        }
+        Err(ExecuteCommandError::Failed(CommandFailure::PrerequisiteFailed)) if interrupt => {
+            Response::failure(
+                request.id,
+                "steering_interrupt_unavailable",
+                "Steering cannot interrupt the root turn while child agents are active.",
+            )
         }
         Err(error) => Response::failure(request.id, error.code(), error.to_string()),
     };
@@ -118,6 +142,7 @@ mod tests {
             command: Command::CancelExchange(CancelExchangeRequest {
                 input: CancelledInputPolicy::Retain,
                 foreground: Default::default(),
+                steering: Vec::new(),
             }),
             input_control: InputControl::default(),
         })
@@ -148,6 +173,7 @@ mod tests {
         request.command = Command::CancelExchange(CancelExchangeRequest {
             input: CancelledInputPolicy::RestoreIfUnconsumed,
             foreground: Default::default(),
+            steering: Vec::new(),
         });
         controller
             .exchange_owner

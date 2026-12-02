@@ -14,24 +14,27 @@ def run_adapter_tests [] {
   assert equal (fixture_expired $started ($started + 59sec) ($started + 1min)) true
 
   let crashed_events = $scratch | path join 'crashed.jsonl'
-  adapter_finish {running: ['crashed-case']} {state: 'failed', exit_status: 9} $crashed_events
+  adapter_finish {remaining: ['crashed-case']} {state: 'failed', exit_status: 9} $crashed_events
   let crashed = open --raw $crashed_events | from json
   assert equal $crashed.event 'finished'
   assert equal $crashed.status 'failed'
   assert equal $crashed.id 'crashed-case'
   let timed_out_events = $scratch | path join 'timed-out.jsonl'
-  adapter_finish {running: ['blocked-case']} {state: 'timed_out', exit_status: 124} $timed_out_events
+  adapter_finish {remaining: ['blocked-case']} {state: 'timed_out', exit_status: 124} $timed_out_events
   assert equal (open --raw $timed_out_events | from json | get status) 'timed_out'
+  let unreported_events = $scratch | path join 'unreported.jsonl'
+  adapter_finish {remaining: ['unreported-case']} {state: 'passed', exit_status: 0} $unreported_events
+  assert equal (open --raw $unreported_events | from json | get status) 'failed'
   let shard = $scratch | path join "shard.jsonl"
   let combined = $scratch | path join "combined.jsonl"
   '{"event":"started","id":"case"}' | save $shard
-  let worker = {events: $shard, seen: 0, running: []}
+  let worker = {events: $shard, seen: 0, remaining: ["case"]}
   let partial = adapter_drain $worker $combined
   assert equal $partial.seen 0
   "\n" | save --append $shard
   let complete = adapter_drain $partial $combined
   assert equal $complete.seen 1
-  assert equal $complete.running ["case"]
+  assert equal $complete.remaining ["case"]
   let repeated = adapter_drain $complete $combined
   assert equal $repeated.seen 1
   assert equal (open --raw $combined | lines | length) 1

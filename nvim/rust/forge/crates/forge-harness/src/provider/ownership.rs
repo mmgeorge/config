@@ -309,6 +309,20 @@ impl OwnershipRegistry {
             } => Ok(EventScope::Binding {
                 thread_id: forge_provider_api::ThreadId::from(self.owner.clone()),
             }),
+            ProviderEvent::Thread {
+                thread_id,
+                event:
+                    forge_provider_api::ThreadEvent::CompactionUpdated {
+                        turn_id: Some(turn_id),
+                        ..
+                    },
+            } => {
+                let turn = self.turns.get(turn_id).ok_or_else(conflict)?;
+                if &turn.thread_id != thread_id {
+                    return Err(conflict());
+                }
+                Ok(turn.scope.clone().into())
+            }
             ProviderEvent::Thread { thread_id, .. } => {
                 if thread_id == &self.owner.thread_id() {
                     return Ok(EventScope::Binding {

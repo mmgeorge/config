@@ -176,10 +176,6 @@
 
 ---@alias ForgeStatusSectionName "unstaged"|"staged"|"ignored"|"unmerged"|"recent"|"pr_commits"
 
----@class ForgeTreeSitterContextPending
----@field pending true
----@field callbacks table<string, fun(context?: ForgeHunkTreeSitterContext|string)>
-
 ---@class ForgeTreeSitterSyntax
 ---@field buf integer
 ---@field tree any
@@ -188,29 +184,6 @@
 ---@class ForgeTreeSitterSyntaxPending
 ---@field pending true
 ---@field callbacks table<string, fun(syntax?: ForgeTreeSitterSyntax)>
-
----@class ForgeHunkTreeSitterContext
----@field label string
----@field start_row integer 0-based row
----@field end_row integer 0-based row
----@field start_text string
----@field end_text string
----@field start_segments ForgeHighlightSegment[]
----@field end_segments ForgeHighlightSegment[]
----@field ancestor_boundaries ForgeHunkBoundaryContext[]
----@field path_start_rows integer[] 1-based rows from the target node path
----@field path_end_rows integer[] 1-based rows from the target node path
----@field sibling_before_rows integer[] 1-based same-parent rows before the target row
----@field sibling_after_rows integer[] 1-based same-parent rows after the target row
-
----@class ForgeHunkBoundaryContext
----@field key string
----@field row integer 1-based row
----@field text string
----@field segments ForgeHighlightSegment[]
----@field end_row integer 1-based row
----@field end_text string
----@field end_segments ForgeHighlightSegment[]
 
 ---@class ForgeHighlightSegment
 ---@field text string

@@ -31,11 +31,15 @@ pub(super) struct CommandQueue {
     journal: CommandJournal,
     order: VecDeque<CommandId>,
     pending: HashMap<CommandId, QueuedCommand>,
-    availability: QueueAvailability,
+    availability: tokio::sync::watch::Sender<QueueAvailability>,
     publications: Option<std::sync::Arc<super::publication::SessionPublications>>,
 }
 
 impl CommandQueue {
+    pub(super) fn admission_state(&self) -> tokio::sync::watch::Receiver<QueueAvailability> {
+        self.availability.subscribe()
+    }
+
     /// Append safe core evidence through this queue's existing durable journal owner.
     pub(super) fn append_core(
         &mut self,
@@ -86,10 +90,14 @@ impl CommandQueue {
         session: &str,
         step: u64,
     ) {
-        if matches!(self.availability, QueueAvailability::StorageUnavailable) {
+        if matches!(
+            *self.availability.borrow(),
+            QueueAvailability::StorageUnavailable
+        ) {
             return;
         }
-        self.availability = QueueAvailability::StorageUnavailable;
+        self.availability
+            .send_replace(QueueAvailability::StorageUnavailable);
         trace.record(
             session,
             "exchange.storage.outcome_uncommitted",
@@ -110,7 +118,7 @@ impl CommandQueue {
             journal,
             order: VecDeque::new(),
             pending: HashMap::new(),
-            availability: QueueAvailability::Open,
+            availability: tokio::sync::watch::channel(QueueAvailability::Open).0,
             publications: None,
         })
     }
@@ -183,13 +191,6 @@ impl CommandQueue {
             session,
             step,
         };
-        if let Err(error) = self.journal.append_core(&CoreRecord::CommandReceived {
-            command: request.id.clone(),
-            kind: super::core_log::CoreCommandKind::from(&request.command),
-        }) {
-            self.storage_failed(error, reply, response_log);
-            return;
-        }
         if self.storage_unavailable() {
             self.retention_failed(trace, session, step);
             self.respond(
@@ -199,7 +200,8 @@ impl CommandQueue {
             );
             return;
         }
-        match self.availability {
+        let availability = *self.availability.borrow();
+        match availability {
             QueueAvailability::Open => {}
             QueueAvailability::Closing => {
                 self.respond(response_log, reply, Err(ExecuteCommandError::OwnerClosed));
@@ -214,52 +216,32 @@ impl CommandQueue {
                 return;
             }
         }
-        let previous = match self.journal.lookup(&request.id) {
-            Ok(previous) => previous,
-            Err(error) => {
-                self.storage_failed(error, reply, response_log);
-                return;
-            }
-        };
-        if let Some(previous) = previous {
-            let equal = serde_json::to_vec(&previous.request)
-                .and_then(|expected| Ok(expected == serde_json::to_vec(&request)?));
-            match equal {
-                Ok(false) => {
+        let record = self
+            .journal
+            .lookup(&request.id)
+            .and_then(|record| record.ok_or(CommandJournalError::NotActive));
+        match record {
+            Ok(record) => {
+                if let Some(outcome) = record.completion() {
                     self.respond(
                         response_log,
                         reply,
-                        Err(ExecuteCommandError::IdentityConflict),
+                        outcome.map_err(ExecuteCommandError::Failed),
                     );
                     return;
                 }
-                Err(error) => {
-                    self.storage_failed(error.into(), reply, response_log);
+                let destination = match active {
+                    Some(active) if active.record.request.id == request.id => Some(active),
+                    _ => self.pending.get_mut(&request.id),
+                };
+                if let Some(command) = destination {
+                    command.waiters.push(reply);
                     return;
                 }
-                Ok(true) => {}
-            }
-            if let Some(outcome) = previous.completion() {
-                self.respond(
-                    response_log,
-                    reply,
-                    outcome.map_err(ExecuteCommandError::Failed),
-                );
-                return;
-            }
-            let destination = match active {
-                Some(active) if active.record.request.id == request.id => Some(active),
-                Some(_) | None => self.pending.get_mut(&request.id),
-            };
-            if let Some(command) = destination {
-                command.waiters.push(reply);
-                return;
-            }
-            self.storage_failed(CommandJournalError::NotActive, reply, response_log);
-            return;
-        }
-        match self.journal.admit(&request) {
-            Ok(record) => {
+                if !matches!(record.state, super::journal::CommandState::Queued { .. }) {
+                    self.storage_failed(CommandJournalError::NotActive, reply, response_log);
+                    return;
+                }
                 trace.record(session, "exchange.command.queued", serde_json::json!({
                     "command_id":request.id.as_str(),"sequence":record.sequence,"revision":record.state.revision(),"update_step":step,
                 }));
@@ -272,13 +254,6 @@ impl CommandQueue {
                 };
                 self.order.push_back(request.id.clone());
                 self.pending.insert(request.id, command);
-            }
-            Err(CommandJournalError::IdentityConflict) => {
-                self.respond(
-                    response_log,
-                    reply,
-                    Err(ExecuteCommandError::IdentityConflict),
-                );
             }
             Err(error) => self.storage_failed(error, reply, response_log),
         }
@@ -325,7 +300,9 @@ impl CommandQueue {
         session: &str,
         step: u64,
     ) -> Option<QueuedCommand> {
-        if self.storage_unavailable() || !matches!(self.availability, QueueAvailability::Open) {
+        if self.storage_unavailable()
+            || !matches!(*self.availability.borrow(), QueueAvailability::Open)
+        {
             return None;
         }
         let id = match selected_stop {
@@ -447,7 +424,8 @@ impl CommandQueue {
         trace.record(session, "exchange.command.uncommitted", serde_json::json!({
             "command_id":command.record.request.id.as_str(),"sequence":command.record.sequence,"update_step":step,"reason":error.to_string(),
         }));
-        self.availability = QueueAvailability::StorageUnavailable;
+        self.availability
+            .send_replace(QueueAvailability::StorageUnavailable);
         command.fail_observers(
             ExecuteCommandError::OutcomeUncommitted,
             trace,
@@ -464,10 +442,13 @@ impl CommandQueue {
 
     /// Preserve durable queued intent and release waiters while the host shuts down.
     pub(super) fn close(&mut self, trace: &crate::trace::TraceStore, session: &str, step: u64) {
-        if matches!(self.availability, QueueAvailability::StorageUnavailable) {
+        if matches!(
+            *self.availability.borrow(),
+            QueueAvailability::StorageUnavailable
+        ) {
             return;
         }
-        self.availability = QueueAvailability::Closing;
+        self.availability.send_replace(QueueAvailability::Closing);
         while let Some(id) = self.order.pop_front() {
             let command = self
                 .pending
@@ -495,16 +476,18 @@ impl CommandQueue {
 
     /// Report runnable work without exposing mutable queue contents.
     pub(super) fn has_pending(&self) -> bool {
-        matches!(self.availability, QueueAvailability::Open) && !self.order.is_empty()
+        matches!(*self.availability.borrow(), QueueAvailability::Open) && !self.order.is_empty()
     }
 
     /// Keep active resource collection running while live waiters learn storage failed.
     pub(super) fn storage_unavailable(&self) -> bool {
-        matches!(self.availability, QueueAvailability::StorageUnavailable)
-            || self
-                .publications
-                .as_ref()
-                .is_some_and(|publications| publications.storage_failed())
+        matches!(
+            *self.availability.borrow(),
+            QueueAvailability::StorageUnavailable
+        ) || self
+            .publications
+            .as_ref()
+            .is_some_and(|publications| publications.storage_failed())
     }
 
     /// Close admission after a storage failure without pretending the rejected wait committed.
@@ -517,7 +500,8 @@ impl CommandQueue {
         response_log.trace.record(response_log.session, "exchange.command.storage_failed", serde_json::json!({
             "command_id":response_log.id.as_str(),"update_step":response_log.step,"reason":error.to_string(),
         }));
-        self.availability = QueueAvailability::StorageUnavailable;
+        self.availability
+            .send_replace(QueueAvailability::StorageUnavailable);
         self.respond(
             response_log,
             reply,
@@ -649,7 +633,8 @@ impl QueuedCommand {
     }
 }
 
-enum QueueAvailability {
+#[derive(Clone, Copy)]
+pub(super) enum QueueAvailability {
     Open,
     Closing,
     StorageUnavailable,
@@ -736,9 +721,11 @@ mod tests {
         let trace = crate::trace::TraceStore::open(root.path())?;
         let mut queue = CommandQueue::open(root.path(), "session")?;
         let (reply, response) = oneshot::channel();
+        let stop = request("stop");
+        queue.journal.admit(&stop)?;
         queue.admit(
             CommandAdmission {
-                request: request("stop"),
+                request: stop,
                 stop_target: None,
                 reply,
                 task_admission: None,
@@ -752,9 +739,11 @@ mod tests {
         let (retry_reply, retry_response) = oneshot::channel();
         let (next_reply, mut next_response) = oneshot::channel();
         for (id, reply) in [("stop", retry_reply), ("next", next_reply)] {
+            let request = request(id);
+            queue.journal.admit(&request)?;
             queue.admit(
                 CommandAdmission {
-                    request: request(id),
+                    request,
                     stop_target: None,
                     reply,
                     task_admission: None,
@@ -796,6 +785,7 @@ mod tests {
         let mut queue = CommandQueue::open(root.path(), "session")?;
         let (active_reply, active_response) = oneshot::channel();
         let active_request = request("active");
+        queue.journal.admit(&active_request)?;
         queue.admit(
             CommandAdmission {
                 stop_target: None,
@@ -810,10 +800,12 @@ mod tests {
         );
         let active = queue.start(None, &trace, "session", 2).unwrap();
         let (pending_reply, pending_response) = oneshot::channel();
+        let pending = request("pending");
+        queue.journal.admit(&pending)?;
         queue.admit(
             CommandAdmission {
                 stop_target: None,
-                request: request("pending"),
+                request: pending,
                 reply: pending_reply,
                 task_admission: None,
             },

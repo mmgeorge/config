@@ -381,14 +381,14 @@ fn timing_exchanges<'source>(entry: &'source TimelineEntry, result: &mut Vec<&'s
     }
 }
 
+/// Refresh transcript blocks whose elapsed time can change independently of their source.
 pub(super) fn timing_blocks(
     entry: &TimelineEntry,
     width: &WidthProfile,
     now_ms: i64,
     show_token_usage: bool,
     document: &forge_buffer::document::BufferDocument,
-    expanded: &HashMap<String, bool>,
-    tools: &HashMap<super::identity::DisplayId, ToolOutputView>,
+    nodes: &super::nodes::NodeMap,
     display: &crate::buffer::identity::DisplayRegistry,
 ) -> Result<Vec<BufferBlock>> {
     if matches!(entry, TimelineEntry::Status { .. }) {
@@ -445,7 +445,7 @@ pub(super) fn timing_blocks(
                     continue;
                 };
 
-                if let Some(output) = tools.get(&call_id) {
+                if let Some(output) = nodes.tool.get(&call_id) {
                     if output.group.is_empty() {
                         if tool.state() != crate::turn::ToolState::Running {
                             continue;
@@ -517,7 +517,7 @@ pub(super) fn timing_blocks(
                 let mut heading = crate::buffer::transcript::ToolHeading::of(
                     tool,
                     exchange.tool_instant(now_ms),
-                    expanded.get(&format!("{call_id}:tool")) == Some(&true),
+                    nodes.choice.get(&format!("{call_id}:tool")) == Some(&true),
                 );
                 heading.state = super::tool_outcome::heading_state(exchange, turn, tool);
                 blocks.push(
@@ -674,19 +674,15 @@ pub(super) fn message_block(
         renderer.markdown_block(
             &previous.id.0,
             message.text(),
-            if message.delivery() == crate::turn::MessageDelivery::Final {
-                if previous
-                    .metadata
-                    .layout
-                    .as_ref()
-                    .is_some_and(|layout| layout.marker.is_none())
-                {
-                    MarkdownRole::Message
-                } else {
-                    MarkdownRole::Response
-                }
-            } else {
-                MarkdownRole::Commentary
+            match previous
+                .metadata
+                .layout
+                .as_ref()
+                .and_then(|layout| layout.marker.as_ref())
+            {
+                Some(marker) if marker.capture == "ForgeHarnessResponse" => MarkdownRole::Response,
+                Some(_) => MarkdownRole::Commentary,
+                None => MarkdownRole::Message,
             },
         )?
     };
@@ -712,18 +708,6 @@ pub(super) fn message_block(
                 };
             }
         }
-    }
-    if message.delivery() == crate::turn::MessageDelivery::Final
-        && previous
-            .metadata
-            .layout
-            .as_ref()
-            .and_then(|layout| layout.marker.as_ref())
-            .is_some_and(|marker| marker.capture == "ForgeHarnessCommentary")
-        && let Some(node) = &mut block.metadata.node
-    {
-        node.lifecycle = NodeLifecycle::Live;
-        node.default_display = NodeDisplay::Full;
     }
     super::message::prepare(&mut block, width)?;
     Ok(ProjectedMessage {
@@ -1586,7 +1570,6 @@ impl TimelineRenderer<'_> {
                 depth,
                 interaction.content(&interaction.node_list.iter().collect::<Vec<_>>(), true)?,
                 None,
-                MarkdownRole::Response,
             )?;
             return self.agent_results(interaction, agents);
         }
@@ -1594,15 +1577,14 @@ impl TimelineRenderer<'_> {
             self.literal(&format!("{}:separator", interaction.id), "", None)?;
         }
         let layout = super::layout::ExchangeLayout::new(interaction)?;
-        self.content(
+        self.content_nodes(
             interaction,
             agents,
             depth,
-            interaction.content(&layout.opening, false)?,
+            &layout.opening,
             Some(&layout.questions),
-            MarkdownRole::Response,
         )?;
-        if let crate::exchange::ExchangeOpening::User { content } = &interaction.opening {
+        if let crate::exchange::ExchangeOpening::User { content } = layout.prompt {
             let id = format!("{}:prompt", interaction.id);
             if let Some(group) = super::question::QuestionGroup::from_content(&id, content) {
                 self.question_group(&group, interaction, agents, depth)?;
@@ -1616,15 +1598,13 @@ impl TimelineRenderer<'_> {
                     self.push(prompt)?;
                 }
             }
-        } else if let crate::exchange::ExchangeOpening::TaskStarted { start } = &interaction.opening
-        {
+        } else if let crate::exchange::ExchangeOpening::TaskStarted { start } = layout.prompt {
             self.task_notice(
                 &format!("{}:start", interaction.id),
                 &start.heading(),
                 &interaction.prompt,
             )?;
-        } else if let crate::exchange::ExchangeOpening::TaskContinuation { reason } =
-            &interaction.opening
+        } else if let crate::exchange::ExchangeOpening::TaskContinuation { reason } = layout.prompt
         {
             self.task_notice(
                 &format!("{}:origin", interaction.id),
@@ -1632,11 +1612,6 @@ impl TimelineRenderer<'_> {
                 &interaction.prompt,
             )?;
         }
-        // The first turn's check runs are drawn once, as the exchange's results beneath the
-        // Thought, so the commentary that owns them inside the Thought does not draw them too.
-        // Later turns' commentary draws its own runs where they happened.
-        let mut activity = interaction.content(&layout.activity, true)?;
-        let activity_checks = activity.take_checks();
         // A task notice whose exchange settled with nothing beneath it stands alone: a heading
         // there would summarize no work, as a goal paused before its first answer shows.
         if !(agents.is_empty() && interaction.is_settled_output_free_task_notice()) {
@@ -1652,9 +1627,8 @@ impl TimelineRenderer<'_> {
                 interaction,
                 agents,
                 depth,
-                activity,
+                layout.thinking,
                 Some(&layout.questions),
-                MarkdownRole::Response,
             )?;
             // A native child the provider ran inside this turn stays inside its Thought, where it
             // ran, before the answer that followed it, whether the turn is running or settled.
@@ -1688,59 +1662,34 @@ impl TimelineRenderer<'_> {
                 };
             }
         }
-        self.content(
+        self.content_nodes(
             interaction,
             agents,
             depth,
-            interaction.content(&layout.steering, false)?,
+            &layout.steering,
             Some(&layout.questions),
-            MarkdownRole::Response,
         )?;
         self.provider_checklist(interaction)?;
         self.host_file_changes(interaction)?;
         self.agent_results(interaction, agents)?;
-        self.interaction_results(interaction, activity_checks)?;
-        self.content(
+        self.interaction_results(interaction, layout.checks)?;
+        self.content_nodes(
             interaction,
             agents,
             depth,
-            interaction.content(&layout.results, false)?,
+            &layout.results,
             Some(&layout.questions),
-            MarkdownRole::Response,
         )?;
-        let mut continuation = layout.continuation.as_slice();
-        while let Some(node) = continuation.first() {
-            let response = super::layout::is_outer_message(interaction, node)?;
-            let mut count = 1;
-            while count < continuation.len()
-                && super::layout::is_outer_message(interaction, continuation[count])? == response
-            {
-                count += 1;
-            }
-            let (content, remaining) = continuation.split_at(count);
-            let start = self.block.len();
-            let indent = if response { 0 } else { 2 };
-            let margin = self.margin.enter(indent);
-            self.content(
-                interaction,
-                agents,
-                depth,
-                interaction.content(content, false)?,
-                Some(&layout.questions),
-                MarkdownRole::Response,
-            )?;
-            drop(margin);
-            self.offset_layout(start, indent / 2);
-            continuation = remaining;
+        if let Some((node, response)) = layout.response {
+            self.markdown(node.id(), response.text(), MarkdownRole::Response)?;
         }
         // An execution's completion or failure concludes the exchange, so it follows the response.
-        self.content(
+        self.content_nodes(
             interaction,
             agents,
             depth,
-            interaction.content(&layout.conclusion, false)?,
+            &layout.conclusion,
             Some(&layout.questions),
-            MarkdownRole::Response,
         )?;
         for (index, record) in interaction.tool_timeout.iter().enumerate() {
             self.literal(
@@ -2090,50 +2039,14 @@ impl TimelineRenderer<'_> {
         depth: usize,
         content: crate::exchange::ExchangeContentView<'exchange>,
         questions: Option<&super::question::QuestionHistory<'exchange>>,
-        response_role: MarkdownRole,
     ) -> Result<()> {
         for part in &content.part {
             match part {
                 crate::exchange::EntryPart::Event(nodes) => {
-                    if let [
-                        ExchangeNode::TurnContent {
-                            turn_id,
-                            item: crate::turn::TurnItem::Message { id },
-                            ..
-                        },
-                    ] = nodes.as_slice()
-                    {
-                        let message = interaction
-                            .turn
-                            .iter()
-                            .find(|turn| turn.id() == turn_id)
-                            .and_then(|turn| {
-                                turn.messages().iter().find(|message| message.id() == id)
-                            })
-                            .context("response references a missing provider message")?;
-                        if message.kind() == crate::turn::MessageKind::User {
-                            self.native_user_message(nodes[0].id(), message.text())?;
-                        } else {
-                            self.markdown(
-                                nodes[0].id(),
-                                message.text(),
-                                if message.role().is_none() {
-                                    MarkdownRole::Message
-                                } else if message.delivery() == crate::turn::MessageDelivery::Final
-                                    && interaction.response_continues_with_checks(nodes[0])
-                                {
-                                    MarkdownRole::Commentary
-                                } else {
-                                    response_role
-                                },
-                            )?;
-                        }
-                    } else {
-                        self.content_nodes(interaction, agents, depth, nodes, questions)?;
-                    }
+                    self.content_nodes(interaction, agents, depth, nodes, questions)?;
                 }
                 crate::exchange::EntryPart::Commentary(index) => {
-                    self.commentary(interaction, &content.commentary[*index], response_role)?;
+                    self.commentary(interaction, &content.commentary[*index])?;
                 }
             }
         }
@@ -2145,16 +2058,10 @@ impl TimelineRenderer<'_> {
         &mut self,
         interaction: &'exchange Exchange,
         thought: &crate::exchange::CommentaryView<'exchange>,
-        response_role: MarkdownRole,
     ) -> Result<()> {
         let section = if let Some(message) = thought.message {
-            if message.delivery() == crate::turn::MessageDelivery::Final {
-                self.markdown(&thought.id, message.text(), response_role)?;
-                None
-            } else {
-                self.markdown(&thought.id, message.text(), MarkdownRole::Commentary)?;
-                thought.has_activity().then(|| self.begin_section(2))
-            }
+            self.markdown(&thought.id, message.text(), MarkdownRole::Commentary)?;
+            thought.has_activity().then(|| self.begin_section(2))
         } else if thought.initial_heading {
             self.markdown(
                 &thought.id,
@@ -2366,10 +2273,13 @@ Action",
                         self.markdown(
                             node.id(),
                             message.text(),
-                            if message.role().is_none() {
+                            if message.role().is_none()
+                                || (questions.is_none()
+                                    && message.delivery() == crate::turn::MessageDelivery::Final)
+                            {
                                 MarkdownRole::Message
                             } else {
-                                MarkdownRole::Response
+                                MarkdownRole::Commentary
                             },
                         )?;
                     }
@@ -2988,7 +2898,6 @@ Action",
             depth,
             exchange.content(&clarification.content, false)?,
             None,
-            MarkdownRole::Message,
         )?;
         self.finish_section(section, &id, closed);
         Ok(())
@@ -5061,296 +4970,6 @@ pub(crate) mod tests {
             super::tool_group_label([&waiting], ToolInstant::wall(2_000)),
             "▸ Tools · 0/1"
         );
-    }
-
-    #[test]
-    fn outer_responses_keep_order_across_answered_questions_and_continued_turns() {
-        use crate::exchange::{ExchangeNode, InputIntent, QuestionInput};
-        use crate::provider::{TextUpdate, ToolOutcome};
-
-        for planning_question in [None, Some(false), Some(true)] {
-            let mut exchange: Exchange = serde_json::from_value(json!({
-                "id":"ordered", "session_id":"session", "agent_id":"primary", "ordinal":1,
-                "prompt":"Plan a game", "state":"running", "created_at_ms":0,
-                "attributed_matches_checkpoint":false, "node_list":[]
-            }))
-            .unwrap();
-            exchange.resume(0).unwrap();
-            let mut address = crate::turn::test_support::address(&exchange, "initial");
-            exchange.start_turn(address.clone(), 0).unwrap();
-            let event = crate::turn::test_support::message(
-                &address,
-                "inspection",
-                Some(forge_provider_api::AgentMessageRole::Commentary),
-                "Inspecting the repository",
-            );
-            exchange.observe_event(&event, 1).unwrap();
-            let event = crate::turn::test_support::message(
-                &address,
-                "response",
-                Some(forge_provider_api::AgentMessageRole::Response),
-                "The repository contains only .git. Three choices are pending.",
-            );
-            exchange.observe_event(&event, 2).unwrap();
-            let event = crate::turn::test_support::message_completed(
-                &address,
-                "response",
-                "The repository contains only .git. Three choices are pending.",
-            );
-            exchange.observe_event(&event, 2).unwrap();
-            let event = crate::turn::test_support::completed_event(
-                &(address.clone()),
-                crate::turn::TurnOutcome::Completed {
-                    stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-                },
-                3,
-            );
-            exchange.observe_event(&event, 3).unwrap();
-
-            if let Some(planning) = planning_question {
-                let question: crate::plan::PlanQuestionSet = serde_json::from_value(json!({
-                    "id":"format", "questions":[{"id":"game", "header":"Game format",
-                        "question":"Which game format?", "options":[
-                            {"label":"2D arena survival", "description":"Top-down combat"}
-                        ], "allow_freeform":true}]
-                }))
-                .unwrap();
-                exchange.node_list.push(if planning {
-                    serde_json::from_value(json!({"kind":"plan_event", "event":{
-                        "id":"presented", "node_count":exchange.node_list.len(),
-                        "content":{"kind":"lifecycle", "title":"Game", "lifecycle":{
-                            "id":"presented", "session_id":"session", "plan_id":"plan",
-                            "kind":"question_asked", "model_revision":0, "user_revision":0,
-                            "question":question, "created_at_ms":3
-                        }}
-                    }}))
-                    .unwrap()
-                } else {
-                    ExchangeNode::QuestionPresented {
-                        id: "presented".into(),
-                        question,
-                        answer: None,
-                    }
-                });
-                exchange
-                    .append_question_input(
-                        InputIntent::Answer,
-                        "Game format: 2D arena survival".into(),
-                        QuestionInput {
-                            set_id: "format".into(),
-                            question_id: None,
-                            answer: vec![crate::plan::PlanQuestionAnswer {
-                                source: crate::session::ResolutionSource::User,
-                                question_id: "game".into(),
-                                response: crate::plan::PlanQuestionResponse::Selected {
-                                    option: "2D arena survival".into(),
-                                    feedback: None,
-                                },
-                            }],
-                        },
-                        4,
-                    )
-                    .unwrap();
-            }
-            address = crate::turn::test_support::address(&exchange, "continuation");
-            exchange.start_turn(address.clone(), 5).unwrap();
-            let event = crate::turn::test_support::message(
-                &address,
-                "continuation",
-                Some(forge_provider_api::AgentMessageRole::Commentary),
-                "The design will use a 2D arena survival loop.",
-            );
-            exchange.observe_event(&event, 6).unwrap();
-
-            let render = |exchange: &Exchange| {
-                project_at(
-                    &TimelineEntry::Exchange {
-                        id: exchange.id.clone(),
-
-                        created_at_ms: 0,
-                        exchange: (exchange.clone()).into(),
-
-                        agent_by_id: HashMap::new(),
-                    },
-                    &WidthProfile::default(),
-                    10,
-                )
-                .unwrap()
-            };
-            let initial = render(&exchange);
-            let response_position = initial
-                .entry
-                .block
-                .iter()
-                .position(|block| {
-                    block
-                        .text
-                        .wire_rows()
-                        .join("\n")
-                        .contains("Three choices are pending")
-                })
-                .unwrap();
-            let prefix = initial.entry.block[..=response_position]
-                .iter()
-                .map(|block| block.id.clone())
-                .collect::<Vec<_>>();
-
-            for tool_count in 1..=3 {
-                crate::turn::test_support::tool(
-                    &mut exchange,
-                    &address,
-                    &format!("lookup-{tool_count}"),
-                    forge_provider_api::ItemStart::CommandExecution(
-                        forge_provider_api::ToolDescriptor {
-                            semantics: Default::default(),
-                            name: "lookup".into(),
-                            title: format!("lookup_{tool_count}"),
-                            arguments: forge_provider_api::InspectableArguments::new(json!({})),
-                        },
-                    ),
-                    [
-                        forge_provider_api::ItemEvent::Tool {
-                            event: forge_provider_api::ToolItemEvent::ExecutionStarted,
-                        },
-                        forge_provider_api::ItemEvent::Tool {
-                            event: forge_provider_api::ToolItemEvent::Output(TextUpdate::Replace(
-                                "found".into(),
-                            )),
-                        },
-                        forge_provider_api::ItemEvent::Completed(
-                            forge_provider_api::ItemCompletion::CommandExecution(
-                                forge_provider_api::ToolCompletion {
-                                    outcome: ToolOutcome::Succeeded,
-                                    descriptor: None,
-                                    output: None,
-                                    changes: Default::default(),
-                                },
-                            ),
-                        ),
-                    ],
-                    6 + tool_count,
-                )
-                .unwrap();
-                let projected = render(&exchange);
-                let blocks = &projected.entry.block;
-                assert_eq!(
-                    blocks[..=response_position]
-                        .iter()
-                        .map(|block| block.id.clone())
-                        .collect::<Vec<_>>(),
-                    prefix,
-                    "later tools moved an earlier response"
-                );
-                let text = blocks
-                    .iter()
-                    .flat_map(|block| block.text.wire_rows())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let response = text.find("Three choices are pending").unwrap();
-                let continuation = text.find("The design will use").unwrap();
-                assert!(response < continuation && continuation < text.find("lookup_1").unwrap());
-                let commentary = blocks
-                    .iter()
-                    .find(|block| {
-                        block
-                            .text
-                            .wire_rows()
-                            .join("\n")
-                            .contains("The design will use")
-                    })
-                    .unwrap();
-                assert_eq!(
-                    commentary.metadata.layout.as_ref().unwrap().indent,
-                    4,
-                    "continued thoughts must stay one level inside the exchange"
-                );
-                let tools = blocks
-                    .iter()
-                    .find(|block| block.id.0.ends_with(":tools"))
-                    .unwrap();
-                assert_eq!(
-                    tools.metadata.layout.as_ref().unwrap().indent,
-                    6,
-                    "continued tool groups must nest inside their thought"
-                );
-                if planning_question.is_some() {
-                    let question = text.find("Answered 1 question").unwrap();
-                    assert!(response < question && question < continuation);
-                    assert_eq!(text.matches("You answered: 2D arena survival").count(), 1);
-                }
-                let summary = blocks
-                    .iter()
-                    .find(|block| block.id.0 == "ordered:summary")
-                    .unwrap();
-                let activity_end = blocks
-                    .iter()
-                    .position(|block| block.id == summary.metadata.fold[0].end.block)
-                    .unwrap();
-                assert!(
-                    activity_end < response_position,
-                    "activity fold hid an outer response or later turn"
-                );
-                assert!(
-                    blocks[activity_end + 1..response_position]
-                        .iter()
-                        .all(|block| block.id.0 == "ordered:results:changes")
-                );
-                if planning_question == Some(true) && tool_count == 3 {
-                    println!(
-                        "ORDERED_RESPONSE_FIXTURE:{}",
-                        serde_json::to_string(blocks).unwrap()
-                    );
-                }
-            }
-            let event = crate::turn::test_support::message(
-                &address,
-                "response",
-                Some(forge_provider_api::AgentMessageRole::Response),
-                "The design is ready for review.",
-            );
-            exchange.observe_event(&event, 10).unwrap();
-            let event = crate::turn::test_support::message_completed(
-                &address,
-                "response",
-                "The design is ready for review.",
-            );
-            exchange.observe_event(&event, 10).unwrap();
-            let event = crate::turn::test_support::completed_event(
-                &(address),
-                crate::turn::TurnOutcome::Completed {
-                    stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-                },
-                11,
-            );
-            exchange.observe_event(&event, 11).unwrap();
-            exchange
-                .finish(crate::exchange::ExchangeOutcome::Complete, 11)
-                .unwrap();
-            let completed = render(&exchange);
-            let restored: Exchange =
-                serde_json::from_value(serde_json::to_value(&exchange).unwrap()).unwrap();
-            assert_eq!(completed.entry.block, render(&restored).entry.block);
-            assert_eq!(
-                completed
-                    .entry
-                    .block
-                    .iter()
-                    .filter(|block| !block.id.0.contains(":results:"))
-                    .take(response_position + 1)
-                    .map(|block| block.id.clone())
-                    .collect::<Vec<_>>(),
-                prefix
-            );
-            let text = completed
-                .entry
-                .block
-                .iter()
-                .flat_map(|block| block.text.wire_rows())
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert!(text.find("lookup_3").unwrap() < text.find("The design is ready").unwrap());
-            assert_eq!(text.matches("Three choices are pending").count(), 1);
-        }
     }
 
     /// Show the output and speed of the turn that ran again when the turn it replaced was stopped

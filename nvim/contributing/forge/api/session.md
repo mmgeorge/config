@@ -674,6 +674,8 @@ receipt survive retries. Delivery revalidates the captured question revision.
 Review clarification preserves answers and approval evidence and never executes
 the plan; execution requires a later explicit execute or continue command.
 
+For a submitted message, the submitting connection receives `input_received` after Forge journals the command and hands it to the exchange driver. The receipt contains the operation ID, input ID, and durable command sequence. The driver can apply the input later, including reporting a rejection.
+
 Returns [InputUpdate](runtime-schemas.md#inputupdate). Inspect its optional `error` even when the transport succeeded. Validation failures can be recorded as unsuccessful updates without changing messages. Successful admission publishes `input_changed` before the final response and wakes the input worker afterward. The worker may later publish delivering, accepted, failed, or unknown delivery state. Admission acknowledgement is not provider acceptance.
 
 Reusing an operation ID with identical data returns its receipt and current snapshot. Different data with that ID fails. An uncertain submission is reconciled before retry. Confirmed acceptance removes it without resending, and confirmed non-delivery is reported before another explicit retry. Queue ownership ends when the session runtime is replaced. Retain the user draft and original operation/submission identities across a lost response.

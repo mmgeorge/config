@@ -1,8 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use tree_sitter::{Node, Parser};
 
-use super::{DeclarationOverview, SyntaxError, SyntaxLanguage};
+use super::extract::{DeclarationFacts, attached_row};
+use super::imports::ImportSet;
+use super::{DeclarationOverview, LanguageSpec, SyntaxError};
 
 /// One body-free declaration, independent of source layout and comments.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -45,15 +47,19 @@ impl DeclarationContract {
             )));
         }
         let mut contract = Self::default();
-        collect(
-            tree.root_node(),
-            &source,
-            language,
-            "",
-            true,
-            false,
-            &mut contract,
-        );
+        let root = tree.root_node();
+        let imports = ImportSet::extract(root, &source, language);
+        let inputs = ContractInput {
+            source: &source,
+            facts: DeclarationFacts::read(root, &source, language),
+            imports: imports
+                .statement
+                .into_iter()
+                .map(|entry| (entry.node.id(), entry))
+                .collect(),
+            spec: LanguageSpec::of(language).ok_or_else(|| SyntaxError::Language(path.into()))?,
+        };
+        inputs.collect(root, "", true, false, &mut contract);
         Ok(contract)
     }
 
@@ -145,175 +151,120 @@ impl DeclarationContract {
     }
 }
 
-fn collect(
-    node: Node<'_>,
-    source: &str,
-    language: SyntaxLanguage,
-    scope: &str,
-    reachable: bool,
-    inherited_public: bool,
-    contract: &mut DeclarationContract,
-) {
-    let mut cursor = node.walk();
-    let mut attributes = String::new();
-    let mut attribute_source = String::new();
-    for child in node.named_children(&mut cursor) {
-        let kind = child.kind();
-        if kind.contains("comment") {
-            continue;
-        }
-        if matches!(kind, "attribute_item" | "inner_attribute_item") {
-            attributes.push_str(&tokens(child, source, None));
-            attribute_source.push_str(&source[child.byte_range()]);
-            attribute_source.push('\n');
-            continue;
-        }
-        if kind == "import_statement" || kind == "extern_crate_declaration" {
-            attributes.clear();
-            attribute_source.clear();
-            continue;
-        }
-        if kind == "export_statement" && child.child_by_field_name("declaration").is_some() {
-            collect(child, source, language, scope, reachable, true, contract);
-            continue;
-        }
-        let text = &source[child.byte_range()];
-        let visibility = child.child_by_field_name("visibility").or_else(|| {
-            child
-                .named_children(&mut child.walk())
-                .find(|item| item.kind() == "visibility_modifier")
-        });
-        let explicit_public =
-            visibility.is_some_and(|item| source[item.byte_range()].trim() == "pub");
-        let restricted = child.named_children(&mut child.walk()).any(|part| {
-            part.kind() == "accessibility_modifier"
-                && matches!(source[part.byte_range()].trim(), "private" | "protected")
-        });
-        let public = reachable
-            && !restricted
-            && (explicit_public
-                || inherited_public
-                || (language == SyntaxLanguage::Lua && !text.trim_start().starts_with("local ")));
-        if kind == "use_declaration" && !public {
-            attributes.clear();
-            attribute_source.clear();
-            continue;
-        }
-        let container = matches!(
-            kind,
-            "impl_item"
-                | "trait_item"
-                | "mod_item"
-                | "class_declaration"
-                | "abstract_class_declaration"
-                | "interface_declaration"
-                | "internal_module"
-                | "foreign_mod_item"
-        );
-        let position = child.child_by_field_name("name").map(|name| {
-            let position = name.start_position();
-            (position.row as u32 + 1, position.column as u32)
-        });
-        let name = child
-            .child_by_field_name("name")
-            .map(|name| source[name.byte_range()].to_owned());
-        let recognized = name.is_some()
-            || matches!(
-                kind,
-                "use_declaration"
-                    | "export_statement"
-                    | "impl_item"
-                    | "foreign_mod_item"
-                    | "lexical_declaration"
-                    | "variable_declaration"
-                    | "assignment_statement"
-                    | "return_statement"
+struct ContractInput<'source> {
+    source: &'source str,
+    facts: DeclarationFacts<'static, 'source>,
+    imports: HashMap<usize, super::imports::ImportStatement<'source>>,
+    spec: &'static LanguageSpec,
+}
+
+impl ContractInput<'_> {
+    fn collect(
+        &self,
+        node: Node<'_>,
+        scope: &str,
+        reachable: bool,
+        inherited_public: bool,
+        contract: &mut DeclarationContract,
+    ) {
+        let mut cursor = node.walk();
+        let mut attributes = Vec::new();
+        for child in node.named_children(&mut cursor) {
+            let facts = self.facts.node.get(&child.id());
+            let flag = |key| facts.is_some_and(|facts| facts.flag(key));
+            let property = |key| facts.and_then(|facts| facts.property(key));
+            let capture = |key| facts.and_then(|facts| facts.capture(key));
+            if flag("trivia") {
+                if flag("contract.attribute") {
+                    attributes.push(child);
+                }
+                continue;
+            }
+            let source = self.source;
+            let text = &source[child.byte_range()];
+            let first_row = attached_row(child, source, self.spec);
+            let attached = std::mem::take(&mut attributes);
+            if capture("inspection.wrapper").is_some() {
+                self.collect(child, scope, reachable, true, contract);
+                continue;
+            }
+            let public = reachable
+                && !flag("inspection.restricted")
+                && (property("visibility") == Some("public")
+                    || inherited_public
+                    || self.spec.inspection_public_by_default);
+            let import = self.imports.get(&child.id());
+            if import
+                .is_some_and(|import| import.skip_contract || import.public_contract && !public)
+            {
+                continue;
+            }
+            let name = child.child_by_field_name("name");
+            let recognized = name.is_some()
+                || flag("contract.unnamed")
+                || import.is_some_and(|import| import.public_contract || import.export);
+            if !recognized {
+                continue;
+            }
+
+            let mut signature = String::new();
+            let mut display = String::new();
+            for attribute in attached
+                .into_iter()
+                .filter(|attribute| attribute.start_position().row >= first_row)
+            {
+                signature.push_str(&tokens(attribute, source, None));
+                display.push_str(&source[attribute.byte_range()]);
+                display.push('\n');
+            }
+            let display_body = child.child_by_field_name("body");
+            let body = display_body.filter(|_| flag("contract.container"));
+            signature.push_str(&tokens(child, source, body.map(|body| body.id())));
+            if let Some(body) = body {
+                display.push_str(source[child.start_byte()..body.start_byte()].trim_end());
+                display.push_str(" {}");
+            } else if let Some(body) = display_body.filter(|_| flag("contract.signature_display")) {
+                display.push_str(source[child.start_byte()..body.start_byte()].trim_end());
+                display.push(';');
+            } else {
+                display.push_str(text);
+            }
+            let role = property("contract.role").unwrap_or_else(|| child.kind());
+            let identity = format!(
+                "{scope}{role} {}",
+                name.map_or(signature.as_str(), |name| &source[name.byte_range()])
             );
-        if !recognized {
-            attributes.clear();
-            attribute_source.clear();
-            continue;
-        }
-        let body = if container {
-            child.child_by_field_name("body")
-        } else {
-            None
-        };
-        let signature = format!(
-            "{attributes}{}",
-            tokens(child, source, body.map(|body| body.id()))
-        );
-        let display_body = child.child_by_field_name("body");
-        let display = if let Some(body) = display_body.filter(|_| container) {
-            format!(
-                "{} {{}}",
-                source[child.start_byte()..body.start_byte()].trim_end()
-            )
-        } else if let Some(body) = display_body.filter(|_| {
-            matches!(
-                kind,
-                "function_item" | "function_declaration" | "method_definition"
-            )
-        }) {
-            format!(
-                "{};",
-                source[child.start_byte()..body.start_byte()].trim_end()
-            )
-        } else {
-            text.to_owned()
-        };
-        let role = match kind {
-            "function_item"
-            | "function_signature_item"
-            | "function_signature"
-            | "function_declaration" => "function",
-            _ => kind,
-        };
-        let name = name.unwrap_or_else(|| signature.clone());
-        let identity = format!("{scope}{role} {name}");
-        let exposed = if kind == "impl_item" {
-            reachable && child.child_by_field_name("trait").is_some()
-        } else {
-            public
-        };
-        contract
-            .declaration
-            .entry(identity.clone())
-            .or_default()
-            .push(ContractDeclaration {
-                identity: identity.clone(),
-                signature,
-                text: format!("{attribute_source}{display}"),
-                exposed,
-                position,
-            });
-        if let Some(body) = body {
-            let member_scope = format!("{identity}::");
-            let member_reachable = if kind == "impl_item" {
-                reachable
+            let structural = flag("inspection.require_members");
+            let exposed = if structural {
+                reachable && capture("inspection.trait").is_some()
             } else {
                 public
             };
-            let implicit_public = matches!(
-                kind,
-                "trait_item"
-                    | "interface_declaration"
-                    | "foreign_mod_item"
-                    | "class_declaration"
-                    | "abstract_class_declaration"
-            );
-            collect(
-                body,
-                source,
-                language,
-                &member_scope,
-                member_reachable,
-                implicit_public,
-                contract,
-            );
+
+            contract
+                .declaration
+                .entry(identity.clone())
+                .or_default()
+                .push(ContractDeclaration {
+                    identity: identity.clone(),
+                    signature,
+                    text: display,
+                    exposed,
+                    position: name.map(|name| {
+                        let position = name.start_position();
+                        (position.row as u32 + 1, position.column as u32)
+                    }),
+                });
+            if let Some(body) = body {
+                self.collect(
+                    body,
+                    &format!("{identity}::"),
+                    if structural { reachable } else { public },
+                    flag("contract.public_members"),
+                    contract,
+                );
+            }
         }
-        attributes.clear();
-        attribute_source.clear();
     }
 }
 

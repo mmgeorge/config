@@ -131,11 +131,9 @@ pub(super) fn validate(connection: &Connection) -> Result<i64> {
             missing.join(", ")
         );
         validate_structure(connection)?;
-        for query in
-            ["SELECT session_id,format_version,payload FROM session_question_state LIMIT 0"]
-        {
-            connection.prepare(query).context("Harness required schema is incompatible; clear this state version with ForgeHistoryClear")?;
-        }
+        connection
+            .prepare("SELECT session_id,format_version,payload FROM session_question_state LIMIT 0")
+            .context("Harness question schema is incompatible. Clear this state version with ForgeHistoryClear")?;
         let incompatible_questions: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM session_question_state WHERE format_version <> ?1)",
             [crate::question::FORMAT_VERSION],

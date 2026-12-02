@@ -98,9 +98,13 @@ pub(super) async fn discover(
 ) -> Result<Discovery> {
     let (stop, stopped) = watch::channel(false);
     let scratch = tempfile::tempdir_in(&runner.root)?;
-    let processes =
-        AdapterProcesses::new(stopped, deadline, scratch.path().join("discovery.output"))
-            .owner_bind(process_owner);
+    let processes = AdapterProcesses::new(
+        CheckCategory::Test,
+        stopped,
+        deadline,
+        scratch.path().join("discovery.output"),
+    )
+    .owner_bind(process_owner);
     let operation = collect(runner, &inputs, request, &processes, scratch.path());
     tokio::pin!(operation);
     tokio::select! {
@@ -114,6 +118,11 @@ pub(super) async fn discover(
             let _ = stop.send(true);
             let _ = operation.await;
             anyhow::bail!("test discovery exceeded its tool timeout");
+        }
+        () = processes.watchdog.expired() => {
+            stop.send_replace(true);
+            let _ = operation.await;
+            Err(super::adapter::AdapterError::InactivityTimeout.into())
         }
         result = &mut operation => result,
     }

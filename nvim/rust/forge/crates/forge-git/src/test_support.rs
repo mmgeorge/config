@@ -361,18 +361,7 @@ pub fn commit_index(root: &Path, message: &str) -> ObjectId {
         .ok()
         .map(|id| vec![id.detach()])
         .unwrap_or_default();
-    let commit = repository
-        .write_object(gix::objs::Commit {
-            tree,
-            parents: parents.into(),
-            author: fixture_signature(),
-            committer: fixture_signature(),
-            encoding: None,
-            message: message.into(),
-            extra_headers: Vec::new(),
-        })
-        .unwrap()
-        .detach();
+    let commit = write_commit(root, tree, &parents, message);
     let reference_name = repository
         .head_name()
         .unwrap()
@@ -380,6 +369,23 @@ pub fn commit_index(root: &Path, message: &str) -> ObjectId {
         .unwrap_or_else(|| "HEAD".to_owned());
     set_reference(root, &reference_name, commit);
     commit
+}
+
+/// Writes a commit object with explicit ordered parents, leaving all references alone.
+pub fn write_commit(root: &Path, tree: ObjectId, parents: &[ObjectId], message: &str) -> ObjectId {
+    gix::open(root)
+        .unwrap()
+        .write_object(gix::objs::Commit {
+            tree,
+            parents: parents.iter().copied().collect(),
+            author: fixture_signature(),
+            committer: fixture_signature(),
+            encoding: None,
+            message: message.into(),
+            extra_headers: Vec::new(),
+        })
+        .unwrap()
+        .detach()
 }
 
 /// Stages `relative_paths` and commits them, the common `git add` plus `git commit` pair.

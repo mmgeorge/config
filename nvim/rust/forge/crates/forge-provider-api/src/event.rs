@@ -55,7 +55,25 @@ pub enum ThreadEvent {
     IdentityResolved(ProviderSessionId),
     ContextUsage(crate::context::ContextUsage),
     TerminalsUpdated(Result<crate::terminal::TerminalInventory, ProviderFailure>),
-    CompactionUpdated(Box<crate::compaction::Compaction>),
+    /// Report context compaction with its native turn owner when the provider supplies one.
+    CompactionUpdated {
+        /// Keep session operations and uncorrelated observations scoped to the thread.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<TurnId>,
+        /// Carry the original compaction lifecycle and result.
+        #[serde(flatten)]
+        compaction: Box<crate::compaction::Compaction>,
+    },
+}
+
+impl ThreadEvent {
+    /// Report compaction that has no admitted turn owner.
+    pub fn compaction_updated(compaction: crate::compaction::Compaction) -> Self {
+        Self::CompactionUpdated {
+            turn_id: None,
+            compaction: Box::new(compaction),
+        }
+    }
 }
 
 /// Permit native activity without completion or host-policy publication authority.

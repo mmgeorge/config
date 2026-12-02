@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
-use forge_diff::syntax::{DeclarationCalls, DeclarationIndex, DeclarationRole};
+use forge_diff::syntax::{
+    DeclarationCalls, DeclarationIndex, DeclarationRole, LanguageSpec, SyntaxLanguage,
+};
 use serde::Serialize;
 
 use super::{PlanDocument, PlanNavigationAnchor, PlanReviewTarget};
@@ -813,13 +815,9 @@ impl PlanReferenceIndex {
             "enter one valid identifier"
         );
         ensure!(name != symbol.name, "new name matches the current name");
-        let keyword = if definition_path.ends_with(".rs") {
-            "as break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while async await dyn abstract become box do final macro override priv typeof unsized virtual yield try gen"
-        } else if definition_path.ends_with(".lua") {
-            "and break do else elseif end false for function goto if in local nil not or repeat return then true until while"
-        } else {
-            "break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface package private protected public await"
-        };
+        let keyword = SyntaxLanguage::for_path(&definition_path)
+            .and_then(LanguageSpec::of)
+            .map_or("", |spec| spec.keyword.as_str());
         ensure!(
             !keyword.split_whitespace().any(|keyword| keyword == name),
             "reserved language keywords cannot be symbol names"
@@ -1300,7 +1298,6 @@ fn lua_symbol(
         conditional: false,
         global: false,
         parameter: false,
-        field_shape: None,
     })
 }
 

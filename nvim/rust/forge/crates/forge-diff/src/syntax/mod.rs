@@ -21,16 +21,19 @@ mod declaration_calls;
 mod declaration_fold;
 mod declaration_index;
 mod declaration_summary;
-pub use declaration_calls::{
-    DeclarationCall, DeclarationCallKind, DeclarationCallable, DeclarationCalls,
-};
+mod extract;
+mod imports;
+mod language;
+mod plan_surrogate;
+pub use declaration_calls::{DeclarationCallable, DeclarationCalls};
 pub use declaration_fold::{DeclarationFold, DeclarationFolding};
 pub use declaration_index::{
     DeclarationImport, DeclarationIndex, DeclarationIndexTiming, DeclarationMemberOwner,
-    DeclarationModule, DeclarationReference, DeclarationRole, DeclarationSymbol, FieldShape,
-    SymbolVisibility,
+    DeclarationModule, DeclarationReference, DeclarationRole, DeclarationSymbol, SymbolVisibility,
 };
 pub use declaration_summary::ReviewDeclarationInventory;
+pub use extract::SourceDeclarationRole;
+pub use language::{LanguageCapability, LanguageSpec};
 mod visibility;
 pub use configuration::ConfigurationFormat;
 pub use declaration::{

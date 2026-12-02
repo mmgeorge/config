@@ -12,10 +12,12 @@ pub(super) struct ExchangeLayout<'exchange> {
     pub opening: Vec<&'exchange ExchangeNode>,
     pub conclusion: Vec<&'exchange ExchangeNode>,
     pub results: Vec<&'exchange ExchangeNode>,
-    pub activity: Vec<&'exchange ExchangeNode>,
+    pub prompt: &'exchange crate::exchange::ExchangeOpening,
+    pub thinking: crate::exchange::ExchangeContentView<'exchange>,
+    pub checks: Vec<&'exchange crate::checks::CheckRun>,
+    pub response: Option<(&'exchange ExchangeNode, &'exchange crate::turn::Message)>,
     /// User steering that a settled exchange draws below its folded heading.
     pub steering: Vec<&'exchange ExchangeNode>,
-    pub continuation: Vec<&'exchange ExchangeNode>,
 }
 
 impl<'exchange> ExchangeLayout<'exchange> {
@@ -31,11 +33,14 @@ impl<'exchange> ExchangeLayout<'exchange> {
         let mut conclusion = Vec::new();
         // Steering awaiting consumption and consumption anchors have no transcript position yet,
         // so they cannot mark where a response begins.
-        let mut activity = exchange
+        let nodes = exchange
             .node_list
             .iter()
             .filter(|node| !questions.nested.contains(node.id()) && exchange.displays_node(node))
             .collect::<Vec<_>>();
+        let answer = exchange.response_from(nodes.iter().copied());
+        let response = answer.map(|(node, _)| node.id());
+        let mut activity = nodes.clone();
         // Results move ahead of the response of the turn that produced them, including
         // a plan submission recorded after that response. Once a later turn starts in
         // the same exchange (a continued plan revision, or a restart after interruption),
@@ -47,7 +52,7 @@ impl<'exchange> ExchangeLayout<'exchange> {
                 continue;
             };
             match first_response_turn {
-                None if is_outer_message(exchange, node)? => {
+                None if is_response_boundary(exchange, node, response)? => {
                     first_response_turn = Some(turn_id.as_str());
                 }
                 Some(response_turn) if response_turn != turn_id.as_str() => {
@@ -126,55 +131,31 @@ impl<'exchange> ExchangeLayout<'exchange> {
                 _ => true,
             }
         });
-        let mut response_position = activity.len();
-        let mut response_turn = None;
-        for (position, node) in activity.iter().enumerate() {
-            if is_outer_message(exchange, node)? {
-                response_position = position;
-                if let ExchangeNode::TurnContent { turn_id, .. } = node {
-                    response_turn = Some(turn_id.as_str());
+        // Host results can follow their turn's answer. Provider prose belongs to Thinking
+        // or the response slot even when a provider publishes it out of order.
+        let answer_position = answer
+            .and_then(|(answer, _)| activity.iter().position(|node| node.id() == answer.id()));
+        if let Some(position) = answer_position {
+            let mut later = activity.split_off(position + 1);
+            let mut later_results = Vec::new();
+            later.retain(|node| {
+                if matches!(
+                    node,
+                    ExchangeNode::PlanEvent { .. }
+                        | ExchangeNode::ArtifactChange { .. }
+                        | ExchangeNode::ImplementationReport { .. }
+                        | ExchangeNode::VerificationResult { .. }
+                ) {
+                    later_results.push(*node);
+                    false
+                } else {
+                    true
                 }
-                break;
-            }
+            });
+            activity.extend(later);
+            later_results.append(&mut conclusion);
+            conclusion = later_results;
         }
-        let mut continuation = activity.split_off(response_position);
-        let mut current_turn = response_turn;
-        continuation.retain(|node| {
-            if let ExchangeNode::TurnContent { turn_id, .. } = node {
-                current_turn = Some(turn_id.as_str());
-            }
-            let owned_activity = match node {
-                ExchangeNode::AgentReference { .. } | ExchangeNode::TimelineEvent { .. } => true,
-                ExchangeNode::SkillRead { turn_id, .. }
-                | ExchangeNode::InstructionRead { turn_id, .. }
-                | ExchangeNode::TurnContent {
-                    turn_id,
-                    item: TurnItem::Tool { .. },
-                    ..
-                } => Some(turn_id.as_str()) == response_turn,
-                ExchangeNode::ExchangeInput { prompt } => {
-                    // Streaming prose can start before a steer that the provider reads before
-                    // completing the answer. The steer stays in Thought in that case.
-                    current_turn == response_turn
-                        && prompt.submission_id.is_some()
-                        && prompt.consumption.is_consumed()
-                        && prompt.follow_up_at_ms.is_none()
-                        && matches!(
-                            &prompt.intent,
-                            crate::exchange::InputIntent::User {
-                                content: crate::input::UserInputContent::UserText { .. }
-                            }
-                        )
-                }
-                _ => false,
-            };
-            if owned_activity {
-                activity.push(*node);
-                false
-            } else {
-                true
-            }
-        });
         // Keep confirmed native steers in Thought. An input without a confirmed read has no
         // position in the provider's activity, so settling still exposes its text separately.
         let steering = if exchange.is_finished() {
@@ -192,20 +173,46 @@ impl<'exchange> ExchangeLayout<'exchange> {
         } else {
             Vec::new()
         };
+        // Resolve tool and check ownership before lifting their anchors out of Thinking.
+        let mut thinking = exchange.content(&nodes, true)?;
+        let activity_ids: std::collections::HashSet<_> =
+            activity.iter().map(|node| node.id()).collect();
+        thinking.part.retain_mut(|part| match part {
+            crate::exchange::EntryPart::Event(nodes) => {
+                nodes
+                    .retain(|node| response != Some(node.id()) && activity_ids.contains(node.id()));
+                !nodes.is_empty()
+            }
+            crate::exchange::EntryPart::Commentary(_) => true,
+        });
+        let result_turns = first_response_turn
+            .and_then(|id| exchange.turn.iter().position(|turn| turn.id() == id))
+            .map_or(exchange.turn.as_slice(), |index| &exchange.turn[..=index]);
+        let checks = thinking.take_checks(result_turns);
         Ok(Self {
             questions,
             opening,
             results,
             conclusion,
-            activity,
+            prompt: &exchange.opening,
+            thinking,
+            checks,
+            response: answer,
             steering,
-            continuation,
         })
     }
 }
 
-/// Keeps unclassified streaming text visible without granting commentary ownership.
-pub(super) fn is_outer_message(exchange: &Exchange, node: &ExchangeNode) -> Result<bool> {
+/// Preserve placement of results relative to the turn that produced them, even when
+/// a subsequent answer changes which message gets the response marker.
+fn is_response_boundary(
+    exchange: &Exchange,
+    node: &ExchangeNode,
+    response: Option<&str>,
+) -> Result<bool> {
+    if response == Some(node.id()) {
+        return Ok(true);
+    }
     let ExchangeNode::TurnContent {
         turn_id,
         item: TurnItem::Message { id },
@@ -224,10 +231,12 @@ pub(super) fn is_outer_message(exchange: &Exchange, node: &ExchangeNode) -> Resu
         .iter()
         .find(|message| message.id() == id)
         .context("timeline content references a missing message")?;
-    Ok(matches!(
-        message.delivery(),
-        MessageDelivery::Final | MessageDelivery::Unknown
-    ) && !exchange.response_continues_with_checks(node))
+    Ok(!message.text().trim().is_empty()
+        && matches!(
+            message.delivery(),
+            MessageDelivery::Final | MessageDelivery::Unknown
+        )
+        && !exchange.response_continues_with_checks(node))
 }
 
 /// Materializes Markdown padding once so native wrapping shares the parser's content origin.
@@ -480,8 +489,9 @@ mod test {
         );
         assert!(!rows.iter().any(|row| row.contains(text)), "{rows:#?}");
         let layout = super::ExchangeLayout::new(&exchange)?;
-        assert!(layout.activity.iter().any(|node| matches!(
-            node, crate::exchange::ExchangeNode::ExchangeInput { prompt } if prompt.text == text
+        assert!(layout.thinking.part.iter().any(|part| matches!(part,
+            crate::exchange::EntryPart::Event(nodes) if nodes.iter().any(|node| matches!(node,
+                crate::exchange::ExchangeNode::ExchangeInput { prompt } if prompt.text == text))
         )));
         Ok(())
     }

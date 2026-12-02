@@ -1,14 +1,24 @@
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 
+/// Restrict a session log read by wall-clock bounds, event names, and conversation ownership.
+pub(super) struct LogFilter {
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    events: Option<HashSet<String>>,
+    execution_exchange_id: Option<String>,
+}
+
 /// Captures every retained segment's extent before reading a growing session log.
 pub(super) struct LogSnapshot {
     segments: VecDeque<LogSegment>,
+    filter: LogFilter,
+    next_record: Option<Value>,
 }
 
 /// Reads captured bytes backwards without indexing or decoding the whole file.
@@ -30,9 +40,82 @@ struct TraceChunk {
     payload_hex: String,
 }
 
+impl LogFilter {
+    /// Validate explicit filters and intersect the timestamp bounds with a captured exchange.
+    pub(super) fn new(
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
+        events: Option<Vec<String>>,
+        exchange: Option<&crate::exchange::Exchange>,
+    ) -> Result<Self> {
+        ensure!(
+            from_ms.zip(to_ms).is_none_or(|(from, to)| from <= to),
+            "from_ms must be less than or equal to to_ms"
+        );
+        ensure!(
+            events.as_ref().is_none_or(|events| {
+                !events.is_empty() && events.iter().all(|name| !name.trim().is_empty())
+            }),
+            "events must contain at least one event name and no empty names"
+        );
+        let (from_ms, to_ms, execution_exchange_id) = if let Some(exchange) = exchange {
+            let from_ms = Some(from_ms.map_or(exchange.created_at_ms, |from| {
+                from.max(exchange.created_at_ms)
+            }));
+            let to_ms = exchange
+                .completed_at_ms()
+                .map(|completed| to_ms.map_or(completed, |to| to.min(completed)))
+                .or(to_ms);
+            (
+                from_ms,
+                to_ms,
+                Some(exchange.execution_exchange_id().to_owned()),
+            )
+        } else {
+            (from_ms, to_ms, None)
+        };
+        Ok(Self {
+            from_ms,
+            to_ms,
+            events: events.map(|names| names.into_iter().collect()),
+            execution_exchange_id,
+        })
+    }
+
+    /// Check the same diagnostic metadata exposed in the session log response.
+    fn matches(&self, record: &Value) -> bool {
+        let timestamp = record["timestamp_ms"].as_i64();
+        self.from_ms
+            .is_none_or(|from| timestamp.is_some_and(|at| at >= from))
+            && self
+                .to_ms
+                .is_none_or(|to| timestamp.is_some_and(|at| at <= to))
+            && self.events.as_ref().is_none_or(|events| {
+                record["event"]
+                    .as_str()
+                    .is_some_and(|name| events.contains(name))
+            })
+            && self.execution_exchange_id.as_ref().is_none_or(|id| {
+                [
+                    "/payload/exchange_id",
+                    "/payload/data/exchange_id",
+                    "/payload/params/exchange_id",
+                ]
+                .into_iter()
+                .filter_map(|path| record.pointer(path).and_then(Value::as_str))
+                .all(|record_id| record_id == id.as_str())
+            })
+    }
+
+    /// Detect a query that can use unread bytes alone to advertise another page.
+    fn is_unfiltered(&self) -> bool {
+        self.from_ms.is_none() && self.to_ms.is_none() && self.events.is_none()
+    }
+}
+
 impl LogSnapshot {
     /// Open the current log before older rotations, retaining their captured byte lengths.
-    pub(super) fn open(current: &Path) -> Result<Option<Self>> {
+    pub(super) fn open(current: &Path, filter: LogFilter) -> Result<Option<Self>> {
         let mut segments = VecDeque::new();
         for path in std::iter::once(current.to_owned())
             .chain((1..=10).map(|generation| current.with_extension(format!("jsonl.{generation}"))))
@@ -51,11 +134,40 @@ impl LogSnapshot {
                 pending: length > 0,
             });
         }
-        Ok((!segments.is_empty()).then_some(Self { segments }))
+        Ok((!segments.is_empty()).then_some(Self {
+            segments,
+            filter,
+            next_record: None,
+        }))
     }
 
-    /// Read the newest remaining record without following later appends.
+    /// Read the newest matching record without following later appends.
     pub(super) fn next(
+        &mut self,
+        mut check_active: impl FnMut() -> Result<()>,
+    ) -> Result<Option<Value>> {
+        if let Some(record) = self.next_record.take() {
+            return Ok(Some(record));
+        }
+        if self
+            .filter
+            .from_ms
+            .zip(self.filter.to_ms)
+            .is_some_and(|(from, to)| from > to)
+        {
+            return Ok(None);
+        }
+        // Producers capture wall-clock time before enqueueing, so file order cannot bound a scan.
+        while let Some(record) = self.next_logical(&mut check_active)? {
+            if self.filter.matches(&record) {
+                return Ok(Some(record));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Assemble the next complete record before applying filters to its metadata.
+    fn next_logical(
         &mut self,
         mut check_active: impl FnMut() -> Result<()>,
     ) -> Result<Option<Value>> {
@@ -120,9 +232,18 @@ impl LogSnapshot {
         Ok(None)
     }
 
-    /// Detect unread captured bytes without decoding or consuming another entry.
+    /// Capture one matching lookahead so a filtered cursor always leads to another result.
+    pub(super) fn prepare_next(&mut self, check_active: impl FnMut() -> Result<()>) -> Result<()> {
+        if !self.filter.is_unfiltered() && self.next_record.is_none() {
+            self.next_record = self.next(check_active)?;
+        }
+        Ok(())
+    }
+
+    /// Detect another match or unread bytes in an unfiltered log.
     pub(super) fn has_remaining(&self) -> bool {
-        self.segments.iter().any(|segment| segment.pending)
+        self.next_record.is_some()
+            || (self.filter.is_unfiltered() && self.segments.iter().any(|segment| segment.pending))
     }
 }
 

@@ -4,6 +4,17 @@ use serde::de::DeserializeOwned;
 /// Maximum UTF-8 byte length of one event record, excluding its newline.
 pub const RECORD_LIMIT: usize = 8 * 1024 * 1024;
 
+/// Report why Forge stopped a silent runner while retaining its earlier error.
+pub(super) fn record_execution_failure(recorded: &mut Option<String>, error: &AdapterError) {
+    if let Some(previous) = recorded {
+        if matches!(error, AdapterError::InactivityTimeout) {
+            *previous = format!("{error}\n{previous}");
+        }
+    } else {
+        *recorded = Some(error.to_string());
+    }
+}
+
 /// Decode incrementally appended UTF-8 JSON Lines without accepting partial records.
 #[derive(Default)]
 pub struct JsonLines {
