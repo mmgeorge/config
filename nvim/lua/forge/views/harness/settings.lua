@@ -23,6 +23,7 @@ local configuration_field_description = {
   ["tui-test"] = "Automatically approve tui-test commands, subject to saved denies.",
   ["main-provider"] = "Provider for this chat. Switching starts a new chat or resumes one from that provider.",
   ["main-model"] = "Used for chat, planning, and execution.",
+  ["jumplist"] = "Edit the model, thinking level, and speed the effort keys visit at each step.",
   ["main-thinking"] = "How much reasoning the main model uses.",
   ["main-speed"] = "Service tier for main-model requests.",
   ["main-context"] = "Provider context window for the main model, separate from the automatic compaction threshold.",
@@ -703,6 +704,25 @@ function M.open(state, host, resume_state, defaults)
     end
     local function activate(id)
       return_state = picker.capture_state()
+      if id == "jumplist" then
+        picker.close(false)
+        require("forge.views.harness.model_jumplist").open({
+          host = host, provider = active.provider, model_list = main_catalog.model_list or {},
+          capability = state.capability, current_speed = active.service_tier,
+          current_context = active.context_window,
+          current_model = active.resolved_model or active.model, is_current = current, on_close = reopen,
+          on_select = function(entry)
+            local model = model_options.find(main_catalog.model_list, entry.model)
+            configure({
+              model = entry.model,
+              effort = entry.effort,
+              service_tier = entry.service_tier,
+              context_window = entry.context_window or model_options.context_id(model, active.context_window) or vim.NIL,
+            }, reopen)
+          end,
+        })
+        return
+      end
       if id == "compact-threshold" then
         local policy = active.auto_compaction or { enabled = false, threshold_tokens = 128000 }
         threshold.open({ host = host, value = policy.threshold_tokens, on_close = reopen,
@@ -725,10 +745,11 @@ function M.open(state, host, resume_state, defaults)
         picker.close(false)
         require("forge.views.harness.model_picker").open({ host = host, model_list = models,
           provider = active.provider, current_model = ask.model or active.model, is_current = current,
+          capability = state.capability, current_speed = ask.service_tier,
           hide_context = true, on_close = reopen,
           on_confirm = function(value)
             picker.close(false)
-            configure_ask({ model = value.model, effort = value.effort, service_tier = "default" },
+            configure_ask({ model = value.model, effort = value.effort, service_tier = value.service_tier },
               reopen)
           end })
         return
@@ -744,14 +765,11 @@ function M.open(state, host, resume_state, defaults)
         picker.close(false)
         require("forge.views.harness.model_picker").open({ host = host, model_list = models,
           provider = active.provider, current_model = active.model, is_current = current,
+          capability = state.capability, current_speed = active.service_tier,
           on_close = reopen,
           on_confirm = function(value)
             picker.close(false)
-            local model = require("forge.views.harness.model_options").find(models, value.model)
-            local speeds = require("forge.views.harness.model_options").speeds(model, state.capability or {})
-            configure({ model = value.model, effort = value.effort, context_window = value.context_window,
-              service_tier = vim.tbl_contains(speeds, active.service_tier or "default") and active.service_tier or "default" },
-              reopen)
+            configure(value, reopen)
           end })
       elseif id == "main-provider" then
         if defaults then defaults.select_provider(host)
@@ -858,6 +876,9 @@ function M.open(state, host, resume_state, defaults)
         },
         page_list = configuration_pages({
             row("models", "main-model", "Main model", "Model", main),
+            row("models", "jumplist", "Main model", "Jumplist", {
+              field("jumplist", "action", "Edit…", nil, not capability.model_selection and "Model selection is unavailable" or catalog_disabled),
+            }),
             row("models", "ask-override", "Ask model", "Override", {
               field("ask-override", "toggle", ask.model ~= nil, "Enabled",
                 not ask.model and (not capability.model_selection and "Model selection is unavailable for this provider" or catalog_disabled) or nil),

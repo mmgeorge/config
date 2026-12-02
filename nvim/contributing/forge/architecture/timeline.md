@@ -240,8 +240,8 @@ guide of their Markdown source row, not the row where `render-markdown` anchors
 them. Other virtual rows, such as transcript padding, do not draw guides.
 The host identifies the exchange that owns each block.
 The editor uses those boundaries and the window's wrap height to curve a guide
-only when it is the exchange's last gutter symbol. A later fold marker prevents
-the curve, even when it occupies a single row. Prompt
+only when it is the exchange's last gutter symbol. A later fold marker or an
+adjacent session event with a gutter marker prevents the curve. Prompt
 guides reuse the prompt marker's color. The saved visibility setting defaults
 to on and refreshes the gutter and Markdown decorations without reprojecting
 the transcript.

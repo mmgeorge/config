@@ -14,6 +14,9 @@ const CHECKS_SETUP: &str = "The user asked for a plan, but the project's checks 
 
 const PENDING_QUESTIONS: &str = "The user is replying while Harness questions are still pending. The pending questions are open decisions that can change, not a lock on the conversation. The permission for this turn controls repository access. Answer the user's reply directly, using the repository when it helps.";
 
+/// Reconcile live questions while preserving the user's authority over unresolved decisions.
+pub(crate) const RECONCILE_QUESTIONS: &str = "Reconcile the pending questions below with the latest user message and current configuration. Use question_withdraw with the supplied question ID and revision to withdraw a question whose decision is now resolved or unnecessary. Keep it open while required information or authorization is still missing. A new message or elapsed time does not itself answer a question or grant permission. Preserve the continuation rules for this turn.";
+
 const PENDING_PLAN: &str =
     "Stay in the Harness Plan task, and do not continue or submit the plan during this turn.";
 

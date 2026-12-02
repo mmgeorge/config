@@ -742,6 +742,18 @@
       "admission": "ordinary",
       "recovery": "none"
     },
+    "provider.model.jumplist.get": {
+      "session_context": "optional",
+      "readiness": "runtime",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
+    "provider.model.jumplist.set": {
+      "session_context": "optional",
+      "readiness": "runtime",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
     "provider.model.pin.list": {
       "session_context": "optional",
       "readiness": "runtime",

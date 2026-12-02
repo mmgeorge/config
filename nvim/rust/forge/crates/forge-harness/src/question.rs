@@ -179,6 +179,36 @@ pub(crate) struct QuestionSnapshot {
 }
 
 impl QuestionSnapshot {
+    /// Capture open question identities and current wording for the next provider message.
+    pub(crate) fn prompt_questions(&self) -> forge_provider_api::forge::PendingQuestions {
+        use forge_provider_api::forge::{PendingQuestion, PendingQuestions, QuestionOption};
+        PendingQuestions {
+            questions: self
+                .questions
+                .iter()
+                .filter(|question| question.pending())
+                .map(|question| PendingQuestion {
+                    id: question.id.as_str().to_owned(),
+                    revision: Some(question.content.revision),
+                    header: question.content.header.clone(),
+                    question: question.content.question.clone(),
+                    options: question
+                        .content
+                        .options
+                        .iter()
+                        .map(|option| QuestionOption {
+                            label: option.label.clone(),
+                            description: option.description.clone(),
+                            recommended: option.recommended,
+                        })
+                        .collect(),
+                    allow_freeform: true,
+                    answer: None,
+                })
+                .collect(),
+        }
+    }
+
     /// Keep unfinished required tool questions attached to their originating exchange.
     pub(crate) fn required_pending_in_exchange(&self, exchange_id: &str) -> bool {
         self.questions.iter().any(|question| {
@@ -2406,6 +2436,42 @@ mod tests {
             revision: 1,
             action,
         }
+    }
+
+    #[test]
+    fn prompt_questions_include_only_open_decisions_at_current_revisions() -> Result<()> {
+        let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
+        let controller = QuestionController::open(root.path(), "session")?;
+        let ids = controller.ask(
+            "reminder",
+            "request",
+            QuestionOrigin::Chat,
+            vec![
+                draft(QuestionRequirement::Required),
+                draft(QuestionRequirement::Optional),
+            ],
+        )?;
+        controller.apply(command(
+            &ids[0],
+            "answered",
+            QuestionAction::Answer {
+                answer: QuestionAnswer::Other {
+                    text: "Tabs".into(),
+                },
+            },
+        ))?;
+        let mut snapshot = controller.snapshot()?;
+        snapshot.questions[1].content.revision = 3;
+        let prompt = snapshot.prompt_questions();
+        assert_eq!(prompt.questions.len(), 1);
+        assert_eq!(prompt.questions[0].id, ids[1].as_str());
+        assert_eq!(prompt.questions[0].revision, Some(3));
+        assert_eq!(prompt.questions[0].question, "Which layout?");
+        snapshot.questions[1].resolution = QuestionResolution::Withdrawn {
+            reason: "Already configured".into(),
+        };
+        assert!(snapshot.prompt_questions().questions.is_empty());
+        Ok(())
     }
 
     #[test]

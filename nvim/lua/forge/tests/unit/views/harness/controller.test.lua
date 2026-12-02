@@ -727,7 +727,9 @@ T["effort_selection"] = function()
   local transition = {}
   local header = ""
   local header_segments = {}
+  local jumps = {}
   mock_client.respond({
+    ["provider.model.jumplist.get"] = function(_, callback) callback(jumps) end,
     ["session.state.get"] = function(_, callback)
       callback({ session = state.session, capability = state.capability })
     end,
@@ -783,7 +785,7 @@ T["effort_selection"] = function()
   local timers = {}
   local original_defer = vim.defer_fn
   dofile("nvim/lua/forge/tests/support/stub.lua")(vim, "defer_fn", function(callback, delay)
-    if delay ~= 200 then return original_defer(callback, delay) end
+    if delay ~= 400 then return original_defer(callback, delay) end
     timers[#timers + 1] = callback
   end)
   for _, mode in ipairs({ "i", "n" }) do
@@ -813,6 +815,61 @@ T["effort_selection"] = function()
   controller.refresh_winbar()
   assert(header:find("test low", 1, true) and not header:find("*", 1, true), header)
   transition = {}
+
+  jumps = vim.json.decode(table.concat(vim.fn.readfile("nvim/lua/forge/tests/fixtures/protocol/model-jumplist.json"), "\n"))
+  local original_models = state.model_list
+  state.model_list = { { id = "sol", reasoning = { "low", "medium", "high", "xhigh" }, default_reasoning = "medium" },
+    { id = "astra", reasoning = { "high", "xhigh" }, default_reasoning = "high", service_tiers = { "fast" },
+      default_context_window = "small", context_window = { { id = "small" }, { id = "large" } } } }
+  state.session.model, state.session.resolved_model, state.session.effort = "default", "sol", "default"
+  press_effort("effort_up", "n")
+  assert(header:find("sol high*", 1, true), header)
+  press_effort("effort_down", "n")
+  timers[#timers]()
+  eq(#transition, 0)
+  press_effort("effort_up", "n")
+  press_effort("effort_up", "n")
+  press_effort("effort_down", "n")
+  assert(header:find("sol low*", 1, true), header)
+  local first_timer = #timers
+  press_effort("effort_down", "n")
+  eq(#timers, first_timer)
+  press_effort("effort_up", "n")
+  press_effort("effort_up", "n")
+  assert(header:find("astra high*", 1, true), header)
+  local last_timer = #timers
+  press_effort("effort_up", "n")
+  eq(#timers, last_timer)
+  timers[#timers]()
+  eq(transition[1].params, { model = "astra", effort = "high", service_tier = "fast", context_window = "large" })
+  acknowledge(1)
+  transition = {}
+  state.session.service_tier = "default"
+  press_effort("effort_up", "n")
+  timers[#timers]()
+  eq(transition[1].params, { effort = "xhigh" })
+  acknowledge(1)
+  state.session.effort = "high"
+  table.insert(jumps, { model = "astra", effort = "high", service_tier = "default" })
+  transition = {}
+  press_effort("effort_down", "n")
+  timers[#timers]()
+  eq(transition[1].params, { effort = "high", service_tier = "fast" })
+  acknowledge(1)
+  table.insert(jumps, 4, { model = "astra", effort = "high", service_tier = "fast", context_window = "small" })
+  transition = {}
+  press_effort("effort_up", "n")
+  press_effort("effort_down", "n")
+  timers[#timers]()
+  eq(#transition, 0)
+  press_effort("effort_up", "n")
+  timers[#timers]()
+  eq(transition[1].params, { effort = "high", context_window = "small" })
+  acknowledge(1)
+  transition, jumps, state.model_list = {}, {}, original_models
+  state.session.service_tier = "default"
+  state.session.context_window = nil
+  state.session.model, state.session.resolved_model, state.session.effort = "test", "test", "low"
 
   controller.toggle_service_tier("fast")
   assert(#transition == 1 and transition[1].params.service_tier == "fast", vim.inspect(transition))

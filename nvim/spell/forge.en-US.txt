@@ -84,3 +84,7 @@ tps
 esc
 
 bg
+
+astra
+
+xhigh

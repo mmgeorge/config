@@ -1456,6 +1456,20 @@ do
   picker.close()
   model_response({ { id = "test", reasoning = { "low", "high" } } })
   assert(not picker.is_open(), "late model discovery reopened a cancelled picker")
+  state.capability.fast_mode = true
+  state.model_provider, state.model_list = state.session.provider, {
+    { id = "test", is_default = true, service_tiers = { "fast" },
+      context_window = { { id = "small" }, { id = "large" } } },
+  }
+  state.session.service_tier = "default"
+  controller.select_model()
+  local model_page = picker._state_for_test().spec.page_list[1]
+  eq(model_page.column_headers, { "Model", "Context", "Speed", "Description" })
+  keymap.invoke("<Right>")
+  keymap.invoke("<Tab>")
+  keymap.invoke("<Right>")
+  keymap.invoke("<CR>")
+  eq({ configured[#configured].params.context_window, configured[#configured].params.service_tier }, { "large", "fast" })
   catalog.clear()
   state.model_list, state.model_provider = nil, nil
   state.capability.effort_selection = true
@@ -2441,6 +2455,49 @@ T["ask_about_timeline_selection"] = function()
   child.api.nvim_set_current_win(transcript)
   child.type_keys("VA")
   eq(child.api.nvim_buf_get_lines(0, 0, -1, true), { "> las", "", "> last suffix", "", "" })
+end
+
+-- requires-forge-host
+T["transcript_guide_continues_to_compaction"] = function()
+  local workspace = temp.directory("compaction-guide")
+  host.start({ config = true })
+  vim.fn.chdir(workspace)
+  require("forge").setup({ harness = { provider = "mock" } })
+  require("forge.views.harness").open()
+  local state = require("forge.session").harness
+  MiniTest.finally(function()
+    pcall(require("forge.views.harness.workspace").release, state)
+    if state.presentation then pcall(state.presentation.close) end
+  end)
+  wait_until(function()
+    return state.ready and state.session and state.presentation and state.presentation.ready and state.input
+  end, "Harness did not start")
+  local configured, failure
+  require("forge.client").request({ session_id = state.session.id, method = "session.provider.mock_response",
+    params = { operation = "script", script = { steps = {
+      { kind = "message", content = "response", text = "First paragraph.\n\nLast paragraph." },
+    }, terminal = "completed" } },
+  }, function(_, diagnostic) configured, failure = true, diagnostic end)
+  wait_until(function() return configured end, "Mock response did not configure")
+  eq(failure, nil)
+  local controller = require("forge.views.harness.controller")
+  buffer.set(state.composer_buf, { "Write two paragraphs." })
+  controller.submit()
+  wait_until(function()
+    return state.status.kind == "idle" and buffer.find_row(state.transcript_buf, "Last paragraph.")
+  end, "Final response did not settle")
+  local function guide(text)
+    local row = assert(buffer.find_row(state.transcript_buf, text))
+    return vim.trim(vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].statuscolumn, {
+      winid = state.transcript_win, use_statuscol_lnum = row,
+    }).str)
+  end
+  eq(guide("Last paragraph."), "╰")
+  controller.compact()
+  wait_until(function() return buffer.find_row(state.transcript_buf, "Context compacted") end,
+    "Compaction did not reach the transcript")
+  eq(buffer.find_row(state.transcript_buf, "Context compacted") > buffer.find_row(state.transcript_buf, "Last paragraph."), true)
+  eq(guide("Last paragraph."), "│")
 end
 
 T["transcript_message_guides"] = function()

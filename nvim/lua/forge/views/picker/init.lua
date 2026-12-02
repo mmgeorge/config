@@ -454,6 +454,14 @@ render_view = function(instance)
   local input_visible = instance.input_visible == true
   local help_keys = picker_keys(instance, "help")
   local footer = #help_keys > 0 and (table.concat(help_keys, "/") .. " help") or ""
+  local action_hints = {}
+  for _, action in ipairs(instance.spec.action_list or {}) do
+    if action.show_hint then
+      local key = action.command and picker_keys(instance, action.command)[1] or action.key
+      if key then table.insert(action_hints, key .. " " .. action.label) end
+    end
+  end
+  if #action_hints > 0 then footer = vim.trim(table.concat(action_hints, "  ") .. "  " .. footer) end
   if instance.spec.show_close_hint then
     local close_key = picker_keys(instance, "close")[1]
     if close_key then footer = vim.trim(close_key .. " close  " .. footer) end
@@ -874,6 +882,7 @@ end
 ---@field desc? string
 ---@field input? boolean Apply this action inside the freeform editor, overriding matching input bindings.
 ---@field label? string Short label used in picker footers.
+---@field show_hint? boolean Include the action's effective binding and label in the options footer.
 ---@field interrupt? boolean Interrupts the work that opened the picker; its key passes the input-settle guard.
 ---@field callback? fun(context: ForgePickerSelectionContext, picker: table)
 

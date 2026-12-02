@@ -66,7 +66,7 @@ local function pending_configuration_list(state)
   local preview = state.effort_preview
   if preview and state.session and preview.session_id == state.session.id
     and preview.generation == client.host_get_generation() then
-    pending_list[#pending_list + 1] = { change = { effort = preview.effort }, waiting = true }
+    pending_list[#pending_list + 1] = { change = preview.change, waiting = true }
   end
   for _, group in ipairs({ state.pending_handoff, state.pending_submit, state.queue }) do
     for _, entry in ipairs(group or {}) do
@@ -80,12 +80,13 @@ end
 ---whether any of them waits for existing work. A model change without a thinking level takes that
 ---model's default, as the host applies it.
 ---@param state table
----@return { model: string, effort: string, service_tier: string, waiting: boolean }
+---@return { model: string, effort: string, service_tier: string, context_window: string?, waiting: boolean }
 local function selected_settings(state)
   local selected = {
     model = applied_setting(state, "model"),
     effort = applied_setting(state, "effort"),
     service_tier = applied_setting(state, "service_tier"),
+    context_window = state.session and state.session.context_window,
     waiting = false,
   }
   local catalog = state.session and state.model_provider == state.session.provider and state.model_list or nil
@@ -98,6 +99,9 @@ local function selected_settings(state)
     end
     if type(change.effort) == "string" then selected.effort = change.effort end
     if type(change.service_tier) == "string" then selected.service_tier = change.service_tier end
+    if change.context_window ~= nil then
+      selected.context_window = type(change.context_window) == "string" and change.context_window or nil
+    end
     selected.waiting = selected.waiting or pending.waiting
   end
   return selected
@@ -2913,35 +2917,86 @@ end
 ---@param direction integer
 function M.change_effort(direction)
   local state = harness_state()
-  local session_id = state.session and state.session.id
+  if not state.session then return end
+  local session_id, provider = state.session.id, state.session.provider
   local generation = client.host_get_generation()
-  require("forge.views.harness.provider_catalog").models(false, function(model_list, failure)
-    if failure then notifications.error(failure, "Harness effort") return end
-    if harness_state() ~= state or not state.session or state.session.id ~= session_id
-      or client.host_get_generation() ~= generation then return end
-    local model_id = selected_setting(state, "model")
-    if model_id == "default" then model_id = state.session.resolved_model or model_id end
-    local options = require("forge.views.harness.model_options")
-    local model = options.find(model_list, model_id)
-    local current = options.thinking(model, selected_setting(state, "effort"))
-    local effort = options.step_thinking(model, current, direction)
-    if not effort or effort == current then return end
+  local options = require("forge.views.harness.model_options")
+  local jumplist = require("forge.views.harness.model_jumplist")
+  local function current_session()
+    return state.session and state.session.id == session_id and state.session.provider == provider
+      and client.host_get_generation() == generation
+  end
+  local function step(model_list, entries)
+    if harness_state() ~= state or not current_session() then return end
+    local selected = selected_settings(state)
+    local model = options.find(model_list, selected.model == "default" and state.session.resolved_model or selected.model)
+    if not model then return end
+    local current = options.thinking(model, selected.effort)
+    local context = options.context_id(model, selected.context_window)
+    local target = jumplist.adjacent(entries, {
+      model = model.id, effort = current, service_tier = selected.service_tier, context_window = context,
+    }, direction)
+    local destination = model
+    local effort
+    if target then
+      destination = options.find(model_list, target.model)
+      if not destination or (target.effort ~= "default" and not vim.tbl_contains(destination.reasoning or {}, target.effort)) then
+        notifications.error(("Unavailable jumplist entry: %s %s"):format(target.model, target.effort), "Harness effort")
+        return
+      end
+      effort = target.effort
+    else
+      effort = options.step_thinking(model, current, direction)
+    end
+    local tier = target and target.service_tier or selected.service_tier
+    local target_context = target and target.context_window
+    if target_context and not vim.tbl_contains(options.context_ids(destination), target_context) then
+      notifications.error(("Model %s no longer supports context %s"):format(destination.id, target_context), "Harness context")
+      return
+    end
+    local destination_context = target_context or options.context_id(destination, selected.context_window)
+    if not effort or destination.id == model.id and effort == current and tier == selected.service_tier
+      and destination_context == context then return end
     local previous = state.effort_preview
-    local base = previous and previous.session_id == session_id and previous.generation == generation
-      and previous.model == model_id and previous.base or current
-    local preview = { effort = effort, base = base, session_id = session_id, generation = generation, model = model_id }
-    state.effort_preview = effort ~= base and preview or nil
+    if previous and (previous.session_id ~= session_id or previous.generation ~= generation) then previous = nil end
+    local base = previous and previous.base or { model = model.id, effort = current, context_window = context }
+    local base_tier = previous and previous.base_tier or selected.service_tier
+    if target and not vim.tbl_contains(options.speeds(destination, state.capability or {}), tier) then
+      notifications.error(("Model %s no longer supports %s speed"):format(destination.id, tier), "Harness speed")
+      return
+    end
+    local change = { effort = effort }
+    if destination.id ~= base.model or tier ~= base_tier then change.service_tier = tier end
+    if destination.id ~= base.model then
+      change.model = destination.id
+    end
+    if change.model or destination_context ~= base.context_window then change.context_window = destination_context or vim.NIL end
+    local preview = { change = change, base = base, base_tier = base_tier,
+      session_id = session_id, generation = generation }
+    state.effort_preview = (change.model or effort ~= base.effort or tier ~= base_tier or change.context_window) and preview or nil
     M.refresh_winbar()
     if not state.effort_preview then return end
     vim.defer_fn(function()
       if state.effort_preview ~= preview then return end
       state.effort_preview = nil
-      if not state.session or state.session.id ~= session_id or client.host_get_generation() ~= generation then return end
-      local selected_model = selected_setting(state, "model")
-      if selected_model == "default" then selected_model = state.session.resolved_model or selected_model end
-      if selected_model ~= model_id then M.refresh_winbar() return end
-      M.with_state(state, function() M.configure({ effort = effort }) end)
-    end, 200)
+      if not current_session() then return end
+      local setting = selected_settings(state)
+      local source = options.find(model_list, setting.model == "default" and state.session.resolved_model or setting.model)
+      if not source or source.id ~= base.model or options.thinking(source, setting.effort) ~= base.effort
+        or setting.service_tier ~= base_tier or options.context_id(source, setting.context_window) ~= base.context_window then
+        M.refresh_winbar()
+        return
+      end
+      M.with_state(state, function() M.configure(change) end)
+    end, 400)
+  end
+  require("forge.views.harness.provider_catalog").models(false, function(model_list, failure)
+    if failure then notifications.error(failure, "Harness effort") return end
+    if not current_session() then return end
+    jumplist.load(provider, function(entries, error)
+      if error then notifications.error(error, "Harness effort") return end
+      step(model_list, entries)
+    end)
   end)
 end
 
@@ -3031,10 +3086,6 @@ end
 function M.select_model(on_confirm)
   local state = harness_state()
   on_confirm = type(on_confirm) == "function" and on_confirm or function(value)
-    local options = require("forge.views.harness.model_options")
-    local speeds = options.speeds(options.find(state.model_list, value.model), state.capability or {})
-    value.service_tier = vim.tbl_contains(speeds, selected_setting(state, "service_tier"))
-      and selected_setting(state, "service_tier") or "default"
     M.configure(value)
   end
   local provider = state.session and state.session.provider or config.options.harness.provider
@@ -3063,6 +3114,7 @@ function M.select_model(on_confirm)
       host = picker_host(state),
       model_list = model_list,
       provider = provider,
+      capability = state.capability, current_speed = selected_setting(state, "service_tier"),
       is_current = is_current,
       current_model = selected_setting(state, "model") == "default" and state.session.resolved_model
         or selected_setting(state, "model"),

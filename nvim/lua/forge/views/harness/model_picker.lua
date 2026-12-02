@@ -22,18 +22,23 @@ local function selectable_field_list(model)
   local field_list = {}
   if #model_options.reasoning_choices(model) > 1 then field_list[#field_list + 1] = "reasoning" end
   if #(model.context_window or {}) > 1 then field_list[#field_list + 1] = "context_window" end
+  if #(model.picker_speeds or {}) > 1 then field_list[#field_list + 1] = "speed" end
   return field_list
 end
 
 -- The row shows the level the provider will use, the same name the winbar gives it: a `default`
 -- selection reads as the provider's named default level, or as `default` when it has none.
-local function initialize_model(model)
+local function initialize_model(model, options)
   model.picker_reasoning = selected_value(
     model_options.reasoning_choices(model),
     model.selected_reasoning,
     model_options.thinking(model, "default")
   )
   model.picker_context_window = model_options.context_id(model, model.selected_context_window)
+  if options.capability then
+    model.picker_speeds = model_options.speeds(model, options.capability)
+    model.picker_speed = selected_value(model.picker_speeds, options.current_speed, "default")
+  end
 end
 
 local function find_model(model_list, model_id)
@@ -44,11 +49,13 @@ end
 
 local function field_value(model, field)
   if field == "reasoning" then return model.picker_reasoning end
+  if field == "speed" then return model.picker_speed end
   return model.picker_context_window
 end
 
 local function field_option_list(model, field)
   if field == "reasoning" then return model_options.reasoning_choices(model) end
+  if field == "speed" then return model.picker_speeds end
   return model_options.context_ids(model)
 end
 
@@ -56,12 +63,10 @@ local function cycle_field(model, field, delta)
   local value_list = field_option_list(model, field)
   if #value_list < 2 then return end
   local current = field_value(model, field)
-  local current_index = 1
-  for index, value in ipairs(value_list) do
-    if value == current then current_index = index break end
-  end
-  local next_value = value_list[((current_index - 1 + delta) % #value_list) + 1]
-  if field == "reasoning" then model.picker_reasoning = next_value else model.picker_context_window = next_value end
+  local next_value = model_options.cycle(value_list, current, delta)
+  if field == "reasoning" then model.picker_reasoning = next_value
+  elseif field == "speed" then model.picker_speed = next_value
+  else model.picker_context_window = next_value end
 end
 
 local function context_label(model)
@@ -72,10 +77,17 @@ local function column_layout(model_list)
   local layout = {
     reasoning = { width = 0, selectable = false },
     context_window = { width = 0, selectable = false },
+    speed = { width = 0, selectable = false },
     vision = { width = 0, selectable = false },
   }
   for _, model in ipairs(model_list) do
     local reasoning_choices = model_options.reasoning_choices(model)
+    if #(model.picker_speeds or {}) > 1 then
+      layout.speed.selectable = true
+      for _, speed in ipairs(model.picker_speeds) do
+        layout.speed.width = math.max(layout.speed.width, vim.fn.strdisplaywidth(speed))
+      end
+    end
     layout.reasoning.selectable = layout.reasoning.selectable or #reasoning_choices > 1
     layout.context_window.selectable = layout.context_window.selectable or #(model.context_window or {}) > 1
     for _, reasoning in ipairs(reasoning_choices) do
@@ -104,6 +116,7 @@ local function model_detail(model, active_field, layout)
   end
   append(picker_field.render(model.picker_reasoning, active_field == "reasoning", layout.reasoning))
   append(picker_field.render(context_label(model), active_field == "context_window", layout.context_window))
+  append(picker_field.render(model.picker_speed, active_field == "speed", layout.speed))
   append(picker_field.render(model.vision and "Vision" or nil, false, layout.vision))
   append(model.description)
   return table.concat(segment_list, "  ")
@@ -114,10 +127,12 @@ end
 ---@field model_list ForgeHarnessModel[]
 ---@field provider string
 ---@field current_model? string
+---@field current_speed? string
+---@field capability? table Provider capabilities used to filter advertised service tiers.
 ---@field hide_context? boolean
 ---@field is_current? fun(): boolean
 ---@field on_close? fun()
----@field on_confirm fun(config: {model: string, effort: string?, context_window: string|vim.NIL})
+---@field on_confirm fun(config: {model: string, effort: string?, context_window: string|vim.NIL, service_tier: string?})
 
 ---@param options ForgeHarnessModelPickerOptions
 ---@param owner string
@@ -134,7 +149,7 @@ local function show(options, owner, pinned_id_set)
   local function is_current()
     return picker.is_open(owner) and (not options.is_current or options.is_current())
   end
-  for _, model in ipairs(model_list) do initialize_model(model) end
+  for _, model in ipairs(model_list) do initialize_model(model, options) end
   local selected_model_id = options.current_model
   if not find_model(model_list, selected_model_id) then
     local default_model
@@ -159,6 +174,7 @@ local function show(options, owner, pinned_id_set)
     local column_headers = { "Model" }
     if layout.reasoning.width > 0 then column_headers[#column_headers + 1] = "Reasoning" end
     if layout.context_window.width > 0 then column_headers[#column_headers + 1] = "Context" end
+    if layout.speed.width > 0 then column_headers[#column_headers + 1] = "Speed" end
     if layout.vision.width > 0 then column_headers[#column_headers + 1] = "Vision" end
     column_headers[#column_headers + 1] = "Description"
     for index, model in ipairs(model_list) do
@@ -171,6 +187,9 @@ local function show(options, owner, pinned_id_set)
       end
       if layout.context_window.width > 0 then
         columns[#columns + 1] = picker_field.render(context_label(model), active == "context_window", layout.context_window)
+      end
+      if layout.speed.width > 0 then
+        columns[#columns + 1] = picker_field.render(model.picker_speed, active == "speed", layout.speed)
       end
       if layout.vision.width > 0 then columns[#columns + 1] = model.vision and "Vision" or "" end
       columns[#columns + 1] = model.description or ""
@@ -210,6 +229,7 @@ local function show(options, owner, pinned_id_set)
         options.on_confirm({
           model = model.id,
           effort = model.picker_reasoning,
+          service_tier = model.picker_speed,
           context_window = model.picker_context_window or vim.NIL,
         })
       end,

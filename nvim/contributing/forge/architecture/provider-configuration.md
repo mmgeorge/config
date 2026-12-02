@@ -66,9 +66,17 @@ without a capacity or alternative tiers has no Context window row.
 
 Codex maps each model's `serviceTiers` `priority` ID to Forge's `fast` choice, and selectors offer only tiers the model advertises. `ModelPinStore` keeps pins per backend, changed through `provider.model.pin.set` outside the broker lock.
 
+The shared model picker filters each model’s speed choices against the provider’s
+fast and ultrafast capabilities. It sends the selected service tier with the model,
+thinking level, and context window on confirmation. Jumplist rows store the selected
+service tier and optional context tier. The store reads older rows that omit speed
+at standard speed and leaves omitted context unset.
+
 The shared model picker loads saved pins for the supplied provider before
 displaying its catalog. Callers supply the catalog, initial selection, and
 confirmation action without reading pins themselves. If the read fails, the
 picker reports the error and closes rather than presenting the models as unpinned.
+
+The shared service stores each provider’s model jumplist in the persistent `host_preference` table. Adding, removing, or editing a row compares the picker’s original list and writes its replacement in one transaction. On each effort keypress, the editor matches the effective model, thinking level, speed, and context, including the pending preview. If no exact match exists, it can use a row with no saved context. Rapid presses can cross model boundaries before the editor sends one configuration change.
 
 Known unsupported controls reject before adapter allocation or native changes. Inheritance resolves unavailable access choices against capabilities; explicit changes reject unsupported choices. Copilot requires a discovered default-model entry for omitted model selection. Empty discovery cannot manufacture a model or authorize unverified session creation.

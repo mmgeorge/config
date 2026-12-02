@@ -171,6 +171,7 @@ fn pending_questions(elicitation: &super::PlanElicitation) -> PendingQuestions {
             .iter()
             .map(|question| PendingQuestion {
                 id: question.id.clone(),
+                revision: None,
                 header: question.header.clone(),
                 question: question.question.clone(),
                 options: question

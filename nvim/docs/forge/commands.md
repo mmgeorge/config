@@ -327,7 +327,7 @@ file list but have no excerpts, including license files with Markdown or text ex
 ## Harness and permissions
 
 `Alt+,` and `Alt+.` preview each thinking-level step immediately in the winbar.
-Harness applies the final level after 200 ms without another step, so stepping
+Harness applies the final selection after 400 ms without another step, so stepping
 through an intermediate level does not restart a running turn twice.
 
 If another editor controls the session you open with `oa`, choose **Select other
@@ -383,6 +383,10 @@ anything, so a name that matches no model, or several, is refused with a notice 
 it could have meant, the command stays in the composer, and the winbar never shows the refused
 selection.
 
+`/model` shows a **Speed** column when the provider offers an accelerated tier for
+at least one model. Tab focuses the selected model’s editable fields. Left and Right
+cycle through its supported values, and Enter applies the model and its settings together.
+
 For Copilot models with two context tiers, the `/model` picker shows each tier's
 reported context limit without adding the model's output budget.
 When the provider reports live usage, the timeline winbar shows the percentage
@@ -418,6 +422,24 @@ Thinking names the level the provider uses. A `default` selection sends no level
 it reads as the provider's advertised default level, or as `default` when the provider
 names none; the `/model` picker shows the same value for the current model and offers
 `default` as a choice for such models.
+
+Under `/config → Models → Jumplist`, press Enter to add the first entry through the
+`/model` picker. If a model offers multiple speeds, press Tab to focus **Speed**
+and use Left or Right to choose a tier. Enter saves the selected speed with the row.
+Select a row and press `B` to insert before it, `A` to insert after
+it, or `J` to delete it. Each provider shares its list across sessions.
+
+`M-,` and `M-.` step through the current model’s thinking levels until the selected
+model, level, and speed match a jumplist row. From that row the keys visit the previous
+or next entry, stopping at the ends. Selecting a matching combination in `/model` enters
+the list immediately. Each jump applies the destination row’s saved speed.
+Older entries use standard speed.
+In the Jumplist picker, use Left and Right to edit the focused field. Tab and
+Shift-Tab move between the model’s editable Thinking, Speed, and Context fields.
+Edits save directly to the jumplist. Press Enter to apply the row’s settings.
+The jump keys apply the destination row’s saved Context too. Rows without a
+saved Context use the current tier if supported, or the model’s default tier.
+
 Model, thinking, or speed changes waiting for existing work share one trailing `*`
 after thinking, and the field shows the values they select. This covers a `/model`
 entry queued with Ctrl-Q, from the moment it is queued until its hand-off applies it,

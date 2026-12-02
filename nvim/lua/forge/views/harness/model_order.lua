@@ -16,6 +16,8 @@ local ModelOrder = {}
 ---@field is_default? boolean
 ---@field picker_reasoning? string
 ---@field picker_context_window? string
+---@field picker_speed? string
+---@field picker_speeds? string[]
 
 --- Preserve the normalized catalog order while presenting pinned models first.
 ---@param model_list ForgeHarnessModel[]

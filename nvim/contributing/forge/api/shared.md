@@ -88,6 +88,14 @@ Validate and save the edited permission document.
 
 **Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
 
+## `provider.model.jumplist.get`
+
+Pass a `provider` identifier to read its ordered array of `{ model, effort, service_tier, context_window? }` entries. A provider starts with an empty array. The host defaults an omitted speed to standard and leaves an omitted context unset.
+
+## `provider.model.jumplist.set`
+
+Pass `provider`, the previously read array as `expected`, and its replacement as `entries`. The service returns the committed entries. Duplicate combinations of model, thinking level, speed, and context or a stale expected list fail the write and preserve the stored order.
+
 ## `provider.model.pin.list`
 
 List pinned model identifiers for a provider.

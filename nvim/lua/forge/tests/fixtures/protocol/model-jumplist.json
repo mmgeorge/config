@@ -1,0 +1,5 @@
+[
+  { "model": "sol", "effort": "low", "service_tier": "default" },
+  { "model": "sol", "effort": "xhigh", "service_tier": "default" },
+  { "model": "astra", "effort": "high", "service_tier": "fast" }
+]

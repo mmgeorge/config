@@ -7,6 +7,93 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["model_jumplist"] = function()
+  local picker = require("forge.views.picker")
+  local state = require("forge.views.picker.state")
+  local entries = {}
+  local chosen
+  dofile("nvim/lua/forge/tests/support/mock_client.lua").respond({
+    ["provider.model.pin.list"] = {},
+    ["provider.model.jumplist.get"] = function(_, callback) callback(entries) end,
+    ["provider.model.jumplist.set"] = function(request, callback)
+      eq(request.params.expected, entries)
+      entries = request.params.entries
+      callback(entries)
+    end,
+  })
+  MiniTest.finally(function() pcall(picker.close, false) end)
+  require("forge.views.harness.model_jumplist").open({
+    host = { window_list = { vim.api.nvim_get_current_win() }, control_win = vim.api.nvim_get_current_win() },
+    provider = "mock", current_model = "sol", capability = { fast_mode = true }, model_list = {
+      { id = "sol", reasoning = { "low", "medium", "high", "xhigh" }, default_reasoning = "medium",
+        service_tiers = { "fast", "ultrafast" }, default_context_window = "small",
+        context_window = { { id = "small", token_limit = 128000 }, { id = "large", token_limit = 256000 } } },
+    },
+    is_current = function() return true end, on_close = function() end,
+    on_select = function(entry) chosen = entry end,
+  })
+  local function press(key)
+    keymap.invoke(key, { buffer = picker._state_for_test().buf })
+  end
+  local function selected()
+    local instance = picker._state_for_test()
+    return state.selected_option(instance.state, instance.spec)
+  end
+  eq(selected().label, "+ Add first entry")
+  press("<CR>")
+  eq(selected().id, "sol")
+  press("<CR>")
+  press("B")
+  press("<Left>")
+  press("<CR>")
+  local function columns()
+    return vim.tbl_map(vim.trim, selected().columns)
+  end
+  eq(columns(), { "sol", "← low →", "default", "128K" })
+  press("A")
+  press("<Right>")
+  press("<Tab>")
+  press("<Tab>")
+  press("<Left>")
+  press("<CR>")
+  eq(entries, {
+    { model = "sol", effort = "low", service_tier = "default", context_window = "small" },
+    { model = "sol", effort = "high", service_tier = "fast", context_window = "small" },
+    { model = "sol", effort = "medium", service_tier = "default", context_window = "small" },
+  })
+  eq(picker._state_for_test().spec.page_list[1].column_headers, { "Model", "Thinking", "Speed", "Context" })
+  eq(columns(), { "sol", "← high →", "fast", "128K" })
+  press("<Right>")
+  eq(entries[2].effort, "xhigh")
+  press("<Tab>")
+  eq(columns(), { "sol", "xhigh", "← fast →", "128K" })
+  press("<Left>")
+  eq(columns(), { "sol", "xhigh", "← default →", "128K" })
+  press("<Right>")
+  press("<Tab>")
+  eq(columns(), { "sol", "xhigh", "fast", "← 128K →" })
+  press("<Right>")
+  eq(columns(), { "sol", "xhigh", "fast", "← 256K →" })
+  press("<S-Tab>")
+  press("<S-Tab>")
+  press("<Left>")
+  eq(entries[2], { model = "sol", effort = "high", service_tier = "fast", context_window = "large" })
+  press("A")
+  press("<Esc>")
+  eq(columns(), { "sol", "← high →", "fast", "256K" })
+  press("J")
+  eq(columns(), { "sol", "← medium →", "default", "128K" })
+  press("J")
+  press("J")
+  eq(selected().label, "+ Add first entry")
+  eq(entries, {})
+  press("<CR>")
+  press("<CR>")
+  press("<CR>")
+  eq(chosen, entries[1])
+  eq(picker.is_open(), false)
+end
+
 T["picker"] = function()
   local forge = require("forge")
 
@@ -1100,8 +1187,12 @@ T["navigation"] = function()
       if request.method == "host.trace.status" then callback({ level = "none", path = vim.fn.tempname() })
       elseif request.method == "session.provider.model.list" then callback({
         { id = "first", reasoning = { "low", "high" }, default_reasoning = "low" },
-        { id = "second", reasoning = { "low", "high" }, default_reasoning = "low" },
+        { id = "second", reasoning = { "low", "high" }, default_reasoning = "low",
+          context_window = { { id = "small" }, { id = "large" } }, default_context_window = "small" },
       })
+      elseif request.method == "provider.model.jumplist.get" then
+        eq(request.params.provider, "fixture_alpha")
+        callback({ { model = "second", effort = "high", service_tier = "default", context_window = "large" } })
       elseif request.method == "provider.model.pin.list" then
         eq(request.params.provider, "fixture_alpha")
         callback({ "second" })
@@ -1134,6 +1225,19 @@ T["navigation"] = function()
     end
     local success, failure = xpcall(function()
       settings.open(state, host)
+      select_field("jumplist")
+      keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
+      eq(picker._state_for_test().spec.page_list[1].id, "jumplist")
+      keymap.invoke("<Esc>", { buffer = picker._state_for_test().buf })
+      local restored = picker._state_for_test()
+      eq(picker_state.selected_field(restored.state, restored.spec).id, "jumplist")
+      keymap.invoke("<CR>", { buffer = restored.buf })
+      keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
+      assert(pending_response and not picker.is_open(), "jumplist selection did not configure the session")
+      pending_response()
+      eq({ state.session.model, state.session.effort, state.session.service_tier, state.session.context_window },
+        { "second", "high", "default", "large" })
+      pending_response = nil
       select_field("main-model")
       keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
       assert(not picker.is_open("harness-config"), "main selector did not open")

@@ -23,6 +23,8 @@ pub(super) fn handles(method: RuntimeMethod) -> bool {
             | RuntimeMethod::AgentProfileGet
             | RuntimeMethod::AgentProfileSave
             | RuntimeMethod::ProviderModelPinList
+            | RuntimeMethod::ProviderModelJumplistGet
+            | RuntimeMethod::ProviderModelJumplistSet
             | RuntimeMethod::ProviderModelPinSet
             | RuntimeMethod::HostTraceStatus
             | RuntimeMethod::HostTraceConfigure
@@ -80,6 +82,26 @@ pub(super) async fn dispatch(
         }
         RuntimeMethod::ProviderModelPinList | RuntimeMethod::ProviderModelPinSet => {
             pins(registry, request, message_sink).await
+        }
+        RuntimeMethod::ProviderModelJumplistGet | RuntimeMethod::ProviderModelJumplistSet => {
+            let root = PathBuf::from(&registry.initialize.data_root);
+            let entries = tokio::task::spawn_blocking(move || {
+                let provider = request.params["provider"]
+                    .as_str()
+                    .context("model jumplist requires provider")?;
+                let list = crate::storage::model_jumplist::ModelJumplist::new(&root, provider)?;
+                if method == RuntimeMethod::ProviderModelJumplistGet {
+                    list.load()
+                } else {
+                    list.replace(serde_json::from_value(request.params)?)
+                }
+            })
+            .await
+            .context("model jumplist storage task failed")??;
+            message_sink
+                .send_response(Response::success(request.id, entries)?)
+                .await?;
+            Ok(())
         }
         RuntimeMethod::HostTraceStatus
         | RuntimeMethod::HostTraceConfigure

@@ -28,6 +28,9 @@ pub struct TurnInput {
     /// User messages carried forward because the interrupted invocation did not confirm them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     restarted_steering: Vec<(String, String)>,
+    /// Current open questions captured when this message is submitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open_questions: Option<PendingQuestions>,
 }
 
 /// Why one turn happens.
@@ -163,6 +166,9 @@ pub struct PendingQuestions {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PendingQuestion {
     pub id: String,
+    /// Current revision required by question tools, absent for legacy plan elicitation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
     pub header: String,
     pub question: String,
     pub options: Vec<QuestionOption>,
@@ -444,6 +450,7 @@ impl TurnInput {
             child_results: Vec::new(),
             additional_check_results: Vec::new(),
             restarted_steering: Vec::new(),
+            open_questions: None,
         }
     }
 
@@ -461,12 +468,19 @@ impl TurnInput {
             child_results: results,
             additional_check_results: Vec::new(),
             restarted_steering: Vec::new(),
+            open_questions: None,
         })
     }
 
     /// Get the turn kind.
     pub fn kind(&self) -> &TurnKind {
         &self.kind
+    }
+
+    /// Refresh open decisions without changing the message's purpose or continuation rules.
+    pub fn with_open_questions(mut self, questions: PendingQuestions) -> Self {
+        self.open_questions = (!questions.questions.is_empty()).then_some(questions);
+        self
     }
 
     /// Reclassify ordinary user input without dropping restart steering or other turn context.
@@ -677,6 +691,9 @@ impl TurnInput {
         if self.pending_review.is_some() {
             parts.push(instructions::PENDING_REVIEW.into());
         }
+        if self.open_questions.is_some() {
+            parts.push(instructions::RECONCILE_QUESTIONS.into());
+        }
         for notice in &self.notices {
             parts.push(instructions::for_notice(notice));
         }
@@ -688,11 +705,18 @@ impl TurnInput {
 
     /// Write the elements that report what the user said or what happened.
     pub(crate) fn write_data(&self, writer: &mut Writer) {
+        if let Some(questions) = &self.open_questions {
+            questions.write(writer);
+        }
         for (_, text) in &self.restarted_steering {
             writer.element("steering_message", &[], text);
         }
         match self.kind.as_ref() {
-            TurnKind::PendingQuestions { questions, .. } => questions.write(writer),
+            TurnKind::PendingQuestions { questions, .. } => {
+                if self.open_questions.is_none() {
+                    questions.write(writer);
+                }
+            }
             TurnKind::StatusDiff { context, .. } => {
                 writer.open("status_diff", &[]);
                 writer.element("location", &[], &context.location);
@@ -772,6 +796,9 @@ impl PendingQuestions {
                 ("id", question.id.clone()),
                 ("header", question.header.clone()),
             ];
+            if let Some(revision) = question.revision {
+                attributes.push(("revision", revision.to_string()));
+            }
             if !question.allow_freeform {
                 attributes.push(("freeform", "false".into()));
             }

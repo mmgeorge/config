@@ -68,6 +68,8 @@ The [GitHub request and result schemas](github-schemas.md) define remote reads, 
 | `host.transport.consumed` | [host](host.md#hosttransportconsumed) | Session ID forbidden |
 | `permissions.document.open` | [shared](shared.md#permissionsdocumentopen) | Optional explicit session ID |
 | `permissions.document.save` | [shared](shared.md#permissionsdocumentsave) | Optional explicit session ID |
+| `provider.model.jumplist.get` | [shared](shared.md#providermodeljumplistget) | Optional explicit session ID |
+| `provider.model.jumplist.set` | [shared](shared.md#providermodeljumplistset) | Optional explicit session ID |
 | `provider.model.pin.list` | [shared](shared.md#providermodelpinlist) | Optional explicit session ID |
 | `provider.model.pin.set` | [shared](shared.md#providermodelpinset) | Optional explicit session ID |
 | `repository.generation` | [repository](repository.md#repositorygeneration) | Session ID forbidden |

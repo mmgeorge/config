@@ -8,6 +8,7 @@ pub mod database;
 pub(crate) mod inspection;
 pub(crate) mod layout;
 pub(crate) mod lifecycle;
+pub(crate) mod model_jumplist;
 pub(crate) mod model_pin;
 pub mod objects;
 mod observed_agent;

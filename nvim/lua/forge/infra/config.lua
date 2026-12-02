@@ -134,6 +134,9 @@
 ---@field help ForgeKeymap
 
 ---@class ForgePickerKeymapConfig
+---@field add_before ForgeKeymap
+---@field add_after ForgeKeymap
+---@field delete_entry ForgeKeymap
 ---@field help ForgeKeymap
 ---@field previous ForgeKeymap
 ---@field next ForgeKeymap
@@ -390,6 +393,9 @@ M.defaults = {
       help = "?",
     },
     picker = {
+      add_before = "B",
+      add_after = "A",
+      delete_entry = "J",
       help = "?",
       previous = { "<Up>", "s" },
       next = { "<Down>", "t" },

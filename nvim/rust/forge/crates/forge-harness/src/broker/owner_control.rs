@@ -57,6 +57,17 @@ impl HarnessBroker {
         input: ProviderInput,
         mode: PromptMode,
     ) -> Result<ProviderRequest> {
+        let input = if self.session.background.is_none() {
+            ProviderInput::new(
+                input
+                    .turn()
+                    .clone()
+                    .with_open_questions(self.questions.snapshot()?.prompt_questions()),
+            )
+            .with_attachments(input.attachments().to_vec())
+        } else {
+            input
+        };
         Ok(ProviderRequest {
             dispatch: forge_provider_api::submission::DispatchTracker::default(),
             execution_owner: None,

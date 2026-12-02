@@ -209,11 +209,13 @@ end
 ---@param catalog ForgeBackgroundModelCatalog
 ---@param model string
 ---@param thinking? string
+---@param tier? string
 ---@return ForgeBackgroundPreferences
-local function with_model(preferences, provider, catalog, model, thinking)
+local function with_model(preferences, provider, catalog, model, thinking, tier)
   local choice = preferences.models[provider] or {}
   preferences.models[provider] = choice
   choice.model, choice.thinking = model, thinking
+  if tier then choice.service_tier = tier end
   local speeds = model_options.speeds(model_options.find(catalog.models, model), catalog.capability or {})
   if not vim.tbl_contains(speeds, choice.service_tier or "default") then choice.service_tier = "default" end
   return preferences
@@ -222,8 +224,9 @@ end
 ---@param model string
 ---@param thinking? string
 ---@param back? boolean
-function BackgroundConfiguration:select_model(model, thinking, back)
-  self:save(with_model(self:preferences(), self:provider(), self.catalog, model, thinking), back)
+---@param tier? string
+function BackgroundConfiguration:select_model(model, thinking, back, tier)
+  self:save(with_model(self:preferences(), self:provider(), self.catalog, model, thinking, tier), back)
 end
 
 --- Switch the Background provider. A provider with a saved model keeps it; otherwise the
@@ -321,10 +324,11 @@ function BackgroundConfiguration:open(id)
     picker.close(false)
     require("forge.views.harness.model_picker").open({ host = self.options.host, model_list = models,
       provider = self:provider(),
+      capability = self.catalog.capability or {}, current_speed = selected and selected.service_tier,
       current_model = selected and selected.model, is_current = self.options.current, on_close = self.options.reopen,
       on_confirm = function(value)
         picker.close(false)
-        self:select_model(value.model, value.effort, true)
+        self:select_model(value.model, value.effort, true, value.service_tier)
       end })
     return true
   end

@@ -190,8 +190,11 @@ local function guide_is_last(session, block, position)
   local index = session.sequence:position(block.id)
   for next_index = index + 1, session.sequence:count() - 1 do
     local entry = session.sequence:at(next_index).entry
-    if entry.metadata.transcript_exchange ~= exchange then break end
+    local next_exchange = entry.metadata.transcript_exchange
+    if type(next_exchange) == "string" and next_exchange ~= exchange then break end
+    -- An adjacent session event has its own gutter marker at the end of the exchange.
     if entry.row_count > 0 and guide_capture(session, entry) then return false end
+    if next_exchange ~= exchange then break end
   end
   return true
 end

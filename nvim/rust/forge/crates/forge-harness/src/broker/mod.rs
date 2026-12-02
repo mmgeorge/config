@@ -3834,6 +3834,9 @@ impl HarnessBroker {
             RuntimeMethod::ProviderModelPinList | RuntimeMethod::ProviderModelPinSet => {
                 anyhow::bail!("model pins require the service coordinator")
             }
+            RuntimeMethod::ProviderModelJumplistGet | RuntimeMethod::ProviderModelJumplistSet => {
+                anyhow::bail!("model jumplists require the service coordinator")
+            }
             RuntimeMethod::SessionAgentMessageSend
             | RuntimeMethod::SessionAgentFollowup
             | RuntimeMethod::SessionAgentInterrupt

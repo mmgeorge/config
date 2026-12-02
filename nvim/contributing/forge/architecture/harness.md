@@ -686,6 +686,13 @@ operation receipts, and pending outbox in `session_question_state` in
 without the broker's execution lock. Independent SQLite connections serialize
 mutations with immediate transactions.
 
+Each foreground input captures the current open questions before provider
+submission, including their tool IDs and content revisions. The typed prompt
+places these in `pending_questions` and adds an instruction to reconcile them
+with the latest message and configuration. The assistant withdraws decisions
+that have become unnecessary while retaining questions that still need
+information or authorization. An empty snapshot clears an earlier reminder.
+
 The question picker owns unsubmitted answer drafts by session, question identity,
 and content revision. Confirming an intermediate answer advances locally; confirming
 the last unanswered question submits `session.question.answer_batch`. The owner

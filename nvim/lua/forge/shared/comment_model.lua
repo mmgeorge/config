@@ -279,11 +279,9 @@ function M.attach(options)
       local model = model_options.find(models, selected.model)
       if model then model.selected_reasoning = model_options.thinking(model, selected.effort) end
       model_picker.open({ host = host, model_list = models, provider = provider, current_model = selected.model,
+        capability = state.capability, current_speed = selected.service_tier,
         hide_context = true, is_current = current, on_confirm = function(value)
-          local tier = selection(models).service_tier or "default"
-          local speeds = model_options.speeds(model_options.find(models, value.model), state.capability)
-          select_values({ model = value.model, effort = value.effort,
-            service_tier = vim.tbl_contains(speeds, tier) and tier or "default" })
+          select_values({ model = value.model, effort = value.effort, service_tier = value.service_tier })
         end })
     end, state)
   end

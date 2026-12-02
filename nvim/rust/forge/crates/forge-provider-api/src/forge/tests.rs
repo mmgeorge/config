@@ -2,6 +2,58 @@ use super::*;
 use crate::approval::ApprovalMode;
 use crate::input::{PromptInput, QuestionReply, QuestionReplyOption, QuestionReplyResponse};
 
+#[test]
+fn open_questions_carry_current_revision_and_reconciliation_instructions() {
+    let input = TurnInput::user(PromptInput::Text("Check editing is on now.".into()))
+        .with_open_questions(PendingQuestions {
+            questions: vec![PendingQuestion {
+                id: "question:0".into(),
+                revision: Some(3),
+                header: "Enable editing".into(),
+                question: "Enable <forge>?".into(),
+                options: Vec::new(),
+                allow_freeform: true,
+                answer: None,
+            }],
+        });
+    for channel in [
+        ContextChannel::DeveloperMessage,
+        ContextChannel::UserMessage,
+    ] {
+        let blocks = render(&TurnContext::default(), &input, channel);
+        assert!(blocks.lead.contains("Use question_withdraw"));
+        assert!(
+            blocks
+                .lead
+                .contains("required information or authorization is still missing")
+        );
+        assert!(
+            blocks
+                .lead
+                .contains("does not itself answer a question or grant permission")
+        );
+        let evidence = if channel == ContextChannel::DeveloperMessage {
+            assert!(!blocks.lead.contains("question:0"));
+            &blocks.user
+        } else {
+            &blocks.lead
+        };
+        assert!(evidence.contains("id=\"question:0\""));
+        assert!(evidence.contains("revision=\"3\""));
+        assert!(evidence.contains("Enable &lt;forge>?"));
+    }
+    let cleared = input.with_open_questions(PendingQuestions {
+        questions: Vec::new(),
+    });
+    let blocks = render(
+        &TurnContext::default(),
+        &cleared,
+        ContextChannel::DeveloperMessage,
+    );
+    assert!(!blocks.lead.contains("question_withdraw"));
+    assert!(!blocks.user.contains("pending_questions"));
+}
+
 /// Keep generated instructions, captured evidence, and the user's request in their own channels.
 #[test]
 fn status_diff_separates_instruction_from_captured_context() {

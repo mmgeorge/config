@@ -69,6 +69,10 @@ pub enum RuntimeMethod {
     SettingsImportPreview,
     #[serde(rename = "settings.import.apply")]
     SettingsImportApply,
+    #[serde(rename = "provider.model.jumplist.get")]
+    ProviderModelJumplistGet,
+    #[serde(rename = "provider.model.jumplist.set")]
+    ProviderModelJumplistSet,
     #[serde(rename = "provider.model.pin.list")]
     ProviderModelPinList,
     #[serde(rename = "provider.model.pin.set")]
