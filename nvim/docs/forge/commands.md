@@ -745,7 +745,9 @@ including captured formatter, command, child-agent, and external edits. Its file
 line counts, hunks, and raw-diff action all use that saved comparison. Opening a file
 navigates to the live file, whose contents may have changed since capture.
 File Undo restores the recorded working-tree versions. It does not roll back staging,
-and staging or unstaging unchanged bytes does not count as an edit.
+and staging or unstaging unchanged bytes does not count as an edit. A staged-only
+file restored from its Git blob can use Git's line endings instead of its previous
+working-tree line endings.
 The raw diff opens in a separate read-only tab when the transcript window is
 protected. Press `q` in that diff to return to the transcript.
 

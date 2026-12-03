@@ -41,7 +41,7 @@ pub struct CheckpointRecord {
     pub deleted: Vec<String>,
     /// Non-default checkout conversion sampled for baseline paths.
     pub checkout: BTreeMap<String, CheckoutRule>,
-    /// LFS, binary, and special-file paths excluded from capture and restoration.
+    /// LFS paths, binary files detected during raw capture, and special files.
     #[serde(default)]
     pub excluded: BTreeSet<String>,
     /// Time at which capture completed.
@@ -53,7 +53,7 @@ pub struct CheckpointRecord {
 pub struct RetainedSources {
     /// Leased object repository for the tree and all referenced blobs.
     pub repository: PathBuf,
-    /// Verified Git-backed overrides, with their physical mode and checkout recipe.
+    /// Git-backed overrides, with their physical mode and checkout recipe.
     pub files: BTreeMap<String, BaseFile>,
 }
 

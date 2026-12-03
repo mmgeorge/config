@@ -37,7 +37,7 @@ struct CachedCheckpoint {
     complete: bool,
 }
 
-/// Cache only positively verified byte representations, never a guess from index status.
+/// Remember the captured content reference alongside the file's metadata.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct VerifiedReference {
     stamp: crate::storage::objects::FileStamp,
@@ -335,9 +335,6 @@ impl GitCheckpoint {
             Default::default()
         };
         let prior_refs = previous.as_ref().map_or(&disk_cache, |p| &p.references);
-        let verifier = (!inventory.staged.is_empty())
-            .then(|| forge_git::checkpoint::StagedVerifier::open(&self.workspace))
-            .transpose()?;
         let mut references = BTreeMap::new();
         let mut git_files = BTreeMap::new();
         let mut file = Vec::new();
@@ -394,26 +391,19 @@ impl GitCheckpoint {
                 .filter(|base| base.mode == mode && base.checkout.unsupported.is_none());
             if metadata.is_file()
                 && (prior_refs.contains_key(relative) || inventory.staged.contains_key(relative))
+                && let Some(stamp) =
+                    crate::storage::objects::source_stamp_from_metadata(&path, &metadata)?
             {
                 use super::manifest::Content;
-                let stamp = crate::storage::objects::source_stamp(&path)?;
-                let verified =
+                let content =
                     if let Some(saved) = prior_refs.get(relative).filter(|r| r.stamp == stamp) {
                         Some(saved.file.clone())
-                    } else if let Some((verifier, staged)) =
-                        verifier.as_ref().zip(inventory.staged.get(relative))
-                    {
-                        verifier
-                            .verify(staged, &self.workspace, &path, mode, &mut check)?
-                            .filter(|_| {
-                                crate::storage::objects::source_stamp(&path)
-                                    .is_ok_and(|after| after == stamp)
-                            })
-                            .map(Content::Git)
+                    } else if let Some(staged) = inventory.staged.get(relative) {
+                        staged.unchanged_blob(&metadata, mode)?.map(Content::Git)
                     } else {
                         None
                     };
-                if let Some(mut content) = verified {
+                if let Some(mut content) = content {
                     source.push((path.clone(), stamp.clone()));
                     match &mut content {
                         Content::Git(blob) => {

@@ -44,105 +44,36 @@ pub struct CheckpointInventory {
     pub base: BTreeMap<String, BaseFile>,
     /// Changed paths and non-LFS conversions requiring raw capture.
     pub candidate: BTreeSet<String>,
-    /// Stage-zero blobs for staged-only regular files, subject to byte verification.
-    pub staged: BTreeMap<String, StagedBlob>,
+    /// Stage-zero blobs for staged-only regular files without non-EOL checkout conversions.
+    pub staged: BTreeMap<String, StagedSource>,
     /// Paths outside checkpoint ownership because their filter is Git LFS.
     pub excluded: BTreeSet<String>,
     /// Baseline spellings replaced by case-only renames on Windows.
     pub missing: BTreeSet<String>,
 }
 
-/// Identifies an index blob without treating Git's clean status as byte equality.
+/// Associates a stage-zero blob with the working-file metadata observed after status.
 #[derive(Debug, Eq, PartialEq)]
-pub struct StagedBlob(gix::ObjectId);
+pub struct StagedSource {
+    object: gix::ObjectId,
+    observed: crate::snapshot::MetadataStamp,
+}
 
-/// Share object lookup and pack decoding across first observations in one capture.
-pub struct StagedVerifier(gix::Repository);
-
-impl StagedVerifier {
-    /// Open the source repository once per inventory.
-    pub fn open(root: &Path) -> Result<Self> {
-        Ok(Self(gix::open(root)?))
-    }
-
-    /// Certify the exact physical representation, not just equality after Git's clean filter.
-    pub fn verify(
+impl StagedSource {
+    /// Use the canonical index bytes if the observed regular file has not changed.
+    pub fn unchanged_blob(
         &self,
-        staged: &StagedBlob,
-        root: &Path,
-        path: &Path,
+        metadata: &std::fs::Metadata,
         mode: u32,
-        check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<BaseFile>> {
-        let mut source = BaseFile {
-            object_id: staged.0.to_string(),
-            checkout: CheckoutRule::default(),
-            mode,
-        };
-        let input = std::fs::File::open(path)?;
-        let length = input.metadata()?.len();
-        let size = self.0.find_header(staged.0)?.size();
-        if length < size || length > size.saturating_mul(2) {
-            return Ok(None);
-        }
-        source.checkout.crlf = length > size;
-        let mut compare = PhysicalComparison {
-            input,
-            remaining: length,
-            matches: true,
-            sniff: 8192,
-            check,
-        };
-        if size <= 8 * 1024 * 1024 {
-            let blob = self.0.find_blob(staged.0)?;
-            let mut converted = Vec::new();
-            let physical = if source.checkout.crlf
-                && gix::filter::plumbing::eol::convert_to_worktree(
-                    &blob.data,
-                    gix::filter::plumbing::eol::AttributesDigest::TextCrlf,
-                    &mut converted,
-                    Default::default(),
-                )? {
-                &converted
-            } else {
-                &blob.data
-            };
-            compare.write_all(physical)?;
-        } else {
-            write_blob(root, &source, &mut compare)?;
-        }
-        Ok((compare.matches && compare.remaining == 0).then_some(source))
-    }
-}
-
-struct PhysicalComparison<'a> {
-    input: std::fs::File,
-    remaining: u64,
-    matches: bool,
-    sniff: usize,
-    check: &'a mut dyn FnMut() -> Result<()>,
-}
-
-impl Write for PhysicalComparison<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let mut buffer = [0; 65536];
-        for expected in bytes.chunks(buffer.len()) {
-            (self.check)().map_err(std::io::Error::other)?;
-            let count = expected.len();
-            if !self.matches || count as u64 > self.remaining {
-                self.matches = false;
-                break;
-            }
-            self.input.read_exact(&mut buffer[..count])?;
-            let probe = self.sniff.min(count);
-            self.matches = expected == &buffer[..count] && !buffer[..probe].contains(&0);
-            self.sniff -= probe;
-            self.remaining -= count as u64;
-        }
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+        Ok(
+            (metadata.is_file() && crate::snapshot::metadata_stamp(metadata)? == self.observed)
+                .then(|| BaseFile {
+                    object_id: self.object.to_string(),
+                    checkout: CheckoutRule::default(),
+                    mode,
+                }),
+        )
     }
 }
 
@@ -335,20 +266,31 @@ pub fn inventory(
         .iter()
         .map(|entry| path_key(entry.path.raw()))
         .collect::<BTreeSet<_>>();
-    let staged = signature
+    let mut staged = signature
         .paths
         .iter()
-        .filter_map(|entry| {
-            use crate::snapshot::{ChangeKind, PathState};
-            let PathState::Tracked { index, .. } = &entry.state else {
+        .zip(&signature.observation)
+        .filter_map(|(entry, observation)| {
+            use crate::snapshot::{ChangeKind, PathState, WorktreeStamp};
+            let (PathState::Tracked { index, .. }, WorktreeStamp::File(observed)) =
+                (&entry.state, observation)
+            else {
                 return None;
             };
             (entry.staged != ChangeKind::Unchanged
                 && entry.unstaged == ChangeKind::Unchanged
                 && matches!(index.mode, 0o100644 | 0o100755))
-            .then(|| (path_key(entry.path.raw()), StagedBlob(index.object)))
+            .then(|| {
+                (
+                    path_key(entry.path.raw()),
+                    StagedSource {
+                        object: index.object,
+                        observed: observed.clone(),
+                    },
+                )
+            })
         })
-        .collect();
+        .collect::<BTreeMap<_, _>>();
     let paths = base
         .keys()
         .chain(candidate.iter())
@@ -387,8 +329,12 @@ pub fn inventory(
             excluded.insert(path.clone());
             candidate.remove(path);
             base.remove(path);
+            staged.remove(path);
             continue;
         };
+        if rule.unsupported.is_some() {
+            staged.remove(path);
+        }
         if let Some(file) = base.get_mut(path) {
             if rule.unsupported.is_some() || (cfg!(windows) && file.mode == 0o120000) {
                 candidate.insert(path.clone());

@@ -424,6 +424,29 @@ pub(crate) fn source_stamp(path: &Path) -> Result<FileStamp> {
     }
 }
 
+/// Stamp the same regular-file metadata used to select a staged source.
+pub(crate) fn source_stamp_from_metadata(
+    path: &Path,
+    metadata: &fs::Metadata,
+) -> Result<Option<FileStamp>> {
+    let observed = file_stamp(metadata)?;
+    #[cfg(unix)]
+    {
+        let _ = path;
+        Ok(Some(observed))
+    }
+    #[cfg(not(unix))]
+    {
+        let stamp = source_stamp(path)?;
+        let mut metadata_stamp = stamp.clone();
+        #[cfg(windows)]
+        {
+            metadata_stamp.identity = None;
+        }
+        Ok((metadata_stamp == observed).then_some(stamp))
+    }
+}
+
 fn handle_stamp(file: &fs::File) -> Result<FileStamp> {
     #[allow(unused_mut)]
     let mut stamp = file_stamp(&file.metadata()?)?;

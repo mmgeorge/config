@@ -102,9 +102,9 @@ async fn pinned_base_survives_source_rewrite_and_gc() -> Result<()> {
     Ok(())
 }
 
-/// Record the conversion when the native blob reproduces the exact CRLF working file.
+/// Reference the staged blob as-is even when the working file has CRLF endings.
 #[tokio::test]
-async fn staged_checkpoint_keeps_converted_worktree_bytes() -> Result<()> {
+async fn staged_checkpoint_uses_canonical_line_endings() -> Result<()> {
     let repository = repository();
     let root = repository.path();
     let data = tempfile::tempdir()?;
@@ -122,10 +122,42 @@ async fn staged_checkpoint_keeps_converted_worktree_bytes() -> Result<()> {
         .retained
         .as_ref()
         .and_then(|r| r.files.get("tracked.txt"))
-        .context("reproducible conversion must be recorded as a native reference")?;
-    assert!(file.checkout.crlf);
+        .context("staged content must be recorded as a native reference")?;
+    assert_eq!(file.checkout, Default::default());
+    assert!(!record.file.iter().any(|file| file.path == "tracked.txt"));
     assert_eq!(
         record.read(&store.objects, "tracked.txt")?.as_deref(),
+        Some(b"staged with CRLF\n".as_slice())
+    );
+    Ok(())
+}
+
+/// Keep the physical encoding when a checkout conversion changes more than line endings.
+#[tokio::test]
+async fn staged_checkpoint_preserves_worktree_encoding() -> Result<()> {
+    let repository = repository();
+    let root = repository.path();
+    let data = tempfile::tempdir()?;
+    let objects = ObjectStore::open(data.path())?;
+    fs::write(
+        root.join(".gitattributes"),
+        "tracked.txt working-tree-encoding=ISO-8859-1\n",
+    )?;
+    git(root, &["add", ".gitattributes"]);
+    let content = b"caf\xe9\n";
+    fs::write(root.join("tracked.txt"), content)?;
+    git(root, &["add", "tracked.txt"]);
+    let record = GitCheckpoint::new(root)
+        .capture(
+            &objects,
+            &Arc::new(RepositoryStore::default()),
+            "encoding",
+            1,
+        )
+        .await?;
+    assert!(record.file.iter().any(|file| file.path == "tracked.txt"));
+    assert_eq!(
+        record.read(&objects, "tracked.txt")?.as_deref(),
         Some(content.as_slice())
     );
     Ok(())
