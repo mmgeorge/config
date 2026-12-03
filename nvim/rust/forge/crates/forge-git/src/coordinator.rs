@@ -512,10 +512,17 @@ impl MutationCoordinator {
 
     /// Closes admission and requests cancellation without releasing running or abandoned scopes.
     pub fn close(&self) -> Vec<OperationId> {
+        self.close_except(&[])
+    }
+
+    /// Reject new writes and cancel all but the reservations owned by the draining Status journals.
+    pub fn close_except(&self, retained: &[OperationId]) -> Vec<OperationId> {
         let mut state = self.state.lock().expect("mutation coordinator lock");
         state.closed = true;
-        for operation in state.operations.values_mut() {
-            request_cancellation(operation);
+        for (id, operation) in &mut state.operations {
+            if !retained.contains(id) {
+                request_cancellation(operation);
+            }
         }
         self.changed.send_replace(());
         state

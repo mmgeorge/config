@@ -36,6 +36,7 @@ struct HostInitialize {
     protocol_version: u32,
     recovery_directory: Option<PathBuf>,
     status_ignored_directory: Option<PathBuf>,
+    status_exit_log: Option<PathBuf>,
     git_config_cache_path: Option<PathBuf>,
     #[serde(default)]
     status_delivery_timing: bool,
@@ -275,6 +276,10 @@ struct ReviewCommentParams {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum StatusRequest {
+    Commit {
+        document: DocumentId,
+        message: String,
+    },
     LineCounts {
         document: DocumentId,
         files: Vec<forge_status::protocol::CountTarget>,
@@ -803,6 +808,15 @@ impl HostRouter {
             RoutedMethod::RepositoryStatusDocument => {
                 let params = serde_json::from_value(request.params)?;
                 let result = match params {
+                    StatusRequest::Commit { document, message } => {
+                        let outcome = self.host.status.commit_message(&document, message).await?;
+                        let mut result = crate::runtime::repository_write::outcome_value(&outcome);
+                        match self.host.status.refresh(&document).await {
+                            Ok(patch) => result["patch"] = serde_json::to_value(patch)?,
+                            Err(error) => result["refresh_error"] = format!("{error:#}").into(),
+                        }
+                        result
+                    }
                     StatusRequest::Local { document, filename } => {
                         ensure!(
                             filename.is_absolute(),
@@ -1495,6 +1509,12 @@ impl HostRouter {
             ensure!(
                 directory.is_absolute(),
                 "Status ignored directory must be an absolute path"
+            );
+        }
+        if let Some(path) = initialize.status_exit_log {
+            ensure!(
+                path.is_absolute(),
+                "Status exit log must be an absolute path"
             );
         }
         let mut subscription = self

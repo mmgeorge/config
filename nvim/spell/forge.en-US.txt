@@ -116,3 +116,5 @@ rc
 rcs
 
 fileurl
+
+commitmsg

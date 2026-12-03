@@ -11,10 +11,11 @@ has no subject. Entering a merge releases this view's generation request and
 invalidates late results. Refocus does not build a diff excerpt or start
 automatic generation while the merge is pending.
 
-The Git editor bridge checks for `MERGE_HEAD` beside the actual `COMMIT_EDITMSG`
-after Git runs `prepare-commit-msg`. It leaves the editor buffer as Git prepared
-it rather than reconstructing it from the preview or applying a cached draft.
-Explicit regeneration remains available.
+Status `cc` opens an editor-local `gitcommit` draft without reserving the index.
+For a merge it reads the full worktree-local `MERGE_MSG` named by the Status
+context. Explicit regeneration remains available. Git runs `prepare-commit-msg`
+and the other configured hooks only after submission, so a hook can change or
+reject the submitted text. Amend still uses Git's interactive editor bridge.
 
 HEAD generation includes tracked changes and untracked files, staged generation compares the index with HEAD, and amend generation reads the latest commit's old and new objects. All three, and PR descriptions, use one native diff and excerpt formatter. Ignored paths and `filter=lfs` paths are excluded before any content is read. Other binary and unsupported sources keep an inventory entry without an excerpt.
 
@@ -58,10 +59,12 @@ Overloads are never paired by position, and ambiguous matches keep body excerpts
 
 ## Temporary generation
 
-The commit editor borrows the invoking Status window. Once Git finishes, success
-and abort restore the Status buffer before deleting the console; dismissing a Git
-failure follows the same order. Deleting a displayed console first can close the
-borrowed window and its tab, leaving no destination for restoration.
+The draft borrows the Status window. Submit captures its text once, queues the
+commit on the document request queue and restores Status without waiting for
+hooks. Later stage inputs capture their displayed targets immediately and run
+after the commit and its Status refresh. The host gives the commit a worktree
+writer reservation, but captures no HEAD or index precondition. Git commits
+the index it sees at execution. Aborting an unsubmitted draft never starts Git.
 
 `HarnessService.generate_text` runs commit and PR text generation through the shared temporary-generation lifecycle. Each request captures worktree identity, branch, HEAD, and recent reachable commit messages, then supplies the prepared evidence to a fresh provider conversation. It never resumes or appends to the interactive conversation.
 

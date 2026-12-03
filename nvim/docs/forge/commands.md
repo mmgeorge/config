@@ -140,6 +140,12 @@ its selection covers all eligible changes, even when queued behind another
 write. Forge checks that coverage when it runs the command. File, hunk, and
 Visual selections never become whole-worktree operations.
 
+Quitting Neovim does not wait for Status stage, unstage or submitted commit actions. If the
+host has accepted them, it finishes them in worktree queue order after the
+editor exits. Requests still waiting in the editor are not accepted writes.
+Check the previous editor's `startup-<pid>.jsonl` for `status.detached.settled`
+and its `success` and `exit_code` fields. An explicit host stop is not a handoff.
+
 ### Stashes
 
 The **Stashes** section appears when the repository has a saved Git stash and
@@ -294,9 +300,13 @@ their source view preserves that historical comparison after worktree edits.
 
 During a merge, **About** shows the subject Git prepared for this worktree.
 Forge skips automatic AI generation, even after you resolve all conflicts.
-Opening the commit editor preserves Git's full message, including changes
-made by `prepare-commit-msg`. Press `Ctrl-A` in the editor only if you want
-an AI rewrite.
+`cc` opens a local draft immediately, even while staging is in progress.
+During a merge it starts with the worktree's full `MERGE_MSG`. Press `Ctrl-A`
+only if you want an AI rewrite. `Ctrl-C Ctrl-C` queues the message and takes
+you straight back to Status. Earlier staging goes into this commit and later
+staging waits for it. Forge doesn't check the staged files again before
+committing. Git's hooks still run and can change or reject the message.
+`Ctrl-Q` closes an unsubmitted draft without touching Git.
 
 Automatic About drafts use only staged changes when any exist. With no staged
 changes, they use unstaged tracked changes and untracked files, excluding ignored

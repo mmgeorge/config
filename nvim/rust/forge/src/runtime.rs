@@ -99,10 +99,26 @@ impl ForgeRuntime {
 
     /// Quiesces Harness, closes shared read admission, and reports owners remaining at the deadline.
     pub async fn shutdown(&self) -> Result<()> {
+        self.editor_disconnected(None).await
+    }
+
+    /// Keep repository workers available for journal-owned writes after an editor disconnects.
+    pub(crate) async fn editor_disconnected(
+        &self,
+        exit_log: Option<&std::path::Path>,
+    ) -> Result<()> {
         self.writes.close();
         self.generation.close();
         self.text.close();
-        self.status.close_all();
+        let tickets = if exit_log.is_some() {
+            let tickets = self.status.close_for_editor_exit().await;
+            let retained = tickets.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+            self.repositories.writes.close_except(&retained);
+            tickets
+        } else {
+            self.status.close_all();
+            Vec::new()
+        };
         self.sources.close_all();
         self.walkthrough.close_all();
         self.notifications.close_all();
@@ -111,8 +127,49 @@ impl ForgeRuntime {
         let deadline = tokio::time::Instant::now() + SHUTDOWN_DEADLINE;
         self.review.close();
         self.github.close();
-        let harness = self.harness.shutdown(SHUTDOWN_DEADLINE).await;
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let (harness, receipts) = tokio::join!(self.harness.shutdown(SHUTDOWN_DEADLINE), async {
+            let Some(path) = exit_log else { return Ok(()) };
+            let mut reported = Ok(());
+            for (id, ticket) in tickets {
+                use std::io::Write;
+                let result = ticket.finish().await;
+                let success = result.as_ref().is_ok_and(|outcome| {
+                    outcome.settlement_diagnostic.is_none()
+                        && (outcome.settled.is_some() || outcome.affected.is_empty())
+                        && outcome
+                            .target
+                            .iter()
+                            .all(|t| t.completion == forge_git::writer::TargetCompletion::Completed)
+                });
+                let exit_code = result.as_ref().ok().and_then(|outcome| {
+                    outcome
+                        .target
+                        .iter()
+                        .find_map(|t| t.exit_code.filter(|code| *code != 0))
+                });
+                let line = serde_json::json!({"event":"status.detached.settled","host_pid":std::process::id(),
+                    "operation":id.value(),"success":success,"exit_code":exit_code});
+                // A failed receipt must not skip the remaining accepted writes.
+                let written = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(path)
+                    .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()));
+                if let Err(error) = written {
+                    reported = Err(anyhow::anyhow!("record detached Status result: {error}"));
+                } else if !success && reported.is_ok() {
+                    reported = Err(anyhow::anyhow!(
+                        "detached Status operation {} did not complete successfully",
+                        id.value()
+                    ));
+                }
+            }
+            reported
+        });
+        let remaining = if exit_log.is_some() {
+            SHUTDOWN_DEADLINE
+        } else {
+            deadline.saturating_duration_since(tokio::time::Instant::now())
+        };
         self.diff.close();
         let (report, unfinished_analysis, storage, remote, review, issues, generation, text) = tokio::join!(
             self.repositories.shutdown(remaining),
@@ -153,6 +210,6 @@ impl ForgeRuntime {
             generation.err(),
             text.err()
         );
-        Ok(())
+        receipts
     }
 }

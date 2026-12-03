@@ -23,6 +23,8 @@ pub struct ContextCommit {
 /// Worktree-local merge state for the Status About preview.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct MergeContext {
+    /// Private worktree message file used to seed a local draft without running Git.
+    pub message_path: PathBuf,
     /// First non-comment message line, absent when Git has no draft subject.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
@@ -291,11 +293,14 @@ fn merge_context(
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) => ensure!(metadata.is_file(), "MERGE_MSG must be a regular file"),
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Ok(Some(MergeContext { subject: None }));
+            return Ok(Some(MergeContext {
+                message_path: path,
+                subject: None,
+            }));
         }
         Err(error) => return Err(error).context("inspect MERGE_MSG"),
     }
-    let mut reader = BufReader::new(File::open(path).context("open MERGE_MSG")?);
+    let mut reader = BufReader::new(File::open(&path).context("open MERGE_MSG")?);
     let config = repository.config_snapshot();
     let prefix = config
         .string("core.commentString")
@@ -314,7 +319,10 @@ fn merge_context(
             .context("read MERGE_MSG subject")?
             == 0
         {
-            return Ok(Some(MergeContext { subject: None }));
+            return Ok(Some(MergeContext {
+                message_path: path,
+                subject: None,
+            }));
         }
         if line.starts_with(prefix) || line.iter().all(u8::is_ascii_whitespace) {
             continue;
@@ -323,6 +331,7 @@ fn merge_context(
             .trim()
             .replace(['\r', '\0'], " ");
         return Ok(Some(MergeContext {
+            message_path: path,
             subject: Some(subject),
         }));
     }
@@ -435,7 +444,10 @@ mod tests {
         assert!(service.collect(root.to_owned()).await?.merge.is_none());
         assert_eq!(
             service.collect(linked.clone()).await?.merge,
-            Some(MergeContext { subject: None })
+            Some(MergeContext {
+                message_path: admin.join("MERGE_MSG"),
+                subject: None
+            })
         );
         std::fs::write(
             admin.join("MERGE_MSG"),
@@ -444,6 +456,7 @@ mod tests {
         assert_eq!(
             service.collect(linked.clone()).await?.merge,
             Some(MergeContext {
+                message_path: admin.join("MERGE_MSG"),
                 subject: Some("Merge topic".into())
             })
         );

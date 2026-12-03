@@ -327,7 +327,7 @@ T["exit_admission"] = function()
   client.host_start(function(_, problem) assert(not problem, problem) initialized = true end)
   wait_until(function() return initialized end, "host did not initialize")
   client.host_stop(nil, function()
-    -- Completion runs inside the exit wait, after normal draining has cleared.
+    -- A late completion must not start another host after editor exit.
     client.host_start(function(result, problem, detail)
       assert(result == nil and problem == "Forge host is exiting")
       restart_rejected = detail.code == "not_admitted"
@@ -339,7 +339,8 @@ T["exit_admission"] = function()
   end)
   assert(client._client.process ~= nil, "ordinary runtime stop became synchronous")
   vim.api.nvim_exec_autocmds("VimLeavePre", { group = "ForgeClient" })
-  assert(client._client.process == nil and not client._client.draining, "exit returned before collection")
+  assert(client._client.process and client._client.draining, "editor waited for explicit stop")
+  wait_until(function() return not client._client.process end, "explicit stop did not collect the host")
   assert(restart_rejected and request_rejected, "exit callback admitted replacement work")
   assert(launch_count == 1 and shutdown_count == 1, "already-draining exit relaunched or repeated shutdown")
 end

@@ -1405,6 +1405,27 @@ function M.open(options)
         is_alive = function() return state.active and host_current(state) end,
         refresh_status = function() M.refresh(state) end,
         context_info = function() return state.context and state.context.info end,
+        submit_commit = function(message)
+          request(state, { operation = "commit", document = document, message = message }, function(result, failure)
+            if not result or failure then notice(failure or "Missing commit receipt") return end
+            if not result.success then
+              local details = {}
+              for _, target in ipairs(result.target or {}) do
+                if target.diagnostic then details[#details + 1] = target.diagnostic end
+              end
+              notice("Git commit failed: " .. table.concat(details, "\n"))
+            elseif state.context then
+              state.context.clear_about()
+            end
+            if result.settlement_diagnostic then notice(result.settlement_diagnostic) end
+            if result.refresh_error then notice(result.refresh_error) M.refresh(state) return end
+            if type(result.patch) == "table" then
+              M.apply_update(state, { document = document, delta = result.patch, body = {}, phase = "settled",
+                operation_id = result.operation_id })
+            end
+            if state.context then state.context.refresh() end
+          end)
+        end,
         context = function() return state.context end,
       }))
       handler.walkthrough = function()

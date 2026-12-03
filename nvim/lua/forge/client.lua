@@ -382,16 +382,15 @@ local function session_fail_initialization(client, failure)
   end
 end
 
----Keep the event loop alive until normal shutdown collects the host, without admitting replacement work.
+---Stop editor admission. Closing stdin hands accepted Status writes back to the host.
 local function host_stop_for_exit()
   exiting = true
-  local stopped = false
-  M.host_stop(nil, function() stopped = true end)
-  if stopped then return end
-  local collection_timeout_ms = vim.fn.has("win32") == 1
-    and host_windows_collection_timeout_ms or host_unix_collection_timeout_ms
-  if not vim.wait(host_drain_timeout_ms + collection_timeout_ms, function() return stopped end) then
-    notifications.error("Forge exit exceeded its drain and process collection deadlines; shutdown completion is unknown", "Forge")
+  local client = host_state()
+  if client.process and not client.draining then
+    client.draining = true
+    client.stop_reason = "Forge editor exited"
+    local ok, failure = pcall(client.process.write, client.process, nil)
+    if not ok then require("forge.startup_log").write("host.disconnect.error", { error = tostring(failure) }) end
   end
 end
 
@@ -889,6 +888,7 @@ local function host_send_initialize(callback)
     status_ignored_directory = vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "status-ignored"),
     git_config_cache_path = require("forge.git_config_cache").path(),
     status_delivery_timing = perf.enabled("diff") or nil,
+    status_exit_log = require("forge.startup_log").path(),
   }))
   if not ok then
     client.pending[id] = nil
@@ -917,6 +917,7 @@ local function host_spawn(binary, callback, launch_token, lease)
   local spawn_started
   local first_stdout = false
   local options = {
+    detach = true,
     text = true,
     stdin = true,
     stdout = function(_, data)
@@ -985,7 +986,7 @@ local function host_spawn(binary, callback, launch_token, lease)
     dispatch = host_dispatch_message,
     consumed = function(bytes, frames)
       consumed_bytes, consumed_frames = consumed_bytes + bytes, consumed_frames + frames
-      if generation ~= host_state().generation or not client.process then return end
+      if exiting or generation ~= host_state().generation or not client.process then return end
       client.process:write(protocol.encode_request(0, "host.transport.consumed", {
         bytes = consumed_bytes, frames = consumed_frames,
       }))

@@ -112,6 +112,7 @@ impl Default for MutationStore {
 
 #[derive(Default)]
 pub(crate) struct WorktreeJournal {
+    commits: std::collections::BTreeMap<OperationId, watch::Receiver<Option<Arc<WriteOutcome>>>>,
     confirmed: HashMap<RepositoryPath, ObservedPath>,
     confirmed_source: HashMap<RepositoryPath, SourceVersion>,
     head_source: HashMap<RepositoryPath, SourceVersion>,
@@ -1127,6 +1128,10 @@ impl StatusService {
             .clone();
         let mut state = journal.lock().await;
         ensure!(
+            !self.closed.load(std::sync::atomic::Ordering::Acquire),
+            "status service is closed"
+        );
+        ensure!(
             state.pending.len() < 64,
             "status operation admission is full"
         );
@@ -2022,6 +2027,88 @@ impl StatusService {
         };
         let _ = self.mutation.event.send(Arc::new(update));
         Ok(())
+    }
+
+    /// Close document admission and collect independent completion receivers in journal order.
+    pub async fn close_for_editor_exit(&self) -> Vec<(OperationId, StatusOperationTicket)> {
+        self.close_all();
+        let journals: Vec<_> = self
+            .mutation
+            .worktree
+            .lock()
+            .expect("status journal lock")
+            .values()
+            .cloned()
+            .collect();
+        let mut tickets = Vec::new();
+        for journal in journals {
+            let state = journal.lock().await;
+            tickets.extend(
+                state
+                    .commits
+                    .iter()
+                    .map(|(id, rx)| (*id, StatusOperationTicket::Pending(rx.clone()))),
+            );
+            tickets.extend(state.pending.iter().map(|p| {
+                (
+                    p.operation,
+                    StatusOperationTicket::Pending(p.completion.subscribe()),
+                )
+            }));
+        }
+        tickets
+    }
+
+    /// Queue the submitted message against the index left by earlier writers.
+    pub async fn commit_message(
+        &self,
+        document: &DocumentId,
+        message: String,
+    ) -> Result<Arc<WriteOutcome>> {
+        let owner = self.get(document)?;
+        let repository = {
+            let doc = owner.lock().await;
+            ensure!(
+                doc.comparison.is_none(),
+                "comparison documents are read-only"
+            );
+            Arc::clone(&doc.repository)
+        };
+        let mut state = self.lock_mutations(&repository).await?;
+        ensure!(
+            !self.closed.load(std::sync::atomic::Ordering::Acquire),
+            "status service is closed"
+        );
+        let preceding: Vec<_> = state
+            .pending
+            .iter()
+            .map(|p| StatusOperationTicket::Pending(p.completion.subscribe()))
+            .collect();
+        let intent = self
+            .writer
+            .reserve(Arc::clone(&repository), GitWriteAction::Commit { message })?;
+        let operation = intent.operation();
+        let ticket = self.writer.submit(intent)?;
+        let (sender, receiver) = watch::channel(None);
+        state.commits.insert(operation, receiver.clone());
+        drop(state);
+        let service = self.clone();
+        tokio::spawn(async move {
+            let result = ticket.finish().await;
+            // A commit can finish before the preceding Status projection is published.
+            // Let that publication finish before reconciling the document to the new HEAD.
+            for entry in preceding {
+                let _ = entry.finish().await;
+            }
+            if let Ok(outcome) = result {
+                sender.send_replace(Some(outcome));
+            }
+            service.writer.acknowledge(operation);
+            if let Ok(mut state) = service.lock_mutations(&repository).await {
+                state.commits.remove(&operation);
+            }
+        });
+        StatusOperationTicket::Pending(receiver).finish().await
     }
 
     async fn drain_mutations(&self, journal: Arc<AsyncMutex<WorktreeJournal>>) {

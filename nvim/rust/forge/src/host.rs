@@ -252,6 +252,12 @@ impl ConnectionHost {
             .params
             .get("status_ignored_directory")
             .cloned();
+        let exit_log = initialize
+            .request
+            .params
+            .get("status_exit_log")
+            .and_then(|path| path.as_str())
+            .map(std::path::PathBuf::from);
         let mut response = handshake_response(initialize, &self.router)?;
         if response.error().is_none()
             && let Some(directory) = recovery_directory.filter(|value| !value.is_null())
@@ -349,6 +355,33 @@ impl ConnectionHost {
             }
             ending = self.read_requests(&mut input, &sink) => (ending, Some(writer)),
         };
+        if let Some(log) = exit_log
+            && !matches!(ending, Ok(Some(_)))
+        {
+            // The editor no longer consumes output or grants credit. Git settlement must
+            // not wait on either pipe, or be cancelled by the transport drain deadline.
+            self.requests.close();
+            input.credit.close();
+            let _ = writer_stop.send(());
+            if let Some(writer) = writer {
+                writer.abort();
+            }
+            if let Some(task) = self.router.finish_status_subscription()? {
+                task.abort();
+            }
+            drop(sink);
+            let settled = self.runtime.editor_disconnected(Some(&log)).await;
+            self.requests.abort_all();
+            settled?;
+            if let Err(error) = ending
+                && !error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
+            {
+                return Err(error);
+            }
+            return Ok(());
+        }
         let mut connection = ConnectionDrain {
             input,
             sink: Some(sink),

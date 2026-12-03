@@ -147,6 +147,12 @@ function M.producer_handlers(options)
   end
   local function start_commit(amend)
     if not options.is_alive() then return end
+    if not amend then
+      local info = type(options.context_info) == "function" and options.context_info() or options.context_info
+      local merge = type(info) == "table" and type(info.merge) == "table" and info.merge or nil
+      require("forge.views.status.commit_draft").open(window(), options.workspace, merge, options.submit_commit)
+      return
+    end
     require("forge.integrations.commit").commit({ win = window(), workspace = options.workspace,
       amend = amend, on_done = refresh, on_success = function()
         local context = options.context and options.context()

@@ -282,7 +282,7 @@ pub struct GitWriteIntent {
 
 struct WriteExecution<'intent> {
     intent: &'intent GitWriteIntent,
-    precondition: WritePrecondition,
+    precondition: Option<WritePrecondition>,
 }
 
 impl std::ops::Deref for WriteExecution<'_> {
@@ -294,7 +294,9 @@ impl std::ops::Deref for WriteExecution<'_> {
 
 impl WriteExecution<'_> {
     fn precondition(&self) -> &WritePrecondition {
-        &self.precondition
+        self.precondition
+            .as_ref()
+            .expect("only a message-only commit runs without captured sources")
     }
 }
 
@@ -977,12 +979,6 @@ impl GitWriteAction {
                 "invalid commit editor bridge"
             );
         }
-        if let Self::Commit { message } = self {
-            ensure!(
-                !message.trim().is_empty() && !message.contains('\0'),
-                "commit message is empty or contains NUL"
-            );
-        }
         if let Self::DiscardCombined { staged, unstaged } = self {
             ensure!(
                 staged.path == unstaged.path,
@@ -1116,7 +1112,10 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
         );
         Ok(())
     };
-    let prepared = (|| -> Result<WritePrecondition> {
+    let prepared = (|| -> Result<Option<WritePrecondition>> {
+        if matches!(intent.action, GitWriteAction::Commit { .. }) && intent.precondition.is_none() {
+            return Ok(None);
+        }
         let mut local = intent.repository.local_repository()?;
         let precondition = match intent.precondition.take() {
             Some(precondition) => precondition,
@@ -1137,7 +1136,7 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
             precondition.validate_observed(head, observed)?;
         }
         precondition.validate(&mut local, &intent.repository, &intent.action, &mut check)?;
-        Ok(precondition)
+        Ok(Some(precondition))
     })();
     let precondition = match prepared {
         Ok(precondition) => precondition,
@@ -1192,7 +1191,14 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
     let mut group_validation_us = 0;
     let mut group_execution_us = 0;
     let mut bulk = BulkExecution::default();
-    for group in intent.action.write_groups(intent.precondition()) {
+    let groups = match (&intent.action, &intent.precondition) {
+        (GitWriteAction::Commit { message }, None) => {
+            vec![WriteGroup::Single(SingleWrite::Commit { message })]
+        }
+        (_, Some(precondition)) => intent.action.write_groups(precondition),
+        (_, None) => unreachable!("uncaptured write must be a message-only commit"),
+    };
+    for group in groups {
         let chunk: Vec<_> = match &group {
             WriteGroup::Bulk { target, .. } => target.iter().cloned().map(Some).collect(),
             WriteGroup::Patch { target, .. } => target
@@ -1612,7 +1618,9 @@ fn run_single_write(
             command.args(["switch", "-c", name]);
         }
         SingleWrite::Commit { message } => {
-            command.args(["commit", "--file=-"]);
+            command
+                .args(["commit", "--file=-", "--edit"])
+                .env("GIT_EDITOR", ":");
             input = Some(message.as_bytes().to_vec());
         }
         SingleWrite::CommitWithEditor {

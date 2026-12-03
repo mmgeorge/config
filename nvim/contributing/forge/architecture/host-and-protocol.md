@@ -64,7 +64,17 @@ Responses above 512 KiB use request-correlated `result.part` events and one `res
 
 Each connection admits at most 64 request tasks. Ordinary requests can occupy 63, leaving one slot for cancellation, restart, approval resolution, or shutdown, and saturation returns a correlated `busy` response. `RequestTaskStore` rejects duplicate IDs while their tasks run.
 
-`ConnectionHost` owns the handshake, input loop, output task, receive credit, and shutdown. EOF, transport failure, or explicit shutdown closes admission and starts cancellation before output drains. During explicit shutdown, the host joins pending requests and waits for feature shutdown, and only then enqueues the terminal response. Draining has a two-second deadline that cancels and reports unfinished request IDs. A 500 ms cancellation deadline follows it, after which the host stops waiting for cancelled requests or an undrained terminal response and reports the stall, then a 100 ms writer deadline releases stdio. The whole sequence ends before the editor's three-second kill.
+`ConnectionHost` owns the handshake, input loop, output task, receive credit, and shutdown. During explicit shutdown, the host closes admission, joins pending requests and waits for feature shutdown before enqueuing the terminal response. Draining has a two-second deadline that cancels and reports unfinished request IDs. A 500 ms cancellation deadline follows it, then a 100 ms writer deadline releases stdio.
+
+On normal editor exit, Neovim closes the detached host's stdin without sending
+`host.shutdown` or waiting for the process. Wire version 55 selects this
+disconnect policy through `status_exit_log` in the handshake. On pipe loss
+the host stops publishing to the editor and closes document admission. It
+retains the Git reservations already owned by Status for stage, unstage and
+submitted commit messages, cancels other reservations, and keeps repository workers available
+until those journals settle. It appends a `status.detached.settled` receipt per
+collected operation to the previous editor's startup log, then exits. A client
+that does not select this policy retains bounded connection shutdown on EOF.
 
 `HarnessService` is constructed lazily and owns session controllers and fork gates. Shutdown closes admission, signals controllers, waits for dispatches and forks, then releases every lease. Background generation shuts down concurrently under the same deadline, so a slow Background task reports its own timeout without skipping the session owners. Both executable entry points finish through `shutdown::run`, which bounds executor teardown to 100 ms. That timeout releases the thread but cannot stop native work, so feature owners must persist required outcomes before returning.
 

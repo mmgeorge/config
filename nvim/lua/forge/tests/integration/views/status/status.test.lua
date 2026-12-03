@@ -370,6 +370,66 @@ T["collapsed_section_from_subdirectory_reuses_base_heading"] = function()
 end
 
 -- requires-forge-host
+T["quit_finishes_accepted_index_writes_after_editor_exit"] = function()
+  local repository = git_repository.create({ files = { [".gitattributes"] = { "*.hold filter=hold" } } })
+  local root = repository.path
+  local gitdir = root .. "/.git/"
+  repository.run({ "config", "filter.hold.required", "true" })
+  repository.run({ "config", "filter.hold.clean", "touch .git/clean-started\nwhile test ! -f .git/clean-release\ndo sleep 0.05\ndone\ncat" })
+  vim.fn.writefile({ "stage this" }, root .. "/test.hold")
+  local executable = dofile("nvim/lua/forge/tests/support/host_executable.lua")()
+  local config = vim.fn.getcwd() .. "/nvim"
+  local script = temp.directory("quit-write-client") .. "/client.lua"
+  vim.fn.writefile(vim.split(([[
+    vim.opt.runtimepath:prepend(%q)
+    require("forge.builder").ensure = function(cb) cb({ ok = true, path = %q }) end
+    local client = require("forge.client")
+    local function request(params)
+      local done, result, failure
+      client.request({ method = "repository.status.document", params = params }, function(r, f) result, failure, done = r, f, true end)
+      assert(vim.wait(10000, function() return done end), "missing host response")
+      assert(not failure, failure)
+      return result
+    end
+    request({ operation = "open", document = "detached", workspace = %q })
+    local function submit(action, section, revision)
+      return request({ operation = "input", accepted_via_event = true, input = {
+        document = "detached", view = "view", sequence = revision + 1, revision = revision, action = action,
+        location = { kind = "section", section = section } } }).accepted_revision
+    end
+    local revision = submit("stage", "unstaged", 0)
+    assert(vim.wait(10000, function() return vim.uv.fs_stat(".git/clean-started") end))
+    assert(submit("unstage", "staged", revision) == 2)
+    vim.fn.writefile({ tostring(client._client.process.pid), require("forge.startup_log").path() }, ".git/accepted")
+    vim.cmd("qa!")
+  ]]):format(config, executable, root), "\n", { plain = true }), script)
+  local result
+  local editor = vim.system({ vim.v.progpath, "--headless", "--clean", "--noplugin", "-l", script },
+    { cwd = root, text = true, env = { XDG_CACHE_HOME = temp.directory("quit-write-cache"),
+      XDG_DATA_HOME = temp.directory("quit-write-data") } }, function(done) result = done end)
+  MiniTest.finally(function()
+    pcall(vim.fn.writefile, {}, gitdir .. "clean-release")
+    if not result then pcall(editor.kill, editor, 15) end
+  end)
+  wait_until(function() return result end, "editor waited for blocked Git", { timeout_ms = 15000 })
+  assert(result.code == 0, result.stderr)
+  local info = vim.fn.readfile(gitdir .. "accepted")
+  local pid = assert(tonumber(info[1]))
+  assert(vim.uv.kill(pid, 0), "host exited while accepted stage held the index")
+  assert(vim.uv.fs_stat(gitdir .. "index.lock"), "stage did not hold the index on exit")
+  vim.fn.writefile({}, gitdir .. "clean-release")
+  wait_until(function() return not vim.uv.kill(pid, 0) end, "detached host did not exit", { timeout_ms = 10000 })
+  local settled = {}
+  for _, line in ipairs(vim.fn.readfile(info[2])) do
+    local event = vim.json.decode(line)
+    if event.event == "status.detached.settled" then settled[#settled + 1] = { event.operation, event.success } end
+  end
+  MiniTest.expect.equality(settled, { { 0, true }, { 1, true } })
+  MiniTest.expect.equality(repository.run({ "diff", "--cached", "--name-only" }), "")
+  assert(not vim.uv.fs_stat(gitdir .. "index.lock"))
+end
+
+-- requires-forge-host
 T["stage_from_subdirectory_with_literal_pathspecs"] = function()
   stage_from_subdirectory(true)
 end
@@ -1060,13 +1120,13 @@ T["linked_merge_shows_the_git_draft_and_preserves_the_hook_message"] = function(
   local subject = state.replica.inventory.context.merge.subject
   assert(subject:match("^Merge") and buffer.find_row(state.replica.buffer, subject))
   keymap.invoke("cc")
-  wait_until(function() return vim.b.forge_commit_buffer end, "Git did not request the merge editor", { errors = diagnostics, timeout_ms = 4000 })
+  assert(vim.b.forge_commit_buffer, "merge draft waited for Git")
   assert(not vim.b.ai_commit_generated and not vim.b.forge_ai_commit_populate_started)
   local lines = buffer.lines(vim.api.nvim_get_current_buf())
-  MiniTest.expect.equality(lines, vim.fn.readfile(vim.api.nvim_buf_get_name(0)))
-  assert(lines[1] == "" and lines[2] == "Hook-authored message" and lines[4] == "Body from the hook.")
-  keymap.invoke("<C-q>")
-  wait_until(function() return require("forge.integrations.commit")._active == nil end, "merge editor did not abort", 4000)
+  MiniTest.expect.equality(lines, vim.fn.readfile(state.replica.inventory.context.merge.message_path))
+  keymap.invoke("<C-c><C-c>")
+  wait_until(function() return vim.trim(git_repository.run(linked, { "log", "-1", "--format=%s" })) == "Hook-authored message" end,
+    "submitted merge did not run prepare-commit-msg", { errors = diagnostics, timeout_ms = 4000 })
   MiniTest.expect.equality(requests, 0)
 end
 
@@ -1460,12 +1520,10 @@ T["commit_status_reuse"] = function()
         and "refactor: describe staged fixture" or forge_reuse.message })
     end)
   end
-  local editor = commit.editor
   local held = {}
   local generation_calls = 0
   local comparison_calls = 0
   local hold_regeneration = false
-  local first_editor_line
   ai_commit._provider.request_async = function(params, callback)
     if params.operation == "generate" then generation_calls = generation_calls + 1 end
     if params.operation == "fingerprint" then comparison_calls = comparison_calls + 1 end
@@ -1474,10 +1532,6 @@ T["commit_status_reuse"] = function()
         held[#held + 1] = function() callback(result, failure) end
       else callback(result, failure) end
     end)
-  end
-  commit.editor = function(target, address)
-    editor(target, address)
-    first_editor_line = buffer.line(0, 1)
   end
   wait_until(function()
     return state.replica.status == "Applied" and forge_reuse.model_calls == 1
@@ -1507,9 +1561,8 @@ T["commit_status_reuse"] = function()
   assert(generation_calls == 1, "staging generated another About message")
   hold_regeneration = true
   keymap.feed("cc")
-  wait_until(function() return first_editor_line ~= nil end, "real commit editor did not open", { timeout_ms = 4000 })
-  assert(vim.b.forge_commit_buffer and vim.api.nvim_buf_get_name(0):match("COMMIT_EDITMSG$"), "cc did not open the real Git editor")
-  assert(first_editor_line == forge_reuse.message, "first editor presentation omitted cached About")
+  assert(vim.b.forge_commit_buffer and vim.api.nvim_buf_get_name(0):match("COMMIT_EDITMSG$"), "cc did not open the local draft")
+  assert(buffer.line(0, 1) == forge_reuse.message, "first editor presentation omitted cached About")
   assert(generation_calls == 1 and comparison_calls == 0 and #held == 0, "opening editor performed generation or validation")
   assert(vim.wo.winbar:find("<C-a>", 1, true) and vim.wo.winbar:find("regenerate staged", 1, true), "regeneration help is missing")
   for _, mode in ipairs({ "n", "i" }) do
@@ -1521,15 +1574,8 @@ T["commit_status_reuse"] = function()
   assert(buffer.line(0, 1):find("Generating with ", 1, true), "regeneration omitted progress")
   held[1]()
   assert(buffer.line(0, 1) == "refactor: describe staged fixture", "Ctrl-A did not replace the message")
-  local comments = buffer.text(0)
-  assert(comments:find("#", 1, true), "regeneration removed Git comments")
-  if commit._active then
-    local abort = vim.fn.maparg("q", "n", false, true)
-    if type(abort.callback) == "function" then
-      vim.defer_fn(abort.callback, 100)
-      wait_until(function() return commit._active == nil end, "fixture commit did not abort", { timeout_ms = 4000 })
-    end
-  end
+  keymap.invoke("q")
+  assert(vim.api.nvim_get_current_buf() == state.replica.buffer, "abort did not restore Status")
   require("forge.status").close(state)
   status_closed = true
   assert(host.stop(), "fixture host did not stop")
@@ -1565,10 +1611,25 @@ T["commit_accept_preserves_status_tab"] = function()
   wait_until(function() return state.ready end, "Status did not open", { errors = open_errors })
   local status_window = vim.api.nvim_get_current_win()
   local status_tab = vim.api.nvim_get_current_tabpage()
+  vim.fn.writefile({ "#!/bin/sh", "touch .git/commit-started",
+    "while test ! -f .git/commit-release", "do sleep 0.05", "done" }, repository.path .. "/.git/hooks/pre-commit")
+  assert(vim.uv.fs_chmod(repository.path .. "/.git/hooks/pre-commit", 493))
+  MiniTest.finally(function() pcall(vim.fn.writefile, {}, repository.path .. "/.git/commit-release") end)
+  vim.fn.writefile({ "next commit" }, repository.path .. "/next.txt")
+  local refreshed
+  require("forge.status").refresh(state, function(success) refreshed = success end)
+  wait_until(function() return refreshed and buffer.find_row(state.replica.buffer, "next.txt") end, "missing next file")
   keymap.invoke("cc")
-  wait_until(function() return vim.b.forge_commit_buffer == true end, "commit editor did not open")
+  assert(vim.b.forge_commit_buffer, "cc waited for Git instead of opening the draft")
+  assert(not vim.uv.fs_stat(repository.path .. "/.git/commit-started"))
   keymap.invoke("<C-c><C-c>")
-  wait_until(function() return commit._active == nil end, "commit did not finish")
+  MiniTest.expect.equality(vim.api.nvim_win_get_buf(status_window), state.replica.buffer)
+  wait_until(function() return vim.uv.fs_stat(repository.path .. "/.git/commit-started") end, "Git never ran the hook")
+  vim.api.nvim_win_set_cursor(status_window, { assert(buffer.find_row(state.replica.buffer, "next.txt")), 0 })
+  keymap.invoke("S")
+  vim.fn.writefile({}, repository.path .. "/.git/commit-release")
+  wait_until(function() return vim.trim(repository.run({ "diff", "--cached", "--name-only" })) == "next.txt" end,
+    "later stage was lost or entered the current commit", { errors = open_errors, timeout_ms = 6000 })
   MiniTest.expect.equality(vim.api.nvim_tabpage_is_valid(status_tab), true,
     { fail_reason = "accepting the commit closed the Status tab" })
   MiniTest.expect.equality(vim.api.nvim_win_is_valid(status_window), true)
