@@ -75,6 +75,7 @@ pub struct CheckSupervisor {
     pub(crate) workspace: PathBuf,
     pub(crate) root: PathBuf,
     pub(super) changes: super::changes::CheckChanges,
+    pub(super) result_sources: super::owner::CheckResultSources,
     presentation: Arc<Mutex<SessionPresentation>>,
     state: Mutex<CheckStateStore>,
 
@@ -329,6 +330,7 @@ impl CheckSupervisor {
             workspace,
             root,
             changes,
+            result_sources: Default::default(),
             presentation,
             state: Mutex::new(CheckStateStore {
                 records,

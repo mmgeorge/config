@@ -351,6 +351,7 @@ impl Turn {
         &mut self,
         item_id: &forge_provider_api::ItemId,
         event: &forge_provider_api::ItemEvent,
+        pending_check_results: Vec<String>,
     ) -> Result<(), crate::provider::ProviderError> {
         use super::message::{MessageContent, MessageStart};
         use forge_provider_api::{
@@ -414,6 +415,7 @@ impl Turn {
                 provider_id: item_id.clone(),
                 content,
                 start,
+                pending_check_results,
                 state: MessageState::Streaming,
                 text: text.clone(),
             });
@@ -445,7 +447,12 @@ impl Turn {
                 match (*current, classification) {
                     (_, MessageClassification::Unclassified) => {}
                     (MessageClassification::Unclassified, MessageClassification::Known(role)) => {
-                        *current = MessageClassification::Known(*role)
+                        *current = MessageClassification::Known(*role);
+                        if !pending_check_results.is_empty() {
+                            message.pending_check_results.extend(pending_check_results);
+                            message.pending_check_results.sort_unstable();
+                            message.pending_check_results.dedup();
+                        }
                     }
                     (
                         MessageClassification::Known(previous),
@@ -720,12 +727,12 @@ mod tests {
             }))
         };
         assert_eq!(turn.latest_reasoning_summary(), None);
-        turn.record_item_message(&first, &summary("Existing thought"))?;
-        turn.record_item_message(&second, &summary(""))?;
+        turn.record_item_message(&first, &summary("Existing thought"), Vec::new())?;
+        turn.record_item_message(&second, &summary(""), Vec::new())?;
         assert_eq!(turn.latest_reasoning_summary(), Some("Existing thought"));
-        turn.record_item_message(&second, &delta(" \n\t"))?;
+        turn.record_item_message(&second, &delta(" \n\t"), Vec::new())?;
         assert_eq!(turn.latest_reasoning_summary(), Some("Existing thought"));
-        turn.record_item_message(&second, &delta("Next thought"))?;
+        turn.record_item_message(&second, &delta("Next thought"), Vec::new())?;
         assert_eq!(turn.latest_reasoning_summary(), Some(" \n\tNext thought"));
         Ok(())
     }
@@ -797,12 +804,15 @@ mod tests {
     fn message_replays_are_idempotent_and_invalid_updates_preserve_the_record() -> Result<()> {
         let mut turn = super::Turn::new("local".into(), address(), 0);
         let id = ItemId::new("message")?;
-        assert!(turn.record_item_message(&id, &delta("orphan")).is_err());
+        assert!(
+            turn.record_item_message(&id, &delta("orphan"), Vec::new())
+                .is_err()
+        );
         assert!(turn.messages().is_empty());
         let started = message("first", None);
-        turn.record_item_message(&id, &started)?;
-        turn.record_item_message(&id, &delta(" second"))?;
-        turn.record_item_message(&id, &started)?;
+        turn.record_item_message(&id, &started, Vec::new())?;
+        turn.record_item_message(&id, &delta(" second"), Vec::new())?;
+        turn.record_item_message(&id, &started, Vec::new())?;
         assert_eq!(turn.messages()[0].text(), "first second");
         turn.record_item_message(
             &id,
@@ -811,13 +821,14 @@ mod tests {
                     AgentMessageRole::Commentary,
                 )),
             },
+            Vec::new(),
         )?;
         let completed = message_end("authoritative");
-        turn.record_item_message(&id, &completed)?;
-        turn.record_item_message(&id, &completed)?;
+        turn.record_item_message(&id, &completed, Vec::new())?;
+        turn.record_item_message(&id, &completed, Vec::new())?;
         let before = serde_json::to_value(&turn)?;
         assert!(
-            turn.record_item_message(&id, &message_end("contradictory"))
+            turn.record_item_message(&id, &message_end("contradictory"), Vec::new())
                 .is_err()
         );
         assert_eq!(serde_json::to_value(&turn)?, before);
@@ -838,7 +849,7 @@ mod tests {
     fn settlement_classifies_prose_left_streaming_without_a_role() -> Result<()> {
         let mut turn = super::Turn::new("local".into(), address(), 0);
         let mut event = |id: &str, event: &ItemEvent| -> Result<()> {
-            turn.record_item_message(&ItemId::new(id)?, event)?;
+            turn.record_item_message(&ItemId::new(id)?, event, Vec::new())?;
             Ok(())
         };
         event("completed", &message("completed without a role", None))?;
@@ -884,6 +895,7 @@ mod tests {
                     AgentMessageRole::Response,
                 )),
             },
+            Vec::new(),
         )?;
         let restored: super::Turn = serde_json::from_value(serde_json::to_value(&turn)?)?;
         assert_eq!(

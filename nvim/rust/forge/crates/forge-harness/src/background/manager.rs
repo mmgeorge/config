@@ -1013,7 +1013,7 @@ impl BackgroundManager {
                     .map_err(|_| anyhow::anyhow!("Background presentation lock poisoned"))?
                     .capture_syntax(&document)?;
                 if let Some(job) = job {
-                    let highlighted = job.analyze(&self.syntax).await?;
+                    let highlighted = job.analyze(&self.syntax, None).await?;
                     presentation
                         .lock()
                         .map_err(|_| anyhow::anyhow!("Background presentation lock poisoned"))?

@@ -310,10 +310,12 @@ async fn document(
     fixture: &FailingSession,
     request: crate::buffer::session::PresentationRequest,
 ) -> Result<Value> {
-    fixture
-        .service
-        .document(Some(fixture.session.clone()), request, &fixture.sink)
-        .await
+    Box::pin(
+        fixture
+            .service
+            .document(Some(fixture.session.clone()), request, &fixture.sink),
+    )
+    .await
 }
 
 /// Reopening replaces the session owner, so the editor must open its transcript again.

@@ -312,7 +312,10 @@ end
 T["transcript_distinguishes_links_and_opens_their_destinations"] = function()
   local workspace = temp.directory("harness-transcript-links")
   local path = vim.fs.joinpath(workspace, "source.rs")
+  local excerpt_path = vim.fs.joinpath(workspace, "source excerpt.rs")
   vim.fn.writefile({ "first", "second" }, path)
+  local parse = "        let first = parse_line(first)?.get();"
+  vim.fn.writefile({ "fn example() {", "    if ready {", "        run();", parse, "    }", "}" }, excerpt_path)
   local client = host.start({ config = true }).client
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   local diagnostics = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
@@ -333,24 +336,49 @@ T["transcript_distinguishes_links_and_opens_their_destinations"] = function()
   end
   local url = "https://example.com/reference?q=rust#types"
   request("session.provider.mock_response", { operation = "script", script = { steps = {
-    { kind = "message", content = "response",
-      text = "[Rust reference](" .. url .. ") and [`source`](source.rs#L2)." },
+    { kind = "unclassified_message_start", item = "excerpt",
+      text = "[Rust reference](" .. url .. ") and [`source`](source.rs#L2).\n\n" ..
+        "```rust source%20excerpt.rs#L3-L4\n        run();\n" .. parse },
+    { kind = "barrier", id = "inside-fence" },
+    { kind = "message_delta", item = "excerpt", text = "\n```" },
+    { kind = "barrier", id = "closed-fence" },
+    { kind = "message_delta", item = "excerpt", text = "\n\n```rust source%20excerpt.rs#L2-L2\n    different();\n```" },
+    { kind = "message_completion", item = "excerpt", content = "response" },
   }, terminal = "completed" } })
   request("session.prompt.submit", { text = "Show references" })
+  request("session.provider.mock_response", { operation = "wait", id = "inside-fence" })
+  wait_until(function() return buffer.find_row(state.transcript_buf, "run();") end, "the open fence did not stream")
+  eq(buffer.find_row(state.transcript_buf, "fn example() {"), nil)
+  request("session.provider.mock_response", { operation = "release", id = "inside-fence" })
+  request("session.provider.mock_response", { operation = "wait", id = "closed-fence" })
+  wait_until(function() return buffer.find_row(state.transcript_buf, "fn example() {") end,
+    "the closed fence did not acquire context during streaming", { errors = diagnostics,
+      context = function() return buffer.text(state.transcript_buf) end })
+  local lost_context = false
+  local replica = require("forge.buffer")
+  local apply_patch = replica.apply_patch
+  stub(replica, "apply_patch", function(document, patch)
+    local result = apply_patch(document, patch)
+    if document == state.presentation.transcript and buffer.find_row(state.transcript_buf, "run();")
+      and not buffer.find_row(state.transcript_buf, "fn example() {") then lost_context = true end
+    return result
+  end)
+  request("session.provider.mock_response", { operation = "release", id = "closed-fence" })
   wait_until(function()
     return buffer.find_row(state.transcript_buf, "Rust reference") and state.status.kind == "idle"
   end, "Harness did not render the mock response")
+  eq(lost_context, false)
   local opened
   stub(vim.ui, "open", function(destination) opened = destination end)
   vim.api.nvim_set_current_win(state.transcript_win)
-  local function activate(label)
+  local function activate(label, key)
     local row = assert(buffer.find_row(state.transcript_buf, label))
     local line = assert(buffer.line(state.transcript_buf, row))
     local column = assert(line:find(label, 1, true)) - 1
     local location = require("forge.buffer").locate(state.presentation.transcript, row - 1, column)
     MiniTest.expect.no_equality(location and location.target, nil)
     vim.api.nvim_win_set_cursor(state.transcript_win, { row, column })
-    keymap.invoke(".")
+    keymap.invoke(key or ".")
   end
   activate("Rust reference")
   wait_until(function() return opened end, "period did not open the HTTPS destination", { errors = diagnostics })
@@ -358,6 +386,20 @@ T["transcript_distinguishes_links_and_opens_their_destinations"] = function()
   eq(vim.api.nvim_get_current_buf(), state.transcript_buf)
 
   local transcript = state.presentation.transcript
+  wait_until(function()
+    return buffer.find_row(state.transcript_buf, "fn example() {")
+  end, "the declaration signature must be a selectable buffer row", { errors = diagnostics })
+  local signature = buffer.find_row(state.transcript_buf, "fn example() {")
+  vim.api.nvim_win_set_cursor(state.transcript_win, { signature, 0 })
+  vim.cmd.normal({ args = { 'V5j"zy' }, bang = true })
+  eq(vim.fn.getreg("z", 1, true), { "fn example() {", "        ...", "        run();", parse, "        ...", "}" })
+  local node = transcript.sequence:locate(signature - 1)
+  local _, start_row = transcript.sequence:position(node.id)
+  local has_function_capture = vim.iter(node.entry.metadata.visible_decoration):any(function(span)
+    return span.range.start.row == signature - 1 - start_row and span.capture:match("^@function")
+  end)
+  eq(has_function_capture, true)
+  eq(buffer.find_row(state.transcript_buf, "    if ready {"), nil)
   local row = assert(buffer.find_row(state.transcript_buf, "Rust reference"))
   local line = assert(buffer.line(state.transcript_buf, row))
   local marks = vim.api.nvim_buf_get_extmarks(state.transcript_buf, transcript.namespace,
@@ -380,6 +422,26 @@ T["transcript_distinguishes_links_and_opens_their_destinations"] = function()
   wait_until(function()
     return vim.fs.normalize(vim.api.nvim_buf_get_name(0)) == vim.fs.normalize(path)
   end, "period did not open the file destination")
+  eq(vim.api.nvim_win_get_cursor(0), { 2, 0 })
+
+  vim.cmd.normal({ args = { vim.keycode("<C-o>") }, bang = true })
+  eq(vim.api.nvim_get_current_buf(), state.transcript_buf)
+  activate("parse_line", "<CR>")
+  wait_until(function()
+    return vim.fs.normalize(vim.api.nvim_buf_get_name(0)) == vim.fs.normalize(excerpt_path)
+  end, "Enter did not open the code block's source")
+  eq(vim.api.nvim_win_get_cursor(0), { 4, parse:find("parse_line", 1, true) - 1 })
+  vim.cmd.normal({ args = { vim.keycode("<C-o>") }, bang = true })
+  activate("example()")
+  wait_until(function()
+    return vim.fs.normalize(vim.api.nvim_buf_get_name(0)) == vim.fs.normalize(excerpt_path)
+  end, "period did not open the declaration signature")
+  eq(vim.api.nvim_win_get_cursor(0), { 1, 3 })
+  vim.cmd.normal({ args = { vim.keycode("<C-o>") }, bang = true })
+  activate("different();", "<CR>")
+  wait_until(function()
+    return vim.fs.normalize(vim.api.nvim_buf_get_name(0)) == vim.fs.normalize(excerpt_path)
+  end, "Enter did not open the mismatched excerpt's declared range")
   eq(vim.api.nvim_win_get_cursor(0), { 2, 0 })
 end
 
@@ -601,16 +663,30 @@ T["check_completion_with_gitlink"] = function()
   }, terminal = "completed" } })
   request("session.prompt.submit", { text = "Run the check in this repository" })
   request("session.provider.mock_response", { operation = "wait", id = "check-requested" })
-  local hold = request("session.provider.mock_response", { operation = "hold" })
+  request("session.provider.mock_response", { operation = "script", script = { steps = {
+    { kind = "barrier", id = "results-delivered" },
+    { kind = "message", content = "response", text = "The repository check passed" },
+  }, terminal = "completed" } })
   request("session.provider.mock_response", { operation = "release", id = "check-requested" })
-  local delivered = request("session.provider.mock_response", { operation = "wait", id = hold.id })
+  local delivered = request("session.provider.mock_response", { operation = "wait", id = "results-delivered" })
   eq(delivered.prompt:find('state="passed"', 1, true) ~= nil, true)
+  local function message_marker(text)
+    local document = request("session.document", { operation = "snapshot", document = state.presentation.transcript.document })
+    for _, block in ipairs(document.block) do
+      if table.concat(block.text, "\n"):find(text, 1, true) then
+        return block.metadata.layout.marker.capture
+      end
+    end
+  end
+  eq(message_marker("Check requested"), "ForgeHarnessCommentary")
   local history = request("session.check.list", {}).history
   eq(#history, 1)
   eq(history[1].state, "passed")
-  request("session.provider.mock_response", { operation = "release", id = hold.id })
-  wait_until(function() return not require("forge.views.harness.activity").busy(state) end,
-    "check result continuation did not settle")
+  request("session.provider.mock_response", { operation = "release", id = "results-delivered" })
+  wait_until(function()
+    return not require("forge.views.harness.activity").busy(state)
+      and message_marker("The repository check passed") == "ForgeHarnessResponse"
+  end, "check result continuation did not settle with its answer")
   eq(host.stop(), true)
 end
 

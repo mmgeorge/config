@@ -207,6 +207,8 @@ mod tests {
         assert!(open.contains("Saved project checks run in"));
         assert!(open.contains("Before using any semantic LSP command"));
         assert!(open.contains("When the harness_session_* toolset is on"));
+        assert!(open.contains("```rust src/lib.rs#L42-L48"));
+        assert!(open.contains("[`foo()`](src/lib.rs#L42)"));
         assert!(open.contains("at the start of a user message, before"));
         assert!(!open.contains("Tool approval:"));
         assert!(

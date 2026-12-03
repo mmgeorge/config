@@ -236,6 +236,7 @@ fn is_response_boundary(
             message.delivery(),
             MessageDelivery::Final | MessageDelivery::Unknown
         )
+        && !exchange.awaits_check_result(node, message)
         && !exchange.response_continues_with_checks(node))
 }
 

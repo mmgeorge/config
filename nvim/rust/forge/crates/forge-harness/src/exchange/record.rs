@@ -792,7 +792,7 @@ impl Exchange {
         now_ms: i64,
     ) -> anyhow::Result<bool> {
         Ok(self
-            .observe_provider_evidence(scope, event, now_ms)?
+            .observe_provider_evidence(scope, event, now_ms, Vec::new())?
             .changed)
     }
 
@@ -802,10 +802,17 @@ impl Exchange {
         scope: &crate::provider::EventScope,
         event: &forge_provider_api::ProviderEvent,
         now_ms: i64,
+        pending_check_results: Vec<String>,
     ) -> anyhow::Result<ProviderObservation> {
         let mut candidate = self.clone();
         let mut consumed_input = None;
-        let changed = candidate.reduce_provider_event(scope, event, now_ms, &mut consumed_input)?;
+        let changed = candidate.reduce_provider_event(
+            scope,
+            event,
+            now_ms,
+            &mut consumed_input,
+            pending_check_results,
+        )?;
         if changed {
             *self = candidate;
         }
@@ -821,6 +828,7 @@ impl Exchange {
         event: &forge_provider_api::ProviderEvent,
         now_ms: i64,
         consumed_input: &mut Option<ExchangeInput>,
+        pending_check_results: Vec<String>,
     ) -> anyhow::Result<bool> {
         use forge_provider_api::{ItemEvent, ItemStart, ProviderEvent, TurnEvent};
         if !self.owns_scope(scope) {
@@ -979,7 +987,7 @@ impl Exchange {
                         self.turn[index].admit_tool(item_id.as_str())?;
                     }
                 } else {
-                    self.turn[index].record_item_message(item_id, event)?;
+                    self.turn[index].record_item_message(item_id, event, pending_check_results)?;
                 }
                 let admitted_items = self.turn[index].items()[item_count..].to_vec();
                 let admitted_now = !admitted_items.is_empty();
@@ -2237,19 +2245,20 @@ impl Exchange {
                     turn_id,
                     item: crate::turn::TurnItem::Message { id },
                     ..
-                } if native_turn.is_none_or(|owner| owner == turn_id.as_str())
-                    && self
+                } if native_turn.is_none_or(|owner| owner == turn_id.as_str()) => {
+                    if let Some(message) = self
                         .turn
                         .iter()
                         .find(|turn| turn.id() == turn_id)
                         .and_then(|turn| turn.messages().iter().find(|message| message.id() == id))
-                        .is_some_and(|message| {
+                        .filter(|message| {
                             message.role() == Some(forge_provider_api::AgentMessageRole::Response)
                                 && message.state() == crate::turn::MessageState::Completed
                                 && !message.text().trim().is_empty()
-                        }) =>
-                {
-                    return !next_input_is_check;
+                        })
+                    {
+                        return !next_input_is_check && !self.awaits_check_result(node, message);
+                    }
                 }
                 _ => {}
             }
@@ -2804,7 +2813,7 @@ mod test {
             panic!("fixture events are native");
         };
         exchange
-            .observe_provider_evidence(scope, event, now_ms)
+            .observe_provider_evidence(scope, event, now_ms, Vec::new())
             .unwrap()
     }
 
@@ -2847,6 +2856,97 @@ mod test {
                 _ => None,
             })
             .expect("input node")
+    }
+
+    #[test]
+    fn pending_checks_keep_steering_with_the_request_until_the_complete_results()
+    -> anyhow::Result<()> {
+        let mut exchange = interaction();
+        exchange.resume(1)?;
+        let original = running_turn(&mut exchange, "original", 1);
+        let response =
+            |exchange: &mut Exchange, address, id, text, pending| -> anyhow::Result<()> {
+                let HarnessEvent::Native { scope, event, .. } = crate::turn::test_support::message(
+                    address,
+                    id,
+                    Some(AgentMessageRole::Response),
+                    text,
+                ) else {
+                    unreachable!()
+                };
+                exchange.observe_provider_evidence(&scope, &event, 2, pending)?;
+                exchange.observe_event(
+                    &crate::turn::test_support::message_completed(address, id, text),
+                    2,
+                )?;
+                Ok(())
+            };
+        let runs = vec!["build".to_owned(), "test".to_owned()];
+        response(
+            &mut exchange,
+            &original,
+            "waiting",
+            "Waiting for results",
+            runs.clone(),
+        )?;
+        assert!(exchange.response().is_none());
+        let steer = submission("steer");
+        acknowledge(&mut exchange, &original, &steer, 3);
+        observe(&mut exchange, &echo(&original, "steer-echo", &steer), 4);
+        assert!(!exchange.has_follow_up());
+        let result = |id: &str, complete| forge_provider_api::forge::CheckResult {
+            run_id: id.to_owned(),
+            exchange_id: "interaction-one".into(),
+            state: forge_provider_api::forge::CheckResultState::Failed,
+            complete,
+            checks: Vec::new(),
+        };
+        let delivery = |complete| InputIntent::User {
+            content: crate::input::UserInputContent::CheckResult {
+                result: Box::new(result("build", true)),
+                additional_results: vec![result("test", complete)],
+            },
+        };
+        exchange.append_input(delivery(false), "Partial results".into(), 5)?;
+        response(
+            &mut exchange,
+            &original,
+            "partial",
+            "Test still running",
+            runs.clone(),
+        )?;
+        assert!(exchange.response().is_none());
+        exchange.observe_event(
+            &crate::turn::test_support::completed_event(
+                &original,
+                crate::turn::TurnOutcome::Completed {
+                    stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+                },
+                6,
+            ),
+            6,
+        )?;
+        let continuation = running_turn(&mut exchange, "continuation", 7);
+        response(
+            &mut exchange,
+            &continuation,
+            "answer",
+            "Completed work",
+            runs,
+        )?;
+        assert!(exchange.response().is_none());
+        exchange.append_dispatched_input(
+            &continuation.scope,
+            Some("results".into()),
+            Some(submission("results")),
+            delivery(true),
+            "Complete results".into(),
+            8,
+        )?;
+        let reopened: Exchange = serde_json::from_value(serde_json::to_value(&exchange)?)?;
+        assert_eq!(reopened.response().unwrap().1.text(), "Completed work");
+        assert_eq!(reopened.conversation_exchanges().count(), 1);
+        Ok(())
     }
 
     /// Keep a deferred steer's prompt ahead of the continuation's already published output.

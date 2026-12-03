@@ -11,6 +11,7 @@ pub mod output;
 pub mod projection;
 mod question;
 pub mod session;
+mod source_excerpt;
 mod status;
 mod syntax;
 pub mod tool;

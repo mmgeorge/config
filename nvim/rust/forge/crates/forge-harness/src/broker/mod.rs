@@ -9376,8 +9376,15 @@ impl HarnessBroker {
         let applied = match &observation {
             HarnessEvent::Native { scope, event, .. } => {
                 let event = event.as_ref();
-                let observed =
-                    interaction.observe_provider_evidence(scope, event, self.clock.now_ms())?;
+                let pending = self
+                    .check_runner
+                    .pending_response_checks(interaction, event)?;
+                let observed = interaction.observe_provider_evidence(
+                    scope,
+                    event,
+                    self.clock.now_ms(),
+                    pending,
+                )?;
                 consumed_input = observed.consumed_input;
                 observed.changed
             }

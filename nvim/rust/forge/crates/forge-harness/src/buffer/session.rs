@@ -57,6 +57,7 @@ struct OpenPresentation {
     syntax_done: HashSet<TargetId>,
     /// Targets captured for analysis whose highlight has not been applied yet.
     syntax_in_flight: HashSet<TargetId>,
+    excerpts: super::source_excerpt::ExcerptCache,
     syntax: HashMap<TargetId, super::syntax::MarkdownSyntax>,
     agent_scope: Option<String>,
     last_width: WidthProfile,
@@ -860,6 +861,7 @@ impl SessionPresentation {
                 &width,
                 now_ms,
                 ProjectionOptions {
+                    excerpts: &Default::default(),
                     leading_separator: visible_entry,
                     show_token_usage: self.show_token_usage,
                 },
@@ -932,6 +934,7 @@ impl SessionPresentation {
             unsettled_exchange: unsettled,
             syntax_done: HashSet::new(),
             syntax_in_flight: HashSet::new(),
+            excerpts: Default::default(),
             syntax,
             agent_scope: None,
             last_width: width,
@@ -1149,12 +1152,12 @@ impl SessionPresentation {
         Ok(selected)
     }
 
-    /// Publish highlight metadata only into the document and saved source that admitted analysis.
+    /// Publish syntax decorations only into the document and source that admitted analysis.
     pub(crate) fn apply_syntax(
         &mut self,
         document: &DocumentId,
         job: &super::syntax::TranscriptSyntax,
-        highlighted: Vec<forge_buffer::block::BufferBlock>,
+        highlighted: super::syntax::SyntaxAnalysis,
     ) -> Result<()> {
         let Some(open) = self
             .open
@@ -1163,6 +1166,60 @@ impl SessionPresentation {
         else {
             return Ok(());
         };
+        // A later delta may append prose or another fence while this one is being analyzed.
+        // Accept each result only if the current message still contains that exact fence.
+        if let super::syntax::TranscriptSyntax::Markdown(job) = job
+            && !highlighted.excerpt.is_empty()
+            && let Some(current) = open.syntax.get(&job.target)
+            && let Some(message) = current.message.clone()
+        {
+            let cache = open.excerpts.entry(job.block.clone()).or_default();
+            let mut matched = false;
+            for (fence, context) in highlighted.excerpt {
+                if current.linked_fence.contains(&fence) {
+                    cache.insert(fence, context);
+                    matched = true;
+                }
+            }
+            if matched && let Some(previous) = open.transcript.document.block(&job.block) {
+                let width = open.transcript.views.profile().unwrap_or(&open.last_width);
+                let replacement = super::projection::message_block(
+                    previous,
+                    &message,
+                    false,
+                    width,
+                    &open.excerpts,
+                )?;
+                let owner = open
+                    .entry
+                    .values_mut()
+                    .find(|entry| entry.syntax.contains(&job.target))
+                    .context("linked excerpt has no transcript entry")?;
+                let retired: HashSet<_> = previous
+                    .metadata
+                    .target
+                    .iter()
+                    .map(|target| &target.id)
+                    .collect();
+                owner.target.retain(|target| !retired.contains(target));
+                for target in retired {
+                    open.action.remove(target);
+                }
+                owner.target.extend(replacement.action.keys().cloned());
+                open.action.extend(replacement.action);
+                owner.syntax.retain(|target| target != &job.target);
+                owner.syntax.extend(replacement.syntax.keys().cloned());
+                open.syntax.remove(&job.target);
+                open.syntax.extend(replacement.syntax);
+                open.syntax_in_flight.remove(&job.target);
+                if replacement.block != *previous
+                    && let Some(patch) = open.transcript.append(replacement.block)?
+                {
+                    retain_patches(open, vec![patch])?;
+                }
+                return Ok(());
+            }
+        }
         let current_source = match job {
             super::syntax::TranscriptSyntax::Diff(job) => {
                 matches!(open.action.get(&job.target), Some(TranscriptAction::Diff { text, syntax: true, .. }) if text == &job.text)
@@ -1178,7 +1235,7 @@ impl SessionPresentation {
         // applied one is; only a failure before this point leaves the target retryable.
         'apply: {
             let mut edits = Vec::new();
-            for syntax in highlighted {
+            for syntax in highlighted.block {
                 let Some(index) = open.transcript.document.block_index(&syntax.id) else {
                     break 'apply;
                 };
@@ -1204,6 +1261,9 @@ impl SessionPresentation {
                     span.range.start.column += prefix.len();
                     span.range.end.column += prefix.len();
                     replacement.metadata.visible_decoration.push(span);
+                }
+                if replacement == *current {
+                    continue;
                 }
                 open.transcript.mark_block_dirty(&syntax.id);
                 edits.push(forge_buffer::sequence::SequenceEdit {
@@ -1245,6 +1305,23 @@ impl SessionPresentation {
             .action(target)
             .or_else(|| open.action.get(target).cloned())
             .context("transcript target is not actionable")?;
+        if let TranscriptAction::SourceLine { url, prefix } = action {
+            let block = open
+                .sections
+                .document
+                .document
+                .block(&input.block)
+                .context("source row is unavailable")?;
+            let padding = block
+                .metadata
+                .layout
+                .as_ref()
+                .map_or(0, |layout| layout.source_indent);
+            return Ok(TranscriptAction::Url {
+                url,
+                column: Some(input.position.column.saturating_sub(padding + prefix)),
+            });
+        }
         if matches!(action, TranscriptAction::File { .. })
             && let Some(captured) = diff_view::captured_file_action(open, &input.block)
         {
@@ -2059,6 +2136,7 @@ fn reflow(
             &width,
             now_ms,
             ProjectionOptions {
+                excerpts: &open.excerpts,
                 leading_separator: visible_entry,
                 show_token_usage,
             },
@@ -2177,7 +2255,13 @@ fn apply_projection<'operation>(
                     .document
                     .block(&block_id)
                     .context("streamed message block is missing")?;
-                let mut replacement = super::projection::message_block(previous, message, width)?;
+                let mut replacement = super::projection::message_block(
+                    previous,
+                    message.text(),
+                    message.kind() == crate::turn::MessageKind::User,
+                    width,
+                    &open.excerpts,
+                )?;
                 let owner = if open.agent_scope.is_some() {
                     exchange_id
                 } else {
@@ -2390,6 +2474,7 @@ fn apply_projection<'operation>(
                     width,
                     now_ms,
                     ProjectionOptions {
+                        excerpts: &open.excerpts,
                         leading_separator: *index > 0,
                         show_token_usage,
                     },
@@ -3239,6 +3324,8 @@ mod tests {
             block: forge_buffer::identity::BlockId(name.into()),
             text: Default::default(),
             code: Default::default(),
+            linked_fence: Default::default(),
+            message: None,
         };
         for name in ["first", "second"] {
             open.syntax.insert(job(name).target.clone(), job(name));
@@ -3259,7 +3346,7 @@ mod tests {
             .capture_syntax(&document)?
             .context("failed analysis was never retried")?;
         assert_eq!(retried.target().0, failed);
-        owner.apply_syntax(&document, &retried, Vec::new())?;
+        owner.apply_syntax(&document, &retried, Default::default())?;
         assert_eq!(captured(&mut owner)?, Some(untaken));
         Ok(())
     }

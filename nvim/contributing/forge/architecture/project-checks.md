@@ -2,6 +2,8 @@
 
 Tool-started checks report completion through a Rust-owned internal inbox. `CheckOwnerRuns` retains each admitted run's original invocation receipt; `CheckResults` groups successful results for the same exchange until every outstanding run has been collected, then admits one delivery containing those typed `check_result` elements. Collected failures bypass this wait. A failed command in an unfinished run is reported once with `complete="false"`; the final result follows after collection. The delivery carries command outcomes, captured source identities when available, diagnostic locations and severities, test counts, and a reference to complete logs. Evidence from one source snapshot does not validate later edits.
 
+A check-result delivery asks the agent to give a self-contained answer if it plans to finish. Earlier replies can be folded inside Thought while the agent waits for check results. [Exchange content](timeline.md#exchange-content)
+
 Check finalization retains a command's completed result even if later bookkeeping fails. The supervisor catches unexpected worker panics and includes their text in the execution error, so a passing test result cannot conceal the cause of a failed run. Synchronous Git commands used by checkpoint verification cross the runtime-safe command boundary described in [Git repositories](git-repositories.md#commands).
 
 Compact check status uses the retained run-level execution error when no failed command supplies a cause. This keeps post-command checkpoint or persistence failures visible even when every command exited successfully.

@@ -1,9 +1,9 @@
 ---
-name: fn-walk
+name: walk
 description: >-
   Walks through a function or method phase by phase with focused, annotated code
   slices, causal explanations, and verified failure boundaries. Use when asked
-  "/fn-walk", "walk through this code", "detailed walkthrough", or "step by step
+  "$walk", "walk through this code", "detailed walkthrough", or "step by step
   walkthrough".
 targets:
   - '*'
@@ -26,11 +26,14 @@ Write in active voice with natural articles for type names (`the WriteAheadLog`,
 - **Opening summary:** Name the target function directly as the active subject (never `"This function..."`). State the problem it solves, the overall sequence of stages in plain words, and the contract callers rely on. When a function coordinates three or more interacting components or locks, a concise Mermaid `sequenceDiagram` (without `accTitle` or `accDescr`) may accompany the summary.
 - **Phase sections (unnumbered, domain-named headings):** Name each `###` heading after the point of that phase—for example, `### Copying Live Records to a Temporary File` or `### Atomically Replacing the Active Log`—never numbered buckets like `### 1. Preflight Validation`. For each phase:
   - Open with a short paragraph stating what state this phase reads, stages, or mutates without re-arguing high-level motives already established in the opening.
-  - Show only the relevant code slice, adding concise inline comments (`// ...`) solely for non-obvious invariants, ordering constraints, or failure paths—never narrate obvious syntax or number comments (`// 1.`, `// 2.`).
+  - Copy the relevant contiguous source lines verbatim, including indentation. Explain invariants, ordering constraints, and failure paths in the surrounding prose.
+  - In Forge chat, use a linked fence for each source slice, such as `` ```rust src/lib.rs#L42-L48 ``. Verify the workspace-relative path and both inclusive, one-based source lines. Forge supplies declaration context and maps the cursor to the source character. Use a plain language fence when the range is unknown or the chat does not support linked fences.
   - Close with what the phase guarantees for the next stage or for callers when it succeeds or fails.
 - **Failure and recovery boundary:** End with a concrete domain-named section (for example, `### Crashes Before and After the Rename`) grounded strictly in the code's real `?` returns, mutations, and cleanup paths. State honestly if a mid-function failure can leave side effects behind.
 
 ## Examples
+
+The linked fences below use illustrative paths and line numbers. Use the actual source locations in a walkthrough.
 
 ### `WriteAheadLog::compact`
 
@@ -40,14 +43,13 @@ Write in active voice with natural articles for type names (`the WriteAheadLog`,
 
 `compact` opens a sibling temporary file beside the active log and streams only records newer than the latest durable checkpoint into it. Because the live log path stays untouched during the copy, concurrent readers and crash recovery continue seeing the original file if anything fails here.
 
-```rust
+```rust src/storage/write_ahead_log.rs#L84-L90
 let temp_path = self.dir.join("wal.compact.tmp");
 let mut temp = File::create(&temp_path)?;
 
 for record in self.read_since(checkpoint)? {
   record.encode_into(&mut temp)?;
 }
-// Flush data to storage before renaming so a crash cannot leave an empty file at the live path.
 temp.sync_all()?;
 ```
 
@@ -57,7 +59,7 @@ Once `sync_all` returns, every surviving record is durable on disk inside `wal.c
 
 With the temporary file flushed, `compact` renames it over the active log path and syncs the parent directory so the directory entry survives power loss.
 
-```rust
+```rust src/storage/write_ahead_log.rs#L95-L97
 let live_path = self.dir.join("wal.log");
 fs::rename(&temp_path, &live_path)?;
 self.sync_dir()?;
@@ -77,12 +79,11 @@ Any I/O error or crash before `fs::rename` leaves `wal.log` untouched. Startup d
 
 `stage` rounds the write cursor up to the required alignment and checks whether the remaining tail fits the payload. If not, it wraps the cursor to zero so the copy stays contiguous.
 
-```rust
+```rust src/upload_ring.rs#L61-L66
 let aligned = align_up(self.write_cursor, alignment);
 let start = if aligned + data.len() <= self.capacity {
   aligned
 } else {
-  // Skip the unusable tail rather than splitting one upload across two buffer regions.
   0
 };
 ```
@@ -93,7 +94,7 @@ If `start + data.len()` would cross `self.read_cursor`, the GPU has not finished
 
 Once the range is free, `stage` copies the slice into the mapped buffer and moves `write_cursor` past the new region.
 
-```rust
+```rust src/upload_ring.rs#L75-L77
 self.mapped[start..start + data.len()].copy_from_slice(data);
 self.write_cursor = start + data.len();
 Ok(BufferSlice { offset: start, len: data.len() })

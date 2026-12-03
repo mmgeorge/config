@@ -534,7 +534,8 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
     )));
     let mut display = crate::buffer::identity::DisplayRegistry::default();
     for expanded in [false, true] {
-        let intent = std::collections::HashMap::from([(format!("{}:exchange", exchange.id), expanded)]);
+        let intent =
+            std::collections::HashMap::from([(format!("{}:exchange", exchange.id), expanded)]);
         let projection = crate::buffer::projection::project(
             crate::buffer::projection::ProjectionSource::Exchange(&exchange),
             &forge_buffer::width::WidthProfile::default(),

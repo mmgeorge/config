@@ -1659,7 +1659,7 @@ function M.open_timeline_entry()
     elseif action.kind == "session" then session_navigation.open_parent(action.session_id)
     elseif action.kind == "agent" then M.select_agent(action.run_id)
     elseif action.kind == "url" then
-      require("forge.views.harness.source_actions").open_link(state.session.workspace, action.url)
+      require("forge.views.harness.source_actions").open_link(state.session.workspace, action.url, action.column)
     elseif action.kind == "declaration" then
       client.request({ session_id = state.session.id, method = "session.plan.declaration.get", params = action }, function(snapshot, failure)
         if failure then notifications.error(failure, "Plan declaration") return end

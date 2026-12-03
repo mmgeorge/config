@@ -1,10 +1,11 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use forge_buffer::block::{BlockMetadata, BufferBlock};
 use forge_buffer::identity::{BlockId, TargetId};
-use forge_buffer::markdown::MarkdownCode;
+use forge_buffer::markdown::{LinkedCodeFence, MarkdownCode};
 use forge_buffer::text::BufferText;
 use forge_diff::patch::UnifiedPatch;
 use forge_diff::presentation::patch_syntax::PatchHunkSource;
@@ -24,6 +25,15 @@ pub(crate) enum TranscriptSyntax {
     Markdown(MarkdownSyntax),
 }
 
+#[derive(Default)]
+pub(crate) struct SyntaxAnalysis {
+    pub block: Vec<BufferBlock>,
+    pub excerpt: Vec<(
+        LinkedCodeFence,
+        Option<super::source_excerpt::ExcerptContext>,
+    )>,
+}
+
 impl TranscriptSyntax {
     /// Identify the source whose completion is retained by the presentation.
     pub fn target(&self) -> &TargetId {
@@ -34,10 +44,17 @@ impl TranscriptSyntax {
     }
 
     /// Analyze immutable source outside the presentation lock.
-    pub async fn analyze(&self, engine: &Arc<SyntaxEngine>) -> Result<Vec<BufferBlock>> {
+    pub async fn analyze(
+        &self,
+        engine: &Arc<SyntaxEngine>,
+        workspace: Option<&Path>,
+    ) -> Result<SyntaxAnalysis> {
         match self {
-            Self::Diff(job) => job.analyze(engine).await,
-            Self::Markdown(job) => job.analyze(engine).await,
+            Self::Diff(job) => Ok(SyntaxAnalysis {
+                block: job.analyze(engine).await?,
+                excerpt: Vec::new(),
+            }),
+            Self::Markdown(job) => job.analyze(engine, workspace).await,
         }
     }
 }
@@ -49,11 +66,17 @@ pub(crate) struct MarkdownSyntax {
     pub block: BlockId,
     pub text: BufferText,
     pub code: Arc<Vec<MarkdownCode>>,
+    pub linked_fence: Arc<Vec<LinkedCodeFence>>,
+    pub message: Option<Arc<str>>,
 }
 
 impl MarkdownSyntax {
     /// Map code-language captures onto literal rows without altering displayed Markdown.
-    pub async fn analyze(&self, engine: &Arc<SyntaxEngine>) -> Result<Vec<BufferBlock>> {
+    pub async fn analyze(
+        &self,
+        engine: &Arc<SyntaxEngine>,
+        workspace: Option<&Path>,
+    ) -> Result<SyntaxAnalysis> {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut block = BufferBlock {
             id: self.block.clone(),
@@ -98,7 +121,18 @@ impl MarkdownSyntax {
                 }
             }
         }
-        Ok(vec![block])
+        let mut excerpt = Vec::new();
+        if let Some(workspace) = workspace {
+            for fence in self.linked_fence.iter() {
+                let context =
+                    super::source_excerpt::context(workspace, fence, engine, deadline).await;
+                excerpt.push((fence.clone(), context));
+            }
+        }
+        Ok(SyntaxAnalysis {
+            block: vec![block],
+            excerpt,
+        })
     }
 }
 

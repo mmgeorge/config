@@ -11,9 +11,22 @@ use crate::identity::{BlockId, TargetId};
 use crate::text::BufferText;
 use crate::width::WidthProfile;
 
+/// Connect an activation target in rendered Markdown to its destination.
 pub struct MarkdownLink {
     pub target: TargetId,
     pub destination: String,
+    pub kind: MarkdownLinkKind,
+}
+
+/// Identify the Markdown construct that owns a link's activation range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkdownLinkKind {
+    /// A Markdown link with a visible label.
+    Inline,
+    /// A fenced source excerpt with its own code highlighting.
+    CodeFence,
+    /// A verified file row, preceded by this many Markdown container bytes.
+    SourceLine { prefix: usize },
 }
 
 pub struct RenderedMarkdown {
@@ -21,6 +34,23 @@ pub struct RenderedMarkdown {
     pub link: Vec<MarkdownLink>,
     pub source: Vec<MarkdownSourceRange>,
     pub code: Vec<MarkdownCode>,
+    /// Completed source-linked fences whose authored code remains in the projected text.
+    pub linked_fence: Vec<LinkedCodeFence>,
+}
+
+/// Authored code and its claimed location in a workspace file.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LinkedCodeFence {
+    /// Percent-encoded workspace-relative path from the fence header.
+    pub path: String,
+    /// Zero-based, end-exclusive file rows.
+    pub source: Range<usize>,
+    /// First authored code row in the Markdown block.
+    pub first_row: usize,
+    /// Byte column of the opening fence before transcript layout padding.
+    pub indent: usize,
+    /// Literal fenced code with Markdown container prefixes removed.
+    pub text: String,
 }
 
 /// Literal code rows and their positions after Markdown container prefixes are rendered.
@@ -158,7 +188,7 @@ impl MarkdownRenderer {
     /// Presents labelled links, file and web alike, as their labels, retaining destinations as
     /// link targets and physical rows. A view measures soft wrapping with `linebreak` on the
     /// buffer text, concealed or not, so a destination left in the row would wrap it early.
-    /// Unlabelled links, code examples, and other Markdown remain in source form.
+    /// Linked fences retain their source text and bind the block to its file location.
     pub fn link_labels(
         id: BlockId,
         source: &str,
@@ -190,8 +220,34 @@ impl MarkdownRenderer {
             .collect();
         let mut metadata = BlockMetadata::default();
         let mut link = Vec::new();
+        let position_at = |offset| {
+            let row = start
+                .partition_point(|row_start| *row_start <= offset)
+                .saturating_sub(1);
+            TextPosition {
+                row,
+                column: offset - start[row],
+            }
+        };
+        let mut add_link = |range: &Range<usize>, destination: String, kind| {
+            let target = link_target(&id, range.start, &destination);
+            metadata.target.push(TargetRange {
+                id: target.clone(),
+                range: TextRange {
+                    start: position_at(range.start),
+                    end: position_at(range.end),
+                },
+            });
+            link.push(MarkdownLink {
+                target,
+                destination,
+                kind,
+            });
+        };
         let mut labelled_link: Option<(Range<usize>, Option<Range<usize>>)> = None;
         let mut omission = Vec::new();
+        let mut linked_fence = Vec::new();
+        let mut open_fence: Option<LinkedCodeFence> = None;
         for (event, range) in Parser::new_ext(source, Options::all()).into_offset_iter() {
             if matches!(event, Event::End(TagEnd::Link)) {
                 if let Some((whole, Some(label))) = labelled_link.take() {
@@ -207,40 +263,52 @@ impl MarkdownRenderer {
                 }
             }
             let capture = match event {
+                Event::Text(ref text) if open_fence.is_some() => {
+                    if let Some(fence) = &mut open_fence {
+                        fence.text.push_str(text);
+                    }
+                    continue;
+                }
+                Event::End(TagEnd::CodeBlock) => {
+                    if let Some(fence) = open_fence.take() {
+                        let end = position_at(range.end);
+                        // An implicitly closed fence ends on its body or at the next row start.
+                        if end.column > 0
+                            && fence.first_row < end.row
+                            && fence.first_row + fence.text.lines().count() == end.row
+                        {
+                            linked_fence.push(fence);
+                        }
+                    }
+                    continue;
+                }
                 Event::Start(Tag::Heading { .. }) => "@markup.heading",
                 Event::Start(Tag::Emphasis) => "@markup.italic",
                 Event::Start(Tag::Strong) => "@markup.strong",
                 Event::Start(Tag::Strikethrough) => "@markup.strikethrough",
-                Event::Start(Tag::CodeBlock(_)) => "@markup.raw.block",
+                Event::Start(Tag::CodeBlock(kind)) => {
+                    if labels
+                        && let CodeBlockKind::Fenced(info) = kind
+                        && let Some((destination, path, source)) = source_fence_destination(&info)
+                    {
+                        add_link(&range, destination.to_owned(), MarkdownLinkKind::CodeFence);
+                        let opening = position_at(range.start);
+                        open_fence = Some(LinkedCodeFence {
+                            path: path.to_owned(),
+                            source,
+                            first_row: opening.row + 1,
+                            indent: opening.column,
+                            text: String::new(),
+                        });
+                    }
+                    "@markup.raw.block"
+                }
                 Event::Code(_) | Event::InlineMath(_) | Event::DisplayMath(_) => "@markup.raw",
                 Event::Start(Tag::Link { dest_url, .. }) => {
                     if labels {
                         labelled_link = Some((range.clone(), None));
                     }
-                    let target = link_target(&id, range.start, &dest_url);
-                    let first = start
-                        .partition_point(|offset| *offset <= range.start)
-                        .saturating_sub(1);
-                    let last = start
-                        .partition_point(|offset| *offset <= range.end)
-                        .saturating_sub(1);
-                    metadata.target.push(TargetRange {
-                        id: target.clone(),
-                        range: TextRange {
-                            start: TextPosition {
-                                row: first,
-                                column: range.start - start[first],
-                            },
-                            end: TextPosition {
-                                row: last,
-                                column: range.end - start[last],
-                            },
-                        },
-                    });
-                    link.push(MarkdownLink {
-                        target,
-                        destination: dest_url.into_string(),
-                    });
+                    add_link(&range, dest_url.into_string(), MarkdownLinkKind::Inline);
                     "@markup.link.label"
                 }
                 _ => continue,
@@ -296,6 +364,7 @@ impl MarkdownRenderer {
             link,
             source,
             code: Vec::new(),
+            linked_fence,
         })
     }
 
@@ -436,6 +505,7 @@ impl MarkdownRenderer {
                             state.link.push(MarkdownLink {
                                 target: target.clone(),
                                 destination: dest_url.into_string(),
+                                kind: MarkdownLinkKind::Inline,
                             });
                             state.active_link = Some(target);
                             state.capture.push("@markup.link.label");
@@ -514,8 +584,35 @@ impl MarkdownRenderer {
             link: state.link,
             source: source_map,
             code: state.code_block,
+            linked_fence: Vec::new(),
         })
     }
+}
+
+/// Get a workspace file destination with an inclusive, one-based source range.
+fn source_fence_destination(info: &str) -> Option<(&str, &str, Range<usize>)> {
+    let mut field = info.split_ascii_whitespace();
+    let _language = field.next()?;
+    let destination = field.next()?;
+    let (path, lines) = destination.rsplit_once("#L")?;
+    if field.next().is_some()
+        || path.is_empty()
+        || path.starts_with(['/', '\\'])
+        || path.contains([':', '#'])
+        || path.contains(char::is_control)
+    {
+        return None;
+    }
+    let (first, last) = lines.split_once("-L")?;
+    let parse_line = |line: &str| {
+        if !line.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        line.parse::<std::num::NonZeroUsize>().ok()
+    };
+    let first = parse_line(first)?.get();
+    let last = parse_line(last)?.get();
+    (first <= last).then_some((destination, path, first - 1..last))
 }
 
 /// Bind activation to the original destination even when a refresh reuses the link's position.
@@ -872,6 +969,79 @@ mod tests {
             Some("Read the guide and [](https://example.com).")
         );
         assert_eq!(rendered.link.len(), 2);
+    }
+
+    /// Use the same destination on each code row, including blank lines in the excerpt.
+    #[test]
+    fn linked_fence_targets_every_code_row() {
+        let rendered =
+            labelled("```rust src/example%20file.rs#L42-L44\nfn foo() {\n\n}\n```\n\nAfter.");
+        let [link] = rendered.link.as_slice() else {
+            panic!("expected one code fence link");
+        };
+        assert_eq!(link.kind, MarkdownLinkKind::CodeFence);
+        assert_eq!(link.destination, "src/example%20file.rs#L42-L44");
+        assert_eq!(
+            rendered.linked_fence,
+            [LinkedCodeFence {
+                path: "src/example%20file.rs".into(),
+                source: 41..44,
+                first_row: 1,
+                indent: 0,
+                text: "fn foo() {\n\n}\n".into(),
+            }]
+        );
+        for row in 1..=3 {
+            assert_eq!(
+                rendered.block.target_at(TextPosition { row, column: 0 }),
+                Some(&link.target)
+            );
+        }
+        assert_eq!(
+            rendered.block.target_at(TextPosition { row: 6, column: 0 }),
+            None
+        );
+    }
+
+    /// Leave ordinary info strings and malformed file locations as plain code fences.
+    #[test]
+    fn plain_and_invalid_fences_have_no_link_target() {
+        for info in [
+            "rust",
+            "rust linenos",
+            "rust src/lib.rs",
+            "rust src/lib.rs#L4",
+            "rust src/lib.rs#L4-L",
+            "rust src/lib.rs#L0-L4",
+            "rust src/lib.rs#L4-L3",
+            "rust src/lib.rs#L+4-L5",
+            "rust src/lib.rs#L4-L+5",
+            "rust https://example.com/lib.rs#L4-L5",
+            "rust src/lib.rs#L4-L5 linenos",
+        ] {
+            let rendered = labelled(&format!("```{info}\nfn foo() {{}}\n```"));
+            assert!(rendered.link.is_empty(), "{info}");
+            assert!(rendered.block.metadata.target.is_empty(), "{info}");
+        }
+    }
+
+    #[test]
+    fn single_source_line_uses_equal_fence_endpoints() {
+        let rendered = labelled("```rust src/lib.rs#L4-L4\nfn foo() {}\n```");
+        assert_eq!(rendered.link.len(), 1);
+        assert_eq!(rendered.link[0].destination, "src/lib.rs#L4-L4");
+    }
+
+    /// Defer source context until the closing fence arrives in the transcript.
+    #[test]
+    fn open_linked_fences_have_no_context_candidate() {
+        for source in [
+            "```rust src/lib.rs#L4-L4\nfn foo() {}",
+            "```rust src/lib.rs#L4-L4\nfn foo() {}\n",
+        ] {
+            let rendered = labelled(source);
+            assert!(rendered.linked_fence.is_empty(), "{source:?}");
+        }
     }
 
     #[test]

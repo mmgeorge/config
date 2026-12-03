@@ -263,11 +263,10 @@ fn receipts(root: &std::path::Path) -> anyhow::Result<Vec<CheckToolReceipt>> {
 /// Stop still holds its run id and once waited for a result that could not arrive, so the
 /// check tools name these runs in their replies.
 pub(crate) fn retired_runs(root: &std::path::Path) -> anyhow::Result<Vec<String>> {
-    let generation: u64 = match std::fs::read(root.join("check-result-generation.json")) {
-        Ok(bytes) => crate::codec::from_slice(&bytes)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
+    let generation = result_generation(root)?;
+    if generation == 0 {
+        return Ok(Vec::new());
+    }
     let mut retired = receipts(root)?
         .into_iter()
         .filter(|receipt| {
@@ -343,24 +342,92 @@ pub(crate) struct CheckOwnerCompletion {
     pub(crate) outcome: Result<(), CheckOwnerFailure>,
 }
 
-impl CheckOwnerRuns {
-    /// Recover admitted tool runs; automatic and plan checks have no tool receipt.
-    pub(crate) fn result_sources(&self) -> anyhow::Result<Vec<(String, String)>> {
-        let generation = self.result_generation()?;
+/// Share the current generation of tool admissions between delivery and response presentation.
+#[derive(Default)]
+pub(super) struct CheckResultSources(std::sync::Mutex<Option<Vec<(String, String)>>>);
+
+impl CheckSupervisor {
+    /// Capture result dependencies before admitting an assistant message or its final role.
+    pub(crate) fn pending_response_checks(
+        &self,
+        exchange: &crate::exchange::Exchange,
+        event: &forge_provider_api::ProviderEvent,
+    ) -> anyhow::Result<Vec<String>> {
+        use forge_provider_api::{
+            AgentMessageRole, ItemEvent, ItemStart, MessageClassification, MessageItemEvent,
+            ProviderEvent,
+        };
+        if !matches!(
+            event,
+            ProviderEvent::Item {
+                event: ItemEvent::Started(ItemStart::AgentMessage(_))
+                    | ItemEvent::Message {
+                        event: MessageItemEvent::Classified(MessageClassification::Known(
+                            AgentMessageRole::Response
+                        ))
+                    },
+                ..
+            }
+        ) {
+            return Ok(Vec::new());
+        }
         Ok(self
-            .receipts()?
+            .result_sources(Some(&exchange.id))?
             .into_iter()
-            .filter_map(|receipt| {
-                (matches!(receipt.state, CheckToolReceiptState::Admitted)
-                    && receipt.result_generation == generation)
-                    .then(|| {
-                        (
-                            receipt.run_id,
-                            receipt.scope.exchange_id.as_str().to_owned(),
-                        )
-                    })
+            .map(|(run, _)| run)
+            .filter(|run| {
+                !exchange
+                    .node_list
+                    .iter()
+                    .any(|node| node.reports_complete_check(run))
             })
             .collect())
+    }
+
+    fn result_sources(&self, exchange: Option<&str>) -> anyhow::Result<Vec<(String, String)>> {
+        let mut sources = self
+            .result_sources
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("check result sources lock poisoned"))?;
+        if sources.is_none() {
+            let generation = result_generation(&self.root)?;
+            *sources = Some(
+                receipts(&self.root)?
+                    .into_iter()
+                    .filter_map(|receipt| {
+                        (matches!(receipt.state, CheckToolReceiptState::Admitted)
+                            && receipt.result_generation == generation)
+                            .then(|| {
+                                (
+                                    receipt.run_id,
+                                    receipt.scope.exchange_id.as_str().to_owned(),
+                                )
+                            })
+                    })
+                    .collect(),
+            );
+        }
+        Ok(sources
+            .iter()
+            .flatten()
+            .filter(|(_, owner)| exchange.is_none_or(|id| id == owner))
+            .cloned()
+            .collect())
+    }
+
+    fn invalidate_result_sources(&self) {
+        *self
+            .result_sources
+            .0
+            .lock()
+            .expect("check result sources lock poisoned") = None;
+    }
+}
+
+impl CheckOwnerRuns {
+    pub(crate) fn result_sources(&self) -> anyhow::Result<Vec<(String, String)>> {
+        self.runner.result_sources(None)
     }
 
     /// Clear an inbox restored after Stop advanced its result generation.
@@ -371,7 +438,7 @@ impl CheckOwnerRuns {
         if inbox.snapshot()?.messages.is_empty() {
             return Ok(());
         }
-        let generation = self.result_generation()?;
+        let generation = result_generation(&self.runner.root)?;
         if generation == 0 {
             return Ok(());
         }
@@ -393,23 +460,15 @@ impl CheckOwnerRuns {
         if !self.runner.root.join("owner-receipts").try_exists()? {
             return Ok(());
         }
-        let generation = self
-            .result_generation()?
+        let generation = result_generation(&self.runner.root)?
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("check result generation exhausted"))?;
         write_receipt(
             &self.runner.root.join("check-result-generation.json"),
             &generation,
-        )
-    }
-
-    /// Keep replay of the original run independent of its authority to deliver a result.
-    fn result_generation(&self) -> anyhow::Result<u64> {
-        match std::fs::read(self.runner.root.join("check-result-generation.json")) {
-            Ok(bytes) => Ok(crate::codec::from_slice(&bytes)?),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
-            Err(error) => Err(error.into()),
-        }
+        )?;
+        self.runner.invalidate_result_sources();
+        Ok(())
     }
 
     /// Require observed worker collection before publishing terminal run evidence.
@@ -578,8 +637,7 @@ impl CheckOwnerRuns {
             request,
             run_id: run.id.clone(),
             state: CheckToolReceiptState::Reserved,
-            result_generation: self
-                .result_generation()
+            result_generation: result_generation(&self.runner.root)
                 .map_err(CheckOwnerFailure::Worker)?,
         };
         write_receipt(&receipt_path, &receipt).map_err(CheckOwnerFailure::Worker)?;
@@ -594,6 +652,7 @@ impl CheckOwnerRuns {
         };
         receipt.state = CheckToolReceiptState::Admitted;
         let receipt_commit = write_receipt(&receipt_path, &receipt);
+        self.runner.invalidate_result_sources();
         self.admitted.insert(key, (fingerprint, run_id.clone()));
         self.scopes.insert(run_id.clone(), scope.clone());
         let owned_id = run_id.clone();
@@ -695,6 +754,14 @@ impl CheckOwnerRuns {
         if self.scopes.get(&completion.run_id) == Some(&completion.scope) {
             self.scopes.remove(&completion.run_id);
         }
+    }
+}
+
+fn result_generation(root: &std::path::Path) -> anyhow::Result<u64> {
+    match std::fs::read(root.join("check-result-generation.json")) {
+        Ok(bytes) => Ok(crate::codec::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error.into()),
     }
 }
 

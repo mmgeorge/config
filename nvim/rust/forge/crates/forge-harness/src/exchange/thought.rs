@@ -111,26 +111,40 @@ impl Exchange {
         &'source self,
         nodes: impl DoubleEndedIterator<Item = &'source ExchangeNode>,
     ) -> Option<(&'source ExchangeNode, &'source Message)> {
-        nodes.rev().find_map(|node| {
-            let ExchangeNode::TurnContent {
-                turn_id,
-                item: TurnItem::Message { id },
-                ..
-            } = node
-            else {
-                return None;
-            };
-            let message = self
-                .turn
+        nodes
+            .rev()
+            .find_map(|node| {
+                let ExchangeNode::TurnContent {
+                    turn_id,
+                    item: TurnItem::Message { id },
+                    ..
+                } = node
+                else {
+                    return None;
+                };
+                let message = self
+                    .turn
+                    .iter()
+                    .find(|turn| turn.id() == turn_id)?
+                    .messages()
+                    .iter()
+                    .find(|message| message.id() == id)?;
+                (message.role() == Some(forge_provider_api::AgentMessageRole::Response)
+                    && message.state() != MessageState::Interrupted
+                    && !message.text().trim().is_empty())
+                .then_some((node, message))
+            })
+            .filter(|(node, message)| !self.awaits_check_result(node, message))
+    }
+
+    /// A delayed acknowledgement can place a result before a message that already streamed.
+    pub(crate) fn awaits_check_result(&self, node: &ExchangeNode, message: &Message) -> bool {
+        message.pending_check_results.iter().any(|run| {
+            !self
+                .node_list
                 .iter()
-                .find(|turn| turn.id() == turn_id)?
-                .messages()
-                .iter()
-                .find(|message| message.id() == id)?;
-            (message.role() == Some(forge_provider_api::AgentMessageRole::Response)
-                && message.state() != MessageState::Interrupted
-                && !message.text().trim().is_empty())
-            .then_some((node, message))
+                .take_while(|prior| prior.id() != node.id())
+                .any(|prior| prior.reports_complete_check(run))
         })
     }
 

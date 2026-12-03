@@ -417,6 +417,16 @@ session. Open `/config` from the editor to change the default for new sessions.
 Markdown links in the transcript appear in light blue and underlined. Move the
 cursor onto a link and press `.` or `Enter`. HTTP and HTTPS links open in your
 default browser. File links open in the current window at the linked line.
+Agents can also link code excerpts with a fence header such as
+`` ```rust src/lib.rs#L42-L48 ``. Include both endpoints, repeating the number
+for a single line. Press `.` or `Enter` on verified code to open the source at
+the character under the cursor. The header, omission markers, and excerpts
+that differ from the file open the range's first line. Paths are relative to the session workspace.
+When an excerpt matches the file at that range, Forge can display the enclosing
+declaration and mark omitted lines with `...`, aligned with the excerpt's first
+nonblank line. You can select and copy these rows along with the excerpt.
+Press `.` on an added declaration line to open that line in the source file.
+
 Markdown table borders use one color throughout, while header labels keep their
 muted heading color.
 
@@ -681,6 +691,9 @@ as two spaces. Copying the code preserves its source indentation.
 Long prompts and responses fold to a preview of up to three display lines.
 Each exchange shows one answer. Earlier answers within that exchange appear as
 commentary, and an empty reply leaves the latest answer visible.
+When the agent replies while waiting for checks it requested, Forge shows that
+reply inside Thought. You can steer the work while the checks run. Once the
+agent has the complete results, its next answer can appear below Thought.
 Response previews omit trailing blank lines and keep blank lines between text.
 Prompts fold when sent, and the two latest prior responses stay open during the
 current exchange. Submitting another prompt folds the third-to-last response.

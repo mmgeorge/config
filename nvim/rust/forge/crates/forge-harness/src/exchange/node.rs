@@ -80,6 +80,16 @@ pub enum ExchangeNode {
 const PROJECTED_QUESTION_PREFIX: &str = "question:";
 
 impl ExchangeNode {
+    /// Identify a full result in an accepted check delivery, including a grouped delivery.
+    pub(crate) fn reports_complete_check(&self, run: &str) -> bool {
+        matches!(self, Self::ExchangeInput { prompt } if matches!(
+            &prompt.intent, InputIntent::User {
+                content: crate::input::UserInputContent::CheckResult { result, additional_results }
+            } if std::iter::once(result.as_ref()).chain(additional_results)
+                .any(|result| result.complete && result.run_id == run)
+        ))
+    }
+
     /// Build the question row a question snapshot places into a copy of its exchange.
     ///
     /// The row is presentation only: the exchange record never stores it, so plan event anchors,

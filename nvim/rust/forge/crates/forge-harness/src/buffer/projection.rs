@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
@@ -7,6 +7,7 @@ use forge_buffer::block::{
     TextPosition, TextRange,
 };
 use forge_buffer::identity::{BlockId, FoldId, TargetId};
+use forge_buffer::markdown::MarkdownLinkKind;
 use forge_buffer::node::{NodeDisplay, NodeKind, NodeLifecycle, NodeState};
 use forge_buffer::width::WidthProfile;
 use serde::Serialize;
@@ -67,6 +68,14 @@ pub enum TranscriptAction {
     },
     Url {
         url: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        column: Option<usize>,
+    },
+    /// Resolve the captured transcript column when the editor activates a verified row.
+    #[serde(skip)]
+    SourceLine {
+        url: String,
+        prefix: usize,
     },
 }
 
@@ -113,6 +122,7 @@ pub(super) struct ProjectedMessage {
 }
 
 struct TimelineRenderer<'profile> {
+    excerpts: &'profile super::source_excerpt::ExcerptCache,
     workspace_error: Option<String>,
     display: super::identity::DisplayProjection<'profile>,
     width: &'profile WidthProfile,
@@ -272,6 +282,7 @@ pub fn project<'source>(
         width,
         now_ms,
         ProjectionOptions {
+            excerpts: &Default::default(),
             leading_separator,
             show_token_usage: true,
         },
@@ -637,8 +648,10 @@ pub(crate) fn heading_clock_runs(exchange: &Exchange) -> bool {
 
 pub(super) fn message_block(
     previous: &BufferBlock,
-    message: &crate::turn::Message,
+    text: &str,
+    user: bool,
     width: &WidthProfile,
+    excerpts: &super::source_excerpt::ExcerptCache,
 ) -> Result<ProjectedMessage> {
     let indent = previous
         .metadata
@@ -652,6 +665,7 @@ pub(super) fn message_block(
         .max(1);
     let mut display = crate::buffer::identity::DisplayRegistry::default();
     let mut renderer = TimelineRenderer {
+        excerpts,
         workspace_error: None,
         display: display.project(previous.id.0.clone()),
         width: &content_width,
@@ -667,13 +681,12 @@ pub(super) fn message_block(
         expansion: &HashMap::new(),
         tool_limit: &HashMap::new(),
     };
-    let mut block = if message.kind() == crate::turn::MessageKind::User {
-        TranscriptRenderer::new(&renderer.content_width())?
-            .prompt(previous.id.clone(), message.text())?
+    let mut block = if user {
+        TranscriptRenderer::new(&renderer.content_width())?.prompt(previous.id.clone(), text)?
     } else {
         renderer.markdown_block(
             &previous.id.0,
-            message.text(),
+            text,
             match previous
                 .metadata
                 .layout
@@ -692,6 +705,10 @@ pub(super) fn message_block(
     }
     super::layout::materialize(&mut block)?;
     block.metadata.node = previous.metadata.node.clone();
+    block
+        .metadata
+        .transcript_exchange
+        .clone_from(&previous.metadata.transcript_exchange);
     block.metadata.content_node = previous.metadata.content_node.clone();
     if previous
         .metadata
@@ -730,7 +747,8 @@ fn project_at(entry: &TimelineEntry, width: &WidthProfile, now_ms: i64) -> Resul
     )
 }
 
-pub(super) struct ProjectionOptions {
+pub(super) struct ProjectionOptions<'a> {
+    pub excerpts: &'a super::source_excerpt::ExcerptCache,
     pub leading_separator: bool,
     pub show_token_usage: bool,
 }
@@ -739,12 +757,13 @@ pub(super) fn project_with_options(
     entry: ProjectionSource<'_>,
     width: &WidthProfile,
     now_ms: i64,
-    options: ProjectionOptions,
+    options: ProjectionOptions<'_>,
     expansion: &HashMap<String, bool>,
     tool_limit: &HashMap<String, usize>,
     display: &mut crate::buffer::identity::DisplayRegistry,
 ) -> Result<ProjectedEntry> {
     let mut projection = TimelineRenderer {
+        excerpts: options.excerpts,
         workspace_error: None,
         display: display.project(entry.id()),
         width,
@@ -847,6 +866,7 @@ impl TimelineRenderer<'_> {
                                 | TranscriptAction::File { .. }
                                 | TranscriptAction::Quickfix { .. }
                                 | TranscriptAction::Url { .. }
+                                | TranscriptAction::SourceLine { .. }
                                 | TranscriptAction::Session { .. }
                         )
                 });
@@ -3397,7 +3417,7 @@ Action",
                 TranscriptRenderer::new(&width)?.commentary(BlockId(id.into()), text)?
             }
             MarkdownRole::Message => {
-                let mut rendered = forge_buffer::markdown::MarkdownRenderer::source(
+                let mut rendered = forge_buffer::markdown::MarkdownRenderer::link_labels(
                     BlockId(id.into()),
                     text,
                     &width,
@@ -3409,18 +3429,29 @@ Action",
                 forge_buffer::markdown::MarkdownRenderer::render(BlockId(id.into()), text, &width)?
             }
         };
+        super::source_excerpt::project(&mut rendered, self.excerpts)?;
         let metadata = &mut rendered.block.metadata;
         if metadata.markdown && !matches!(role, MarkdownRole::Commentary) {
             metadata.decoration.clear();
         }
-        // Paint the same ranges that activate links, above nested Markdown such as inline code.
-        metadata
-            .decoration
-            .extend(metadata.target.iter().map(|target| Decoration {
-                range: target.range.clone(),
-                capture: "ForgeHarnessLink".into(),
-                priority: 200,
-            }));
+        let code_target: HashSet<_> = rendered
+            .link
+            .iter()
+            .filter(|link| link.kind != MarkdownLinkKind::Inline)
+            .map(|link| &link.target)
+            .collect();
+        // Fenced targets retain their language highlighting across the entire activation range.
+        metadata.decoration.extend(
+            metadata
+                .target
+                .iter()
+                .filter(|target| !code_target.contains(&target.id))
+                .map(|target| Decoration {
+                    range: target.range.clone(),
+                    capture: "ForgeHarnessLink".into(),
+                    priority: 200,
+                }),
+        );
         if comment {
             rendered.block.metadata.layout = Some(ContentLayout {
                 indent: 4,
@@ -3434,7 +3465,7 @@ Action",
         rendered
             .code
             .retain(|code| forge_diff::syntax::SyntaxLanguage::from_name(&code.language).is_some());
-        if !rendered.code.is_empty() {
+        if !rendered.code.is_empty() || !rendered.linked_fence.is_empty() {
             let target = TargetId(format!("{id}:markdown-syntax"));
             self.syntax.insert(
                 target.clone(),
@@ -3443,6 +3474,8 @@ Action",
                     block: rendered.block.id.clone(),
                     text: rendered.block.text.clone(),
                     code: Arc::new(rendered.code),
+                    message: (!rendered.linked_fence.is_empty()).then(|| Arc::from(text)),
+                    linked_fence: Arc::new(rendered.linked_fence),
                 },
             );
         }
@@ -3462,8 +3495,15 @@ Action",
         for link in rendered.link {
             self.action.insert(
                 link.target,
-                TranscriptAction::Url {
-                    url: link.destination,
+                match link.kind {
+                    MarkdownLinkKind::SourceLine { prefix } => TranscriptAction::SourceLine {
+                        url: link.destination,
+                        prefix,
+                    },
+                    _ => TranscriptAction::Url {
+                        url: link.destination,
+                        column: None,
+                    },
                 },
             );
         }

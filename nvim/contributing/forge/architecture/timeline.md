@@ -24,6 +24,14 @@ Each conversation exchange has one opening prompt, a Thinking section that owns
 its commentary, and one optional response. Only the response slot emits an answer
 row. Commentary received after the answer still belongs inside Thinking.
 
+When assistant prose starts or the provider classifies it as an answer, Harness
+captures the IDs of tool checks whose complete result has yet to reach the exchange. The message
+keeps its native role. The timeline and session history present it as commentary
+if any of those results are missing before the message in transcript order.
+This also handles a provider that streams its reply before Harness records
+acceptance of the turn's prompt. A provisional response keeps subsequent
+steering in the same conversation section.
+
 Provider compaction tied to a native turn appears in that exchange's Thinking
 section, even if the notification arrives after the turn settles.
 
@@ -72,6 +80,22 @@ link highlight over inline syntax, then routes explicit activation to the
 browser for web URLs or to the current editor window for source locations.
 Link targets include the destination in their identity, so a refresh does not
 block activation of the same link or redirect it to a replacement destination.
+For assistant Markdown, `MarkdownRenderer::link_labels` also reads a
+`language path#Lfirst-Llast` fence header and assigns a single target to the block.
+Both endpoints are required, one-based, and inclusive.
+The transcript routes that target through the same link action and keeps the
+code's language highlighting across the activation range. The header, omission
+markers, and unverified rows go to the excerpt's starting line. Verified rows
+resolve the captured cursor column after subtracting transcript and Markdown
+padding, so activation lands on the corresponding source character.
+Completed linked fences also enter the existing asynchronous syntax queue.
+The host matches the excerpt against the indicated workspace file and uses
+the Tree-sitter outline to find the smallest containing declaration. It returns
+declaration rows with source highlights and line destinations. The open presentation
+retains results by message and exact closed fence, so appending prose reuses the
+same context. It inserts physical rows inside the Markdown fence before layout.
+Neovim includes them in selections and draws the same border around the whole block.
+Stored messages and provider history retain the authored excerpt.
 
 `NodeMap` owns the expansion choices, node incarnations, and output sources for one open presentation. `NodeState` travels inside block metadata, so one publication changes text, node state, and visible ranges together. Lua sends `set_expansion`, `load_more`, and `retry_loading` actions with a view sequence and node generation, and every window showing the presentation shares the choice. A newer action supersedes an older one in flight, and a superseded answer does not synchronize the replica, so `set_section` sends nothing when the same transition is already in flight for that node generation. An editor that repeated the expansion before each answer arrived once kept the section collapsed although the host had opened it, until an unrelated session read happened to synchronize the transcript.
 

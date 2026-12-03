@@ -339,7 +339,9 @@ impl HarnessService {
                     .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                     .capture_syntax(document)?;
                 if let Some(job) = job {
-                    let highlighted = job.analyze(&self.syntax).await?;
+                    let workspace =
+                        PathBuf::from(&controller.catalog_request.read().await.workspace);
+                    let highlighted = job.analyze(&self.syntax, Some(&workspace)).await?;
                     controller
                         .presentation
                         .lock()

@@ -28,7 +28,8 @@ end
 ---Follow a rendered Markdown destination without opening another editor tab.
 ---@param workspace string
 ---@param destination string
-function M.open_link(workspace, destination)
+---@param column? integer Zero-based source byte column for a verified excerpt row.
+function M.open_link(workspace, destination, column)
   if destination == "" or destination:find("%c") then
     notifications.warn("Invalid link destination", "Forge link")
     return
@@ -79,7 +80,7 @@ function M.open_link(workspace, destination)
     vim.wo[window].winfixbuf = pinned
   end
   local target_line = math.max(1, math.min(tonumber(line) or 1, vim.api.nvim_buf_line_count(0)))
-  vim.api.nvim_win_set_cursor(window, { target_line, 0 })
+  vim.api.nvim_win_set_cursor(window, { target_line, column or 0 })
 end
 
 ---Open a source location, clamping stale coordinates to the current file.

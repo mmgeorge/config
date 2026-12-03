@@ -61,6 +61,9 @@ pub struct Message {
     pub(crate) provider_id: ItemId,
     pub(crate) content: MessageContent,
     pub(crate) start: MessageStart,
+    /// Tool runs awaiting a complete result at message start or native response classification.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) pending_check_results: Vec<String>,
     pub(crate) state: MessageState,
     pub(crate) text: String,
 }
