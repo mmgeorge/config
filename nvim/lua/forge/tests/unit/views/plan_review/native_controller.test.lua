@@ -483,9 +483,10 @@ local function focus_source(scene, literal)
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = scene.review.buf })
 end
 
-local function question_review()
+---@param use_harness_controller? boolean
+local function question_review(use_harness_controller)
   local plan_review_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua")
-  local plan_host = plan_review_host.start({ lines = question_plan_lines })
+  local plan_host = plan_review_host.start({ lines = question_plan_lines, use_harness_controller = use_harness_controller })
   local scene = { host = plan_host, review = plan_host.open(), notices = notify.capture() }
   scene.comments = require("forge.draft_comments")
   focus_source(scene)
@@ -508,6 +509,63 @@ end
 local function save(scene)
   vim.api.nvim_set_current_win(scene.review.win)
   vim.cmd("write")
+end
+
+T["review effort keys follow the plan session's jumplist"] = function()
+  local scene = question_review(true)
+  local session = require("forge.session")
+  local harness = session.harness
+  harness.session.provider, harness.session.model, harness.session.effort = "mock", "first", "high"
+  harness.capability = { fast_mode = true }
+  harness.model_provider = "mock"
+  harness.model_list = {
+    { id = "first", reasoning = { "low", "high" } },
+    { id = "second", reasoning = { "low" }, service_tiers = { "fast" },
+      context_window = { { id = "small" }, { id = "large" } }, default_context_window = "small" },
+  }
+  local other = session.new_harness_state()
+  other.session = { id = "other", provider = "mock", model = "first", effort = "low" }
+  session.register_harness("other", other)
+  session.activate_session("other", "first low")
+  session.select_harness(other)
+  MiniTest.finally(function() session.select_harness(harness) end)
+
+  local client = require("forge.client")
+  local configure, configured
+  local request = client.request
+  stub(client, "request", function(spec, callback, progress)
+    if spec.method == "provider.model.jumplist.get" then
+      callback({
+        { model = "first", effort = "high", service_tier = "default" },
+        { model = "second", effort = "low", service_tier = "fast", context_window = "large" },
+      })
+    elseif spec.method == "session.configure" then configure, configured = spec, callback
+    else return request(spec, callback, progress) end
+  end)
+  local settle
+  local defer = vim.defer_fn
+  stub(vim, "defer_fn", function(callback, delay)
+    if delay == 400 then settle = callback else return defer(callback, delay) end
+  end)
+
+  local window, buf = scene.review.win, scene.review.buf
+  local tick = vim.api.nvim_buf_get_changedtick(buf)
+  keymap.invoke("<M-.>", { buffer = buf })
+  assert(vim.wo[window].winbar:find("second low*", 1, true), vim.wo[window].winbar)
+  local superseded = settle
+  keymap.invoke("<M-,>", { buffer = buf })
+  superseded()
+  eq(configure, nil)
+  assert(vim.wo[window].winbar:find("first high", 1, true), vim.wo[window].winbar)
+  keymap.invoke("<C-.>", { buffer = buf })
+  settle()
+  eq(configure.session_id, harness.session.id)
+  eq(configure.params, { model = "second", effort = "low", service_tier = "fast", context_window = "large" })
+  configured(nil, "The model is unavailable")
+  assert(vim.wo[window].winbar:find("first high", 1, true), vim.wo[window].winbar)
+  eq(session.active_session_status().model_status, "first low")
+  eq(session.harness, other)
+  eq(vim.api.nvim_buf_get_changedtick(buf), tick)
 end
 
 T["review prompt controls configure only the Ask model"] = function()

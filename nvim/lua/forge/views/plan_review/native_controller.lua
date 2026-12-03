@@ -134,6 +134,7 @@ end
 
 
 local function refresh_winbar(review)
+  if not vim.api.nvim_win_is_valid(review.win) or vim.api.nvim_win_get_buf(review.win) ~= review.buf then return end
   local plan = review.plan
   local detail = plan.historical_revision and ("Revision " .. plan.historical_revision .. " • historical • read-only")
     or plan.state == "accepted" and "Accepted plan • read-only projection"
@@ -146,6 +147,10 @@ local function refresh_winbar(review)
   local walkthrough = review.owner.walkthrough
   if walkthrough and walkthrough.total > 0 then
     detail = detail .. (" • Walkthrough %d/%d"):format(walkthrough.step, walkthrough.total)
+  end
+  local harness = review.harness
+  if harness.session and harness.session.id == review.session_id and harness.session.provider then
+    detail = detail .. " • " .. require("forge.views.harness.controller").session_model_status(harness)
   end
   keymaps.apply_view_winbar(review.win, "PlanReview", "plan_review", review.command_set, detail)
 end
@@ -433,6 +438,14 @@ local function commands(review)
   command_set.register(set, "request_changes", function()
     prompt_decision(review, "session.plan.changes.request", "Request changes comment (optional)")
   end)
+  local function change_effort(direction)
+    local harness = review.harness
+    if harness.plan_review ~= review or not review.owner.attached()
+      or not harness.session or harness.session.id ~= review.session_id then return end
+    require("forge.views.harness.controller").change_effort(direction, harness)
+  end
+  command_set.register(set, "effort_down", function() change_effort(-1) end)
+  command_set.register(set, "effort_up", function() change_effort(1) end)
   command_set.register(set, "close", function() close_review(review) end)
   command_set.register(set, "help", function() keymaps.show_view_help("plan_review", set, "PlanReview") end)
   return set
@@ -535,7 +548,7 @@ function M.open(plan, options)
   vim.bo[native_buffer].swapfile = false
   local review = { plan = plan, buf = native_buffer, win = window, tab = vim.api.nvim_win_get_tabpage(window),
     return_win = origin, return_tab = origin_tab, session_id = session.harness.session.id,
-    workspace = session.harness.session.workspace }
+    workspace = session.harness.session.workspace, harness = session.harness }
   session.harness.plan_review = review
   local loading_commands = command_set.new()
   command_set.register(loading_commands, "close", function() close_review(review) end)
@@ -562,6 +575,7 @@ function M.open(plan, options)
     review.public_only = owner.public_only
     local set = commands(review)
     review.command_set = set
+    review.refresh_winbar = function() refresh_winbar(review) end
     keymaps.setup_view_keymaps(native_buffer, "plan_review", set)
     refresh_winbar(review)
   end)

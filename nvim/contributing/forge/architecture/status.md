@@ -50,6 +50,10 @@ Display grouping merges adjacent hunks whose scopes are equal or nested and whos
 
 ## Diff questions
 
+Status routes the shared Harness effort commands to the session activated for
+editor actions, not the last timeline viewed. The active-session statusline
+shows the preview while Harness debounces and applies the selection.
+
 Status opens the shared Plan Review comment composer on `A` or `C` with a
 blank draft and the captured file and line range in its title. `A` requests an answer without
 edits; `C` requests changes. The host chooses the fixed instruction from the

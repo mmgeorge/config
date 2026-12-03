@@ -65,6 +65,7 @@ local function pending_configuration_list(state)
   end
   local preview = state.effort_preview
   if preview and state.session and preview.session_id == state.session.id
+    and preview.provider == state.session.provider and preview.runtime_epoch == state.runtime_epoch
     and preview.generation == client.host_get_generation() then
     pending_list[#pending_list + 1] = { change = preview.change, waiting = true }
   end
@@ -362,9 +363,10 @@ local function root_model_status(state)
   return ("%s %s%s"):format(model, effort, waiting and "*" or ""), tier
 end
 
+---Format the session's selected model, including pending effort changes.
 ---@param state ForgeHarnessPresentationState
 ---@return string model_status
-local function active_session_status(state)
+function M.session_model_status(state)
   local text, tier = root_model_status(state)
   local segments = require("forge.render.harness.model_status").segments(text, tier)
   return table.concat(vim.tbl_map(function(segment) return segment.text end, segments))
@@ -373,7 +375,7 @@ end
 ---Set the destination for editor prompts from a bound Harness session.
 ---@param state ForgeHarnessPresentationState
 function M.activate_for_editor(state)
-  session.activate_session(assert(state.session).id, active_session_status(state))
+  session.activate_session(assert(state.session).id, M.session_model_status(state))
 end
 
 ---@return { text: string, group: string }[]
@@ -485,6 +487,8 @@ function M.refresh_winbar()
   if active_id and state.session and state.session.id == active_id and not state.initial_snapshot_pending then
     M.activate_for_editor(state)
   end
+  local review = state.plan_review
+  if review and review.refresh_winbar then review.refresh_winbar() end
 
   vim.api.nvim_create_autocmd("User", {
     group = vim.api.nvim_create_augroup("ForgeHarnessActiveWinbars", { clear = true }),
@@ -2948,20 +2952,24 @@ function M.toggle_activity()
   if state.presentation and state.presentation.toggle_heading(vim.api.nvim_get_current_win()) then return end
 end
 
+---Step through the target session's thinking levels or provider jumplist without changing focus.
 ---@param direction integer
-function M.change_effort(direction)
-  local state = harness_state()
-  if not state.session then return end
+---@param state? ForgeHarnessPresentationState Defaults to the current Harness presentation.
+function M.change_effort(direction, state)
+  state = state or harness_state()
+  if not state.session or not state.session.provider or state.switching_provider then return end
+  if state.host_error then notifications.error(state.host_error, "Harness effort") return end
   local session_id, provider = state.session.id, state.session.provider
-  local generation = client.host_get_generation()
+  local generation, runtime_epoch = client.host_get_generation(), state.runtime_epoch
   local options = require("forge.views.harness.model_options")
   local jumplist = require("forge.views.harness.model_jumplist")
   local function current_session()
     return state.session and state.session.id == session_id and state.session.provider == provider
-      and client.host_get_generation() == generation
+      and client.host_get_generation() == generation and state.runtime_epoch == runtime_epoch
+      and not state.switching_provider and not state.host_error
   end
   local function step(model_list, entries)
-    if harness_state() ~= state or not current_session() then return end
+    if not current_session() then return end
     local selected = selected_settings(state)
     local model = options.find(model_list, selected.model == "default" and state.session.resolved_model or selected.model)
     if not model then return end
@@ -2993,7 +3001,8 @@ function M.change_effort(direction)
     if not effort or destination.id == model.id and effort == current and tier == selected.service_tier
       and destination_context == context then return end
     local previous = state.effort_preview
-    if previous and (previous.session_id ~= session_id or previous.generation ~= generation) then previous = nil end
+    if previous and (previous.session_id ~= session_id or previous.provider ~= provider
+        or previous.generation ~= generation or previous.runtime_epoch ~= runtime_epoch) then previous = nil end
     local base = previous and previous.base or { model = model.id, effort = current, context_window = context }
     local base_tier = previous and previous.base_tier or selected.service_tier
     if target and not vim.tbl_contains(options.speeds(destination, state.capability or {}), tier) then
@@ -3007,9 +3016,9 @@ function M.change_effort(direction)
     end
     if change.model or destination_context ~= base.context_window then change.context_window = destination_context or vim.NIL end
     local preview = { change = change, base = base, base_tier = base_tier,
-      session_id = session_id, generation = generation }
+      session_id = session_id, provider = provider, generation = generation, runtime_epoch = runtime_epoch }
     state.effort_preview = (change.model or effort ~= base.effort or tier ~= base_tier or change.context_window) and preview or nil
-    M.refresh_winbar()
+    M.with_state(state, M.refresh_winbar)
     if not state.effort_preview then return end
     vim.defer_fn(function()
       if state.effort_preview ~= preview then return end
@@ -3019,20 +3028,21 @@ function M.change_effort(direction)
       local source = options.find(model_list, setting.model == "default" and state.session.resolved_model or setting.model)
       if not source or source.id ~= base.model or options.thinking(source, setting.effort) ~= base.effort
         or setting.service_tier ~= base_tier or options.context_id(source, setting.context_window) ~= base.context_window then
-        M.refresh_winbar()
+        M.with_state(state, M.refresh_winbar)
         return
       end
       M.with_state(state, function() M.configure(change) end)
     end, 400)
   end
   require("forge.views.harness.provider_catalog").models(false, function(model_list, failure)
-    if failure then notifications.error(failure, "Harness effort") return end
     if not current_session() then return end
+    if failure then notifications.error(failure, "Harness effort") return end
     jumplist.load(provider, function(entries, error)
+      if not current_session() then return end
       if error then notifications.error(error, "Harness effort") return end
       step(model_list, entries)
     end)
-  end)
+  end, state)
 end
 
 function M.select_effort()
@@ -3339,6 +3349,7 @@ configure_now = function(next_config, completed)
     if not failure then state.configuration_error = nil
     elseif not detail or detail.code ~= "command_interrupted" then report_configuration_error(failure) end
     if completed then completed(not failure) end
+    M.with_state(state, M.refresh_winbar)
     if harness_state() == state then M.render() end
   end)
 end

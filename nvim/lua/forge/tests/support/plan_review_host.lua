@@ -30,6 +30,7 @@ local plan_review_host = {}
 ---@field session_id? string defaults to "plan-session"
 ---@field rename? table the `rename` result of a `rename_entity` action
 ---@field open_path? table<string, string> workspace files by their heading block ID
+---@field use_harness_controller? boolean Keep the real Harness controller while mocking host requests.
 
 ---@class PendingPlanAnswer
 ---@field question_id string
@@ -48,8 +49,10 @@ function plan_review_host.start(options)
   local state = require("forge.session").harness
   state.session = { id = session_id, model = "mock-model", effort = "high" }
   state.transcript_win = vim.api.nvim_get_current_win()
-  stub(package.loaded, "forge.views.harness.controller", { refresh_winbar = function() end, render = function() end,
-    synchronize_state = function() end, present_plan_question = function() end, task_transition = function() end })
+  if not options.use_harness_controller then
+    stub(package.loaded, "forge.views.harness.controller", { refresh_winbar = function() end, render = function() end,
+      synchronize_state = function() end, present_plan_question = function() end, task_transition = function() end })
+  end
   host.plan = { id = "plan", state = "awaiting_review", model_revision = 1, document_version = 1, review_digest = "digest:1",
     working_path = temp.file("plan.md", options.lines) }
 

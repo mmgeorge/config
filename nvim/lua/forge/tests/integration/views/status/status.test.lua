@@ -245,6 +245,64 @@ T["file_body_and_header_updates_keep_the_inventory_index"] = function()
   assert(large < 4 * small, "file expansion work grew with the whole inventory")
 end
 
+T["effort keys target the active editor session"] = function()
+  local eq = MiniTest.expect.equality
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local status = require("forge.status")
+  status._set_runner_for_test(function(_, params, callback)
+    if params.operation == "open" then callback(fixture.snapshot(params.document))
+    else callback(nil) end
+  end)
+  local view = status.open({ workspace = vim.fn.getcwd() })
+  MiniTest.finally(function() pcall(status.close, view) end)
+  wait_until(function() return view.ready end, "Status did not open")
+
+  local session = require("forge.session")
+  local harness = session.new_harness_state()
+  harness.session = { id = "editor", provider = "mock", model = "first", effort = "low" }
+  session.register_harness("editor", harness)
+  session.activate_session("editor", "first low")
+  local selected = session.selected_harness()
+  selected.session = { id = "other", provider = "mock", model = "first", effort = "low" }
+
+  local catalog, catalog_ready, jumplist_ready, configure, configured
+  local client = require("forge.client")
+  stub(client, "request", function(request, callback)
+    if request.method == "session.provider.model.list" then catalog, catalog_ready = request, callback
+    elseif request.method == "provider.model.jumplist.get" then jumplist_ready = callback
+    elseif request.method == "session.configure" then configure, configured = request, callback
+    else error("Unexpected request: " .. request.method) end
+  end)
+  local settle
+  local defer = vim.defer_fn
+  stub(vim, "defer_fn", function(callback, delay)
+    if delay == 400 then settle = callback else return defer(callback, delay) end
+  end)
+
+  keymap.invoke("<M-.>", { buffer = view.replica.buffer })
+  eq(catalog.session_id, "editor")
+  catalog_ready({ { id = "first", reasoning = { "low", "high" } } })
+  jumplist_ready({})
+  eq(session.active_session_status().model_status, "first high*")
+  eq(configure, nil)
+  settle()
+  eq(configure.session_id, "editor")
+  eq(configure.params, { effort = "high" })
+  harness.session.effort = "high"
+  configured({})
+  eq(session.active_session_status().model_status, "first high")
+
+  configure = nil
+  keymap.invoke("<M-,>", { buffer = view.replica.buffer })
+  jumplist_ready({})
+  eq(session.active_session_status().model_status, "first low*")
+  harness.runtime_epoch = "reopened"
+  settle()
+  eq(configure, nil)
+  eq(session.harness, selected)
+end
+
 T["cursor_gates_count_pages"] = function()
   local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
   local status = require("forge.status")

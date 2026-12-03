@@ -38,7 +38,7 @@ A review opened or reopened in a new tab draws no number, sign, fold, or status 
 
 ## Navigation
 
-The PlanReview winbar shows review state, visibility, walkthrough progress when present, and the `? help` shortcut. The help popup reads the registered commands and configured bindings.
+The PlanReview winbar shows review state, visibility, walkthrough progress when present, and the `? help` shortcut. The help popup reads the registered commands and configured bindings. The review buffer routes the shared Harness effort commands to the session that owns the plan and shows that session's model selection in the winbar, including pending changes. The comment composer still controls the separate Ask settings.
 
 Press `z` or `]w` for the next walkthrough step and `y` or `[w` for the previous step. Starting forward goes to the first comment, and starting backward goes to the last. Steps follow JSON order, so a jump can return to an earlier file. Navigation stops at either end. A jump loads a deferred body, opens the destination folds, and places the cursor on the frame. Files opened by earlier jumps stay open. When the cursor is already inside a frame, navigation starts from that frame's step.
 

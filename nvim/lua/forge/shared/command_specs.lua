@@ -12,6 +12,14 @@ M.plan_check_actions = {
 }
 
 ---@type ForgeStatusCommandSpec[]
+local effort_specs = {
+  { id = "effort_down", label = "effort-", desc = "Previous jumplist entry or lower thinking level",
+    modes = { "n", "i" }, keymap = "harness", pinned = false },
+  { id = "effort_up", label = "effort+", desc = "Next jumplist entry or higher thinking level",
+    modes = { "n", "i" }, keymap = "harness", pinned = false },
+}
+
+---@type ForgeStatusCommandSpec[]
 M.specs = {
   { id = "toggle_visibility", label = "visibility", desc = "Toggle All/Public diff visibility", modes = "n", keymap = "diff", pinned = false, views = { status = true, pr = true, diff = true, review = true } },
   { id = "toggle_presentation", label = "presentation", desc = "Toggle Full/Semantic diff presentation", modes = "n", keymap = "diff", pinned = false, views = { status = true, pr = true, diff = true, review = true } },
@@ -175,8 +183,8 @@ M.view_specs = {
         pending_question_status = function() return "answer questions" end,
         permission_status = function() return "review permission" end } },
     { id = "model", label = "model", desc = "Select the model at the next safe boundary", modes = "n", pinned = false },
-    { id = "effort_down", label = "effort-", desc = "Previous jumplist entry or lower thinking level", modes = { "n", "i" }, pinned = false },
-    { id = "effort_up", label = "effort+", desc = "Next jumplist entry or higher thinking level", modes = { "n", "i" }, pinned = false },
+    effort_specs[1],
+    effort_specs[2],
     { id = "close", label = "exit", desc = "Exit Harness", modes = "n", pinned = false,
       hints = { composer = function() return "exit (normal)" end } },
     { id = "help", label = "help", desc = "Show Harness help", modes = "n", pinned = true,
@@ -234,6 +242,11 @@ M.view_specs = {
     { id = "close", label = "close", desc = "Close the active picker", modes = "n", pinned = false },
   },
 }
+
+for _, spec in ipairs(effort_specs) do
+  table.insert(M.specs, vim.tbl_extend("force", spec, { modes = "n", views = { status = true } }))
+  table.insert(M.view_specs.plan_review, vim.tbl_extend("force", spec, { modes = "n" }))
+end
 
 -- Plan and pull-request review share the file actions and their configured review bindings.
 for _, spec in ipairs(M.specs) do

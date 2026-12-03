@@ -499,6 +499,11 @@ model, level, and speed match a jumplist row. From that row the keys visit the p
 or next entry, stopping at the ends. Selecting a matching combination in `/model` enters
 the list immediately. Each jump applies the destination row’s saved speed.
 Older entries use standard speed.
+The same keys work in the main ForgeStatus and Plan Review buffers. Status changes
+the session activated for editor actions and previews the selection in the statusline.
+Plan Review changes the session that owns the plan and previews it in the review
+winbar. These shortcuts do not change the separate Ask settings in the plan comment
+composer.
 In the Jumplist picker, use Left and Right to edit the focused field. Tab and
 Shift-Tab move between the model’s editable Thinking, Speed, and Context fields.
 Edits save directly to the jumplist. Press Enter to apply the row’s settings.

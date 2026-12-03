@@ -1184,6 +1184,19 @@ function M.open(options)
   for _, action in ipairs({ "stash_activate", "stash_save", "stash_new", "stash_apply", "stash_pop", "stash_drop", "stash_restore" }) do
     handler[action] = function(visual) M.stash_action(state, action, visual) end
   end
+  local function change_effort(direction)
+    if not state.active or not host_current(state) then return end
+    local session = require("forge.session")
+    local id = session.active_session_id()
+    local harness = id and session.harness_by_id[id]
+    if not harness or not harness.session or harness.session.id ~= id then
+      require("forge.infra.notifications").warn("Activate a Harness session before changing thinking levels.", "Forge Status")
+      return
+    end
+    require("forge.views.harness.controller").change_effort(direction, harness)
+  end
+  handler.effort_down = function() change_effort(-1) end
+  handler.effort_up = function() change_effort(1) end
   local function bind_commands()
   state.replica.node_action = function(id, expanded)
     local entry = state.replica.source_entry[id]
