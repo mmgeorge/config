@@ -339,6 +339,11 @@ enum StatusRequest {
     OpenTarget {
         input: forge_status::StatusInput,
     },
+    RevealLine {
+        input: forge_status::StatusInput,
+        filename: PathBuf,
+        line: usize,
+    },
     Input {
         input: forge_status::StatusInput,
         selection: Option<forge_status::StatusSelection>,
@@ -921,6 +926,13 @@ impl HostRouter {
                     StatusRequest::OpenTarget { input } => {
                         serde_json::to_value(self.host.status.open_target(input).await?)?
                     }
+                    StatusRequest::RevealLine {
+                        input,
+                        filename,
+                        line,
+                    } => serde_json::to_value(
+                        self.host.status.reveal_line(input, &filename, line).await?,
+                    )?,
                     StatusRequest::Input {
                         input,
                         selection,

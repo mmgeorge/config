@@ -125,6 +125,10 @@ It lists changed paths without waiting for line counts. The `+/-` suffixes fill 
 as you move the cursor, in batches of up to 100 files. Jumping to a distant file
 does not load counts for all the files in between.
 If its buffer is already displayed, the command focuses that tab.
+When invoked from a saved file on a changed line, it opens the matching diff row
+and keeps it as close as possible to the original row on the screen. Unstaged
+changes take priority over staged changes. If no exact row is available, Status
+opens normally or keeps its previous position.
 Press `?` to see commands sorted by key sequence.
 
 Expand a file with `<Tab>`, select diff lines in Visual mode, and press `S` to

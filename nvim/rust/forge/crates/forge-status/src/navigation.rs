@@ -1,15 +1,140 @@
+use std::path::Path;
+
 use crate::{
     BodyState, StatusSection,
-    document::StatusDocument,
+    document::{FileTarget, StatusDocument},
     protocol::{StatusLocation, file_target},
 };
 use anyhow::{Context, Result};
 use forge_buffer::{block::TextPosition, identity::TargetId};
+use forge_diff::{raw::RawHunk, source::SourceSide};
 
 pub(crate) enum Destination {
     Demand(TargetId),
     Header(StatusLocation),
     End,
+}
+
+/// Identify the next body to load or the exact published row to reveal.
+pub(crate) enum SourceDestination {
+    Demand(u64),
+    Row(StatusLocation),
+    End,
+}
+
+/// Translate unchanged worktree rows through unstaged edits into index rows.
+/// A row inside an unstaged addition or replacement has no index counterpart.
+fn index_line(hunks: &[RawHunk], line: usize) -> Option<usize> {
+    let index = hunks.partition_point(|hunk| hunk.new_lines.end <= line);
+    if hunks
+        .get(index)
+        .is_some_and(|hunk| hunk.new_lines.contains(&line))
+    {
+        return None;
+    }
+    if index == 0 {
+        return Some(line);
+    }
+    let previous = &hunks[index - 1];
+    previous
+        .old_lines
+        .end
+        .checked_add(line - previous.new_lines.end)
+}
+
+/// Find the changed row under a worktree coordinate, preferring the unstaged side.
+pub(crate) fn source_destination(
+    document: &StatusDocument,
+    filename: &Path,
+    line: usize,
+) -> SourceDestination {
+    use SourceDestination::{Demand, End};
+    use StatusSection::{Conflicted, Ignored, Staged, Unstaged, Untracked};
+
+    let Some(relative) = document
+        .repository
+        .identity
+        .worktree_root
+        .as_ref()
+        .and_then(|root| filename.strip_prefix(root).ok())
+        .and_then(Path::to_str)
+    else {
+        return End;
+    };
+    if document.comparison.is_some() {
+        return End;
+    }
+    let relative = if cfg!(windows) {
+        relative.replace('\\', "/").into()
+    } else {
+        std::borrow::Cow::Borrowed(relative)
+    };
+    let mut staged = None;
+    let mut worktree = None;
+    for file in document
+        .file
+        .values()
+        .filter(|file| file.record.path.raw() == relative.as_bytes())
+    {
+        match file.section {
+            Staged => staged = Some(file),
+            Unstaged | Untracked => worktree = Some(file),
+            Conflicted | Ignored => return End,
+        }
+    }
+    let Some(file) = worktree else {
+        return staged.map_or(End, |file| changed_destination(file, line));
+    };
+    let Some(analysis) = file.projection.analysis() else {
+        return match file.projection.state() {
+            BodyState::Deferred | BodyState::Loading => Demand(file.id),
+            _ => End,
+        };
+    };
+    match index_line(analysis.hunks(), line) {
+        None => changed_destination(file, line),
+        Some(line) => {
+            // An unstaged rename compares the destination against the index's original path.
+            if let Some(origin) = file.record.source_paths().nth(1) {
+                staged = document.file.values().find(|candidate| {
+                    candidate.section == Staged && candidate.record.path == *origin
+                });
+            }
+            staged.map_or(End, |file| changed_destination(file, line))
+        }
+    }
+}
+
+/// Resolve only actual new-side edits, never context or an old-side deletion.
+fn changed_destination(file: &FileTarget, line: usize) -> SourceDestination {
+    use SourceDestination::{Demand, End, Row};
+
+    if let Some(analysis) = file.projection.analysis()
+        && !analysis
+            .hunks()
+            .iter()
+            .any(|hunk| hunk.new_lines.contains(&line))
+    {
+        return End;
+    }
+    if let Some(body) = &file.body
+        && let Some((block, _)) = file.changed_row.iter().find(|(_, (_, coordinate))| {
+            coordinate.side == SourceSide::New && coordinate.line == line
+        })
+    {
+        return Row(StatusLocation::Body {
+            file: file.id,
+            generation: file.generation,
+            revision: body.revision(),
+            block: block.clone(),
+            position: TextPosition { row: 0, column: 0 },
+            target: None,
+        });
+    }
+    match file.projection.state() {
+        BodyState::Deferred | BodyState::Loading | BodyState::Partial => Demand(file.id),
+        BodyState::Ready | BodyState::Unavailable(_) | BodyState::Failed(_) => End,
+    }
 }
 
 pub(crate) fn destination(

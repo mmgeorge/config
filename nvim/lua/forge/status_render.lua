@@ -1291,5 +1291,68 @@ function M.apply_effect(session, view, effect)
   return require("forge.effects").apply(session, view, effect)
 end
 
+---Open the enclosing folds and align the changed row to the invoking screen row.
+---@param session ForgeStatusReplica
+---@param window integer
+---@param location table Published Status body location.
+---@param screen_row integer
+function M.reveal_line(session, window, location, screen_row)
+  local model = session.file[location.file]
+  if not model or model.record.generation ~= location.generation or not model.body
+    or model.body.revision ~= location.revision then return end
+
+  local file = file_key(location.file)
+  if not buffer.set_expansion(session, file, true) then return end
+  if not session.sequence.node[location.block] then
+    local projection = session.projection
+    local sequence = projection.source.sequence
+    if not sequence.node[location.block] then return end
+    local _, target = sequence:position(location.block)
+    target = target + location.position.row
+    local enclosing = {}
+    for id, record in pairs(session.source_fold.record) do
+      if require("forge.nodes").closed(session, id) then
+        local _, first = sequence:position(record.owner)
+        local _, last = sequence:position(record.fold["end"].block)
+        first = first + record.fold.start.row
+        last = last + record.fold["end"].position.row
+        if first < target and target < last then enclosing[#enclosing + 1] = { id = id, row = first } end
+      end
+    end
+    table.sort(enclosing, function(left, right) return left.row < right.row end)
+    for _, fold in ipairs(enclosing) do buffer.set_expansion(session, fold.id, true) end
+  end
+  if not session.sequence.node[location.block] then return end
+  local _, start = session.sequence:position(location.block)
+  local row = buffer.physical_row(session, start + location.position.row) + 1
+  vim.api.nvim_win_set_cursor(window, { row, 0 })
+  if screen_row <= 0 then return end
+
+  vim.api.nvim_win_call(window, function()
+    local scrolloff = vim.wo[window].scrolloff
+    vim.wo[window].scrolloff = 0
+    local ok, failure = pcall(function()
+      vim.cmd("normal! zt")
+      local best = vim.fn.winsaveview()
+      local best_distance = math.huge
+      local top = vim.fn.win_screenpos(window)[1] + (vim.wo[window].winbar == "" and 0 or 1)
+      -- Walk display rows so folds, wrapping, and the winbar affect the measurement.
+      for _ = 1, vim.api.nvim_win_get_height(window) do
+        local actual = top + vim.fn.winline() - 1
+        if vim.api.nvim_win_get_cursor(window)[1] ~= row then break end
+        local distance = math.abs(actual - screen_row)
+        if distance < best_distance then best, best_distance = vim.fn.winsaveview(), distance end
+        if actual >= screen_row then break end
+        local previous = vim.fn.winsaveview()
+        vim.cmd([[execute "normal! \<C-Y>"]])
+        if vim.deep_equal(vim.fn.winsaveview(), previous) then break end
+      end
+      vim.fn.winrestview(best)
+    end)
+    vim.wo[window].scrolloff = scrolloff
+    if not ok then error(failure, 0) end
+  end)
+end
+
 M.close = buffer.close
 return M

@@ -510,6 +510,11 @@ enum StatusRequest {
     OpenTarget {
         input: forge_status::StatusInput,
     },
+    RevealLine {
+        input: forge_status::StatusInput,
+        filename: PathBuf,
+        line: usize,
+    },
     Input {
         input: forge_status::StatusInput,
         selection: Option<forge_status::StatusSelection>,

@@ -8,6 +8,11 @@ local next_document = 0
 local runner_for_test
 local host_unavailable_message = "Forge host stopped or restarted; refresh or reopen this document"
 
+---@class ForgeStatusSourceLine
+---@field filename string
+---@field line integer Zero-based worktree line.
+---@field screen_row integer One-based terminal row, or zero when not visible.
+
 ---@class ForgeNativeStatusOptions
 ---@field workspace? string
 ---@field window? integer
@@ -751,6 +756,44 @@ function M.navigate_step(state)
     end
     if not result.more then state.navigation = nil end
   end, "repository.status.navigate")
+end
+
+---Reveal a matching changed line without taking over a window the user has left.
+---@param state ForgeNativeStatus
+---@param window integer
+---@param source ForgeStatusSourceLine
+function M.reveal_line(state, window, source)
+  local session = state.replica
+  if not state.active or vim.api.nvim_get_current_win() ~= window
+    or vim.api.nvim_win_get_buf(window) ~= session.buffer then return end
+  local view = view_for(state, window)
+  local captured = buffer.capture(session, view, "reveal_line", { target = { { kind = "boundary", after_files = false } } })
+  if not captured then return end
+  local cursor = vim.api.nvim_win_get_cursor(window)
+  local origin_view = vim.fn.winsaveview()
+  request(state, { operation = "reveal_line", input = captured, filename = source.filename, line = source.line }, function(result, failure)
+    local current = vim.api.nvim_get_current_win() == window and vim.api.nvim_win_get_buf(window) == session.buffer
+      and view.active and view.sequence == captured.sequence and session.revision == captured.revision
+      and vim.deep_equal(vim.api.nvim_win_get_cursor(window), cursor)
+    if current then
+      local viewport = vim.fn.winsaveview()
+      current = viewport.topline == origin_view.topline and viewport.topfill == origin_view.topfill
+        and viewport.skipcol == origin_view.skipcol and viewport.leftcol == origin_view.leftcol
+    end
+    if failure then if current then notice(failure) end return end
+    if not result or result == vim.NIL then return end
+    if result.body and result.body ~= vim.NIL then
+      local applied = buffer.apply_body(session, result.body)
+      if applied.kind ~= "Applied" then return end
+      state.done[result.body.file] = result.body.more ~= true
+    end
+    if not current then return end
+    if result.location and result.location ~= vim.NIL then
+      buffer.reveal_line(session, window, result.location, source.screen_row)
+    elseif result.more then
+      M.reveal_line(state, window, source)
+    end
+  end)
 end
 
 ---Capture a stash command against the target displayed at invocation.

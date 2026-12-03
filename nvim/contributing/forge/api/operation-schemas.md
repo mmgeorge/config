@@ -150,6 +150,17 @@ Select `operation = "demand"`. The native declaration is in [StatusRequest](../.
 
 Producer: [nvim/lua/forge/status.lua:321](../../../../nvim/lua/forge/status.lua).
 
+## repository.status.document / StatusRequest / reveal_line
+
+Select `operation = "reveal_line"` to look up an exact changed worktree row.
+
+| Field | Type | Requirement |
+|---|---|---|
+| `operation` | `"reveal_line"` | Required discriminator |
+| `input` | [StatusInput](repository-schemas.md#statusinput) | Required |
+| `filename` | `PathBuf` | Absolute worktree filename |
+| `line` | `usize` | Zero-based worktree line |
+
 ## repository.status.document / StatusRequest / open_target
 
 Select `operation = "open_target"`. The native declaration is in [StatusRequest](../../../rust/forge/src/router.rs).
@@ -1073,4 +1084,3 @@ Select `action = "retry_loading"`. These fields extend the `node` operation and 
 | `action` | `"retry_loading"` | Required discriminator |
 
 Producer: [nvim/lua/forge/views/harness/presentation.lua:627](../../../../nvim/lua/forge/views/harness/presentation.lua).
-

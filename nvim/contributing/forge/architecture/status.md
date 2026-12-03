@@ -15,6 +15,16 @@ its buffer and pin, so picker teardown cannot remove the Status mount. A failed
 initial load closes its new tab only while it still contains the untouched opening
 buffer in its sole window.
 
+When Status opens from a saved file, Lua captures the worktree line and its
+screen row before switching tabs. Rust resolves the path in the Status
+inventory and loads bounded diff bodies only for that path. An unstaged edit
+takes priority. For a surviving worktree line, Rust translates through
+unstaged edits before looking for a staged row in index coordinates. Lua
+applies the body before opening the enclosing folds and aligning the cursor
+to the captured screen row. A missing match leaves the cursor and folds alone.
+If the receiving view changes during the lookup, Lua can still install a
+valid body delivery but does not apply the navigation.
+
 For the first inventory, Lua writes every file heading as actual buffer text.
 It prepares context, history and section endpoints with the ordinary fold
 renderer. The remaining collapsed files each contribute one row, without a

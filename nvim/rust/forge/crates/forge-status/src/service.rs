@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -762,6 +762,55 @@ impl StatusService {
                 })
             }
         }
+    }
+
+    /// Resolve a source line or publish one bounded step toward its diff row.
+    pub async fn reveal_line(
+        &self,
+        mut input: StatusInput,
+        filename: &Path,
+        line: usize,
+    ) -> Result<SourceLineDelivery> {
+        use crate::navigation::{SourceDestination, source_destination};
+
+        let owner = self.get(&input.document)?;
+        let document = owner.lock().await;
+        resolve_position(&document, &input)?;
+        let file = match source_destination(&document, filename, line) {
+            SourceDestination::End => return Ok(SourceLineDelivery::default()),
+            SourceDestination::Row(location) => {
+                return Ok(SourceLineDelivery {
+                    location: Some(location),
+                    ..Default::default()
+                });
+            }
+            SourceDestination::Demand(file) => file,
+        };
+
+        // Demand uses the same generation checks and publication path as an ordinary unfold.
+        drop(document);
+        input.location = StatusLocation::File { id: file };
+        input.action = "demand".into();
+        let revision = input.revision;
+        let body = self.demand(input).await?;
+        let document = owner.lock().await;
+        let (location, more) = if document.revision == revision {
+            match source_destination(&document, filename, line) {
+                SourceDestination::Row(location) => (Some(location), false),
+                SourceDestination::Demand(next) => (
+                    None,
+                    next != file || body.more && (body.snapshot.is_some() || body.patch.is_some()),
+                ),
+                SourceDestination::End => (None, false),
+            }
+        } else {
+            (None, false)
+        };
+        Ok(SourceLineDelivery {
+            body: Some(body),
+            location,
+            more,
+        })
     }
 
     /// Load a file body, deferring invalidated reads to the next demand without caching a failure.
@@ -1805,6 +1854,17 @@ pub(crate) fn syntax_decorations(
 pub struct NavigationDelivery {
     pub effect: Option<NavigationEffect>,
     pub body: Option<BodyDelivery>,
+    pub more: bool,
+}
+
+/// Carry a published source-line destination or a bounded body delivery.
+#[derive(Default, Serialize)]
+pub struct SourceLineDelivery {
+    /// Body update to install before resolving the destination.
+    pub body: Option<BodyDelivery>,
+    /// Exact changed row in the current body revision.
+    pub location: Option<StatusLocation>,
+    /// Continue the lookup after applying this delivery.
     pub more: bool,
 }
 

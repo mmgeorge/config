@@ -10,6 +10,103 @@ local git_repository = dofile("nvim/lua/forge/tests/support/git_repository.lua")
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["open_reveals_exact_changed_line_at_invoking_screen_row"] = function()
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local status = require("forge.status")
+  local root = temp.directory("status-reveal")
+  local lines = {}
+  for index = 1, 120 do lines[index] = "line " .. index end
+  local path = root .. "/source.txt"
+  vim.fn.writefile(lines, path)
+  vim.api.nvim_cmd({ cmd = "edit", args = { path } }, {})
+  local source = vim.api.nvim_get_current_win()
+  vim.fn.winrestview({ lnum = 100, topline = 81 })
+  local screen_row = vim.fn.screenpos(source, 100, 1).row
+  MiniTest.expect.equality(screen_row > 1, true)
+  local received, finished = {}, false
+  status._set_runner_for_test(function(_, params, callback)
+    if params.operation == "open" or params.operation == "snapshot" then
+      callback(fixture.snapshot(params.document))
+    elseif params.operation == "reveal_line" then
+      received[#received + 1] = { params.filename, params.line }
+      if params.line == 99 and params.filename == path then
+        callback({ body = fixture.body(params.input.document, lines),
+          location = { kind = "body", file = 1, generation = 1, revision = 1,
+            block = "body:1", position = { row = 99, column = 0 } } })
+      else
+        finished = true
+        callback({})
+      end
+    else
+      callback(nil)
+    end
+  end)
+  local client = require("forge.client")
+  client.host_start = function() end
+  local forge = require("forge")
+  local state = forge.open()
+  wait_until(function() return state.ready end, "Status did not open")
+  wait_until(function() return #received > 0 end, "Status did not request the source line")
+  wait_until(function() return vim.api.nvim_get_current_line() == "line 100" end, "Status did not reveal the changed line")
+  local window = vim.api.nvim_get_current_win()
+  local row = vim.api.nvim_win_get_cursor(window)[1]
+  local actual = vim.fn.screenpos(window, row, 1).row
+  assert(actual == screen_row, ("Status screen row was %d, expected %d"):format(actual, screen_row))
+
+  local other = root .. "/outside-diff.txt"
+  vim.fn.writefile({ "unchanged" }, other)
+  vim.api.nvim_set_current_win(source)
+  vim.api.nvim_cmd({ cmd = "edit", args = { other } }, {})
+  MiniTest.expect.equality(forge.open(), state)
+  assert(vim.wait(1000, function() return finished and not state.request_active end),
+    ("Unmatched lookup did not finish: %d requests, current window %d, target window %d, request active %s, refreshing %s")
+      :format(#received, vim.api.nvim_get_current_win(), window, tostring(state.request_active), tostring(state.refresh_active)))
+  assert(vim.api.nvim_win_get_cursor(window)[1] == row, "Unmatched lookup moved Status cursor")
+  assert(vim.deep_equal(received, { { path, 99 }, { other, 0 } }), "Unexpected source captures: " .. vim.inspect(received))
+end
+
+-- requires-forge-host
+T["open_reveals_staged_and_unstaged_rows_from_worktree_coordinates"] = function()
+  local lines = {}
+  for index = 1, 120 do lines[index] = "line " .. index end
+  local repository = git_repository.create({ files = { ["source.txt"] = lines } })
+  local root = assert(vim.uv.fs_realpath(repository.path))
+  local path = root .. "/source.txt"
+  lines[100] = "staged change"
+  vim.fn.writefile(lines, path)
+  repository.run({ "add", "source.txt" })
+  table.insert(lines, 10, "unstaged insertion")
+  vim.fn.writefile(lines, path)
+
+  host.start({ schedule_ensure = false })
+  package.loaded["forge.views.status.status_context"] = {
+    attach = function() return { refresh = function() end, refocus = function() end, close = function() end } end,
+    producer_handlers = function() return {} end,
+  }
+  local forge = require("forge")
+  forge.setup({ about_auto_generate = false })
+  vim.fn.chdir(root)
+  vim.api.nvim_cmd({ cmd = "edit", args = { path } }, {})
+  local source = vim.api.nvim_get_current_win()
+  local status = require("forge.status")
+  local state
+  MiniTest.finally(function() if state then pcall(status.close, state) end end)
+  local function reveal(line, text, section)
+    vim.api.nvim_set_current_win(source)
+    vim.api.nvim_win_set_cursor(source, { line, 0 })
+    state = forge.open()
+    wait_until(function()
+      return state.ready and vim.api.nvim_get_current_buf() == state.replica.buffer
+        and vim.api.nvim_get_current_line() == text
+    end, "Status did not reveal " .. text, { timeout_ms = 3000 })
+    local cursor = vim.api.nvim_win_get_cursor(0)
+    local location = assert(require("forge.status_render").locate(state.replica, cursor[1] - 1, cursor[2])).location
+    MiniTest.expect.equality(state.replica.file[location.file].record.section, section)
+  end
+  reveal(101, "staged change", "staged")
+  reveal(10, "unstaged insertion", "unstaged")
+end
+
 T["discard_section_and_stage_do_not_touch_unrelated_staged_rows"] = function()
     local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
     local render = require("forge.status_render")

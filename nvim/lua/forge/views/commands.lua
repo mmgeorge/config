@@ -254,6 +254,15 @@ end
 ---@param started_at? integer Command-entry monotonic time before lazy plugin loading, in nanoseconds.
 function M.open(started_at)
   local command_started = started_at or vim.uv.hrtime()
+  local origin = vim.api.nvim_get_current_win()
+  local origin_buffer = vim.api.nvim_win_get_buf(origin)
+  local filename = vim.api.nvim_buf_get_name(origin_buffer)
+  local source
+  if filename ~= "" and vim.bo[origin_buffer].buftype == "" and not vim.bo[origin_buffer].modified then
+    local cursor = vim.api.nvim_win_get_cursor(origin)
+    source = { filename = vim.fs.normalize(filename, { expand_env = false }), line = cursor[1] - 1,
+      screen_row = vim.fn.screenpos(origin, cursor[1], cursor[2] + 1).row }
+  end
   require("forge.startup_log").write("status.command.enter")
   require("forge.client").host_start()
   local native = require("forge.status")
@@ -282,7 +291,15 @@ function M.open(started_at)
     require("forge.startup_log").write("status.buffer.reused", {
       elapsed_ms = math.floor((vim.uv.hrtime() - command_started) / 1e6),
     })
-    native.refresh(native_main_status.state)
+    local state = native_main_status.state
+    local cursor = vim.api.nvim_win_get_cursor(window)
+    native.refresh(state, source and function(success)
+      if success and vim.api.nvim_get_current_win() == window
+        and vim.api.nvim_win_get_buf(window) == state.replica.buffer
+        and vim.deep_equal(vim.api.nvim_win_get_cursor(window), cursor) then
+        native.reveal_line(state, window, source)
+      end
+    end or nil)
     return native_main_status.state
   end
   if native_main_status and native_main_status.state.active then native.close(native_main_status.state) end
@@ -292,6 +309,7 @@ function M.open(started_at)
   local opening_buffer = vim.api.nvim_win_get_buf(window)
   local state = native.open({ workspace = workspace, window = window, started_at = command_started,
     name = config.options.status_buffer_name or "ForgeStatus", filetype = "ForgeStatus",
+    on_ready = source and function(opened) native.reveal_line(opened, window, source) end or nil,
     on_error = function()
       if vim.api.nvim_tabpage_is_valid(opening_tab) and vim.api.nvim_win_is_valid(window)
         and #vim.api.nvim_tabpage_list_wins(opening_tab) == 1

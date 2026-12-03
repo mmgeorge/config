@@ -101,7 +101,7 @@ Target resolution checks the captured status identity and freshness. Unknown con
 Open or operate on a native repository-status document.
 
 - **Context:** Repository resource; no session envelope.
-- **Input:** operation selects local, comparison, open, snapshot, refresh, demand, open_target, input, close_view, body_snapshot, or close; supply the matching typed fields.
+- **Input:** Supply the fields for the selected operation, such as `open`, `demand`, or `reveal_line`.
 - **Result and effects:** Returns document snapshots, patches, accepted actions, or write outcomes.
 - **Boundary:** A status input action can mutate the repository; do not treat all operations as reads.
 - **Inspected source:** [`nvim/rust/forge/src/router.rs`](../../../rust/forge/src/router.rs).
@@ -112,11 +112,13 @@ Open or operate on a native repository-status document.
 
 ### Contract
 
-The eleven operations and their fields are enumerated in [StatusRequest](native-schemas.md#statusrequest) and the [operation tables](operation-schemas.md). Inputs use [StatusInput](repository-schemas.md#statusinput), with optional [StatusSelection](repository-schemas.md#statusselection) for `input`. `local.filename` must be absolute. `comparison.path`, when supplied, is standard base64 of repository path bytes. Other paths are ordinary local path strings.
+See [StatusRequest](native-schemas.md#statusrequest) and the [operation tables](operation-schemas.md) for request fields. Inputs use [StatusInput](repository-schemas.md#statusinput), with optional [StatusSelection](repository-schemas.md#statusselection) for `input`. `local.filename` must be absolute. `comparison.path`, when supplied, is standard base64 of repository path bytes. Other paths are ordinary local path strings.
 
 `open`, `local`, `comparison`, and `snapshot` return [StatusSnapshot](repository-schemas.md#statussnapshot). `refresh`, `demand`, and `close_view` return native inventory/body delivery. `body_snapshot` uses the document, file ID, and captured file generation to recover a diff body. `open_target` resolves the captured target. `input` returns an accepted action, a repository [write outcome](#repositorywrite), or `{ "success": true, "patch": … }`, according to the selected action. `close` returns `{ "closed": boolean }`.
 
 `open` emits `repository.status.document.progress` with `phase = "open"`, native timing data, and router serialization time before the final response. The document can also receive status inventory/body updates on its document subscription. Request IDs correlate timing, while document IDs, inventory revisions, file generations, and body revisions correlate content. Completion of `open` does not mean all lazily requested bodies are loaded.
+
+`reveal_line` takes captured input, an absolute worktree `filename`, and a zero-based `line`. The response contains an optional `body` delivery, an optional changed-row `location`, and `more`. Install the body first and continue with fresh captured input when `more` is true. When `location` is absent and `more` is false, there is no row to reveal.
 
 Inventory and body reads invoke local Git and syntax services. Explicit input actions can stage, unstage, discard, or otherwise write repository state. Their result must be checked for per-target rejection or an unknown outcome. Invalid revisions, closed views, stale file generations, absent targets, Git failures, and source-read failures remain explicit. Retain the last usable document on failure and recover a missing patch through its snapshot operation.
 
@@ -183,4 +185,3 @@ The five operations and nested write actions are [WriteRequest](repository-schem
 During submission, `repository.write.progress` events carry the request ID, `stream` (`stdout` or `stderr`), integer `sequence`, and base64 `bytes`. The terminal response follows completion of the submitted ticket. Retain the operation ID when the outcome is uncertain. `acknowledge` requires that integer operation ID and returns `{ "acknowledged": true }` only for an adoptable receipt. `cancel` requires exactly one of intent or operation ID and returns `{ "cancellation_requested": true }`. Cancellation is a request, not proof that no write happened. `trace` accepts optional integer `after` and returns `{ "host_id": string, "trace": […] }`.
 
 Preparation tokens become invalid after host replacement or consumption. Writes execute through the shared Git mutation coordinator and can change local branches, index/worktree state, commits, or remote repositories according to the action. Git, editor, credential, stale-capture, cancellation, and settlement failures remain explicit. Do not repeat `prepare`/`submit` merely because the first callback was lost. Reconcile the retained receipt and refresh before further dependent actions.
-
