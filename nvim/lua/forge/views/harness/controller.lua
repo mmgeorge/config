@@ -1657,7 +1657,7 @@ function M.open_timeline_entry()
         state.presentation.toggle_heading(vim.api.nvim_get_current_win())
       end
     elseif action.kind == "session" then session_navigation.open_parent(action.session_id)
-    elseif action.kind == "agent" then M.select_agent(action.run_id)
+    elseif action.kind == "agent" then M.select_agent(action.run_id, "follow")
     elseif action.kind == "url" then
       require("forge.views.harness.source_actions").open_link(state.session.workspace, action.url, action.column)
     elseif action.kind == "declaration" then
@@ -2166,7 +2166,8 @@ end
 
 ---Switch the transcript and composer target to one child-agent timeline or Main.
 ---@param selector string
-function M.select_agent(selector)
+---@param navigation? HarnessTimelineNavigation
+function M.select_agent(selector, navigation)
   local state = harness_state()
   local previous_run_id = state.selected_agent_run_id
   local target_run_id
@@ -2190,7 +2191,7 @@ function M.select_agent(selector)
     M.with_state(state, M.render)
   end
   if state.presentation then
-    local immediate = state.presentation.select_agent(target_run_id, selection_settled)
+    local immediate = state.presentation.select_agent(target_run_id, selection_settled, navigation)
     if type(immediate) == "string" then selection_settled(immediate) end
   end
   M.render()
@@ -3565,6 +3566,15 @@ function M.command_set()
   command_set.register(set, "sessions", M.open_session_picker)
   command_set.register(set, "background", M.open_background_picker)
   command_set.register(set, "open_timeline", M.open_timeline_entry)
+  command_set.register(set, "timeline_back", function()
+    local state = harness_state()
+    local target = state.presentation and state.presentation.timeline_back_target()
+    if target then
+      M.select_agent(target, "back")
+    else
+      vim.cmd.normal({ args = { vim.v.count1 .. vim.keycode("<C-o>") }, bang = true })
+    end
+  end)
   for _, action in ipairs({ "toggle_visibility", "toggle_presentation" }) do
     command_set.register(set, action, function()
       local presentation = harness_state().presentation
@@ -3598,6 +3608,7 @@ function M.composer_command_set()
   command_set.unregister(set, "ask")
   command_set.unregister(set, "visual_line_with_gutter")
   command_set.unregister(set, "open_timeline")
+  command_set.unregister(set, "timeline_back")
   command_set.unregister(set, "toggle_visibility")
   command_set.unregister(set, "toggle_presentation")
   command_set.register(set, "history_previous", function()

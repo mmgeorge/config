@@ -173,26 +173,15 @@ checks. `plan_submit` reports unknown IDs at their authored lines.
 Editing is available during plan authoring and
 Resolve; Resolve retains `plan:checks.md` and `plan_edit`.
 
-`plan_submit` uses static discovery to check modified, reused, and removed test
-entries against enabled test adapters. Warnings identify the line in
-`plan:tests.md`, including ambiguous names across checks, missing tests, and
-unavailable discovery. New tests wait for implementation.
+Submission validates check identities against configuration without calling a
+test adapter. The preview shows the configured command template. Checking binds
+command inputs and resolves planned test names and paths against the implementation.
 Within its file, a planned test may be named by its own title, such as
 `splits evenly`, or with its enclosing groups, such as `money > splits evenly`;
 two cases that both match are ambiguous. The optional `[target: …]` names the
 test check that owns the test, by its ID or its label (`test` or `Vitest`),
 ignoring case. `plan_submit` refuses a target that names no test check, or
 several, and lists the valid targets.
-Static discovery does not verify removal or create passing test evidence; these
-warnings permit submission and do not replace execution-time checking.
-
-The Tests section retains these warnings when you reopen the review. Each warning
-keeps its submitted file, test name, change kind, and `docs/tests.md` line. Opening
-the review compares the captured source, configuration, helper content, task
-preferences, and reviewer choices. Changed inputs mark the warnings stale; a
-comparison failure is shown without discarding them. The comparison describes
-the inputs when that review opened. Resubmission replaces the warnings, and an
-empty test inventory clears them.
 
 `check_run` accepts `check` as a name or a list of names. Supply `inputs` as an
 object matching each check's declared input contract, or omit it to use defaults

@@ -1850,6 +1850,7 @@ local model_source = {}
 local exchange_speed
 local staged_response, staged_request
 local hold_staging, staging_reply, staging_count, fail_selection = false, nil, 0, false
+local agent_timeline_fixture
 local submitted_callback, cancellation_callback
 local function snapshot(document, text, composer)
   return { document = document, revision = 0, block = { { id = "body", text = type(text) == "table" and text or { text },
@@ -1923,6 +1924,11 @@ client.request = function(request_specification, callback)
   elseif params.operation == "select_agent" and fail_selection then
     fail_selection = false
     vim.schedule(function() callback(nil, "selection unavailable", { code = "request_failed" }) end)
+  elseif agent_timeline_fixture and params.operation == "input" then
+    vim.schedule(function() callback({ kind = "agent", run_id = "child" }) end)
+  elseif agent_timeline_fixture and params.operation == "select_agent" then
+    staged_response = agent_timeline_fixture(params.document, params.run_id == "child")
+    vim.schedule(function() callback({}) end)
   elseif params.operation == "sync" then
     sync_count = sync_count + 1
     local result = staged_response and { snapshot = staged_response } or { patch = {} }
@@ -1947,6 +1953,44 @@ do
   controller.activate_snapshot({ session = state.session, access_abbreviation = "rxwx" })
   assert(not state.initial_snapshot_pending, "initial snapshot did not release startup presentation")
   wait_until(function() return state.presentation and state.presentation.ready end, "Harness presentation did not become ready")
+  do
+    local function timeline(document, child)
+      local result = snapshot(document, child and { "Child timeline" }
+        or { "Main timeline", "Spawned code-explorer-1" })
+      result.revision = state.presentation.transcript.revision + 1
+      if not child then
+        result.block[1].metadata.target = { { id = "child", range = {
+          start = { row = 1, column = 0 }, ["end"] = { row = 1, column = 23 },
+        } } }
+      end
+      return result
+    end
+    agent_timeline_fixture = timeline
+    state.agent = { run = { { id = "child", definition = "code-explorer" } } }
+    staged_response = timeline(state.presentation.document, false)
+    state.presentation.sync()
+    vim.api.nvim_set_current_win(state.transcript_win)
+    vim.keymap.set("n", ",", "<C-o>")
+    local function showing(text)
+      return not state.presentation.syncing and not state.presentation.applying
+        and buffer.line(state.transcript_buf, 1) == text
+    end
+    wait_until(function() return showing("Main timeline") end, "Main timeline did not render")
+    for _, key in ipairs({ ".", "<CR>" }) do
+      vim.api.nvim_win_set_cursor(state.transcript_win, { 2, 8 })
+      keymap.invoke(key)
+      wait_until(function() return showing("Child timeline") end, "Child timeline did not render")
+      keymap.feed(",")
+      wait_until(function() return showing("Main timeline") end, "Comma did not return to the parent timeline")
+      eq(vim.api.nvim_win_get_cursor(state.transcript_win), { 2, 8 })
+      eq(state.selected_agent_run_id, nil)
+    end
+    agent_timeline_fixture, state.agent = nil, nil
+    staged_response = snapshot(state.presentation.document, "Native transcript")
+    staged_response.revision = state.presentation.transcript.revision + 1
+    state.presentation.sync()
+    wait_until(function() return showing("Native transcript") end, "Original fixture timeline did not render")
+  end
   local previous_status = state.status
   local approval = { owner = "plan_review", plan_id = "review-plan", elicitation = {
     revision = 1, answer_revision = 1, question_set = { id = "approval-questions", questions = {

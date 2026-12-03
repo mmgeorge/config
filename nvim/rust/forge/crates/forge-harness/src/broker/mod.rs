@@ -3299,6 +3299,13 @@ impl HarnessBroker {
             mode,
             plan_state: plan.as_ref().map(|plan| plan.state),
             plan_document: document,
+            submission_log: plan.as_ref().map(|plan| {
+                crate::plan::submission_trace::SubmissionLog::new(
+                    self.trace.clone(),
+                    &self.session.id,
+                    &plan.id,
+                )
+            }),
             plan_authoring: if matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion)
                 && !self.question_discussion
                 && plan

@@ -42,13 +42,6 @@ impl ResolutionDeadline {
             .ok_or_else(|| ResolutionTimeout.into())
     }
 
-    /// Restrict a subordinate owner's own deadline to this submission's expiry.
-    pub(crate) fn restrict(deadline: Instant) -> Instant {
-        PROCESSING
-            .try_with(|processing| processing.0.min(deadline))
-            .unwrap_or(deadline)
-    }
-
     /// Stop synchronous traversal when its enclosing submission expires.
     pub(crate) fn check() -> Result<()> {
         PROCESSING
@@ -73,12 +66,12 @@ impl ResolutionDeadline {
         work: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<T> {
         self.wait(async {
-            tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(super::submission_trace::worker(move || {
                 PROCESSING.sync_scope(self, || {
                     Self::check()?;
                     work()
                 })
-            })
+            }))
             .await?
         })
         .await

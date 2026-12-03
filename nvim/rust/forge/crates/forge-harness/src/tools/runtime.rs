@@ -42,6 +42,8 @@ pub struct ControlTurnContext {
     pub plan_document: Option<PlanDocument>,
     /// Limit filesystem authoring controls to the active planning directory.
     pub(crate) plan_authoring: Option<crate::plan::PlanAuthoringScope>,
+    /// Session-bound diagnostics for automatic plan submission.
+    pub(crate) submission_log: Option<crate::plan::submission_trace::SubmissionLog>,
     /// Plan, Execute, or Goal workflow material the provider prompt delivers as the task section.
     pub(crate) task_instructions: Option<crate::provider::TaskInstructions>,
     pub resolved_question_digest_set: HashSet<String>,
@@ -150,6 +152,7 @@ impl ControlTurnContext {
         context.checks = None;
         context.execution = None;
         context.plan_authoring = None;
+        context.submission_log = None;
         context.file_permissions = None;
         Ok(context)
     }
@@ -291,6 +294,7 @@ impl ControlTurnContext {
             plan_state: None,
             plan_document: None,
             plan_authoring: None,
+            submission_log: None,
             task_instructions: None,
             resolved_question_digest_set: HashSet::new(),
             has_active_elicitation: false,
@@ -1350,6 +1354,71 @@ mod test {
         );
     }
 
+    /// Submit named checks without needing a test inventory or a running check owner.
+    #[tokio::test]
+    async fn plan_submission_defers_test_selection_to_check() {
+        let mut context = planning_context();
+        let workspace = context.workspace_root.as_ref().unwrap();
+        std::fs::write(
+            workspace.join(".forge.json"),
+            json!({"checks":{
+                "unit":{"action":{"category":"test","adapter":{"script":{"command":["unused-test-adapter"]}}}},
+                "report":{"action":{"category":"custom","command":["report","{name}"],
+                    "inputs":{"name":{"type":"string","description":"Report name","required":true}}}}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let mut design = crate::plan::DeclarationDesign::open(workspace).unwrap();
+        for (path, text) in [
+            ("plan:overview.md", "# Deferred selection\n"),
+            ("plan:checks.md", "unit\nreport\n"),
+            (
+                "plan:tests.md",
+                "## tests.rs\n- reused `case not in any inventory` [target: unit]: Verify behavior.\n",
+            ),
+        ] {
+            design.artifact_text.insert(path.into(), text.into());
+        }
+        context.plan_document.as_mut().unwrap().design = Some(design);
+        let mut runtime = ControlToolRuntime::new(context);
+        let submission = runtime
+            .invoke(ControlToolInvocation {
+                call_id: None,
+                task_permit: None,
+                name: "plan_submit".into(),
+                arguments: json!({"plan_id":"plan"}),
+            })
+            .await
+            .unwrap();
+        assert!(
+            submission.message.contains("submitted for review"),
+            "{}",
+            submission.message
+        );
+        assert!(
+            !submission.message.contains("warning:"),
+            "{}",
+            submission.message
+        );
+        let design = runtime.plan_document().unwrap().design.as_ref().unwrap();
+        assert_eq!(
+            design.document.tests[0].cases[0].name,
+            "case not in any inventory"
+        );
+        assert!(design.submission_warnings.is_none());
+        let report = design
+            .check_preview
+            .iter()
+            .find(|check| check.id == "report")
+            .unwrap();
+        assert!(report.selected && report.pending);
+        assert_eq!(
+            report.reason,
+            "Command inputs will be resolved during Check"
+        );
+    }
+
     /// A source file holds only behavior blocks: `plan_read` shows no reference sections, and a
     /// written reference section is rejected at submission while an Algorithm-only file submits.
     #[tokio::test]
@@ -1672,6 +1741,7 @@ mod test {
             plan_state: Some(PlanState::Generating),
             plan_document: Some(crate::plan::test_fixture("plan", "Initial")),
             plan_authoring: None,
+            submission_log: None,
             task_instructions: None,
             resolved_question_digest_set: HashSet::new(),
             has_active_elicitation: false,

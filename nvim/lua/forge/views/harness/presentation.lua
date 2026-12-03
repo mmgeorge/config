@@ -47,7 +47,7 @@ function M.open(options, callback)
   local owner = { document = identity, closed = false, syncing = false, pending = false, output = {},
     session_id = options.session_id, host_generation = client.host_get_generation(), views = {},
     runtime_epoch = options.runtime_epoch and options.runtime_epoch() or nil,
-    timeline_key = "main", timeline_view = {}, epoch = 0,
+    timeline_key = "main", timeline_view = {}, timeline_history = {}, epoch = 0,
     staging = { queue = {}, steering = {} }, applied_staging = { queue = {}, steering = {} } }
   ---Whether the host can still hold this presentation's documents. They live in the session owner
   ---that opened them. A new host generation starts without them, and so does the owner that
@@ -359,6 +359,14 @@ function M.open(options, callback)
         saved[window] = vim.api.nvim_win_call(window, vim.fn.winsaveview)
       end
       owner.timeline_view[owner.save_timeline] = saved
+      if owner.timeline_navigation == "follow" then
+        owner.timeline_history[#owner.timeline_history + 1] = owner.save_timeline
+      elseif owner.timeline_navigation == "back" then
+        table.remove(owner.timeline_history)
+      else
+        owner.timeline_history = {}
+      end
+      owner.timeline_navigation = nil
       owner.save_timeline = nil
     end,
     recover = function() recovery(owner.transcript) end })
@@ -653,7 +661,7 @@ function M.open(options, callback)
     owner.pending = true
     if owner.syncing or owner.selecting then return end
     if owner.next_timeline and not owner.restore_timeline then
-      owner.select_agent(owner.next_timeline)
+      owner.select_agent(owner.next_timeline, nil, owner.next_timeline_navigation)
       return
     end
     if owner.displayed() then
@@ -1183,6 +1191,15 @@ function M.open(options, callback)
     }
   end
 
+  ---Find the timeline to return to after following a child link.
+  ---@return string?
+  function owner.timeline_back_target()
+    if owner.selecting or owner.restore_timeline or owner.next_timeline then return nil end
+    return owner.timeline_history[#owner.timeline_history]
+  end
+
+  ---@alias HarnessTimelineNavigation "follow"|"back"
+
   ---Select the timeline the transcript presents: a child run, or Main when `run_id` is nil.
   ---A selection made while another update is in flight is deferred and coalesced with later ones.
   ---`on_settled` runs once: with no failure when the transcript shows `run_id`; with the failure
@@ -1190,7 +1207,8 @@ function M.open(options, callback)
   ---with `superseded = true` when a later selection replaced this one before it was sent.
   ---@param run_id string?
   ---@param on_settled? fun(failure?: string, superseded?: boolean)
-  function owner.select_agent(run_id, on_settled)
+  ---@param navigation? HarnessTimelineNavigation
+  function owner.select_agent(run_id, on_settled, navigation)
     if not alive() or not owner.ready or owner.failure then
       if on_settled then pcall(on_settled, owner.failure or "Harness documents are not ready") end
       return
@@ -1199,9 +1217,9 @@ function M.open(options, callback)
     local waiter = owner.selection_waiter
     if waiter and (on_settled or waiter.target ~= target) then owner.settle_selection(nil, true) end
     if on_settled then owner.selection_waiter = { target = target, settled = on_settled } end
-    owner.next_timeline, owner.pending = target, true
+    owner.next_timeline, owner.next_timeline_navigation, owner.pending = target, navigation, true
     if owner.syncing or owner.selecting or owner.applying then return end
-    owner.next_timeline = nil
+    owner.next_timeline, owner.next_timeline_navigation = nil, nil
     waiter = owner.selection_waiter
     owner.selection_waiter = nil
     local function settle(failure)
@@ -1225,6 +1243,7 @@ function M.open(options, callback)
       if not alive() then settle("Harness presentation closed") return end
       if failure then notice(failure) flush_staging() settle(failure) return end
       owner.save_timeline = owner.timeline_key
+      owner.timeline_navigation = navigation
       owner.timeline_key, owner.restore_timeline = target, target
       flush_staging()
       owner.sync()

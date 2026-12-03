@@ -1,4 +1,5 @@
 use crate::plan::resolution_deadline::{LIMIT, ResolutionDeadline};
+use crate::plan::submission_trace::{SubmissionLog, measure, observe};
 use crate::plan::{PlanState, render_plan, validate_workspace_references};
 use crate::tools::ControlToolDefinition;
 use crate::tools::error::ToolContext;
@@ -17,7 +18,8 @@ pub(super) fn definition() -> ControlToolDefinition {
                 Rust and TypeScript imports and signature references against the proposed declarations and \
                 available sources. Proven invalid references return actionable errors and remain editable. \
                 Unavailable or unsupported evidence remains in saved diagnostics and permits submission. \
-                Existing planned tests receive static discovery warnings without building or running tests. Success \
+                Validate named checks and explicit test targets against configuration. Test paths and case \
+                names are resolved during Checking, not at submission. Success \
                 confirms submission and the current version. Harness submits the current saved version; supply                 only plan_id, and during execution also a reason. No implementation build or second model review runs. \
                 Harness accepts full submissions automatically only when the task's auto-accept policy is \
                 enabled; the user controls it with /plan accept on or /plan accept off. Wait for Harness \
@@ -50,10 +52,26 @@ pub(super) fn definition() -> ControlToolDefinition {
 /// Execute plan_submit within the current turn authority.
 pub(super) async fn execute(
     runtime: &mut crate::tools::runtime::ControlToolRuntime,
-    mut invocation: crate::tools::ControlToolInvocation,
+    invocation: crate::tools::ControlToolInvocation,
     output: crate::provider::ProviderCompletion,
 ) -> crate::tools::ToolResult<crate::tools::ControlToolResult> {
     let deadline = ResolutionDeadline::new(LIMIT);
+    let call = invocation.call_id.clone();
+    SubmissionLog::scope(
+        runtime.context.submission_log.clone(),
+        call.as_ref().map(|id| id.as_str()),
+        deadline,
+        Box::pin(submit(runtime, invocation, output, deadline)),
+    )
+    .await
+}
+
+async fn submit(
+    runtime: &mut crate::tools::runtime::ControlToolRuntime,
+    mut invocation: crate::tools::ControlToolInvocation,
+    output: crate::provider::ProviderCompletion,
+    deadline: ResolutionDeadline,
+) -> crate::tools::ToolResult<crate::tools::ControlToolResult> {
     runtime.require_editable_plan()?;
     crate::tools::error::ensure!(
         invocation.arguments.get("resolution_remaining").is_none(),
@@ -73,7 +91,12 @@ pub(super) async fn execute(
             .as_str()
             .context("submission requires a plan ID")?;
         let capture = authoring.clone();
-        let (original, mut document) = deadline.process(move || capture.snapshot()).await?;
+        let (original, mut document) = observe(
+            "draft.snapshot",
+            None,
+            deadline.process(move || capture.snapshot()),
+        )
+        .await?;
         runtime.plan_document = Some(document.clone());
         crate::tools::error::ensure!(
             document.plan_id == requested,
@@ -84,15 +107,18 @@ pub(super) async fn execute(
             .workspace_root
             .as_deref()
             .context("submission requires a workspace")?;
-        let validation = deadline
-            .wait(
+        let validation = observe(
+            "tool.validate",
+            None,
+            deadline.wait(
                 document
                     .design
                     .as_ref()
                     .context("submission requires semantic structure")?
                     .validated(workspace, &document.title),
-            )
-            .await;
+            ),
+        )
+        .await;
         let validated = match validation {
             Ok(validated) => validated,
             Err(error) => {
@@ -101,21 +127,14 @@ pub(super) async fn execute(
                     .await;
             }
         };
-        let mut warnings = validated.warnings();
-        let mut design = validated.into_design();
-        warnings.extend(
-            deadline
-                .wait(planned_test_warnings(
-                    &runtime.context,
-                    &mut design,
-                    document.version,
-                ))
-                .await?,
-        );
-        let warnings = grouped_warnings(warnings);
-        document.design = Some(design);
-        document.validate_for_submission()?;
-        let snapshot = authoring.snapshot_save(&document)?;
+        let warnings = grouped_warnings(validated.warnings());
+        document.design = Some(validated.into_design());
+        measure("tool.validate_document", None, || {
+            document.validate_for_submission()
+        })?;
+        let snapshot = measure("tool.seal_snapshot", None, || {
+            authoring.snapshot_save(&document)
+        })?;
         invocation.arguments["expected_version"] = json!(original.version);
         invocation.arguments["authoring_snapshot"] = json!(snapshot);
         invocation.arguments["resolution_remaining"] = json!(deadline.remaining()?);
@@ -163,20 +182,9 @@ pub(super) async fn execute(
                 .wait(design.validated(workspace, &document.title))
                 .await?
         };
-        let mut warnings = design.warnings();
-        let mut design = design.into_design();
-        warnings.extend(
-            deadline
-                .wait(planned_test_warnings(
-                    &runtime.context,
-                    &mut design,
-                    document.version,
-                ))
-                .await?,
-        );
+        let warnings = grouped_warnings(design.warnings());
         let mut submitted = document.clone();
-        let warnings = grouped_warnings(warnings);
-        submitted.design = Some(design);
+        submitted.design = Some(design.into_design());
         submitted.validate_for_submission()?;
         if let Some(execution) = &runtime.context.execution {
             let reason = invocation
@@ -309,41 +317,6 @@ async fn refresh_baselines(
         invocation: None,
         message,
     })
-}
-
-/// Keep static test inventory warnings distinct from declaration validation and execution evidence.
-async fn planned_test_warnings(
-    context: &crate::tools::ControlTurnContext,
-    design: &mut crate::plan::DeclarationDesign,
-    document_version: u64,
-) -> crate::tools::ToolResult<Vec<crate::plan::PlanViolation>> {
-    design.submission_warnings = None;
-    if let Some(checks) = &context.checks {
-        let report = checks.planned_warnings(design, document_version).await?;
-        let warnings = report
-            .as_ref()
-            .map(|report| {
-                report
-                    .warnings()
-                    .iter()
-                    .map(|warning| warning.violation())
-                    .collect()
-            })
-            .unwrap_or_default();
-        design.submission_warnings = report;
-        return Ok(warnings);
-    }
-    if design.document.tests.iter().any(|file| {
-        file.cases
-            .iter()
-            .any(|case| case.change != crate::plan::DesignTestChange::New)
-    }) {
-        return Ok(vec![crate::plan::PlanViolation {
-            path: "plan:tests.md".into(),
-            message: "static planned-test discovery is unavailable without an authenticated check owner; execution must resolve these entries".into(),
-        }]);
-    }
-    Ok(Vec::new())
 }
 
 /// Print one line per file and warning message, so a file with many unchecked dependency

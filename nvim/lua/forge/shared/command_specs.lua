@@ -178,6 +178,7 @@ M.view_specs = {
     { id = "sessions", label = "sessions", desc = "Search and preview durable Harness sessions", modes = "n", pinned = false },
     { id = "background", label = "terminals", desc = "Open running background terminals", modes = "n", pinned = false },
     { id = "open_timeline", label = "open", desc = "Open the linked item or load its diagnostics into quickfix", modes = "n", pinned = false },
+    { id = "timeline_back", label = "jump back", desc = "Return from a linked child timeline or jump back in Neovim", modes = "n", pinned = false },
     { id = "reopen_question", label = "feedback", desc = "Reopen pending Harness questions", modes = "n", pinned = false,
       hints = { question_status = function() return "open question" end,
         pending_question_status = function() return "answer questions" end,

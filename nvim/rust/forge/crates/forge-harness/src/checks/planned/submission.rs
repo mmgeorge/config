@@ -1,7 +1,7 @@
 //! Retain advisory discovery observations separately from execution evidence.
 
 use super::super::discovery::DiscoveryInputs;
-use crate::plan::{DeclarationDesign, DesignTestChange, PlanViolation};
+use crate::plan::{DeclarationDesign, DesignTestChange};
 use anyhow::{Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -14,16 +14,6 @@ pub(crate) struct PlannedTestWarning {
     pub(crate) change: DesignTestChange,
     pub(crate) line: usize,
     pub(crate) message: String,
-}
-
-impl PlannedTestWarning {
-    /// Render the authored location in the existing compiler-style tool response.
-    pub(crate) fn violation(&self) -> PlanViolation {
-        PlanViolation {
-            path: format!("plan:tests.md:{}", self.line),
-            message: self.message.clone(),
-        }
-    }
 }
 
 /// Preserve a submission's observations and the inputs under which they were collected.
@@ -39,24 +29,6 @@ pub struct SubmissionWarnings {
 }
 
 impl SubmissionWarnings {
-    /// Capture one complete static-discovery warning set for this authored revision.
-    pub(in crate::checks) fn new(
-        design: &DeclarationDesign,
-        document_version: u64,
-        source_snapshot: String,
-        inputs: DiscoveryInputs,
-        warnings: Vec<PlannedTestWarning>,
-    ) -> Result<Self> {
-        RawSubmissionWarnings {
-            document_version,
-            plan_inputs: fingerprint(design)?,
-            source_snapshot,
-            inputs,
-            warnings,
-        }
-        .try_into()
-    }
-
     /// Get the submitted warning entries without permitting mutation of their identities.
     pub(crate) fn warnings(&self) -> &[PlannedTestWarning] {
         &self.warnings
@@ -159,19 +131,20 @@ mod tests {
             "task_id":"task",
             "overrides":{"enabled":{"tests":true}}
         })).unwrap();
-        let report = SubmissionWarnings::new(
-            &design,
-            7,
-            "source-snapshot".into(),
+        let report = RawSubmissionWarnings {
+            plan_inputs: fingerprint(&design).unwrap(),
+            document_version: 7,
+            source_snapshot: "source-snapshot".into(),
             inputs,
-            vec![PlannedTestWarning {
+            warnings: vec![PlannedTestWarning {
                 file: "tests.rs".into(),
                 name: "missing".into(),
                 change: DesignTestChange::Modified,
                 line: 2,
                 message: "planned test missing in tests.rs: not found".into(),
             }],
-        )
+        }
+        .try_into()
         .unwrap();
         (design, report)
     }

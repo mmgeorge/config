@@ -46,6 +46,7 @@ mod document;
 mod entry;
 mod question_answer;
 pub(crate) mod resolution_deadline;
+pub(crate) mod submission_trace;
 pub(crate) use question_answer::{
     PlanQuestionAnswerCommit, PlanQuestionAnswerError, PlanQuestionAnswerRequest, PlanQuestionOwner,
 };
@@ -1481,9 +1482,12 @@ impl PlanFileStore {
             "plan version changed before validated submission"
         );
         let sealed = matches!(&source, PlanSubmissionSource::AuthoringSnapshot(_));
+        use submission_trace::measure;
         let mut document = match source {
             PlanSubmissionSource::AuthoringSnapshot(snapshot) => {
-                self.authoring_snapshot_read(session_id, plan_id, &snapshot)?
+                measure("broker.read_snapshot", None, || {
+                    self.authoring_snapshot_read(session_id, plan_id, &snapshot)
+                })?
             }
             PlanSubmissionSource::Document(document) => *document,
         };
@@ -1505,7 +1509,9 @@ impl PlanFileStore {
                 .as_ref()
                 .filter(|design| design.authoring_fingerprint.is_some())
                 .context("submission snapshot has no captured authoring inputs")?;
-            design.check_workspace(&self.workspace)?;
+            measure("broker.check_workspace", None, || {
+                design.check_workspace(&self.workspace)
+            })?;
             let configuration = crate::checks::ConfigSnapshot::load(&self.workspace)?;
             anyhow::ensure!(
                 design.check_configuration.as_ref() == Some(&configuration),
@@ -1526,11 +1532,13 @@ impl PlanFileStore {
         }
 
         // Use the accepted document to build the review before acquiring mutation authority.
-        let rendered = if sealed {
-            self.render_validated_review(&document)?
-        } else {
-            self.render_review(&document)?
-        };
+        let rendered = measure("broker.render_review", None, || {
+            if sealed {
+                self.render_validated_review(&document)
+            } else {
+                self.render_review(&document)
+            }
+        })?;
         Ok(PreparedPlanSubmission {
             session_id: session_id.into(),
             plan_id: plan_id.into(),

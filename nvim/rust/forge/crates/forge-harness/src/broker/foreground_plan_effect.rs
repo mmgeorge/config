@@ -37,6 +37,8 @@ pub(crate) enum PlanMutationResult {
 
 /// Validate and render a submitted plan without retaining broker or task authority locks.
 pub(crate) struct PlanSubmissionJob {
+    pub(crate) log: crate::plan::submission_trace::SubmissionLog,
+    pub(crate) call: Option<forge_provider_api::control::ToolCallId>,
     pub(crate) store: Arc<crate::plan::PlanFileStore>,
     pub(crate) session_id: String,
     pub(crate) workspace: PathBuf,
@@ -122,7 +124,38 @@ impl PlanQuestionJob {
 impl PlanSubmissionJob {
     /// Validate before fencing, then commit only the prepared CAS under task authority.
     pub(crate) async fn run(self) -> Result<PlanSubmissionResult> {
+        if let Some(output) = self.cell.applied_result(self.id)? {
+            return Ok(PlanSubmissionResult::Applied(output));
+        }
+        let before = self.plan.clone();
+        anyhow::ensure!(
+            self.request.plan_id == self.plan.id,
+            "submitted plan id does not match active plan"
+        );
+        let deadline = crate::plan::resolution_deadline::ResolutionDeadline::new(
+            self.request
+                .resolution_remaining
+                .unwrap_or(crate::plan::resolution_deadline::LIMIT),
+        );
+        let call = self.call.clone();
+        crate::plan::submission_trace::SubmissionLog::scope(
+            Some(self.log.clone()),
+            call.as_ref().map(|id| id.as_str()),
+            deadline,
+            Box::pin(self.prepare(before, deadline)),
+        )
+        .await
+    }
+
+    async fn prepare(
+        self,
+        before: PlanRecord,
+        deadline: crate::plan::resolution_deadline::ResolutionDeadline,
+    ) -> Result<PlanSubmissionResult> {
+        use crate::plan::submission_trace::{measure, observe};
         let Self {
+            log: _,
+            call: _,
             store,
             session_id,
             workspace,
@@ -133,20 +166,9 @@ impl PlanSubmissionJob {
             task_controller,
             permit,
         } = self;
-        if let Some(output) = cell.applied_result(id)? {
-            return Ok(PlanSubmissionResult::Applied(output));
-        }
-        let before = plan.clone();
-        anyhow::ensure!(
-            request.plan_id == plan.id,
-            "submitted plan id does not match active plan"
-        );
-        let deadline = crate::plan::resolution_deadline::ResolutionDeadline::new(
-            request
-                .resolution_remaining
-                .unwrap_or(crate::plan::resolution_deadline::LIMIT),
-        );
-        let original = store.read_working_document(&session_id, &plan.id)?;
+        let original = measure("broker.read_document", None, || {
+            store.read_working_document(&session_id, &plan.id)
+        })?;
         anyhow::ensure!(
             original.version == request.expected_version,
             "plan version changed before submission validation"
@@ -185,8 +207,10 @@ impl PlanSubmissionJob {
         let prepare_store = store.clone();
         let prepare_session = session_id.clone();
         let prepare_plan = plan.id.clone();
-        let prepared = deadline
-            .process(move || {
+        let prepared = observe(
+            "broker.prepare",
+            None,
+            deadline.process(move || {
                 prepare_store.prepare_submission(
                     &prepare_session,
                     &prepare_plan,
@@ -195,14 +219,17 @@ impl PlanSubmissionJob {
                     &original,
                     source,
                 )
-            })
-            .await?;
+            }),
+        )
+        .await?;
         let warnings = prepared.warnings();
         let review_comments = store.review_comment_snapshot(&session_id, &plan.id)?;
         deadline.remaining()?;
         guard.begin_mutation();
-        let result = task_controller
-            .commit_plan_write(&permit, || store.commit_prepared_submission(prepared));
+        let result = measure("broker.commit", None, || {
+            task_controller
+                .commit_plan_write(&permit, || store.commit_prepared_submission(prepared))
+        });
         let (document, rendered, digest) = match result {
             Ok(result) => result,
             Err(error) => {

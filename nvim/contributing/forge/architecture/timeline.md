@@ -215,6 +215,8 @@ persistent settings remain outside that namespace.
 
 The Harness controller binds a native transcript document, a native status document, and a Lua-owned composer buffer, all owned by `OpenPresentation`. The status document has its own revision, so status-only updates leave transcript rows unchanged. `HarnessStatusView` owns the split above the composer and a separate display buffer, so local notices never modify the native replica. The transcript retains blank space below its tail when content shrinks. Its replica enables `preserve_topline`, which anchors the top row by source identity independently of cursor movement during a fold.
 
+Main and child timelines share one transcript buffer, so a native jump mark cannot restore the previous timeline. When a child link switches timelines, the presentation records the outgoing timeline in its navigation history at the same commit that saves the outgoing view. Returning selects that timeline again, which also retargets the composer, and restores its saved view. Switching timelines through the picker starts a new navigation chain.
+
 Switching a saved session into the current tab releases both window-bound presentations before transferring the panes. Their buffers, drafts, and queued input remain session-owned. The receiving session then binds fresh presentation, composer-height, and scroll observers to its new windows; closing only the old tab does not release those subscriptions.
 
 `views/harness/workspace.lua` pins the transcript and composer with `winfixbuf`

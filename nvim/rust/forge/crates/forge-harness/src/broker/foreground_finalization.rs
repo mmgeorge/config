@@ -1978,6 +1978,12 @@ impl HarnessBroker {
             }
         };
         let job = foreground_plan_effect::PlanSubmissionJob {
+            log: crate::plan::submission_trace::SubmissionLog::new(
+                self.trace.clone(),
+                &self.session.id,
+                &plan.id,
+            ),
+            call: None,
             store: self.plan_file.clone(),
             session_id: self.session.id.clone(),
             workspace: PathBuf::from(&self.session.workspace),

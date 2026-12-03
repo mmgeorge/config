@@ -55,7 +55,7 @@ static SOURCE_OVERVIEW_CACHE: std::sync::OnceLock<SourceOverviewCache> = std::sy
 /// Owns baseline declarations and the agent's proposed file contents.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub struct DeclarationDesign {
-    /// Retain static test observations with the revision and inputs that produced them.
+    /// Static test observations saved by earlier submissions. New revisions omit this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission_warnings: Option<crate::checks::SubmissionWarnings>,
     /// Bind a submitted planning directory to its immutable raw input snapshot.
@@ -245,6 +245,7 @@ impl ValidatedDesign {
     }
 
     pub(crate) fn into_design(mut self) -> DeclarationDesign {
+        self.design.submission_warnings = None;
         self.design
             .parsed
             .as_mut()
@@ -267,9 +268,16 @@ impl DeclarationDesign {
         &self,
         workspace: &Path,
     ) -> Result<Vec<crate::declaration::DeclarationDiagnostic>> {
-        let index = super::references::PlanReferenceIndex::design(self, workspace)?;
-        let mut authored = super::comment_lint::diagnostics(self)?;
-        authored.extend(super::documentation::diagnostics(self, &index)?);
+        use super::submission_trace::measure;
+        let index = measure("declarations.reference_index", None, || {
+            super::references::PlanReferenceIndex::design(self, workspace)
+        })?;
+        let mut authored = measure("declarations.comment_lint", None, || {
+            super::comment_lint::diagnostics(self)
+        })?;
+        authored.extend(measure("declarations.documentation", None, || {
+            super::documentation::diagnostics(self, &index)
+        })?);
         Ok(authored)
     }
 
@@ -302,14 +310,19 @@ impl DeclarationDesign {
         let mut validated = deadline
             .process(move || {
                 if check_workspace {
-                    design.check_workspace(&root)?;
+                    super::submission_trace::measure("validation.workspace", None, || {
+                        design.check_workspace(&root)
+                    })?;
                 }
                 design.resolve_declarations(&root, &title)
             })
             .await?;
-        validated.design.check_preview = deadline
-            .wait(crate::checks::preview_plan(workspace, &validated.design))
-            .await?;
+        validated.design.check_preview = super::submission_trace::observe(
+            "validation.check_preview",
+            None,
+            deadline.wait(crate::checks::preview_plan(workspace, &validated.design)),
+        )
+        .await?;
         validated.design.check_preview_source = validated.design.check_preview_fingerprint()?;
         deadline.remaining()?;
         Ok(validated)
@@ -317,13 +330,15 @@ impl DeclarationDesign {
 
     /// Resolve the captured declarations on the read-only processing worker.
     fn resolve_declarations(self, workspace: &Path, title: &str) -> Result<ValidatedDesign> {
-        self.validate()?;
+        use super::submission_trace::measure;
+        measure("declarations.validate_input", None, || self.validate())?;
         let mut design = self;
-        let (parsed, structure) = design.derive_parsed()?;
+        let (parsed, structure) = measure("declarations.parse", None, || design.derive_parsed())?;
         design.parsed = Some(parsed);
         let configuration = crate::checks::ConfigSnapshot::load(workspace)?;
-        let artifacts =
-            super::design_artifact::parse_authored(title, &design, &configuration.config)?;
+        let artifacts = measure("declarations.artifacts", None, || {
+            super::design_artifact::parse_authored(title, &design, &configuration.config)
+        })?;
         if !structure.is_empty() {
             crate::declaration::DeclarationValidationError::ensure_empty(
                 structure
@@ -385,11 +400,16 @@ impl DeclarationDesign {
                 }
             }
         }
-        design.validate()?;
-        let mut resolver =
-            crate::declaration::DeclarationResolver::planned(workspace, &design, false)?;
-        authored.extend(super::calls::validate_behaviors(&design)?);
-        let report = resolver.validate(&design)?;
+        measure("declarations.validate_parsed", None, || design.validate())?;
+        let mut resolver = measure("declarations.resolver_init", None, || {
+            crate::declaration::DeclarationResolver::planned(workspace, &design, false)
+        })?;
+        authored.extend(measure("declarations.behaviors", None, || {
+            super::calls::validate_behaviors(&design)
+        })?);
+        let report = measure("declarations.resolve_references", None, || {
+            resolver.validate(&design)
+        })?;
         crate::declaration::DeclarationValidationError::ensure_empty(
             report.diagnostic.iter().cloned().chain(authored).collect(),
         )?;
@@ -581,9 +601,11 @@ impl DeclarationDesign {
         }
         for (path, file) in &self.baseline {
             validate_path(path)?;
-            DeclarationOverview::parse(path, &file.text)
-                .map_err(|error| anyhow::anyhow!("{error:?}"))
-                .with_context(|| format!("validate baseline {path}"))?;
+            super::submission_trace::measure("declarations.baseline_file", Some(path), || {
+                DeclarationOverview::parse(path, &file.text)
+            })
+            .map_err(|error| anyhow::anyhow!("{error:?}"))
+            .with_context(|| format!("validate baseline {path}"))?;
         }
         for path in self.proposed_source.keys() {
             validate_path(path)?;
@@ -594,7 +616,11 @@ impl DeclarationDesign {
                 .get(path)
                 .with_context(|| format!("call metadata has no declaration file: {path}"))?
                 .text;
-            validate_calls(path, text, calls)?;
+            super::submission_trace::measure(
+                "declarations.validate_calls_file",
+                Some(path),
+                || validate_calls(path, text, calls),
+            )?;
         }
         for (from, to) in &self.moved {
             ensure!(
@@ -614,9 +640,11 @@ impl DeclarationDesign {
                 "parsed declarations do not cover the proposed files"
             );
             for (path, text) in &parsed.proposed {
-                DeclarationOverview::parse(path, text)
-                    .map_err(|error| anyhow::anyhow!("{error:?}"))
-                    .with_context(|| format!("validate {path}"))?;
+                super::submission_trace::measure("declarations.validate_file", Some(path), || {
+                    DeclarationOverview::parse(path, text)
+                })
+                .map_err(|error| anyhow::anyhow!("{error:?}"))
+                .with_context(|| format!("validate {path}"))?;
             }
             for (path, calls) in &parsed.proposed_calls {
                 let text = parsed
@@ -722,7 +750,9 @@ impl DeclarationDesign {
         let mut diagnostic = Vec::new();
         for (path, text) in &self.proposed_source {
             super::resolution_deadline::ResolutionDeadline::check()?;
-            match super::calls::parse(path, text) {
+            match super::submission_trace::measure("declarations.parse_file", Some(path), || {
+                super::calls::parse(path, text)
+            }) {
                 Ok((declarations, calls)) => {
                     parsed.proposed.insert(path.clone(), declarations);
                     if !calls.is_empty() {

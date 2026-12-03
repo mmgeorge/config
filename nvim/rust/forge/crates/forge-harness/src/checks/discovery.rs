@@ -35,11 +35,6 @@ impl DiscoveryInputs {
         &self.snapshot
     }
 
-    /// Get all task preferences frozen with the configuration.
-    pub(super) fn overrides(&self) -> &super::CheckOverrides {
-        &self.overrides
-    }
-
     /// Require a prepared run to match the task settings captured during preparation.
     pub(super) fn for_run(runner: &CheckSupervisor, run: &super::PreparedCheckRun) -> Result<Self> {
         let inputs = Self::capture(runner, run.context.task_id.as_deref())?;

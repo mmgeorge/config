@@ -734,6 +734,8 @@ A child's transcript names the child in its winbar: the child's own provider, mo
 
 The agents picker (`og` or `/agents`) lists running children, then finished ones, each group in the order of the children's numbers (`-2` before `-10`). A child's duration counts the time its task ran, excluding time spent starting and waiting for your approval, so the picker, the status row, the summary row, and the child's heading show the same number, and the picker shows the status row's tool count. A child you ran again with a follow-up also shows the tool count of all its runs, as `… across 2 runs`. `Ctrl-X` interrupts the selected running child at once, even while an earlier command to a child is still waiting: its row reads `Cancelling` until the child has stopped. If the interrupt cannot be carried out, the row says why after `Interrupt failed:`, and a child that finished before the interrupt reached it reads `Finished before the interrupt reached it`. Either note describes the child as it was then, so it leaves the row when the child's state changes, for example when a follow-up starts it again, or after three seconds. `Ctrl-A` interrupts every running child the same way. A parent waiting for its children receives each child you cancelled as a cancelled result and continues, whether you cancelled one child or all of them, so it can report what it has or start new children; only a child the parent's model interrupted itself does not wake it. A message sent with `Ctrl-G` waits in the child's inbox until its next task, because a running child cannot take it into its current turn; while it waits, the child's status row ends with `1 message waiting`. Each exchange's Agents summary lists every child once, with its latest run in that exchange.
 
+Press `.` or `Enter` on a linked subagent row to open its timeline. Press `,` in the child timeline to return to the parent timeline at the position you left.
+
 `/agents on` and `/agents off` take effect at once: the picker's title shows the new setting, and a model that tries to start a child after `/agents off` is refused. Changing the setting while children run stops nothing; the children finish and report to the parent, and the model's own tool list changes when its next turn starts.
 
 `/agents spawn` lets you choose a profile, access mode, and task. Use `/agents spawn --read <profile> <text>` for an inspection or `--write` to require write access from the session and profile. The model can make the same choice with the `access` field in `agent_spawn`. Omit the choice to use the profile's default. `/agents edit` saves each profile's Access setting as `inherit`, `read`, or `write`.
@@ -1493,6 +1495,9 @@ and detailed Harness performance logging. Use `/log trace` to diagnose an adapte
 match `provider.request.started` to `provider.request.finished` by `request_id`.
 The pair records the provider, method, outcome, and elapsed time, not the request
 or reply body. `/log info` disables these pairs, including for polling and discovery.
+For a slow `plan_submit`, enable `/log trace` before submitting and look for
+`plan.submit.stage`. Compare `duration_ms` with `remaining_ms` at stage entry
+to see which file or submission stage used the budget.
 `/log none|error|warn|info|trace` sets a level directly; `/log open` opens
 the current session's JSONL log in Normal mode, with `N records lost` in its header when the host
 failed to write records, and `/log clear` clears it. Saved choices persist

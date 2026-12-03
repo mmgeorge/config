@@ -23,7 +23,7 @@ pub struct CheckPreview {
     pub selected: bool,
 }
 
-/// Resolves planned changes with the same invocation resolver used during Checking.
+/// Preview configured checks for planned changes without binding execution arguments.
 pub(crate) async fn plan(
     workspace: &Path,
     design: &crate::plan::DeclarationDesign,
@@ -149,6 +149,11 @@ pub(super) async fn resolve(
         if applicable.selected && scope.default_empty() {
             preview.selected = false;
             preview.reason = "No matching changes".into();
+        } else if plan.is_some() {
+            if applicable.selected && operation.is_some_and(|command| command.inputs.is_some()) {
+                preview.pending = true;
+                preview.reason = "Command inputs will be resolved during Check".into();
+            }
         } else if applicable.selected
             && let Some(operation) = operation
         {

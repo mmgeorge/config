@@ -109,6 +109,7 @@
 ---@field agent ForgeKeymap
 ---@field sessions ForgeKeymap
 ---@field open_timeline ForgeKeymap
+---@field timeline_back ForgeKeymap
 ---@field reopen_question ForgeKeymap
 ---@field model ForgeKeymap
 ---@field effort_down ForgeKeymap
@@ -368,6 +369,7 @@ M.defaults = {
       sessions = "os",
       background = "ot",
       open_timeline = { "<CR>", "." },
+      timeline_back = ",",
       reopen_question = "oe",
       model = "oM",
       effort_down = { "<M-,>", "<C-,>" },

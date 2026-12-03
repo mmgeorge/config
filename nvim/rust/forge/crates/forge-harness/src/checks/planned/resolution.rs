@@ -2,7 +2,7 @@
 
 use super::inventory::{InventoryResult, PlannedInventory, SourceLocation};
 use crate::checks::adapter::{DiscoverMode, TestItem, TestItemId};
-use crate::plan::{DeclarationDesign, DesignTestChange, DesignTestFile};
+use crate::plan::{DesignTestChange, DesignTestFile};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -81,62 +81,6 @@ pub(super) enum Problem {
     UnverifiedAbsence,
     InvalidTarget { target: String, reason: String },
     Duplicate(Candidate),
-}
-
-/// Produce compiler-style warnings for existing tests, keeping new tests for post-implementation resolution.
-pub(in crate::checks) fn submission_warnings(
-    design: &DeclarationDesign,
-    inventories: &[PlannedInventory],
-) -> anyhow::Result<Vec<super::PlannedTestWarning>> {
-    let text = crate::plan::design_artifact_text(crate::plan::PlanArtifact::Tests, "", design)?;
-    let mut file = "";
-    let mut positions = BTreeMap::new();
-    for (index, line) in text.lines().enumerate() {
-        if let Some(path) = line.strip_prefix("## ") {
-            file = path.trim();
-        } else if let Some((_, rest)) = line
-            .strip_prefix("- ")
-            .and_then(|line| line.split_once('`'))
-            && let Some((name, _)) = rest.split_once('`')
-        {
-            positions.insert((file, name), index + 1);
-        }
-    }
-    let config = &design
-        .check_configuration
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("planned test warnings require the check configuration"))?
-        .config;
-    resolve(
-        &design.document.tests,
-        DiscoverMode::Static,
-        inventories,
-        config,
-    )
-    .into_iter()
-    .filter_map(|resolution| {
-        let message = resolution.warning()?;
-        let line = positions
-            .get(&(resolution.file.as_str(), resolution.name.as_str()))
-            .copied();
-        Some(
-            line.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "submitted test warning has no authored line: {}: {}",
-                    resolution.file,
-                    resolution.name
-                )
-            })
-            .map(|line| super::PlannedTestWarning {
-                file: resolution.file,
-                name: resolution.name,
-                change: resolution.change,
-                line,
-                message,
-            }),
-        )
-    })
-    .collect::<anyhow::Result<Vec<_>>>()
 }
 
 /// Resolve all entries from one captured set of inventories; never choose one ambiguous check.
@@ -652,31 +596,5 @@ mod tests {
                         .into(),
             })
         );
-    }
-
-    /// Submission skips new cases and anchors missing existing tests to their authored lines.
-    #[test]
-    fn submission_warnings_name_artifact_lines_without_claiming_absence() -> anyhow::Result<()> {
-        let mut design = DeclarationDesign {
-            check_configuration: Some(crate::checks::ConfigSnapshot {
-                digest: "fixture".into(),
-                config: config(),
-                helper_digest: Default::default(),
-            }),
-            ..Default::default()
-        };
-        design.document.tests = planned(&[
-            ("tests.rs", "new_test", DesignTestChange::New),
-            ("tests.rs", "missing", DesignTestChange::Modified),
-            ("other.rs", "gone", DesignTestChange::Removed),
-        ]);
-        design.artifact_text.insert("plan:tests.md".into(), "## tests.rs\n- new `new_test`: scenario\n- modified `missing`: scenario\n\n## other.rs\n- removed `gone`: scenario\n".into());
-        let inventories = vec![inventory("a", DiscoverMode::Static, Vec::new())];
-        let warnings = submission_warnings(&design, &inventories)?;
-        assert_eq!(warnings.len(), 2);
-        assert_eq!(warnings[0].violation().path, "plan:tests.md:3");
-        assert_eq!(warnings[1].violation().path, "plan:tests.md:6");
-        assert!(warnings[1].message.contains("cannot verify removal"));
-        Ok(())
     }
 }
