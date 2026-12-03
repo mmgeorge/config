@@ -48,6 +48,8 @@ pub struct SyntaxCapture {
     pub range: SyntaxRange,
     pub pattern: usize,
     pub tree: usize,
+    /// Position in the capture stream, with host trees before their injections.
+    pub(crate) order: usize,
     pub priority: u16,
     pub conceal: Option<Arc<str>>,
     pub conceal_line: bool,
@@ -299,16 +301,14 @@ impl ParseSession<'_> {
                     ControlFlow::Break(())
                 }
             };
-            let mut matches = cursor.matches_with_options(
-                &query.query.query,
-                tree.root_node(),
-                self.parsed.source.bytes(),
-                QueryCursorOptions::new().progress_callback(&mut query_progress),
-            );
-            while let Some(matched) = matches.next() {
+            let source = self.parsed.source.clone();
+            let options = QueryCursorOptions::new().progress_callback(&mut query_progress);
+            let mut collect = |matched: &tree_sitter::QueryMatch<'_, '_>,
+                               captures: &[tree_sitter::QueryCapture<'_>]|
+             -> Result<(), SyntaxError> {
                 budget.check().map_err(stop_error)?;
                 if !query.query.accepts(matched, self.parsed.source.bytes()) {
-                    continue;
+                    return Ok(());
                 }
                 let properties = query.query.query.property_settings(matched.pattern_index);
                 let mut injected_language = properties
@@ -317,7 +317,7 @@ impl ParseSession<'_> {
                     .and_then(|property| property.value.as_deref())
                     .map(str::to_owned);
                 let mut ranges = Vec::new();
-                for capture in matched.captures() {
+                for capture in captures {
                     let name = &query.names[capture.index as usize];
                     let directives = query.query.query.general_predicates(matched.pattern_index);
                     let range = self.capture_range(capture.node, capture.index, directives)?;
@@ -417,6 +417,7 @@ impl ParseSession<'_> {
                         range,
                         pattern: matched.pattern_index,
                         tree: tree_index,
+                        order: self.parsed.capture.len(),
                         priority,
                         conceal,
                         conceal_line,
@@ -441,8 +442,30 @@ impl ParseSession<'_> {
                         injection.push((matched.pattern_index, language, ranges));
                     }
                 }
+                Ok(())
+            };
+            if family == SyntaxFamily::Highlight {
+                // Matches can finish out of source order. Neovim paints the capture stream.
+                let mut captures = cursor.captures_with_options(
+                    &query.query.query,
+                    tree.root_node(),
+                    source.bytes(),
+                    options,
+                );
+                while let Some((matched, index)) = captures.next() {
+                    collect(matched, std::slice::from_ref(&matched.captures()[*index]))?;
+                }
+            } else {
+                let mut matches = cursor.matches_with_options(
+                    &query.query.query,
+                    tree.root_node(),
+                    source.bytes(),
+                    options,
+                );
+                while let Some(matched) = matches.next() {
+                    collect(matched, matched.captures())?;
+                }
             }
-            drop(matches);
         }
         for (_, name, mut range) in injection {
             range.sort_by_key(|range| range.start_byte);

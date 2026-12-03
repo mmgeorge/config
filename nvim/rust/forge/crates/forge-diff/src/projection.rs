@@ -482,7 +482,7 @@ pub fn append_syntax_row(
     )
 }
 
-/// Project a clipped signature fragment while retaining original syntax byte coordinates.
+/// Project source highlights onto a fragment using the original syntax byte coordinates.
 pub fn append_syntax_fragment(
     metadata: &mut BlockMetadata,
     syntax: &SyntaxHandle,
@@ -494,7 +494,7 @@ pub fn append_syntax_fragment(
         .captures_intersecting_rows(source.row, source.row.saturating_add(1))
         .filter(|capture| capture.family == SyntaxFamily::Highlight)
         .collect();
-    captures.sort_by_key(|capture| (capture.tree, capture.pattern));
+    captures.sort_unstable_by_key(|capture| capture.order);
     for capture in captures {
         let Some(range) = syntax_row_range(capture, source.row, row, text, source.column) else {
             continue;
@@ -502,7 +502,7 @@ pub fn append_syntax_fragment(
         metadata.visible_decoration.push(Decoration {
             range,
             capture: format!("@{}.{}", capture.name, capture.language.name()),
-            priority: capture.priority.max(100),
+            priority: capture.priority,
         });
     }
     Ok(())

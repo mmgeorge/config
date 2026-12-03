@@ -5,8 +5,12 @@ if vim.g.forge_language_grid then
   local function render_language_grid()
     vim.opt.runtimepath:prepend(vim.fn.getcwd() .. "/nvim")
     local fixture = vim.fn.tempname() .. "-forge-languages"
+    local field = "  private _messages = useT9n<typeof T9nStrings>({ blocking: true });"
     ---@type { path: string, language: string, rows: string[], changed: string, highlighted: string, changed_row: integer }[]
     local source = {
+      { path = "example.md", language = "tsx",
+        rows = { "```tsx", "class Example {", vim.trim(field), "}", "```" },
+        changed_row = 3, changed = field, highlighted = field },
       { path = "client.py", language = "python", rows = { "def calculate(value: int) -> int:", "    return value + 1" },
         changed_row = 2, changed = "    return value + 2", highlighted = "def calculate(value: int) -> int:" },
       { path = "schema.cue", language = "cue", rows = { "package schema", "#Server: {", "    port: int & >0", "}" },
@@ -47,7 +51,7 @@ if vim.g.forge_language_grid then
     local state = status.open({ workspace = fixture })
     local success, failure = xpcall(function()
       wait_until(function() return state.ready and state.replica.status == "Applied" end,
-        "status document did not open", { timeout_ms = 4000 })
+        "status document did not open", { timeout_ms = 4000, errors = notices })
       for _, entry in ipairs(source) do
         local file
         for _, candidate in ipairs(state.replica.inventory.file) do
@@ -72,6 +76,12 @@ if vim.g.forge_language_grid then
           return next(captures) ~= nil
         end, "native syntax missing for " .. entry.path, { timeout_ms = 4000 })
         for capture in pairs(captures) do vim.api.nvim_set_hl(0, capture, { fg = 0x22ddaa }) end
+        local tokens = {}
+        if entry.language == "tsx" then
+          tokens = { _messages = { "variable.member", 0x1111ff }, useT9n = { "function.call", 0xff1111 },
+            ["true"] = { "boolean", 0x11ffff } }
+          for _, style in pairs(tokens) do vim.api.nvim_set_hl(0, "@" .. style[1] .. ".tsx", { fg = style[2] }) end
+        end
         vim.cmd("normal! zR")
         local physical_row
         for index, text in ipairs(buffer.lines(state.replica.buffer)) do
@@ -88,6 +98,23 @@ if vim.g.forge_language_grid then
         local column = assert(screen_text:find(vim.trim(entry.highlighted), 1, true), screen_text)
         local cell = vim.api.nvim__inspect_cell(1, screen_row - 1, column - 1)
         assert(cell[2].foreground == 0x22ddaa, entry.path .. ": " .. vim.inspect(cell))
+        for token, style in pairs(tokens) do
+          local offset = assert(screen_text:find(token, column, true))
+          local token_cell = vim.api.nvim__inspect_cell(1, screen_row - 1, offset - 1)
+          assert(token_cell[2].foreground == style[2], ("%s: expected @%s on %s, got %s"):format(
+            entry.path, style[1], token, vim.inspect(token_cell, { newline = " ", indent = "" })))
+        end
+        if entry.language == "tsx" then
+          local fence_priority
+          for _, block in pairs(state.replica.file[file.id].body.block) do
+            for _, span in ipairs(block.metadata.visible_decoration or {}) do
+              if span.capture == "@markup.raw.block.markdown" and block.text[span.range.start.row + 1] == field then
+                fence_priority = span.priority
+              end
+            end
+          end
+          assert(fence_priority == 90, "diff changed the Markdown fence priority")
+        end
       end
       assert(#notices == 0, table.concat(notices, "\n"))
     end, debug.traceback)
@@ -115,6 +142,7 @@ T["language_syntax"] = function()
   child.start()
   MiniTest.finally(function() pcall(child.stop) end)
   child.api.nvim_ui_attach(120, 32, { rgb = true })
+  child.lua("vim.api.nvim__inspect_cell(1, 0, 0)")
   child.lua("vim.g.forge_language_grid = true; dofile(...)", { test_path })
 end
 

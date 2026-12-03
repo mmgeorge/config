@@ -8,7 +8,9 @@ Check configuration approvals adapt host-authored field diffs and helper source 
 
 ## Shared presenter
 
-`forge-diff::presentation::DiffPresenter` owns file and hunk headings, row styling, gutter widths, and fold boundaries for Status, PlanReview, PR and commit reviews, walkthroughs, and Harness change trees. Consumers supply rows, block identities, and domain targets, and the presenter never mutates repositories. It keeps each syntax capture's parser language, preserves query precedence for overlapping captures, and sizes gutters from the whole display group, so chunks of one hunk stay aligned.
+`forge-diff::presentation::DiffPresenter` owns file and hunk headings, row styling, gutter widths, and fold boundaries for Status, PlanReview, PR and commit reviews, walkthroughs, and Harness change trees. Consumers supply rows, block identities, and domain targets, and the presenter never mutates repositories. It sizes gutters from the whole display group so chunks of one hunk stay aligned.
+
+Removed rows use the old source's highlights. Added and context rows use the new source's highlights. The presenter preserves each capture's language and query priority and restores Tree-sitter's capture order after looking up a row. At equal priority, nested tokens can therefore supply their own foreground inside a highlighted declaration.
 
 ## Views of a comparison
 
