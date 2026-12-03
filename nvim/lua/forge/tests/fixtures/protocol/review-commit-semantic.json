@@ -942,34 +942,6 @@
             "target": [],
             "visible_decoration": [
               {
-                "capture": "@variable.rust",
-                "priority": 100,
-                "range": {
-                  "end": {
-                    "column": 14,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 7,
-                    "row": 0
-                  }
-                }
-              },
-              {
-                "capture": "@function.rust",
-                "priority": 100,
-                "range": {
-                  "end": {
-                    "column": 14,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 7,
-                    "row": 0
-                  }
-                }
-              },
-              {
                 "capture": "@keyword.modifier.rust",
                 "priority": 100,
                 "range": {
@@ -998,15 +970,43 @@
                 }
               },
               {
-                "capture": "@punctuation.bracket.rust",
+                "capture": "@variable.rust",
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 18,
+                    "column": 14,
                     "row": 0
                   },
                   "start": {
-                    "column": 17,
+                    "column": 7,
+                    "row": 0
+                  }
+                }
+              },
+              {
+                "capture": "@function.rust",
+                "priority": 100,
+                "range": {
+                  "end": {
+                    "column": 14,
+                    "row": 0
+                  },
+                  "start": {
+                    "column": 7,
+                    "row": 0
+                  }
+                }
+              },
+              {
+                "capture": "@declaration.rust",
+                "priority": 100,
+                "range": {
+                  "end": {
+                    "column": 14,
+                    "row": 0
+                  },
+                  "start": {
+                    "column": 7,
                     "row": 0
                   }
                 }
@@ -1040,15 +1040,15 @@
                 }
               },
               {
-                "capture": "@declaration.rust",
+                "capture": "@punctuation.bracket.rust",
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 14,
+                    "column": 18,
                     "row": 0
                   },
                   "start": {
-                    "column": 7,
+                    "column": 17,
                     "row": 0
                   }
                 }
@@ -1172,11 +1172,11 @@
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 14,
+                    "column": 13,
                     "row": 0
                   },
                   "start": {
-                    "column": 13,
+                    "column": 12,
                     "row": 0
                   }
                 }
@@ -1186,11 +1186,11 @@
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 13,
+                    "column": 14,
                     "row": 0
                   },
                   "start": {
-                    "column": 12,
+                    "column": 13,
                     "row": 0
                   }
                 }
@@ -1356,11 +1356,11 @@
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 16,
+                    "column": 15,
                     "row": 0
                   },
                   "start": {
-                    "column": 15,
+                    "column": 14,
                     "row": 0
                   }
                 }
@@ -1370,11 +1370,11 @@
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 15,
+                    "column": 16,
                     "row": 0
                   },
                   "start": {
-                    "column": 14,
+                    "column": 15,
                     "row": 0
                   }
                 }
@@ -1556,6 +1556,20 @@
             "target": [],
             "visible_decoration": [
               {
+                "capture": "@keyword.function.rust",
+                "priority": 100,
+                "range": {
+                  "end": {
+                    "column": 2,
+                    "row": 0
+                  },
+                  "start": {
+                    "column": 0,
+                    "row": 0
+                  }
+                }
+              },
+              {
                 "capture": "@variable.rust",
                 "priority": 100,
                 "range": {
@@ -1584,15 +1598,29 @@
                 }
               },
               {
-                "capture": "@keyword.function.rust",
+                "capture": "@declaration.rust",
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 2,
+                    "column": 9,
                     "row": 0
                   },
                   "start": {
-                    "column": 0,
+                    "column": 3,
+                    "row": 0
+                  }
+                }
+              },
+              {
+                "capture": "@punctuation.bracket.rust",
+                "priority": 100,
+                "range": {
+                  "end": {
+                    "column": 10,
+                    "row": 0
+                  },
+                  "start": {
+                    "column": 9,
                     "row": 0
                   }
                 }
@@ -1616,39 +1644,11 @@
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 10,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 9,
-                    "row": 0
-                  }
-                }
-              },
-              {
-                "capture": "@punctuation.bracket.rust",
-                "priority": 100,
-                "range": {
-                  "end": {
                     "column": 13,
                     "row": 0
                   },
                   "start": {
                     "column": 12,
-                    "row": 0
-                  }
-                }
-              },
-              {
-                "capture": "@declaration.rust",
-                "priority": 100,
-                "range": {
-                  "end": {
-                    "column": 9,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 3,
                     "row": 0
                   }
                 }
@@ -2408,34 +2408,6 @@
             "target": [],
             "visible_decoration": [
               {
-                "capture": "@variable.rust",
-                "priority": 100,
-                "range": {
-                  "end": {
-                    "column": 14,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 7,
-                    "row": 0
-                  }
-                }
-              },
-              {
-                "capture": "@function.rust",
-                "priority": 100,
-                "range": {
-                  "end": {
-                    "column": 14,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 7,
-                    "row": 0
-                  }
-                }
-              },
-              {
                 "capture": "@keyword.modifier.rust",
                 "priority": 100,
                 "range": {
@@ -2464,15 +2436,43 @@
                 }
               },
               {
-                "capture": "@punctuation.bracket.rust",
+                "capture": "@variable.rust",
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 18,
+                    "column": 14,
                     "row": 0
                   },
                   "start": {
-                    "column": 17,
+                    "column": 7,
+                    "row": 0
+                  }
+                }
+              },
+              {
+                "capture": "@function.rust",
+                "priority": 100,
+                "range": {
+                  "end": {
+                    "column": 14,
+                    "row": 0
+                  },
+                  "start": {
+                    "column": 7,
+                    "row": 0
+                  }
+                }
+              },
+              {
+                "capture": "@declaration.rust",
+                "priority": 100,
+                "range": {
+                  "end": {
+                    "column": 14,
+                    "row": 0
+                  },
+                  "start": {
+                    "column": 7,
                     "row": 0
                   }
                 }
@@ -2506,15 +2506,15 @@
                 }
               },
               {
-                "capture": "@declaration.rust",
+                "capture": "@punctuation.bracket.rust",
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 14,
+                    "column": 18,
                     "row": 0
                   },
                   "start": {
-                    "column": 7,
+                    "column": 17,
                     "row": 0
                   }
                 }
@@ -2629,11 +2629,11 @@
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 14,
+                    "column": 13,
                     "row": 0
                   },
                   "start": {
-                    "column": 13,
+                    "column": 12,
                     "row": 0
                   }
                 }
@@ -2643,11 +2643,11 @@
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 13,
+                    "column": 14,
                     "row": 0
                   },
                   "start": {
-                    "column": 12,
+                    "column": 13,
                     "row": 0
                   }
                 }
@@ -2790,11 +2790,11 @@
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 19,
+                    "column": 18,
                     "row": 0
                   },
                   "start": {
-                    "column": 18,
+                    "column": 17,
                     "row": 0
                   }
                 }
@@ -2804,11 +2804,11 @@
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 18,
+                    "column": 19,
                     "row": 0
                   },
                   "start": {
-                    "column": 17,
+                    "column": 18,
                     "row": 0
                   }
                 }
@@ -2986,6 +2986,20 @@
             "target": [],
             "visible_decoration": [
               {
+                "capture": "@keyword.function.rust",
+                "priority": 100,
+                "range": {
+                  "end": {
+                    "column": 2,
+                    "row": 0
+                  },
+                  "start": {
+                    "column": 0,
+                    "row": 0
+                  }
+                }
+              },
+              {
                 "capture": "@variable.rust",
                 "priority": 100,
                 "range": {
@@ -3014,15 +3028,29 @@
                 }
               },
               {
-                "capture": "@keyword.function.rust",
+                "capture": "@declaration.rust",
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 2,
+                    "column": 9,
                     "row": 0
                   },
                   "start": {
-                    "column": 0,
+                    "column": 3,
+                    "row": 0
+                  }
+                }
+              },
+              {
+                "capture": "@punctuation.bracket.rust",
+                "priority": 100,
+                "range": {
+                  "end": {
+                    "column": 10,
+                    "row": 0
+                  },
+                  "start": {
+                    "column": 9,
                     "row": 0
                   }
                 }
@@ -3046,39 +3074,11 @@
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 10,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 9,
-                    "row": 0
-                  }
-                }
-              },
-              {
-                "capture": "@punctuation.bracket.rust",
-                "priority": 100,
-                "range": {
-                  "end": {
                     "column": 13,
                     "row": 0
                   },
                   "start": {
                     "column": 12,
-                    "row": 0
-                  }
-                }
-              },
-              {
-                "capture": "@declaration.rust",
-                "priority": 100,
-                "range": {
-                  "end": {
-                    "column": 9,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 3,
                     "row": 0
                   }
                 }
@@ -3747,34 +3747,6 @@
             "target": [],
             "visible_decoration": [
               {
-                "capture": "@variable.rust",
-                "priority": 100,
-                "range": {
-                  "end": {
-                    "column": 14,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 7,
-                    "row": 0
-                  }
-                }
-              },
-              {
-                "capture": "@function.rust",
-                "priority": 100,
-                "range": {
-                  "end": {
-                    "column": 14,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 7,
-                    "row": 0
-                  }
-                }
-              },
-              {
                 "capture": "@keyword.modifier.rust",
                 "priority": 100,
                 "range": {
@@ -3803,15 +3775,43 @@
                 }
               },
               {
-                "capture": "@punctuation.bracket.rust",
+                "capture": "@variable.rust",
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 18,
+                    "column": 14,
                     "row": 0
                   },
                   "start": {
-                    "column": 17,
+                    "column": 7,
+                    "row": 0
+                  }
+                }
+              },
+              {
+                "capture": "@function.rust",
+                "priority": 100,
+                "range": {
+                  "end": {
+                    "column": 14,
+                    "row": 0
+                  },
+                  "start": {
+                    "column": 7,
+                    "row": 0
+                  }
+                }
+              },
+              {
+                "capture": "@declaration.rust",
+                "priority": 100,
+                "range": {
+                  "end": {
+                    "column": 14,
+                    "row": 0
+                  },
+                  "start": {
+                    "column": 7,
                     "row": 0
                   }
                 }
@@ -3845,15 +3845,15 @@
                 }
               },
               {
-                "capture": "@declaration.rust",
+                "capture": "@punctuation.bracket.rust",
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 14,
+                    "column": 18,
                     "row": 0
                   },
                   "start": {
-                    "column": 7,
+                    "column": 17,
                     "row": 0
                   }
                 }
@@ -3968,11 +3968,11 @@
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 14,
+                    "column": 13,
                     "row": 0
                   },
                   "start": {
-                    "column": 13,
+                    "column": 12,
                     "row": 0
                   }
                 }
@@ -3982,11 +3982,11 @@
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 13,
+                    "column": 14,
                     "row": 0
                   },
                   "start": {
-                    "column": 12,
+                    "column": 13,
                     "row": 0
                   }
                 }
@@ -4143,11 +4143,11 @@
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 18,
+                    "column": 17,
                     "row": 0
                   },
                   "start": {
-                    "column": 17,
+                    "column": 16,
                     "row": 0
                   }
                 }
@@ -4157,11 +4157,11 @@
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 17,
+                    "column": 18,
                     "row": 0
                   },
                   "start": {
-                    "column": 16,
+                    "column": 17,
                     "row": 0
                   }
                 }
@@ -4367,6 +4367,20 @@
             "target": [],
             "visible_decoration": [
               {
+                "capture": "@keyword.function.rust",
+                "priority": 100,
+                "range": {
+                  "end": {
+                    "column": 2,
+                    "row": 0
+                  },
+                  "start": {
+                    "column": 0,
+                    "row": 0
+                  }
+                }
+              },
+              {
                 "capture": "@variable.rust",
                 "priority": 100,
                 "range": {
@@ -4395,15 +4409,29 @@
                 }
               },
               {
-                "capture": "@keyword.function.rust",
+                "capture": "@declaration.rust",
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 2,
+                    "column": 9,
                     "row": 0
                   },
                   "start": {
-                    "column": 0,
+                    "column": 3,
+                    "row": 0
+                  }
+                }
+              },
+              {
+                "capture": "@punctuation.bracket.rust",
+                "priority": 100,
+                "range": {
+                  "end": {
+                    "column": 10,
+                    "row": 0
+                  },
+                  "start": {
+                    "column": 9,
                     "row": 0
                   }
                 }
@@ -4427,39 +4455,11 @@
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 10,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 9,
-                    "row": 0
-                  }
-                }
-              },
-              {
-                "capture": "@punctuation.bracket.rust",
-                "priority": 100,
-                "range": {
-                  "end": {
                     "column": 13,
                     "row": 0
                   },
                   "start": {
                     "column": 12,
-                    "row": 0
-                  }
-                }
-              },
-              {
-                "capture": "@declaration.rust",
-                "priority": 100,
-                "range": {
-                  "end": {
-                    "column": 9,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 3,
                     "row": 0
                   }
                 }
@@ -5047,34 +5047,6 @@
                   ],
                   "visible_decoration": [
                     {
-                      "capture": "@variable.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 14,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 7,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@function.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 14,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 7,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
                       "capture": "@keyword.modifier.rust",
                       "priority": 100,
                       "range": {
@@ -5103,15 +5075,43 @@
                       }
                     },
                     {
-                      "capture": "@punctuation.bracket.rust",
+                      "capture": "@variable.rust",
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 18,
+                          "column": 14,
                           "row": 0
                         },
                         "start": {
-                          "column": 17,
+                          "column": 7,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@function.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 14,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 7,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@declaration.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 14,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 7,
                           "row": 0
                         }
                       }
@@ -5145,15 +5145,15 @@
                       }
                     },
                     {
-                      "capture": "@declaration.rust",
+                      "capture": "@punctuation.bracket.rust",
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 14,
+                          "column": 18,
                           "row": 0
                         },
                         "start": {
-                          "column": 7,
+                          "column": 17,
                           "row": 0
                         }
                       }
@@ -5292,6 +5292,20 @@
                   ],
                   "visible_decoration": [
                     {
+                      "capture": "@keyword.function.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 2,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 0,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
                       "capture": "@variable.rust",
                       "priority": 100,
                       "range": {
@@ -5320,15 +5334,29 @@
                       }
                     },
                     {
-                      "capture": "@keyword.function.rust",
+                      "capture": "@declaration.rust",
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 2,
+                          "column": 9,
                           "row": 0
                         },
                         "start": {
-                          "column": 0,
+                          "column": 3,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 10,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 9,
                           "row": 0
                         }
                       }
@@ -5352,39 +5380,11 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 10,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 9,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
                           "column": 13,
                           "row": 0
                         },
                         "start": {
                           "column": 12,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@declaration.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 9,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 3,
                           "row": 0
                         }
                       }
@@ -5575,34 +5575,6 @@
                   ],
                   "visible_decoration": [
                     {
-                      "capture": "@variable.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 14,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 7,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@function.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 14,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 7,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
                       "capture": "@keyword.modifier.rust",
                       "priority": 100,
                       "range": {
@@ -5631,15 +5603,43 @@
                       }
                     },
                     {
-                      "capture": "@punctuation.bracket.rust",
+                      "capture": "@variable.rust",
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 18,
+                          "column": 14,
                           "row": 0
                         },
                         "start": {
-                          "column": 17,
+                          "column": 7,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@function.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 14,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 7,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@declaration.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 14,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 7,
                           "row": 0
                         }
                       }
@@ -5673,15 +5673,15 @@
                       }
                     },
                     {
-                      "capture": "@declaration.rust",
+                      "capture": "@punctuation.bracket.rust",
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 14,
+                          "column": 18,
                           "row": 0
                         },
                         "start": {
-                          "column": 7,
+                          "column": 17,
                           "row": 0
                         }
                       }
@@ -5830,6 +5830,20 @@
                   ],
                   "visible_decoration": [
                     {
+                      "capture": "@keyword.function.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 2,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 0,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
                       "capture": "@variable.rust",
                       "priority": 100,
                       "range": {
@@ -5858,15 +5872,29 @@
                       }
                     },
                     {
-                      "capture": "@keyword.function.rust",
+                      "capture": "@declaration.rust",
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 2,
+                          "column": 9,
                           "row": 0
                         },
                         "start": {
-                          "column": 0,
+                          "column": 3,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 10,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 9,
                           "row": 0
                         }
                       }
@@ -5890,39 +5918,11 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 10,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 9,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
                           "column": 13,
                           "row": 0
                         },
                         "start": {
                           "column": 12,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@declaration.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 9,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 3,
                           "row": 0
                         }
                       }
@@ -6161,34 +6161,6 @@
                   ],
                   "visible_decoration": [
                     {
-                      "capture": "@variable.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 14,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 7,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@function.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 14,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 7,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
                       "capture": "@keyword.modifier.rust",
                       "priority": 100,
                       "range": {
@@ -6217,15 +6189,43 @@
                       }
                     },
                     {
-                      "capture": "@punctuation.bracket.rust",
+                      "capture": "@variable.rust",
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 18,
+                          "column": 14,
                           "row": 0
                         },
                         "start": {
-                          "column": 17,
+                          "column": 7,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@function.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 14,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 7,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@declaration.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 14,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 7,
                           "row": 0
                         }
                       }
@@ -6259,15 +6259,15 @@
                       }
                     },
                     {
-                      "capture": "@declaration.rust",
+                      "capture": "@punctuation.bracket.rust",
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 14,
+                          "column": 18,
                           "row": 0
                         },
                         "start": {
-                          "column": 7,
+                          "column": 17,
                           "row": 0
                         }
                       }
@@ -6416,6 +6416,20 @@
                   ],
                   "visible_decoration": [
                     {
+                      "capture": "@keyword.function.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 2,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 0,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
                       "capture": "@variable.rust",
                       "priority": 100,
                       "range": {
@@ -6444,15 +6458,29 @@
                       }
                     },
                     {
-                      "capture": "@keyword.function.rust",
+                      "capture": "@declaration.rust",
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 2,
+                          "column": 9,
                           "row": 0
                         },
                         "start": {
-                          "column": 0,
+                          "column": 3,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 10,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 9,
                           "row": 0
                         }
                       }
@@ -6476,39 +6504,11 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 10,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 9,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
                           "column": 13,
                           "row": 0
                         },
                         "start": {
                           "column": 12,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@declaration.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 9,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 3,
                           "row": 0
                         }
                       }
@@ -7487,34 +7487,6 @@
                 ],
                 "visible_decoration": [
                   {
-                    "capture": "@variable.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 7,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@function.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 7,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
                     "capture": "@keyword.modifier.rust",
                     "priority": 100,
                     "range": {
@@ -7543,15 +7515,43 @@
                     }
                   },
                   {
-                    "capture": "@punctuation.bracket.rust",
+                    "capture": "@variable.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 18,
+                        "column": 14,
                         "row": 0
                       },
                       "start": {
-                        "column": 17,
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@declaration.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
                         "row": 0
                       }
                     }
@@ -7585,15 +7585,15 @@
                     }
                   },
                   {
-                    "capture": "@declaration.rust",
+                    "capture": "@punctuation.bracket.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 14,
+                        "column": 18,
                         "row": 0
                       },
                       "start": {
-                        "column": 7,
+                        "column": 17,
                         "row": 0
                       }
                     }
@@ -7736,6 +7736,20 @@
                 ],
                 "visible_decoration": [
                   {
+                    "capture": "@keyword.function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 2,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 0,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
                     "capture": "@variable.rust",
                     "priority": 100,
                     "range": {
@@ -7764,15 +7778,29 @@
                     }
                   },
                   {
-                    "capture": "@keyword.function.rust",
+                    "capture": "@declaration.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 2,
+                        "column": 9,
                         "row": 0
                       },
                       "start": {
-                        "column": 0,
+                        "column": 3,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@punctuation.bracket.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 10,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 9,
                         "row": 0
                       }
                     }
@@ -7796,39 +7824,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 10,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 9,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@punctuation.bracket.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
                         "column": 13,
                         "row": 0
                       },
                       "start": {
                         "column": 12,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@declaration.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 9,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 3,
                         "row": 0
                       }
                     }
@@ -8180,34 +8180,6 @@
                 ],
                 "visible_decoration": [
                   {
-                    "capture": "@variable.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 7,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@function.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 7,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
                     "capture": "@keyword.modifier.rust",
                     "priority": 100,
                     "range": {
@@ -8236,15 +8208,43 @@
                     }
                   },
                   {
-                    "capture": "@punctuation.bracket.rust",
+                    "capture": "@variable.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 18,
+                        "column": 14,
                         "row": 0
                       },
                       "start": {
-                        "column": 17,
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@declaration.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
                         "row": 0
                       }
                     }
@@ -8278,15 +8278,15 @@
                     }
                   },
                   {
-                    "capture": "@declaration.rust",
+                    "capture": "@punctuation.bracket.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 14,
+                        "column": 18,
                         "row": 0
                       },
                       "start": {
-                        "column": 7,
+                        "column": 17,
                         "row": 0
                       }
                     }
@@ -8439,6 +8439,20 @@
                 ],
                 "visible_decoration": [
                   {
+                    "capture": "@keyword.function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 2,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 0,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
                     "capture": "@variable.rust",
                     "priority": 100,
                     "range": {
@@ -8467,15 +8481,29 @@
                     }
                   },
                   {
-                    "capture": "@keyword.function.rust",
+                    "capture": "@declaration.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 2,
+                        "column": 9,
                         "row": 0
                       },
                       "start": {
-                        "column": 0,
+                        "column": 3,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@punctuation.bracket.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 10,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 9,
                         "row": 0
                       }
                     }
@@ -8499,39 +8527,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 10,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 9,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@punctuation.bracket.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
                         "column": 13,
                         "row": 0
                       },
                       "start": {
                         "column": 12,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@declaration.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 9,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 3,
                         "row": 0
                       }
                     }
@@ -8791,34 +8791,6 @@
                 ],
                 "visible_decoration": [
                   {
-                    "capture": "@variable.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 7,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@function.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 7,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
                     "capture": "@keyword.modifier.rust",
                     "priority": 100,
                     "range": {
@@ -8847,15 +8819,43 @@
                     }
                   },
                   {
-                    "capture": "@punctuation.bracket.rust",
+                    "capture": "@variable.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 18,
+                        "column": 14,
                         "row": 0
                       },
                       "start": {
-                        "column": 17,
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@declaration.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
                         "row": 0
                       }
                     }
@@ -8889,15 +8889,15 @@
                     }
                   },
                   {
-                    "capture": "@declaration.rust",
+                    "capture": "@punctuation.bracket.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 14,
+                        "column": 18,
                         "row": 0
                       },
                       "start": {
-                        "column": 7,
+                        "column": 17,
                         "row": 0
                       }
                     }
@@ -9050,6 +9050,20 @@
                 ],
                 "visible_decoration": [
                   {
+                    "capture": "@keyword.function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 2,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 0,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
                     "capture": "@variable.rust",
                     "priority": 100,
                     "range": {
@@ -9078,15 +9092,29 @@
                     }
                   },
                   {
-                    "capture": "@keyword.function.rust",
+                    "capture": "@declaration.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 2,
+                        "column": 9,
                         "row": 0
                       },
                       "start": {
-                        "column": 0,
+                        "column": 3,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@punctuation.bracket.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 10,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 9,
                         "row": 0
                       }
                     }
@@ -9110,39 +9138,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 10,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 9,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@punctuation.bracket.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
                         "column": 13,
                         "row": 0
                       },
                       "start": {
                         "column": 12,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@declaration.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 9,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 3,
                         "row": 0
                       }
                     }
@@ -9334,34 +9334,6 @@
                   ],
                   "visible_decoration": [
                     {
-                      "capture": "@variable.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 14,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 7,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@function.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 14,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 7,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
                       "capture": "@keyword.modifier.rust",
                       "priority": 100,
                       "range": {
@@ -9390,15 +9362,43 @@
                       }
                     },
                     {
-                      "capture": "@punctuation.bracket.rust",
+                      "capture": "@variable.rust",
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 18,
+                          "column": 14,
                           "row": 0
                         },
                         "start": {
-                          "column": 17,
+                          "column": 7,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@function.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 14,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 7,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@declaration.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 14,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 7,
                           "row": 0
                         }
                       }
@@ -9432,15 +9432,15 @@
                       }
                     },
                     {
-                      "capture": "@declaration.rust",
+                      "capture": "@punctuation.bracket.rust",
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 14,
+                          "column": 18,
                           "row": 0
                         },
                         "start": {
-                          "column": 7,
+                          "column": 17,
                           "row": 0
                         }
                       }
@@ -9614,11 +9614,11 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 14,
+                          "column": 13,
                           "row": 0
                         },
                         "start": {
-                          "column": 13,
+                          "column": 12,
                           "row": 0
                         }
                       }
@@ -9628,11 +9628,11 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 13,
+                          "column": 14,
                           "row": 0
                         },
                         "start": {
-                          "column": 12,
+                          "column": 13,
                           "row": 0
                         }
                       }
@@ -9788,11 +9788,11 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 18,
+                          "column": 17,
                           "row": 0
                         },
                         "start": {
-                          "column": 17,
+                          "column": 16,
                           "row": 0
                         }
                       }
@@ -9802,11 +9802,11 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 17,
+                          "column": 18,
                           "row": 0
                         },
                         "start": {
-                          "column": 16,
+                          "column": 17,
                           "row": 0
                         }
                       }
@@ -10908,34 +10908,6 @@
                 ],
                 "visible_decoration": [
                   {
-                    "capture": "@variable.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 7,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@function.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 7,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
                     "capture": "@keyword.modifier.rust",
                     "priority": 100,
                     "range": {
@@ -10964,15 +10936,43 @@
                     }
                   },
                   {
-                    "capture": "@punctuation.bracket.rust",
+                    "capture": "@variable.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 18,
+                        "column": 14,
                         "row": 0
                       },
                       "start": {
-                        "column": 17,
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@declaration.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
                         "row": 0
                       }
                     }
@@ -11006,15 +11006,15 @@
                     }
                   },
                   {
-                    "capture": "@declaration.rust",
+                    "capture": "@punctuation.bracket.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 14,
+                        "column": 18,
                         "row": 0
                       },
                       "start": {
-                        "column": 7,
+                        "column": 17,
                         "row": 0
                       }
                     }
@@ -11157,6 +11157,20 @@
                 ],
                 "visible_decoration": [
                   {
+                    "capture": "@keyword.function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 2,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 0,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
                     "capture": "@variable.rust",
                     "priority": 100,
                     "range": {
@@ -11185,15 +11199,29 @@
                     }
                   },
                   {
-                    "capture": "@keyword.function.rust",
+                    "capture": "@declaration.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 2,
+                        "column": 9,
                         "row": 0
                       },
                       "start": {
-                        "column": 0,
+                        "column": 3,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@punctuation.bracket.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 10,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 9,
                         "row": 0
                       }
                     }
@@ -11217,39 +11245,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 10,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 9,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@punctuation.bracket.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
                         "column": 13,
                         "row": 0
                       },
                       "start": {
                         "column": 12,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@declaration.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 9,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 3,
                         "row": 0
                       }
                     }
@@ -11601,34 +11601,6 @@
                 ],
                 "visible_decoration": [
                   {
-                    "capture": "@variable.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 7,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@function.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 7,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
                     "capture": "@keyword.modifier.rust",
                     "priority": 100,
                     "range": {
@@ -11657,15 +11629,43 @@
                     }
                   },
                   {
-                    "capture": "@punctuation.bracket.rust",
+                    "capture": "@variable.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 18,
+                        "column": 14,
                         "row": 0
                       },
                       "start": {
-                        "column": 17,
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@declaration.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
                         "row": 0
                       }
                     }
@@ -11699,15 +11699,15 @@
                     }
                   },
                   {
-                    "capture": "@declaration.rust",
+                    "capture": "@punctuation.bracket.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 14,
+                        "column": 18,
                         "row": 0
                       },
                       "start": {
-                        "column": 7,
+                        "column": 17,
                         "row": 0
                       }
                     }
@@ -11860,6 +11860,20 @@
                 ],
                 "visible_decoration": [
                   {
+                    "capture": "@keyword.function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 2,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 0,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
                     "capture": "@variable.rust",
                     "priority": 100,
                     "range": {
@@ -11888,15 +11902,29 @@
                     }
                   },
                   {
-                    "capture": "@keyword.function.rust",
+                    "capture": "@declaration.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 2,
+                        "column": 9,
                         "row": 0
                       },
                       "start": {
-                        "column": 0,
+                        "column": 3,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@punctuation.bracket.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 10,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 9,
                         "row": 0
                       }
                     }
@@ -11920,39 +11948,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 10,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 9,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@punctuation.bracket.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
                         "column": 13,
                         "row": 0
                       },
                       "start": {
                         "column": 12,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@declaration.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 9,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 3,
                         "row": 0
                       }
                     }
@@ -12212,34 +12212,6 @@
                 ],
                 "visible_decoration": [
                   {
-                    "capture": "@variable.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 7,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@function.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 7,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
                     "capture": "@keyword.modifier.rust",
                     "priority": 100,
                     "range": {
@@ -12268,15 +12240,43 @@
                     }
                   },
                   {
-                    "capture": "@punctuation.bracket.rust",
+                    "capture": "@variable.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 18,
+                        "column": 14,
                         "row": 0
                       },
                       "start": {
-                        "column": 17,
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@declaration.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
                         "row": 0
                       }
                     }
@@ -12310,15 +12310,15 @@
                     }
                   },
                   {
-                    "capture": "@declaration.rust",
+                    "capture": "@punctuation.bracket.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 14,
+                        "column": 18,
                         "row": 0
                       },
                       "start": {
-                        "column": 7,
+                        "column": 17,
                         "row": 0
                       }
                     }
@@ -12496,11 +12496,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 14,
+                        "column": 13,
                         "row": 0
                       },
                       "start": {
-                        "column": 13,
+                        "column": 12,
                         "row": 0
                       }
                     }
@@ -12510,11 +12510,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 13,
+                        "column": 14,
                         "row": 0
                       },
                       "start": {
-                        "column": 12,
+                        "column": 13,
                         "row": 0
                       }
                     }
@@ -12672,11 +12672,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 18,
+                        "column": 17,
                         "row": 0
                       },
                       "start": {
-                        "column": 17,
+                        "column": 16,
                         "row": 0
                       }
                     }
@@ -12686,11 +12686,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 17,
+                        "column": 18,
                         "row": 0
                       },
                       "start": {
-                        "column": 16,
+                        "column": 17,
                         "row": 0
                       }
                     }
@@ -12994,6 +12994,20 @@
                 ],
                 "visible_decoration": [
                   {
+                    "capture": "@keyword.function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 2,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 0,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
                     "capture": "@variable.rust",
                     "priority": 100,
                     "range": {
@@ -13022,15 +13036,29 @@
                     }
                   },
                   {
-                    "capture": "@keyword.function.rust",
+                    "capture": "@declaration.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 2,
+                        "column": 9,
                         "row": 0
                       },
                       "start": {
-                        "column": 0,
+                        "column": 3,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@punctuation.bracket.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 10,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 9,
                         "row": 0
                       }
                     }
@@ -13054,39 +13082,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 10,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 9,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@punctuation.bracket.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
                         "column": 13,
                         "row": 0
                       },
                       "start": {
                         "column": 12,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@declaration.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 9,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 3,
                         "row": 0
                       }
                     }
@@ -14191,34 +14191,6 @@
                 ],
                 "visible_decoration": [
                   {
-                    "capture": "@variable.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 7,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@function.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 7,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
                     "capture": "@keyword.modifier.rust",
                     "priority": 100,
                     "range": {
@@ -14247,15 +14219,43 @@
                     }
                   },
                   {
-                    "capture": "@punctuation.bracket.rust",
+                    "capture": "@variable.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 18,
+                        "column": 14,
                         "row": 0
                       },
                       "start": {
-                        "column": 17,
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@declaration.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
                         "row": 0
                       }
                     }
@@ -14289,15 +14289,15 @@
                     }
                   },
                   {
-                    "capture": "@declaration.rust",
+                    "capture": "@punctuation.bracket.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 14,
+                        "column": 18,
                         "row": 0
                       },
                       "start": {
-                        "column": 7,
+                        "column": 17,
                         "row": 0
                       }
                     }
@@ -14649,34 +14649,6 @@
                 ],
                 "visible_decoration": [
                   {
-                    "capture": "@variable.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 7,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@function.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 7,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
                     "capture": "@keyword.modifier.rust",
                     "priority": 100,
                     "range": {
@@ -14705,15 +14677,43 @@
                     }
                   },
                   {
-                    "capture": "@punctuation.bracket.rust",
+                    "capture": "@variable.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 18,
+                        "column": 14,
                         "row": 0
                       },
                       "start": {
-                        "column": 17,
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@declaration.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
                         "row": 0
                       }
                     }
@@ -14747,15 +14747,15 @@
                     }
                   },
                   {
-                    "capture": "@declaration.rust",
+                    "capture": "@punctuation.bracket.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 14,
+                        "column": 18,
                         "row": 0
                       },
                       "start": {
-                        "column": 7,
+                        "column": 17,
                         "row": 0
                       }
                     }
@@ -15015,34 +15015,6 @@
                 ],
                 "visible_decoration": [
                   {
-                    "capture": "@variable.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 7,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@function.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 7,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
                     "capture": "@keyword.modifier.rust",
                     "priority": 100,
                     "range": {
@@ -15071,15 +15043,43 @@
                     }
                   },
                   {
-                    "capture": "@punctuation.bracket.rust",
+                    "capture": "@variable.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 18,
+                        "column": 14,
                         "row": 0
                       },
                       "start": {
-                        "column": 17,
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@declaration.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
                         "row": 0
                       }
                     }
@@ -15113,15 +15113,15 @@
                     }
                   },
                   {
-                    "capture": "@declaration.rust",
+                    "capture": "@punctuation.bracket.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 14,
+                        "column": 18,
                         "row": 0
                       },
                       "start": {
-                        "column": 7,
+                        "column": 17,
                         "row": 0
                       }
                     }
@@ -15299,11 +15299,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 14,
+                        "column": 13,
                         "row": 0
                       },
                       "start": {
-                        "column": 13,
+                        "column": 12,
                         "row": 0
                       }
                     }
@@ -15313,11 +15313,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 13,
+                        "column": 14,
                         "row": 0
                       },
                       "start": {
-                        "column": 12,
+                        "column": 13,
                         "row": 0
                       }
                     }
@@ -15475,11 +15475,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 18,
+                        "column": 17,
                         "row": 0
                       },
                       "start": {
-                        "column": 17,
+                        "column": 16,
                         "row": 0
                       }
                     }
@@ -15489,11 +15489,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 17,
+                        "column": 18,
                         "row": 0
                       },
                       "start": {
-                        "column": 16,
+                        "column": 17,
                         "row": 0
                       }
                     }
@@ -15897,11 +15897,11 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 14,
+                          "column": 13,
                           "row": 0
                         },
                         "start": {
-                          "column": 13,
+                          "column": 12,
                           "row": 0
                         }
                       }
@@ -15911,11 +15911,11 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 13,
+                          "column": 14,
                           "row": 0
                         },
                         "start": {
-                          "column": 12,
+                          "column": 13,
                           "row": 0
                         }
                       }
@@ -16079,11 +16079,11 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 16,
+                          "column": 15,
                           "row": 0
                         },
                         "start": {
-                          "column": 15,
+                          "column": 14,
                           "row": 0
                         }
                       }
@@ -16093,11 +16093,11 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 15,
+                          "column": 16,
                           "row": 0
                         },
                         "start": {
-                          "column": 14,
+                          "column": 15,
                           "row": 0
                         }
                       }
@@ -16433,11 +16433,11 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 14,
+                          "column": 13,
                           "row": 0
                         },
                         "start": {
-                          "column": 13,
+                          "column": 12,
                           "row": 0
                         }
                       }
@@ -16447,11 +16447,11 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 13,
+                          "column": 14,
                           "row": 0
                         },
                         "start": {
-                          "column": 12,
+                          "column": 13,
                           "row": 0
                         }
                       }
@@ -16606,11 +16606,11 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 18,
+                          "column": 17,
                           "row": 0
                         },
                         "start": {
-                          "column": 17,
+                          "column": 16,
                           "row": 0
                         }
                       }
@@ -16620,11 +16620,11 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 17,
+                          "column": 18,
                           "row": 0
                         },
                         "start": {
-                          "column": 16,
+                          "column": 17,
                           "row": 0
                         }
                       }
@@ -17029,11 +17029,11 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 14,
+                          "column": 13,
                           "row": 0
                         },
                         "start": {
-                          "column": 13,
+                          "column": 12,
                           "row": 0
                         }
                       }
@@ -17043,11 +17043,11 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 13,
+                          "column": 14,
                           "row": 0
                         },
                         "start": {
-                          "column": 12,
+                          "column": 13,
                           "row": 0
                         }
                       }
@@ -17188,11 +17188,11 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 19,
+                          "column": 18,
                           "row": 0
                         },
                         "start": {
-                          "column": 18,
+                          "column": 17,
                           "row": 0
                         }
                       }
@@ -17202,11 +17202,11 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 18,
+                          "column": 19,
                           "row": 0
                         },
                         "start": {
-                          "column": 17,
+                          "column": 18,
                           "row": 0
                         }
                       }
@@ -18346,11 +18346,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 14,
+                        "column": 13,
                         "row": 0
                       },
                       "start": {
-                        "column": 13,
+                        "column": 12,
                         "row": 0
                       }
                     }
@@ -18360,11 +18360,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 13,
+                        "column": 14,
                         "row": 0
                       },
                       "start": {
-                        "column": 12,
+                        "column": 13,
                         "row": 0
                       }
                     }
@@ -18530,11 +18530,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 16,
+                        "column": 15,
                         "row": 0
                       },
                       "start": {
-                        "column": 15,
+                        "column": 14,
                         "row": 0
                       }
                     }
@@ -18544,11 +18544,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 15,
+                        "column": 16,
                         "row": 0
                       },
                       "start": {
-                        "column": 14,
+                        "column": 15,
                         "row": 0
                       }
                     }
@@ -19054,11 +19054,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 14,
+                        "column": 13,
                         "row": 0
                       },
                       "start": {
-                        "column": 13,
+                        "column": 12,
                         "row": 0
                       }
                     }
@@ -19068,11 +19068,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 13,
+                        "column": 14,
                         "row": 0
                       },
                       "start": {
-                        "column": 12,
+                        "column": 13,
                         "row": 0
                       }
                     }
@@ -19215,11 +19215,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 19,
+                        "column": 18,
                         "row": 0
                       },
                       "start": {
-                        "column": 18,
+                        "column": 17,
                         "row": 0
                       }
                     }
@@ -19229,11 +19229,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 18,
+                        "column": 19,
                         "row": 0
                       },
                       "start": {
-                        "column": 17,
+                        "column": 18,
                         "row": 0
                       }
                     }
@@ -19638,11 +19638,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 14,
+                        "column": 13,
                         "row": 0
                       },
                       "start": {
-                        "column": 13,
+                        "column": 12,
                         "row": 0
                       }
                     }
@@ -19652,11 +19652,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 13,
+                        "column": 14,
                         "row": 0
                       },
                       "start": {
-                        "column": 12,
+                        "column": 13,
                         "row": 0
                       }
                     }
@@ -19813,11 +19813,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 18,
+                        "column": 17,
                         "row": 0
                       },
                       "start": {
-                        "column": 17,
+                        "column": 16,
                         "row": 0
                       }
                     }
@@ -19827,11 +19827,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 17,
+                        "column": 18,
                         "row": 0
                       },
                       "start": {
-                        "column": 16,
+                        "column": 17,
                         "row": 0
                       }
                     }
@@ -20111,6 +20111,20 @@
                   "target": [],
                   "visible_decoration": [
                     {
+                      "capture": "@keyword.function.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 2,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 0,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
                       "capture": "@variable.rust",
                       "priority": 100,
                       "range": {
@@ -20139,15 +20153,29 @@
                       }
                     },
                     {
-                      "capture": "@keyword.function.rust",
+                      "capture": "@declaration.rust",
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 2,
+                          "column": 9,
                           "row": 0
                         },
                         "start": {
-                          "column": 0,
+                          "column": 3,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 10,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 9,
                           "row": 0
                         }
                       }
@@ -20171,39 +20199,11 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 10,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 9,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
                           "column": 13,
                           "row": 0
                         },
                         "start": {
                           "column": 12,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@declaration.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 9,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 3,
                           "row": 0
                         }
                       }
@@ -20675,34 +20675,6 @@
                   "target": [],
                   "visible_decoration": [
                     {
-                      "capture": "@variable.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 14,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 7,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@function.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 14,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 7,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
                       "capture": "@keyword.modifier.rust",
                       "priority": 100,
                       "range": {
@@ -20731,15 +20703,43 @@
                       }
                     },
                     {
-                      "capture": "@punctuation.bracket.rust",
+                      "capture": "@variable.rust",
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 18,
+                          "column": 14,
                           "row": 0
                         },
                         "start": {
-                          "column": 17,
+                          "column": 7,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@function.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 14,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 7,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@declaration.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 14,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 7,
                           "row": 0
                         }
                       }
@@ -20773,15 +20773,15 @@
                       }
                     },
                     {
-                      "capture": "@declaration.rust",
+                      "capture": "@punctuation.bracket.rust",
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 14,
+                          "column": 18,
                           "row": 0
                         },
                         "start": {
-                          "column": 7,
+                          "column": 17,
                           "row": 0
                         }
                       }
@@ -20900,6 +20900,20 @@
                   "target": [],
                   "visible_decoration": [
                     {
+                      "capture": "@keyword.function.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 2,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 0,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
                       "capture": "@variable.rust",
                       "priority": 100,
                       "range": {
@@ -20928,15 +20942,29 @@
                       }
                     },
                     {
-                      "capture": "@keyword.function.rust",
+                      "capture": "@declaration.rust",
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 2,
+                          "column": 9,
                           "row": 0
                         },
                         "start": {
-                          "column": 0,
+                          "column": 3,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 10,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 9,
                           "row": 0
                         }
                       }
@@ -20960,39 +20988,11 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 10,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 9,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
                           "column": 13,
                           "row": 0
                         },
                         "start": {
                           "column": 12,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@declaration.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 9,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 3,
                           "row": 0
                         }
                       }
@@ -21456,34 +21456,6 @@
                   "target": [],
                   "visible_decoration": [
                     {
-                      "capture": "@variable.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 14,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 7,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@function.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 14,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 7,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
                       "capture": "@keyword.modifier.rust",
                       "priority": 100,
                       "range": {
@@ -21512,15 +21484,43 @@
                       }
                     },
                     {
-                      "capture": "@punctuation.bracket.rust",
+                      "capture": "@variable.rust",
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 18,
+                          "column": 14,
                           "row": 0
                         },
                         "start": {
-                          "column": 17,
+                          "column": 7,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@function.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 14,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 7,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@declaration.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 14,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 7,
                           "row": 0
                         }
                       }
@@ -21554,15 +21554,15 @@
                       }
                     },
                     {
-                      "capture": "@declaration.rust",
+                      "capture": "@punctuation.bracket.rust",
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 14,
+                          "column": 18,
                           "row": 0
                         },
                         "start": {
-                          "column": 7,
+                          "column": 17,
                           "row": 0
                         }
                       }
@@ -21681,6 +21681,20 @@
                   "target": [],
                   "visible_decoration": [
                     {
+                      "capture": "@keyword.function.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 2,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 0,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
                       "capture": "@variable.rust",
                       "priority": 100,
                       "range": {
@@ -21709,15 +21723,29 @@
                       }
                     },
                     {
-                      "capture": "@keyword.function.rust",
+                      "capture": "@declaration.rust",
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 2,
+                          "column": 9,
                           "row": 0
                         },
                         "start": {
-                          "column": 0,
+                          "column": 3,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 10,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 9,
                           "row": 0
                         }
                       }
@@ -21741,39 +21769,11 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 10,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 9,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
                           "column": 13,
                           "row": 0
                         },
                         "start": {
                           "column": 12,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@declaration.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 9,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 3,
                           "row": 0
                         }
                       }
@@ -22251,34 +22251,6 @@
                   "target": [],
                   "visible_decoration": [
                     {
-                      "capture": "@variable.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 14,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 7,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@function.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 14,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 7,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
                       "capture": "@keyword.modifier.rust",
                       "priority": 100,
                       "range": {
@@ -22307,15 +22279,43 @@
                       }
                     },
                     {
-                      "capture": "@punctuation.bracket.rust",
+                      "capture": "@variable.rust",
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 18,
+                          "column": 14,
                           "row": 0
                         },
                         "start": {
-                          "column": 17,
+                          "column": 7,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@function.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 14,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 7,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@declaration.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 14,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 7,
                           "row": 0
                         }
                       }
@@ -22349,15 +22349,15 @@
                       }
                     },
                     {
-                      "capture": "@declaration.rust",
+                      "capture": "@punctuation.bracket.rust",
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 14,
+                          "column": 18,
                           "row": 0
                         },
                         "start": {
-                          "column": 7,
+                          "column": 17,
                           "row": 0
                         }
                       }
@@ -23337,34 +23337,6 @@
                 "target": [],
                 "visible_decoration": [
                   {
-                    "capture": "@variable.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 7,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@function.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 7,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
                     "capture": "@keyword.modifier.rust",
                     "priority": 100,
                     "range": {
@@ -23393,15 +23365,43 @@
                     }
                   },
                   {
-                    "capture": "@punctuation.bracket.rust",
+                    "capture": "@variable.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 18,
+                        "column": 14,
                         "row": 0
                       },
                       "start": {
-                        "column": 17,
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@declaration.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
                         "row": 0
                       }
                     }
@@ -23435,15 +23435,15 @@
                     }
                   },
                   {
-                    "capture": "@declaration.rust",
+                    "capture": "@punctuation.bracket.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 14,
+                        "column": 18,
                         "row": 0
                       },
                       "start": {
-                        "column": 7,
+                        "column": 17,
                         "row": 0
                       }
                     }
@@ -23567,11 +23567,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 14,
+                        "column": 13,
                         "row": 0
                       },
                       "start": {
-                        "column": 13,
+                        "column": 12,
                         "row": 0
                       }
                     }
@@ -23581,11 +23581,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 13,
+                        "column": 14,
                         "row": 0
                       },
                       "start": {
-                        "column": 12,
+                        "column": 13,
                         "row": 0
                       }
                     }
@@ -23751,11 +23751,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 16,
+                        "column": 15,
                         "row": 0
                       },
                       "start": {
-                        "column": 15,
+                        "column": 14,
                         "row": 0
                       }
                     }
@@ -23765,11 +23765,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 15,
+                        "column": 16,
                         "row": 0
                       },
                       "start": {
-                        "column": 14,
+                        "column": 15,
                         "row": 0
                       }
                     }
@@ -23951,6 +23951,20 @@
                 "target": [],
                 "visible_decoration": [
                   {
+                    "capture": "@keyword.function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 2,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 0,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
                     "capture": "@variable.rust",
                     "priority": 100,
                     "range": {
@@ -23979,15 +23993,29 @@
                     }
                   },
                   {
-                    "capture": "@keyword.function.rust",
+                    "capture": "@declaration.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 2,
+                        "column": 9,
                         "row": 0
                       },
                       "start": {
-                        "column": 0,
+                        "column": 3,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@punctuation.bracket.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 10,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 9,
                         "row": 0
                       }
                     }
@@ -24011,39 +24039,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 10,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 9,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@punctuation.bracket.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
                         "column": 13,
                         "row": 0
                       },
                       "start": {
                         "column": 12,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@declaration.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 9,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 3,
                         "row": 0
                       }
                     }
@@ -24803,34 +24803,6 @@
                 "target": [],
                 "visible_decoration": [
                   {
-                    "capture": "@variable.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 7,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@function.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 7,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
                     "capture": "@keyword.modifier.rust",
                     "priority": 100,
                     "range": {
@@ -24859,15 +24831,43 @@
                     }
                   },
                   {
-                    "capture": "@punctuation.bracket.rust",
+                    "capture": "@variable.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 18,
+                        "column": 14,
                         "row": 0
                       },
                       "start": {
-                        "column": 17,
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@declaration.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
                         "row": 0
                       }
                     }
@@ -24901,15 +24901,15 @@
                     }
                   },
                   {
-                    "capture": "@declaration.rust",
+                    "capture": "@punctuation.bracket.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 14,
+                        "column": 18,
                         "row": 0
                       },
                       "start": {
-                        "column": 7,
+                        "column": 17,
                         "row": 0
                       }
                     }
@@ -25024,11 +25024,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 14,
+                        "column": 13,
                         "row": 0
                       },
                       "start": {
-                        "column": 13,
+                        "column": 12,
                         "row": 0
                       }
                     }
@@ -25038,11 +25038,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 13,
+                        "column": 14,
                         "row": 0
                       },
                       "start": {
-                        "column": 12,
+                        "column": 13,
                         "row": 0
                       }
                     }
@@ -25185,11 +25185,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 19,
+                        "column": 18,
                         "row": 0
                       },
                       "start": {
-                        "column": 18,
+                        "column": 17,
                         "row": 0
                       }
                     }
@@ -25199,11 +25199,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 18,
+                        "column": 19,
                         "row": 0
                       },
                       "start": {
-                        "column": 17,
+                        "column": 18,
                         "row": 0
                       }
                     }
@@ -25381,6 +25381,20 @@
                 "target": [],
                 "visible_decoration": [
                   {
+                    "capture": "@keyword.function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 2,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 0,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
                     "capture": "@variable.rust",
                     "priority": 100,
                     "range": {
@@ -25409,15 +25423,29 @@
                     }
                   },
                   {
-                    "capture": "@keyword.function.rust",
+                    "capture": "@declaration.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 2,
+                        "column": 9,
                         "row": 0
                       },
                       "start": {
-                        "column": 0,
+                        "column": 3,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@punctuation.bracket.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 10,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 9,
                         "row": 0
                       }
                     }
@@ -25441,39 +25469,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 10,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 9,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@punctuation.bracket.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
                         "column": 13,
                         "row": 0
                       },
                       "start": {
                         "column": 12,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@declaration.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 9,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 3,
                         "row": 0
                       }
                     }
@@ -26142,34 +26142,6 @@
                 "target": [],
                 "visible_decoration": [
                   {
-                    "capture": "@variable.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 7,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@function.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 7,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
                     "capture": "@keyword.modifier.rust",
                     "priority": 100,
                     "range": {
@@ -26198,15 +26170,43 @@
                     }
                   },
                   {
-                    "capture": "@punctuation.bracket.rust",
+                    "capture": "@variable.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 18,
+                        "column": 14,
                         "row": 0
                       },
                       "start": {
-                        "column": 17,
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@declaration.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
                         "row": 0
                       }
                     }
@@ -26240,15 +26240,15 @@
                     }
                   },
                   {
-                    "capture": "@declaration.rust",
+                    "capture": "@punctuation.bracket.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 14,
+                        "column": 18,
                         "row": 0
                       },
                       "start": {
-                        "column": 7,
+                        "column": 17,
                         "row": 0
                       }
                     }
@@ -26363,11 +26363,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 14,
+                        "column": 13,
                         "row": 0
                       },
                       "start": {
-                        "column": 13,
+                        "column": 12,
                         "row": 0
                       }
                     }
@@ -26377,11 +26377,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 13,
+                        "column": 14,
                         "row": 0
                       },
                       "start": {
-                        "column": 12,
+                        "column": 13,
                         "row": 0
                       }
                     }
@@ -26538,11 +26538,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 18,
+                        "column": 17,
                         "row": 0
                       },
                       "start": {
-                        "column": 17,
+                        "column": 16,
                         "row": 0
                       }
                     }
@@ -26552,11 +26552,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 17,
+                        "column": 18,
                         "row": 0
                       },
                       "start": {
-                        "column": 16,
+                        "column": 17,
                         "row": 0
                       }
                     }
@@ -26762,6 +26762,20 @@
                 "target": [],
                 "visible_decoration": [
                   {
+                    "capture": "@keyword.function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 2,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 0,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
                     "capture": "@variable.rust",
                     "priority": 100,
                     "range": {
@@ -26790,15 +26804,29 @@
                     }
                   },
                   {
-                    "capture": "@keyword.function.rust",
+                    "capture": "@declaration.rust",
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 2,
+                        "column": 9,
                         "row": 0
                       },
                       "start": {
-                        "column": 0,
+                        "column": 3,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@punctuation.bracket.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 10,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 9,
                         "row": 0
                       }
                     }
@@ -26822,39 +26850,11 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 10,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 9,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@punctuation.bracket.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
                         "column": 13,
                         "row": 0
                       },
                       "start": {
                         "column": 12,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "@declaration.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 9,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 3,
                         "row": 0
                       }
                     }

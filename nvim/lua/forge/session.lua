@@ -112,6 +112,7 @@ M.empty_diff_rows = {}
 ---@field input? ForgeInputViewState
 ---@field activity? ForgeHarnessActivity
 ---@field stop_request_id? string Active Stop request awaiting acknowledgement.
+---@field steering_interrupt_id? string Pending interrupt a plain Cancel can supersede.
 ---@field status_thoughts? boolean
 ---@field show_token_usage? boolean
 ---@field show_transcript_guides? boolean

@@ -565,6 +565,13 @@ impl ExchangeDriver {
                                 .configuration_availability(),
                         });
                     }
+                    // Between collection and dispatch the original turn is no longer
+                    // foreground, but a Cancel addressed to it still owns the handoff.
+                    let cancels_handoff = foreground.is_none()
+                        && matches!((&queued.record.request.command, command.as_ref()),
+                            (Command::CancelExchange(request), Some(ActiveCommand::NativeCommand(run)))
+                                if request.steering.is_empty() && matches!(request.foreground,
+                                    crate::exchange::command::StopForeground::Exact(id) if run.steering_foreground() == Some(id)));
                     let foreground_changed = matches!(
                         &queued.record.request.command,
                         Command::CancelExchange(request) if !request.foreground.admits(
@@ -579,22 +586,17 @@ impl ExchangeDriver {
                                 | crate::exchange::command::StopForeground::ObservedIdle { .. }
                             )
                     );
-                    if foreground_changed
-                        || (!accepts_settled_foreground || foreground.is_some())
-                            && queued.stop_target.as_ref().is_some_and(|target| {
-                                foreground.as_ref().is_none_or(|turn| {
-                                    turn.id != target.foreground
-                                        || target.invocation.as_ref().is_some_and(|scope| {
-                                            turn.transaction
-                                                .invocation_scope()
-                                                .ok()
-                                                .flatten()
-                                                .as_ref()
-                                                != Some(scope)
-                                        })
-                                })
+                    let invocation_changed = (!accepts_settled_foreground || foreground.is_some())
+                        && queued.stop_target.as_ref().is_some_and(|target| {
+                            foreground.as_ref().is_none_or(|turn| {
+                                turn.id != target.foreground
+                                    || target.invocation.as_ref().is_some_and(|scope| {
+                                        turn.transaction.invocation_scope().ok().flatten().as_ref()
+                                            != Some(scope)
+                                    })
                             })
-                    {
+                        });
+                    if !cancels_handoff && (foreground_changed || invocation_changed) {
                         self.commands.finish(
                             queued,
                             Ok(CommandOutcome::Cancelled(
@@ -606,11 +608,12 @@ impl ExchangeDriver {
                         );
                         return;
                     }
-                    if matches!(
-                        &queued.record.request.command,
-                        Command::CancelExchange(_)
-                            | Command::Task(crate::exchange::command::TaskCommand::Pause(_))
-                    ) {
+                    if matches!(&queued.record.request.command, Command::CancelExchange(request) if request.steering.is_empty())
+                        || matches!(
+                            &queued.record.request.command,
+                            Command::Task(crate::exchange::command::TaskCommand::Pause(_))
+                        )
+                    {
                         self.commit_explicit_stop(env, state, queued, step).await;
                         return;
                     }
@@ -644,14 +647,13 @@ impl ExchangeDriver {
             ..
         } = env;
         let id = queued.record.request.id.clone();
-        let (restore, pause, steering) = match &queued.record.request.command {
+        let (restore, pause) = match &queued.record.request.command {
             Command::CancelExchange(request) => (
                 request.input == CancelledInputPolicy::RestoreIfUnconsumed
                     && request.steering.is_empty(),
                 None,
-                (!request.steering.is_empty()).then_some(request.steering.as_slice()),
             ),
-            Command::Task(command @ TaskCommand::Pause(_)) => (false, Some(command), None),
+            Command::Task(command @ TaskCommand::Pause(_)) => (false, Some(command)),
             _ => unreachable!("only explicit stop and task pause reach this boundary"),
         };
         let provider = broker.lock().await.provider_handle();
@@ -692,34 +694,7 @@ impl ExchangeDriver {
                 .is_ok_and(|children| !children.is_empty());
             provider_work |= native_child_work;
             interrupt &= !native_child_work;
-            let (acknowledged, mut observed) = if let Some(inputs) = steering {
-                if state.foreground.is_none() || self.execution_state != ExecutionState::Ready {
-                    return Ok((
-                        CommandOutcome::Cancelled(CancellationOutcome::NoWork),
-                        Vec::new(),
-                        Vec::new(),
-                    ));
-                }
-                if !interrupt {
-                    return Err(CommandFailure::PrerequisiteFailed.into());
-                }
-                let (acknowledged, observed) = broker.owner_steering_for_interrupt(&id, inputs)?;
-                let input = services.input.snapshot()?;
-                let waiting = input.messages.iter().any(|message| {
-                    message.is_pending_steering()
-                        && inputs.iter().any(|id| id.as_str() == message.id)
-                });
-                if input.suspended || (acknowledged.is_empty() && !waiting) {
-                    return Ok((
-                        CommandOutcome::Cancelled(CancellationOutcome::NoWork),
-                        observed,
-                        Vec::new(),
-                    ));
-                }
-                (acknowledged, observed)
-            } else {
-                (Vec::new(), Vec::new())
-            };
+            let mut observed = Vec::new();
             let task = services.tasks.current();
             if let Some(pause) = pause {
                 let task = task
@@ -772,7 +747,7 @@ impl ExchangeDriver {
                     services.cancellation.request();
                     let hold = services.children.begin_quiescence();
                     quiescence = Some((hold, Vec::new()));
-                    if steering.is_none() {
+                    {
                         let (_, children) =
                             quiescence.as_mut().expect("termination owns quiescence");
                         *children = broker.owner_stop_child_targets()?;
@@ -787,7 +762,6 @@ impl ExchangeDriver {
             let native_children = native_children?;
             let mut input = Vec::new();
             if !stops_work
-                && steering.is_none()
                 && pause.is_none()
                 && matches!(
                     self.execution_state,
@@ -877,20 +851,11 @@ impl ExchangeDriver {
                 } else {
                     None
                 };
-                input.push(if let Some(inputs) = steering {
-                    services.input.stop_and_send_steering(
-                        id.as_str(),
-                        interrupted.as_ref(),
-                        inputs,
-                        acknowledged,
-                    )?
-                } else {
-                    services.input.suspend_for_stop(
-                        id.as_str(),
-                        unproven.as_deref(),
-                        interrupted.as_ref(),
-                    )?
-                });
+                input.push(services.input.suspend_for_stop(
+                    id.as_str(),
+                    unproven.as_deref(),
+                    interrupted.as_ref(),
+                )?);
             }
             let (outcome, mut events) = if stops_work {
                 let unrecorded_provider_work = state
@@ -901,7 +866,7 @@ impl ExchangeDriver {
                     restored_input.as_deref(),
                     unrecorded_provider_work,
                     native_children,
-                    steering.is_none(),
+                    true,
                 )?
             } else {
                 (
@@ -918,7 +883,7 @@ impl ExchangeDriver {
                     &mut events,
                 )?)
             } else {
-                if stops_work && steering.is_none() {
+                if stops_work {
                     let (prior, paused) = broker.owner_cancel_local(None)?;
                     debug_assert!(prior.is_none());
                     events.extend(paused);

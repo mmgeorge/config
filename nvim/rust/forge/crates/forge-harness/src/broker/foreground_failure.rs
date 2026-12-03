@@ -1965,12 +1965,27 @@ impl HarnessBroker {
                 crate::task::TaskKind::Goal | crate::task::TaskKind::Execute
             )
         {
-            self.task_controller.change(
+            let paused = self.task_controller.change(
                 &mut self.store,
                 Some(&task.revision),
                 crate::task::TaskChange::Pause,
                 self.clock.now_ms(),
             )?;
+            let scope = match &*dispatch {
+                TurnTransaction::Running { transaction, .. }
+                | TurnTransaction::Finalizing { transaction, .. } => Some(&transaction.state.scope),
+                _ => None,
+            };
+            self.trace.record_info(
+                &self.session.id,
+                "task.paused",
+                &json!({
+                    "pause_cause":"foreground_failure", "exchange_id":scope.map(|s| &s.exchange_id),
+                    "turn_id":scope.map(|s| &s.turn_id),
+                    "task_id":task.id, "phase":task.phase(), "previous_revision":task.revision,
+                    "current_revision":paused.as_ref().map(|task| &task.revision),
+                }),
+            );
         } else if !restarting
             && let Some(permit) = failed_task
             && let Some(task) = self.task_controller.current()?

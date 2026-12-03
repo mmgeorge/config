@@ -290,7 +290,7 @@ async fn cancel_before_repository_admission_is_cancelled() -> Result<()> {
 }
 
 /// Both access modes can start a second child while a write-capable child runs.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn child_writers_and_readers_start_before_any_child_finishes() -> Result<()> {
     let directory = tempfile::tempdir()?;
     crate::storage::layout::prepare(directory.path())?;
@@ -298,7 +298,8 @@ async fn child_writers_and_readers_start_before_any_child_finishes() -> Result<(
     let arrived = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let services = RuntimeServices::open(directory.path())?;
-    let mut runs = Vec::new();
+    let mut runs = tokio::task::JoinSet::new();
+    let mut cancellation = Vec::new();
     // Wait for each provider to start before admitting the next child.
     for (name, access) in [
         ("first-writer", crate::session::WriteScope::Workspace),
@@ -326,15 +327,17 @@ async fn child_writers_and_readers_start_before_any_child_finishes() -> Result<(
         tokio::pin!(arrival);
         // Register interest before the child can arrive, so its notification is not missed.
         assert!(futures_util::poll!(arrival.as_mut()).is_pending());
-        runs.push((tokio::spawn(fixture.runtime.run()), fixture.cancel));
+        runs.spawn(fixture.runtime.run());
+        cancellation.push(fixture.cancel);
         tokio::time::timeout(std::time::Duration::from_secs(1), arrival)
             .await
             .with_context(|| format!("child {name} could not start alongside the first writer"))?;
     }
     release.notify_waiters();
-    for (run, _cancel) in runs {
-        run.await??;
+    while let Some(run) = runs.join_next().await {
+        run??;
     }
+    drop(cancellation);
     Ok(())
 }
 

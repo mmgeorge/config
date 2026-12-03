@@ -1594,6 +1594,7 @@ impl Submission {
                     record.delivery = SubmissionState::Cancelled;
                     record.retirement = Some(RetirementIntent::ReturnAfterStop);
                 }
+
                 SubmissionState::Sending { .. } => {
                     record.delivery = SubmissionState::Discarded;
                     record.retirement = Some(RetirementIntent::ResendAfterStop);
@@ -1603,6 +1604,25 @@ impl Submission {
                 | SubmissionState::Discarded => {}
             }
             Ok(record.clone())
+        })
+    }
+
+    /// Fence a definitely unsent steer without changing a receipt that crossed dispatch.
+    pub(crate) fn retire_for_steering_transfer(&self) -> Result<()> {
+        self.update(|record| {
+            match record.delivery {
+                SubmissionState::Prepared => {
+                    record.delivery = SubmissionState::Cancelled;
+                    record.retirement = Some(RetirementIntent::ReturnAfterStop);
+                }
+                SubmissionState::Cancelled => {}
+                SubmissionState::Sending { .. }
+                | SubmissionState::Accepted { .. }
+                | SubmissionState::Discarded => {
+                    anyhow::bail!("steering receipt is not definitely unsent")
+                }
+            }
+            Ok(())
         })
     }
 

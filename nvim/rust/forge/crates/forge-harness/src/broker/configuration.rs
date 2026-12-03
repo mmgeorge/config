@@ -1968,6 +1968,7 @@ impl HarnessBroker {
         &mut self,
         selected: &crate::provider::ExchangeId,
         text: String,
+        steering: Option<&[crate::exchange::command::InputId]>,
     ) -> Result<SelectedContinuation> {
         anyhow::ensure!(
             self.owner_resume_selected(selected)?,
@@ -2023,7 +2024,7 @@ impl HarnessBroker {
                 &follow_up,
                 mode,
                 None,
-                self.with_restart_steering(&interaction, ProviderInput::new(prompt))?,
+                self.with_restart_steering(&interaction, ProviderInput::new(prompt), steering)?,
                 Some(selected),
             )?;
             let clarification = Some(match pending_plan {
@@ -2048,7 +2049,7 @@ impl HarnessBroker {
             }
             None => None,
         };
-        let input = self.restarted_turn_input(&interaction, text.clone())?;
+        let input = self.restarted_turn_input(&interaction, text.clone(), steering)?;
         let staged =
             self.stage_selected_foreground_interaction(&text, mode, None, input, Some(selected))?;
         Ok(SelectedContinuation::Staged {
@@ -2083,7 +2084,7 @@ mod owned_tests {
             }))?);
         }
         for _ in 0..2 {
-            let input = broker.restarted_turn_input(&exchange, "Continue.".into())?;
+            let input = broker.restarted_turn_input(&exchange, "Continue.".into(), None)?;
             assert_eq!(
                 input.turn().restarted_steering_ids().collect::<Vec<_>>(),
                 ["first", "second"]
@@ -2095,6 +2096,32 @@ mod owned_tests {
                 2
             );
         }
+        let selected = [
+            crate::exchange::command::InputId::new("second")?,
+            crate::exchange::command::InputId::new("read")?,
+        ];
+        let input = broker.restarted_turn_input(&exchange, "Continue.".into(), Some(&selected))?;
+        assert_eq!(
+            input.turn().restarted_steering_ids().collect::<Vec<_>>(),
+            ["second"]
+        );
+        let source = workspace.path().join("steering.txt");
+        std::fs::write(&source, "selected file")?;
+        let selection =
+            crate::attachment::Attachment::import(data.path(), &source)?.selection(1)?;
+        let files = crate::attachment::resolve_selections(data.path(), vec![selection])?;
+        let ExchangeNode::ExchangeInput { prompt } = &mut exchange.node_list[1] else {
+            unreachable!()
+        };
+        prompt.submission_id = None;
+        prompt.adopted_attachments = Some(files.clone());
+        let base = ProviderInput::from_user_text("original").with_attachments(files.clone());
+        let carried = broker.with_restart_steering(&exchange, base, Some(&selected))?;
+        assert_eq!(carried.attachments().len(), 2);
+        let repeated = broker.with_restart_steering(&exchange, carried, Some(&selected))?;
+        assert_eq!(repeated.attachments().len(), 2);
+        let consumed = broker.with_restart_steering(&exchange, repeated, Some(&[]))?;
+        assert_eq!(consumed.attachments(), files.as_slice());
         Ok(())
     }
 

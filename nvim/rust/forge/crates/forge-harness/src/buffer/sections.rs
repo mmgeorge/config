@@ -867,13 +867,21 @@ fn index(
 }
 
 pub(crate) fn preview(entry: TranscriptEntry) -> Result<TranscriptEntry> {
+    preview_with_intent(entry, &HashMap::new())
+}
+
+/// Render a preview using the supplied fold choices.
+pub(crate) fn preview_with_intent(
+    entry: TranscriptEntry,
+    intent: &HashMap<String, bool>,
+) -> Result<TranscriptEntry> {
     project(
         TranscriptSource {
             id: &entry.id,
             block: entry.block.iter().collect(),
         },
         0,
-        &HashMap::new(),
+        intent,
         &HashMap::new(),
     )
 }

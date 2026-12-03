@@ -45,7 +45,7 @@ local function close_view(state, window, view)
   if (owned or view.input.document_folds) and vim.api.nvim_win_is_valid(window) and vim.wo[window].winbar == view.header then
     vim.wo[window].winbar = view.winbar
     for name, value in pairs(view.presentation) do
-      if vim.wo[window][name] == view.applied[name] then vim.wo[window][name] = value end
+      if vim.wo[window][name] == view.applied[name] then vim.wo[window][0][name] = value end
     end
   end
   state.view[window] = nil
@@ -71,7 +71,7 @@ local function view_for(state, window)
       for name, value in pairs(baseline) do
         view.presentation[name] = vim.wo[window][name]
         view.applied[name] = value
-        vim.wo[window][name] = view.applied[name]
+        vim.wo[window][0][name] = view.applied[name]
       end
       window_presentation.retain(window, view, baseline)
     end

@@ -161,7 +161,8 @@ local function cancel_exchange(state, reserved, steering)
     M.withdraw_reserved_stop(reserved)
     reserved = nil
   end
-  if not session_id or state.stop_request_id then
+  local supersedes = not steering and state.stop_request_id and state.stop_request_id == state.steering_interrupt_id
+  if not session_id or (state.stop_request_id and not supersedes) then
     if reserved then M.withdraw_reserved_stop(reserved) end
     return
   end
@@ -185,6 +186,7 @@ local function cancel_exchange(state, reserved, steering)
   end
   if state.input then state.input.pause_operation_id = operation_id end
   state.stop_request_id = operation_id
+  state.steering_interrupt_id = steering and operation_id or nil
   client.request({ session_id = session_id, method = "session.turn.cancel",
     params = { operation_id = operation_id, restore_prompt_if_no_output = not steering,
       foreground_id = foreground_id, check_run_id = check_run_id, runtime_epoch = epoch,
@@ -193,7 +195,7 @@ local function cancel_exchange(state, reserved, steering)
       last_foreground_id = state.activity and state.activity.last_foreground_id } }, function(result, failure)
     if not state.session or state.session.id ~= session_id or state.runtime_epoch ~= epoch
       or state.stop_request_id ~= operation_id then return end
-    state.stop_request_id = nil
+    state.stop_request_id, state.steering_interrupt_id = nil, nil
     -- The reply holds the queue as the Stop committed it. Apply it before the Stop reads as
     -- settled, because the matching `input_changed` event can arrive after this reply.
     if state.input and result and type(result.input) == "table" and type(result.input.revision) == "number" then
@@ -1464,7 +1466,8 @@ end
 function M.reserve_stop()
   local state = harness_state()
   local input = state.input
-  if not input or state.host_error or state.selected_agent_run_id or state.stop_request_id
+  if not input or state.host_error or state.selected_agent_run_id
+    or (state.stop_request_id and state.stop_request_id ~= state.steering_interrupt_id)
     or not (state.session and state.session.id) then
     return nil
   end

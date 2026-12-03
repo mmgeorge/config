@@ -61,7 +61,9 @@ Expanding an unloaded node keeps its heading visible while content loads. Closin
 
 `forge.status`, `forge.local_diff`, `forge.source_document`, and `forge.walkthrough` bind native services to editor views. Physical rows hold source text only, and gutters are inline virtual text, so selection, yank, and search see real code.
 
-`forge.window_presentation` saves window options before a view applies its own, and restores only options that still match. Mixed native documents never receive the editor-wide syntax highlighter, Otter, or whole-buffer Markdown parsing, because Markdown syntax would overlay diff rows.
+`forge.window_presentation` saves window options before a view applies its own, and restores only options that still match. Forge writes temporary gutter settings with `:setlocal` scope for the displayed buffer in that window. When a source file opens, Neovim selects the file's own options without Forge rewriting them.
+
+Mixed native documents never receive the editor-wide syntax highlighter, Otter, or whole-buffer Markdown parsing, because Markdown syntax would overlay diff rows.
 
 Status keeps file bodies separately from visible rows. If a generation change discards a body delivery, the renderer requests a full body snapshot before accepting a patch whose base is missing.
 

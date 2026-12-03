@@ -34,6 +34,44 @@ fn submission_store(root: &std::path::Path) -> Result<Arc<SubmissionStore>> {
     SubmissionStore::open(root, Arc::new(crate::trace::TraceStore::open(root)?))
 }
 
+/// Reopening the queue after adoption must not make the steer independently deliverable.
+#[test]
+fn restart_steering_transfer_survives_reopen() -> Result<()> {
+    use crate::session::SessionStore;
+    let root = tempfile::tempdir()?;
+    let mut store = crate::storage::SqliteStore::open(root.path())?;
+    store.save_session(&crate::storage::test::session("session", "."))?;
+    let mut exchange = crate::storage::test::running_exchange("original");
+    exchange.pause_for_restart(31)?;
+    store.save_exchange(&exchange)?;
+    let submissions = submission_store(root.path())?;
+    let open =
+        || SessionInputQueue::open(root.path(), "session", &submissions, &Default::default());
+    let queue = open()?;
+    let mut operation = queued_operation("clarification");
+    if let InputAction::Submit { message } = &mut operation.action {
+        message.intent = InputIntent::Auto;
+        message.config = None;
+        message.attachments.clear();
+    }
+    queue.apply(operation)?;
+    assert_eq!(queue.snapshot()?.messages.len(), 1);
+    queue.transfer_restart_steering(
+        "interrupt",
+        &mut exchange,
+        &[crate::exchange::command::InputId::new("clarification")?],
+    )?;
+    drop(queue);
+    let recovered = open()?.snapshot()?;
+    assert!(recovered.messages.is_empty());
+    let saved = store
+        .load_exchange("original")?
+        .context("missing interrupted exchange")?;
+    assert!(saved.is_parked());
+    assert_eq!(saved.node_list.iter().filter(|row| matches!(row, crate::exchange::ExchangeNode::ExchangeInput { prompt } if prompt.id == "clarification" && prompt.submission_id.is_none())).count(), 1);
+    Ok(())
+}
+
 #[test]
 fn resumed_task_continuation_passes_a_parked_composer_input() -> Result<()> {
     let root = tempfile::tempdir()?;

@@ -440,6 +440,38 @@ impl SqliteStore {
         self.connection.unordered_mut()
     }
 
+    /// Resolve queued file selections in this store's retained attachment directory.
+    pub(crate) fn resolve_steering_attachments(
+        &self,
+        selections: Vec<crate::attachment::AttachmentSelection>,
+    ) -> Result<Vec<crate::attachment::InputAttachment>> {
+        crate::attachment::resolve_selections(&self.data_root, selections)
+    }
+
+    /// Save a parked exchange and its new queue snapshot as a single ownership transfer.
+    pub(crate) fn transfer_exchange_inputs(
+        &mut self,
+        exchange: &Exchange,
+        previous: &crate::input::InputSnapshot,
+        next: &crate::input::InputSnapshot,
+    ) -> Result<()> {
+        let transaction = self
+            .connection_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = transaction.execute(
+            "UPDATE input_session SET payload=?1 WHERE session_id=?2 AND payload=?3",
+            params![
+                serde_json::to_string(next)?,
+                exchange.session_id,
+                serde_json::to_string(previous)?
+            ],
+        )?;
+        anyhow::ensure!(changed == 1, "steering queue changed before transfer");
+        Self::write_exchange(&transaction, exchange)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     fn write_exchange(transaction: &Connection, interaction: &Exchange) -> Result<()> {
         let belongs: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM agent_run_record WHERE id=?1 AND session_id=?2)",

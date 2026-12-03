@@ -228,4 +228,39 @@ mod tests {
         );
         Ok(())
     }
+
+    /// An expired foreground identity never grants permission to start a new turn.
+    #[tokio::test]
+    async fn steering_interrupt_revalidates_exact_foreground_before_restart() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let controller = controller(fixture.path()).await?;
+        let (messages, _output) = forge_protocol::outbound::channel();
+        let mut request = command("stale-steering")?;
+        request.command = Command::CancelExchange(CancelExchangeRequest {
+            input: CancelledInputPolicy::Retain,
+            foreground: StopForeground::Exact(uuid::Uuid::new_v4()),
+            steering: vec![InputId::new("selected")?],
+        });
+        for _ in 0..2 {
+            let result = controller
+                .exchange_owner
+                .execute_identified(request.clone(), messages.clone())
+                .await?;
+            assert!(matches!(
+                result.outcome,
+                crate::exchange::command::CommandOutcome::Cancelled(
+                    crate::exchange::command::CancellationOutcome::NoWork
+                )
+            ));
+        }
+        assert!(
+            controller
+                .coordinator
+                .submissions
+                .snapshot()?
+                .control_operation_id
+                .is_none()
+        );
+        Ok(())
+    }
 }

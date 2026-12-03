@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{Arc, Mutex},
 };
 
@@ -1238,32 +1238,130 @@ impl SessionInputQueue {
         unproven: Option<&str>,
         interrupted: Option<&forge_provider_api::SubmissionId>,
     ) -> Result<InputUpdate> {
-        self.commit_stop(operation_id, unproven, interrupted, None)
+        self.commit_stop(operation_id, unproven, interrupted)
     }
 
-    /// Carry pending steering into the next native turn without pausing the user queue.
-    pub(crate) fn stop_and_send_steering(
+    /// Move definitely unsent steering into its parked exchange in one history commit.
+    pub(crate) fn transfer_restart_steering(
         &self,
         operation_id: &str,
-        interrupted: Option<&forge_provider_api::SubmissionId>,
+        exchange: &mut crate::exchange::Exchange,
         input_ids: &[crate::exchange::command::InputId],
-        acknowledged: Vec<InputDraft>,
     ) -> Result<InputUpdate> {
-        self.commit_stop(
-            operation_id,
-            None,
-            interrupted,
-            Some((input_ids, acknowledged)),
-        )
+        let mut retained = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("input queue lock poisoned"))?;
+        ensure!(
+            self.channel == InputChannel::User
+                && !retained.snapshot.suspended
+                && exchange.is_parked(),
+            "steering transfer no longer eligible"
+        );
+        let mut journal = self
+            .journal
+            .as_ref()
+            .map(|journal| {
+                journal
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("input journal lock poisoned"))
+            })
+            .transpose()?;
+        let mut candidate = retained.clone();
+        let mut parked = exchange.clone();
+        let mut update = InputUpdate::default();
+        for id in input_ids {
+            let Some(index) = candidate
+                .snapshot
+                .messages
+                .iter()
+                .position(|message| message.id == id.as_str())
+            else {
+                continue;
+            };
+            let message = &candidate.snapshot.messages[index];
+            ensure!(
+                !matches!(message.delivery(), InputDelivery::Unknown) && !message.awaits_resend(),
+                "cannot restart with an unresolved steering delivery"
+            );
+            if message.reservation().is_some() || !matches!(message.purpose, InputPurpose::User) {
+                continue;
+            }
+            let existing = parked.node_list.iter().find_map(|node| match node {
+                crate::exchange::ExchangeNode::ExchangeInput { prompt }
+                    if prompt.id == message.id =>
+                {
+                    Some(prompt)
+                }
+                _ => None,
+            });
+            if let Some(row) = existing {
+                ensure!(
+                    row.text == message.text,
+                    "selected steering changed content"
+                );
+            } else {
+                if !message.is_pending_steering() {
+                    ensure!(
+                        message.delivery() != InputDelivery::Accepted,
+                        "accepted steer has no exchange row"
+                    );
+                    continue;
+                }
+                if let Some(submission) = message.submission_id() {
+                    let store = self
+                        .submissions
+                        .as_ref()
+                        .context("missing steering journal")?;
+                    // Retire the unused attempt before removing its queue revision. This
+                    // fences a late worker that still holds a prepared receipt.
+                    store
+                        .submission(submission)?
+                        .retire_for_steering_transfer()?;
+                }
+                let attachments = if message.attachments.is_empty() {
+                    Vec::new()
+                } else {
+                    journal
+                        .as_ref()
+                        .context("missing attachment store")?
+                        .resolve_attachments(
+                            message
+                                .attachments
+                                .iter()
+                                .cloned()
+                                .map(serde_json::from_value)
+                                .collect::<std::result::Result<_, _>>()?,
+                        )?
+                };
+                parked.retain_unsent_steer(
+                    message,
+                    attachments,
+                    crate::broker::Clock::now_ms(&crate::broker::SystemClock),
+                )?;
+            }
+            update
+                .removed
+                .push(candidate.snapshot.messages.remove(index).id);
+        }
+        candidate.snapshot.control_operation_id = Some(operation_id.to_owned());
+        candidate.snapshot.control_revision += 1;
+        Self::advance(&mut candidate.snapshot, &mut update);
+        if let Some(journal) = journal.as_mut() {
+            journal.save_steering_transfer(&retained, &candidate, &parked)?;
+        }
+        *retained = candidate;
+        *exchange = parked;
+        self.changed.notify_one();
+        Ok(update)
     }
 
-    /// Retire prior sends and publish either paused delivery or prioritized steering in one commit.
+    /// Retire prior sends and pause the queue in one commit.
     fn commit_stop(
         &self,
         operation_id: &str,
         unproven: Option<&str>,
         interrupted: Option<&forge_provider_api::SubmissionId>,
-        steering: Option<(&[crate::exchange::command::InputId], Vec<InputDraft>)>,
     ) -> Result<InputUpdate> {
         ensure!(
             self.channel == InputChannel::User,
@@ -1275,20 +1373,6 @@ impl SessionInputQueue {
             .map_err(|_| anyhow::anyhow!("input queue lock poisoned"))?;
         let mut state = retained.clone();
         let mut update = InputUpdate::default();
-        let mut priority = HashSet::new();
-        if let Some((ids, _)) = &steering {
-            priority.extend(
-                state
-                    .snapshot
-                    .messages
-                    .iter()
-                    .filter(|message| {
-                        message.is_pending_steering()
-                            && ids.iter().any(|id| id.as_str() == message.id)
-                    })
-                    .map(|message| message.id.clone()),
-            );
-        }
         if let Some(submissions) = &self.submissions {
             // The Stop pauses the task, and resuming it schedules a new input. A task input
             // whose send the provider never accepted would otherwise settle as delivery
@@ -1356,11 +1440,6 @@ impl SessionInputQueue {
                     (InputDelivery::Accepted, Some(record)) if record.resends_after_stop() => {
                         StopDisposition::QueuedForResend
                     }
-                    (InputDelivery::Delivering, None) if priority.contains(&message.id) => {
-                        // The preparation had no receipt to hand to the provider. Returning it
-                        // here also invalidates the worker's claimed revision.
-                        StopDisposition::QueuedUnsent
-                    }
                     (delivery, record) => StopDisposition::of(delivery, record),
                 };
                 match disposition {
@@ -1368,11 +1447,7 @@ impl SessionInputQueue {
                         let submission = submission.context("a resend has a receipt")?;
                         let previous = submission.receipt_id().clone();
                         let unsettled = interrupted == Some(&previous);
-                        let prioritize = priority.remove(&message.id);
                         message.queue_resend(previous, unsettled);
-                        if prioritize {
-                            priority.insert(message.id.clone());
-                        }
                         state.submitted.insert(message.id.clone());
                     }
                     StopDisposition::QueuedUnsent => {
@@ -1390,22 +1465,7 @@ impl SessionInputQueue {
             }
         }
         Self::order_behind_resends(&mut state.snapshot.messages, &automatic);
-        state.snapshot.suspended = steering.is_none();
-        if let Some((_, acknowledged)) = steering {
-            let mut next = Vec::new();
-            for draft in acknowledged {
-                if state.submitted.insert(draft.id.clone()) {
-                    next.push(InputMessage::admitted(draft));
-                }
-            }
-            for mut message in state.snapshot.messages.extract_if(.., |message| {
-                message.delivery() == InputDelivery::Queued && priority.contains(&message.id)
-            }) {
-                message.intent = InputIntent::Auto;
-                next.push(message);
-            }
-            state.snapshot.messages.splice(0..0, next);
-        }
+        state.snapshot.suspended = true;
         state.snapshot.control_operation_id = Some(operation_id.to_owned());
         state.snapshot.control_revision += 1;
         Self::advance(&mut state.snapshot, &mut update);

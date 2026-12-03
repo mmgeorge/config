@@ -395,14 +395,12 @@ A native user item confirms steering only when its submission identity belongs t
 
 ## Exchanges and cancellation
 
-Ctrl-I targets the driver foreground visible at the keypress and carries the
-selected steering IDs. The owner applies available provider observations before
-choosing which steering to send. It moves queued steers and acknowledged steers
-still awaiting consumption ahead of ordinary follow-ups in the Stop queue commit.
-Native interrupt collection gates delivery, and the queue stays enabled. The
-owner rejects the operation if active child work would require terminating the
-provider. Ctrl-C cancels the active work and pauses input, including during
-collection for a steering interrupt.
+Ctrl-I targets the observed root invocation, not the next available exchange.
+After collecting it, the native command continues the parked exchange named by
+its scope. The history transaction adopts selected unsent steers and removes
+their queue entries together. Already recorded, unread steers keep their rows.
+One replacement request carries both groups in order. Uncertain delivery blocks
+the handoff. Active child work prevents the interrupt, and Ctrl-C can supersede it.
 
 `ExchangeNode` preserves the order of turn content, delegations, clarifications, steering, plan resolution, and artifact changes. The shared session execution engine owns each admitted invocation and retains native submission and collection independently of foreground result waiters. The shared native runner retains terminal evidence and completes provider collection before the authoritative `Turn.Completed` event. Harness then applies its host commit ticket. An RPC acceptance, a message completion, or an interruption acknowledgement cannot replace that event. A native command can have a longer lifetime than the foreground invocation that started it.
 

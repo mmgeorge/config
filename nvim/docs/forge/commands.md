@@ -229,7 +229,8 @@ commands complete the file argument before the revision argument.
 Opening a file from ForgeStatus with `.`, `o`, or `<CR>` uses the Status window by
 default, including historical source for deleted files. Set
 `status_open_target = "tab"` in `require("forge").setup({ ... })` to open files in
-a new tab. The default is `status_open_target = "buffer"`.
+a new tab. The default is `status_open_target = "buffer"`. Working-tree files
+keep their own line-number settings when opened from Status or Harness.
 
 In **Ignored changes**, ForgeStatus labels untracked files `New` and tracked files
 deleted from the worktree `Deleted`.
@@ -1102,6 +1103,8 @@ resends a message whose delivery is uncertain.
 Consecutive messages sent to an active steering queue are handed off in order
 without waiting for earlier acknowledgments. Each keeps its own delivery status;
 explicitly queued follow-ups still wait for the active work to finish.
+**Queued follow-up inputs** lists only messages you send. Forge schedules its
+own task continuations without adding them to that list.
 While a tool approval is pending, every message you send, including one sent with
 `Ctrl-S`, waits under "Queued follow-up inputs" until the approval is answered or
 expires, on every provider; it is neither steered nor sent while the request is open.
@@ -1114,10 +1117,10 @@ the children report, it steers into the turn that continues the parent with thei
 results, or, if that turn has already ended, runs once after it as a follow-up. Either
 way, on every provider, the parent's report and the message both reach the transcript.
 `Ctrl-I` (**Interrupt**) appears while user steering is pending on the active root turn.
-It sends the provider's native interrupt and gives those steering messages priority
-over ordinary follow-ups as soon as the provider settles. Steering the provider
-already acknowledged and has yet to consume also moves to the next turn. The
-composer draft stays available, and the queue continues running.
+It stops the current attempt and continues the same exchange. The new turn receives
+the selected, unread messages together in order. Each message appears once, and
+the original prompt, earlier work and composer draft stay in place. Ordinary
+queued follow-ups wait. `Ctrl-C` during this handoff stops without continuing.
 
 `Ctrl-C` (**Cancel**) only interrupts active work. It never submits or steers the composer,
 including while editing a queued message. Interrupting active work pauses the

@@ -832,7 +832,7 @@ pub(crate) enum ForegroundSignal {
     },
     RevisionReview(crate::plan::revision_review::RevisionReviewRequest),
     PlanScan,
-    PlanScanned(Box<Result<execution::ExecutionScanResult>>),
+    PlanScanned(Box<execution::ExecutionScanResult>),
     FinalCheckpoint(Result<checkpoint_settlement::FinalCheckpointResult>),
     PlanMutationCompleted(Result<foreground_plan_effect::PlanMutationResult>),
     AutomaticCheckRefreshed(Box<Result<check_admission::AutomaticCheckRefreshResult>>),
@@ -1774,6 +1774,24 @@ impl ForegroundJob {
 }
 
 impl ForegroundTransaction {
+    /// Keep periodic observations out of collection, review, and phase settlement.
+    fn plan_scan_hold(&self) -> Option<execution::ScanDiscard> {
+        if self.pending_execution_phase.is_some() {
+            Some(execution::ScanDiscard::PhasePending)
+        } else if self.collection.is_some() {
+            Some(execution::ScanDiscard::Collecting)
+        } else if !self.native_open
+            || self.finalization.is_some()
+            || self.pending_native_ready.is_some()
+        {
+            Some(execution::ScanDiscard::TurnFinishing)
+        } else if self.pending_revision.is_some() {
+            Some(execution::ScanDiscard::RevisionReview)
+        } else {
+            None
+        }
+    }
+
     /// Reject later steering once native completion has been observed or retained.
     pub(crate) fn accepts_steering(&self) -> bool {
         self.native_open && self.pending_native_ready.is_none()
@@ -1904,7 +1922,7 @@ impl ForegroundTransaction {
                 review = async {
                     match &mut self.pending_revision { Some((_, wait)) => wait.receiver.recv().await, None => std::future::pending().await }
                 }, if !self.revision_job_active => return Ok(ForegroundSignal::RevisionReview(review.context("revision review request lane closed")?)),
-                _ = self.scan_interval.tick(), if self.scan_enabled && self.pending_revision.is_none() && self.collection.is_none() => return Ok(ForegroundSignal::PlanScan),
+                _ = self.scan_interval.tick(), if self.scan_enabled && self.plan_scan_hold().is_none() => return Ok(ForegroundSignal::PlanScan),
                 native = async {
                     if self.collection.is_some() { self.native.next_collected().await } else { self.native.next().await }
                 }, if self.native_open && !self.observation_publication_in_flight && self.pending_session_observations.len() < forge_protocol::MAX_PENDING_FRAMES => {
@@ -8646,15 +8664,25 @@ impl HarnessBroker {
         &mut self,
         transaction: &ForegroundTransaction,
         result: execution::ExecutionScanResult,
-    ) -> Result<AppliedProviderEvent> {
-        let progress = self.commit_execution_scan(result)?;
+    ) -> Result<ForegroundAction> {
+        let Some(progress) = self.commit_execution_scan(
+            &transaction.state.scope,
+            result,
+            transaction.plan_scan_hold(),
+        )?
+        else {
+            return Ok(ForegroundAction::Wait);
+        };
         let patch = self.reconcile_live_interaction(Some(&transaction.state.interaction), None)?;
-        Ok(AppliedProviderEvent::Effects(vec![
+        let applied = AppliedProviderEvent::Effects(vec![
             AppliedProviderEvent::Timeline(patch),
             AppliedProviderEvent::Update(SessionUpdate::PlanProgress {
                 progress: serde_json::from_value(progress)?,
             }),
-        ]))
+        ]);
+        Ok(ForegroundAction::Effect(ForegroundJob::Publication(
+            self.prepare_provider_delivery(applied)?,
+        )))
     }
 
     /// Prepare ordered effects while holding broker state; delivery may run after releasing it.

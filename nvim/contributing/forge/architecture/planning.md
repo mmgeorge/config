@@ -10,6 +10,14 @@ This chapter follows a plan from authoring through acceptance and execution. [Pl
 
 ## Plan documents
 
+Periodic execution scans report progress while a turn is live. Once a phase
+completion request is pending or the turn starts finishing, Harness stops
+starting scans. A late result cannot overwrite the next phase or pause its task.
+At Info level, `execution.phase_committed` records the handoff and
+`execution.scan.discarded` identifies the obsolete scan by exchange, turn,
+phase and task revision. `task.paused` distinguishes foreground failure from
+explicit Cancel and Pause commands without logging prompt or tool contents.
+
 The planning agent edits one directory under `state/vN/plan-workspaces/<session>/<plan>/`, containing only `docs/` and `files/`. `docs/` holds the four Markdown artifacts; `files/` mirrors repository-relative paths with declaration-only source and complete configuration files. Normal file tools own edits, moves, and deletion; there is no operations manifest or origin marker.
 
 Harness keeps the capture ledger, baseline copies, snapshots, receipts, and rendered review files outside that directory under `state/vN/plans/<session>/<plan>/`. The ledger distinguishes captured files from additions: deleting a captured file proposes deletion, while deleting a new file withdraws the addition. Repeated capture preserves both edits and planned deletions, and restoring a readable baseline withdraws a modification.

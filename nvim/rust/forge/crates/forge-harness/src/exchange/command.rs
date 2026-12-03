@@ -998,7 +998,7 @@ pub(crate) enum CommandOutcome {
 pub(crate) enum CancellationOutcome {
     /// No current root exchange required cancellation; terminal history is unchanged.
     NoWork,
-    /// Owned work was stopped between foreground exchanges.
+    /// Owned work stopped without cancelling an exchange. A steering interrupt scheduled its replacement attempt.
     Stopped,
     /// The selected exchange's cancelled outcome committed before cleanup.
     Cancelled {

@@ -408,19 +408,13 @@ async fn automatic_plan_acceptance_waits_for_planning() -> Result<()> {
     plan_acceptance_case(false, true, false).await
 }
 
-/// A progress scan between a phase request and the end of its turn leaves the request standing.
-///
-/// The foreground scans execution progress every five seconds. A scan that committed after
-/// `plan_phase_done` changed the execution record the request had fingerprinted, so settlement
-/// refused it as "execution control changed before commit" and failed the turn, which also
-/// paused the task.
+/// A pending phase request survives a scan interval and retains its progress until settlement.
 #[tokio::test]
 async fn progress_scan_after_a_phase_request_keeps_the_request() -> Result<()> {
     plan_acceptance_case(false, false, true).await
 }
 
-/// Drive one planning-to-execution case. `scan` lets the foreground's progress scan commit
-/// while the Implement turn's phase request waits for the turn to end.
+/// Drive one planning-to-execution case, optionally advancing the scan timer across the handoff.
 async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Result<()> {
     use crate::exchange::command::{
         Command, CommandId, CommandRequest, InputControl, PlanExecutionSelection, TaskCommand,
@@ -796,6 +790,7 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
                 },
             )
             .await?;
+        let mut requested_progress = None;
         for barrier in ["implement-requested", "implement-collected"] {
             tokio::time::timeout(
                 Duration::from_secs(2),
@@ -805,38 +800,28 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
                 ),
             )
             .await??;
-            if scan && barrier == "implement-requested" {
-                let fingerprint = |store: &SqliteStore| -> Result<Vec<u8>> {
-                    let execution = controller
-                        .task_controller
-                        .current()?
-                        .and_then(|task| match &task.workflow {
-                            crate::task::WorkflowSnapshot::Execute { execution } => {
-                                Some(execution.record.id.clone())
-                            }
-                            _ => None,
-                        })
-                        .context("the Implement turn has no execution")?;
-                    Ok(serde_json::to_vec(
-                        &store
-                            .load_plan_execution(&execution)?
-                            .context("execution is missing")?,
-                    )?)
+            if scan {
+                let task = controller.task_controller.current()?.unwrap();
+                let crate::task::WorkflowSnapshot::Execute { execution } = &task.workflow else {
+                    anyhow::bail!("phase request lost its execution");
                 };
-                let requested = fingerprint(&store)?;
-                // The scan timer runs on the Tokio clock, so advancing it past one period lets
-                // the foreground scan while the phase request waits.
-                tokio::time::pause();
-                tokio::time::advance(Duration::from_secs(6)).await;
-                tokio::time::resume();
-                tokio::time::timeout(Duration::from_secs(2), async {
-                    while fingerprint(&store)? == requested {
-                        tokio::task::yield_now().await;
-                    }
-                    Ok::<(), anyhow::Error>(())
-                })
-                .await
-                .context("no progress scan committed during the phase request")??;
+                let progress = &execution.record.progress;
+                if barrier == "implement-requested" {
+                    assert!(
+                        progress
+                            .warning
+                            .iter()
+                            .any(|text| text == "Progress from an earlier Verify scan")
+                    );
+                    requested_progress = Some(serde_json::to_vec(progress)?);
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(6)).await;
+                    tokio::time::resume();
+                } else {
+                    // Reaching native collection proves the owner processed the turn after
+                    // the interval elapsed. No periodic scan may rewrite pending evidence.
+                    assert_eq!(requested_progress, Some(serde_json::to_vec(progress)?));
+                }
             }
             assert_eq!(
                 controller.task_controller.current()?.unwrap().phase(),

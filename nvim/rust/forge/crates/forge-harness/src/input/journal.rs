@@ -200,6 +200,31 @@ impl InputJournal {
         Ok((state, restored))
     }
 
+    /// Move ownership from the queue to the parked exchange without a crash window.
+    pub(super) fn save_steering_transfer(
+        &mut self,
+        previous: &InputState,
+        next: &InputState,
+        exchange: &crate::exchange::Exchange,
+    ) -> Result<()> {
+        ensure!(
+            self.session_id == exchange.session_id && exchange.is_parked(),
+            "steering transfer requires this session's parked exchange"
+        );
+        self.writer.exclusive(|store| {
+            store.transfer_exchange_inputs(exchange, &previous.snapshot, &next.snapshot)
+        })?
+    }
+
+    /// Resolve retained attachments using the same store as the queue.
+    pub(super) fn resolve_attachments(
+        &self,
+        selections: Vec<crate::attachment::AttachmentSelection>,
+    ) -> Result<Vec<crate::attachment::InputAttachment>> {
+        self.writer
+            .exclusive(|store| store.resolve_steering_attachments(selections))?
+    }
+
     /// Commit only active state and newly admitted receipts, never rewrite historical receipts.
     pub(super) fn save(&mut self, previous: &InputState, next: &InputState) -> Result<()> {
         let mut connection = self.writer.connection()?;

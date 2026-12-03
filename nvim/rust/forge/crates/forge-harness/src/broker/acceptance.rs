@@ -2143,6 +2143,87 @@ mod tests {
         phase_completion_case(true).await
     }
 
+    /// A scan captured in Resolve can arrive after the phase request commits.
+    #[tokio::test]
+    async fn late_resolve_scan_preserves_checking_handoff() -> Result<()> {
+        let mut fixture = resolving_execution(&[]).await?;
+        let broker = &mut fixture.broker;
+        broker.trace.configure(crate::trace::LogLevel::Info)?;
+        let task = broker.task_controller.current()?.unwrap();
+        let execution = broker.current_execution()?.unwrap();
+        let address = crate::turn::test_support::address(&fixture.exchange, "resolve-turn");
+        let scope = address.scope.clone();
+        fixture
+            .exchange
+            .turn
+            .push(crate::turn::Turn::new("resolve".into(), address, 1));
+        let evidence = broker
+            .prepare_execution_control(
+                &execution.id,
+                execution.generation,
+                &task.permit(),
+                ExecutionOperation::Phase(crate::plan::execution::PlanPhaseDone {
+                    phase: crate::plan::PlanPhase::Resolve,
+                    revision: execution.revision,
+                    summary: "Ready for Checking".into(),
+                    verification: None,
+                }),
+                &fixture.exchange,
+            )?
+            .run()
+            .await?;
+        let crate::broker::execution::ExecutionControlStage::Pending(pending) =
+            broker.apply_execution_control(evidence, &mut fixture.exchange)?
+        else {
+            anyhow::bail!("phase completion did not request settlement");
+        };
+        broker
+            .store
+            .record_terminal_request(&broker.session.id, pending.request_id(), &pending)?;
+        let scan = broker.prepare_execution_scan(&execution.id)?.run().await;
+        fixture.exchange.turn.last_mut().unwrap().finish(
+            crate::turn::TurnOutcome::Completed {
+                stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+            },
+            5,
+        )?;
+        let checkpoint = broker.prepare_workspace_capture().run_reserved().await?;
+        broker.settle_execution_phase(*pending, &checkpoint, &mut fixture.exchange)?;
+        let before = broker.task_controller.current()?.unwrap();
+        assert_eq!(before.phase(), crate::task::TaskPhase::Check);
+        assert!(broker.commit_execution_scan(&scope, scan, None)?.is_none());
+        let after = broker.task_controller.current()?.unwrap();
+        assert_eq!(before.revision, after.revision);
+        assert_eq!(before.status(), after.status());
+        assert_eq!(after.phase(), crate::task::TaskPhase::Check);
+        broker.trace.flush()?;
+        let log = std::fs::read_to_string(broker.trace.session_status(&broker.session.id).path)?;
+        let records = log
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        let event = |name| -> Result<Value> {
+            let record = records
+                .iter()
+                .find(|r| r["event"] == name)
+                .context("missing execution diagnostic")?;
+            Ok(crate::trace::inspection_record(record)["payload"].clone())
+        };
+        let committed = event("execution.phase_committed")?;
+        let discarded = event("execution.scan.discarded")?;
+        assert_eq!(committed["operation"], "plan_phase_done");
+        assert_eq!(discarded["disposition"], "task_changed");
+        assert_eq!(discarded["turn_id"], scope.turn_id.as_str());
+        for payload in [&committed, &discarded] {
+            assert_eq!(payload["exchange_id"], fixture.exchange.id);
+            assert_eq!(payload["previous_phase"], "resolve");
+            assert_eq!(payload["current_phase"], "checking");
+            assert_eq!(payload["previous_revision"], task.revision.as_str());
+            assert_eq!(payload["current_revision"], after.revision.as_str());
+        }
+        Ok(())
+    }
+
     async fn phase_completion_case(changed: bool) -> Result<()> {
         let mut fixture = resolving_execution(&[]).await?;
         let address = crate::turn::test_support::address(&fixture.exchange, "phase-native-turn");

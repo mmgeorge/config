@@ -311,15 +311,12 @@ fn interrupt_prioritizes_only_the_selected_steering() -> Result<()> {
         input.apply(operation)?;
     }
     let pending = crate::exchange::command::InputId::new("selected")?;
-    let acknowledged = InputDraft {
-        id: "acknowledged".into(),
-        text: "Already acknowledged".into(),
-        purpose: InputPurpose::User,
-        attachments: Vec::new(),
-        config: None,
-        intent: InputIntent::Auto,
-    };
-    let report = input.stop_and_send_steering("interrupt", None, &[pending], vec![acknowledged])?;
+    let mut exchange = crate::storage::test::running_exchange("original");
+    exchange.pause_for_restart(3)?;
+    let selected = [pending];
+    let report = input.transfer_restart_steering("interrupt", &mut exchange, &selected)?;
+    input.transfer_restart_steering("interrupt", &mut exchange, &selected)?;
+    assert_eq!(exchange.node_list.iter().filter(|node| matches!(node, crate::exchange::ExchangeNode::ExchangeInput { prompt } if prompt.id == "selected" && prompt.adopted_attachments.is_some())).count(), 1);
     let snapshot = report.snapshot.unwrap();
     assert!(!snapshot.suspended);
     assert_eq!(
@@ -328,7 +325,7 @@ fn interrupt_prioritizes_only_the_selected_steering() -> Result<()> {
             .iter()
             .map(|message| message.id.as_str())
             .collect::<Vec<_>>(),
-        ["acknowledged", "selected", "other", "follow-up"]
+        ["other", "follow-up"]
     );
     assert_eq!(snapshot.control_operation_id.as_deref(), Some("interrupt"));
     Ok(())

@@ -1751,6 +1751,44 @@ impl Exchange {
         self.record_input(InputAppend::User, None, None, intent, text, None, now_ms)
     }
 
+    /// Adopt an unsent steer without inventing a native delivery receipt.
+    pub(crate) fn retain_unsent_steer(
+        &mut self,
+        message: &crate::input::InputMessage,
+        attachments: Vec<crate::attachment::InputAttachment>,
+        now_ms: i64,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.is_parked() && message.is_pending_steering(),
+            "steering transfer lost its parked exchange or pending input"
+        );
+        if let Some(row) = self.node_list.iter().find_map(|node| match node {
+            ExchangeNode::ExchangeInput { prompt } if prompt.id == message.id => Some(prompt),
+            _ => None,
+        }) {
+            anyhow::ensure!(
+                row.text == message.text,
+                "steering identity changed content"
+            );
+            return Ok(());
+        }
+        self.node_list.push(ExchangeNode::ExchangeInput {
+            prompt: ExchangeInput {
+                id: message.id.clone(),
+                text: message.text.clone(),
+                created_at_ms: now_ms,
+                intent: InputIntent::user_text(message.text.clone()),
+                question: None,
+                adopted_attachments: Some(attachments),
+                submission_id: None,
+                restarted_submission: None,
+                consumption: InputConsumption::Unconfirmed,
+                follow_up_at_ms: None,
+            },
+        });
+        Ok(())
+    }
+
     /// Retain accepted native input while its original exchange is still settling.
     ///
     /// Acknowledgement proves only that the provider owns the input. Journaled steering therefore
@@ -1952,6 +1990,7 @@ impl Exchange {
             None
         };
         let prompt = ExchangeInput {
+            adopted_attachments: None,
             question,
             intent,
             id: id.unwrap_or_else(|| format!("{}:input:{prompt_ordinal}", self.id)),

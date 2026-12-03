@@ -168,6 +168,7 @@ impl HarnessBroker {
         &self,
         exchange: &Exchange,
         continuation: String,
+        selected: Option<&[crate::exchange::command::InputId]>,
     ) -> Result<ProviderInput> {
         let recorded = match exchange.input_message_id.as_deref() {
             Some(input_message_id) => self
@@ -187,7 +188,7 @@ impl HarnessBroker {
                 exchange.prompt
             )),
         };
-        self.with_restart_steering(exchange, input)
+        self.with_restart_steering(exchange, input, selected)
     }
 
     /// Carry outstanding steers in the next model request without readmitting user messages.
@@ -195,14 +196,47 @@ impl HarnessBroker {
         &self,
         exchange: &Exchange,
         mut input: ProviderInput,
+        selected: Option<&[crate::exchange::command::InputId]>,
     ) -> Result<ProviderInput> {
         let mut steering = Vec::new();
-        let mut attachments = input.attachments().to_vec();
-        for node in &exchange.node_list {
-            let ExchangeNode::ExchangeInput { prompt } = node else {
-                continue;
-            };
-            if prompt.submission_id.is_none()
+        let mut attachments = Vec::new();
+        let mut rows: Vec<_> = exchange
+            .node_list
+            .iter()
+            .filter_map(|node| match node {
+                ExchangeNode::ExchangeInput { prompt } => Some(prompt),
+                _ => None,
+            })
+            .collect();
+        let row_attachments = |prompt: &crate::exchange::ExchangeInput| -> Result<Vec<crate::attachment::InputAttachment>> {
+            if let Some(adopted) = &prompt.adopted_attachments {
+                return Ok(adopted.clone());
+            }
+            Ok(self.submission_store.latest_input(&self.session.id, &prompt.id)?
+                .map(|original| original.attachments().to_vec()).unwrap_or_default())
+        };
+        // A journaled replacement already lists the exact IDs whose attachments
+        // were appended. Strip only that suffix, never equal files in the base.
+        let mut previous = Vec::new();
+        for id in input.turn().restarted_steering_ids() {
+            let row = rows
+                .iter()
+                .find(|row| row.id == id)
+                .context("missing previous steering row")?;
+            previous.extend(row_attachments(row)?);
+        }
+        attachments.extend_from_slice(
+            input
+                .attachments()
+                .strip_suffix(previous.as_slice())
+                .context("previous steering attachments changed")?,
+        );
+        if let Some(ids) = selected {
+            rows.retain(|row| ids.iter().any(|id| id.as_str() == row.id));
+            rows.sort_by_key(|row| ids.iter().position(|id| id.as_str() == row.id));
+        }
+        for prompt in rows {
+            if (prompt.submission_id.is_none() && prompt.adopted_attachments.is_none())
                 || prompt.consumption.is_consumed()
                 || !matches!(
                     &prompt.intent,
@@ -213,12 +247,7 @@ impl HarnessBroker {
             {
                 continue;
             }
-            if let Some(original) = self
-                .submission_store
-                .latest_input(&self.session.id, &prompt.id)?
-            {
-                attachments.extend_from_slice(original.attachments());
-            }
+            attachments.extend(row_attachments(prompt)?);
             steering.push((prompt.id.clone(), prompt.text.clone()));
         }
         input.set_restarted_steering(steering);
@@ -291,12 +320,16 @@ impl HarnessBroker {
         if let Some(task) = self.task_controller.current()?
             && interrupt_pauses(task.status())
         {
-            self.task_controller.change(
+            let paused = self.task_controller.change(
                 &mut self.store,
                 Some(&task.revision),
                 crate::task::TaskChange::Pause,
                 self.clock.now_ms(),
             )?;
+            self.trace.record_info(&self.session.id, "task.paused", &json!({
+                "pause_cause":"user_cancel", "exchange_id":target, "task_id":task.id, "phase":task.phase(),
+                "previous_revision":task.revision, "current_revision":paused.as_ref().map(|task| &task.revision),
+            }));
             events.push(self.event("session_changed", json!({"snapshot":self.snapshot()?}))?);
             // With no exchange to settle, nothing else republishes the live status, and the
             // hand-off it predicted, such as the `Working` that reads until a reserved check run
@@ -358,49 +391,52 @@ impl HarnessBroker {
         }
     }
 
-    /// Capture selected, acknowledged user steering that has yet to be consumed.
-    pub(crate) fn owner_steering_for_interrupt(
+    /// Observe outstanding input before interrupting the selected invocation.
+    pub(crate) fn pending_restart_steering(
         &mut self,
+        scope: &crate::provider::InvocationScope,
+        inputs: &[crate::exchange::command::InputId],
+    ) -> Result<(bool, Vec<SessionEvent>)> {
+        let events = self.drain_session_events()?;
+        let pending = self
+            .store
+            .load_exchange(scope.exchange_id.as_str())?
+            .is_some_and(|exchange| {
+                exchange
+                    .awaiting_inputs()
+                    .any(|row| inputs.iter().any(|id| id.as_str() == row.id))
+            });
+        Ok((pending, events))
+    }
+
+    /// Publish the transfer only after history and the queue have committed together.
+    pub(crate) fn adopt_restart_steering(
+        &mut self,
+        scope: &crate::provider::InvocationScope,
+        queue: &crate::input::SessionInputQueue,
         operation: &crate::exchange::command::CommandId,
         inputs: &[crate::exchange::command::InputId],
-    ) -> Result<(Vec<crate::input::InputDraft>, Vec<SessionEvent>)> {
-        let events = self.drain_session_events()?;
-        let mut steering = Vec::new();
-        if let Some(exchange) = self.owner_current_exchange()? {
-            for prompt in exchange.awaiting_inputs().filter(|prompt| {
-                inputs.iter().any(|id| id.as_str() == prompt.id)
-                    && matches!(
-                        &prompt.intent,
-                        crate::exchange::InputIntent::User {
-                            content: crate::input::UserInputContent::UserText { .. }
-                        }
-                    )
-            }) {
-                let original = self
-                    .submission_store
-                    .latest_input(&self.session.id, &prompt.id)?
-                    .context(
-                        "acknowledged steering input is missing from its submission journal",
-                    )?;
-                let attachments = original
-                    .attachments()
-                    .iter()
-                    .map(|attachment| {
-                        serde_json::to_value(attachment.selection_for_redelivery(&prompt.text)?)
-                            .map_err(Into::into)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                steering.push(crate::input::InputDraft {
-                    id: format!("interrupt-steering:{}:{}", operation.as_str(), prompt.id),
-                    text: prompt.text.clone(),
-                    purpose: crate::input::InputPurpose::User,
-                    attachments,
-                    config: None,
-                    intent: crate::input::InputIntent::Auto,
-                });
-            }
+    ) -> Result<Vec<SessionEvent>> {
+        let mut events = self.drain_session_events()?;
+        let mut exchange = self
+            .store
+            .load_exchange(scope.exchange_id.as_str())?
+            .context("missing interrupted exchange")?;
+        anyhow::ensure!(
+            exchange.is_parked()
+                && exchange
+                    .turn
+                    .last()
+                    .is_some_and(|turn| &turn.provider().scope == scope),
+            "interrupted invocation no longer owns continuation"
+        );
+        let update = queue.transfer_restart_steering(operation.as_str(), &mut exchange, inputs)?;
+        events.push(self.event("input_changed", serde_json::to_value(update)?)?);
+        let patch = self.reconcile_live_interaction(Some(&exchange), None)?;
+        if !patch.is_empty() {
+            events.push(self.event("document_changed", patch.notification())?);
         }
-        Ok((steering, events))
+        Ok(events)
     }
 
     /// Commit explicit cancellation before collecting the retired invocation.
@@ -566,6 +602,12 @@ impl HarnessBroker {
             &task.permit(),
             self.clock.now_ms(),
         )?;
+        if let crate::exchange::command::TaskCommandOutcome::Paused { task: selected } = &outcome {
+            self.trace.record_info(&self.session.id, "task.paused", &json!({
+                "pause_cause":"user_pause", "command_id":id.as_str(), "task_id":selected.id(),
+                "phase":task.phase(), "previous_revision":task.revision, "current_revision":selected.revision(),
+            }));
+        }
         events.push(self.event("session_changed", json!({"snapshot":self.snapshot()?}))?);
         events.extend(self.owner_refresh_idle_status()?);
         Ok(outcome)

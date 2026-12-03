@@ -33,7 +33,7 @@ setup = "fixture-root"
 # Stdio suites: these tests launch the built `forge` executable and talk to it over stdio,
 # because the stdio contract is what they verify. Each pays host process startup.
 [[profile.default.overrides]]
-filter = "package(forge) & (binary(repository_stdio) | binary(harness_broker_stdio))"
+filter = "package(forge) & (binary(repository_stdio) | binary(harness_broker_stdio) | binary(protocol_stdio))"
 slow-timeout = { period = "10s", terminate-after = 1 }
 
 # Git writer suite: the writer's contract is how real Git applies its config, index and worktree

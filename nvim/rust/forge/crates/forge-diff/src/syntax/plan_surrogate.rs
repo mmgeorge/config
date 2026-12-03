@@ -248,15 +248,21 @@ impl PlanSurrogate for Lua {
         }
         let assignment = record.capture("projection.assignment")?;
         let details = records.node.get(&assignment.id())?;
-        let prefix = text
-            .split_once('=')
-            .map_or(text, |(prefix, _)| prefix.trim());
-        if !prefix.contains(',') {
+        let variables = assignment.named_child(0)?;
+        let prefix = &source[node.start_byte()..variables.end_byte()];
+        if variables.named_child_count() == 1 {
             if import.is_some_and(|import| import.origin.is_some()) {
                 return Some(text.into());
             }
             let name = prefix.trim_start_matches("local ").trim();
             if let Some(parameters) = details.capture("projection.parameters") {
+                // Bracket-indexed targets are legal assignments but not Lua function names.
+                if name.contains('[') {
+                    return Some(format!(
+                        "{prefix} = function{} end",
+                        &source[parameters.byte_range()]
+                    ));
+                }
                 let keyword = if prefix.starts_with("local ") {
                     "local "
                 } else {

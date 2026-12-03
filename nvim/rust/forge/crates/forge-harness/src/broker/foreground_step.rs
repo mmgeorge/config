@@ -374,17 +374,14 @@ impl HarnessBroker {
             }
             // A scan is ordinary work that collection's closed effect gate keeps staged. Finalization
             // would then wait on a result that only arrives once the collecting command times out.
-            ForegroundSignal::PlanScan if transaction.collection.is_some() => {
+            ForegroundSignal::PlanScan if transaction.plan_scan_hold().is_some() => {
                 Ok(ForegroundAction::Wait)
             }
             ForegroundSignal::PlanScan => Ok(ForegroundAction::Effect(
                 self.prepare_foreground_scan(transaction)?,
             )),
             ForegroundSignal::PlanScanned(result) => {
-                let applied = self.apply_foreground_scan(transaction, (*result)?)?;
-                Ok(ForegroundAction::Effect(ForegroundJob::Publication(
-                    self.prepare_provider_delivery(applied)?,
-                )))
+                self.apply_foreground_scan(transaction, *result)
             }
             ForegroundSignal::CollectionStarted(disposition) => {
                 admission.begin_owner_collection(disposition)?;

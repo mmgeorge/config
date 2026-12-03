@@ -2144,6 +2144,7 @@ T["file_revision"] = function()
         metadata = { target = {}, decoration = {}, editable_region = {}, visible_decoration = {} } } } } })
   end)
 
+  vim.wo.number, vim.wo.relativenumber = true, true
   local status_state = forge.open()
   wait_until(function()
     return status_state.replica and buffer.find_row(status_state.replica.buffer, "Unstaged changes (2)") ~= nil
@@ -2196,12 +2197,17 @@ T["file_revision"] = function()
   assert_revision_buffer("ForgeFileRevision://c.txt@abc1234", "old c.txt")
   -- ── added lines still jump to the working-tree file ────────────────────────
   vim.api.nvim_win_set_buf(0, status_buf)
+  MiniTest.expect.equality({ vim.wo.number, vim.wo.relativenumber }, { false, false })
+  vim.api.nvim_create_autocmd("BufWinEnter", { pattern = "a.txt", once = true, callback = function()
+    vim.opt_local.number = false
+  end })
   vim.api.nvim_win_set_cursor(0, { row_containing(status_buf, "NEW a.txt"), 0 })
   keymap.invoke("<CR>", { buffer = status_buf })
   wait_until(function()
     return vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf()):find("a.txt", 1, true) ~= nil
       and vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf()):find("ForgeFileRevision", 1, true) == nil
   end, "open on added line did not edit the working-tree file")
+  MiniTest.expect.equality({ vim.wo.number, vim.wo.relativenumber }, { false, true })
   -- ── failed base lookup falls back to the working-tree jump ─────────────────
   vim.api.nvim_win_set_buf(0, status_buf)
   vim.api.nvim_win_set_cursor(0, { row_containing(status_buf, "b.txt +1 -1"), 0 })
@@ -2213,6 +2219,7 @@ T["file_revision"] = function()
     local name = vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf())
     return name:find("b.txt", 1, true) ~= nil and name:find("ForgeFileRevision", 1, true) == nil
   end, "failed base lookup did not fall back to the working-tree file")
+  MiniTest.expect.equality({ vim.wo.number, vim.wo.relativenumber }, { true, true })
   -- ── :ForgeFileRevision entry point names the buffer with the short sha ───────
   forge.open_file_revision(root .. "/a.txt", "feature")
   wait_until(function()

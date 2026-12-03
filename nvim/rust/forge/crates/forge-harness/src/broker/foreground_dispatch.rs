@@ -857,6 +857,7 @@ impl HarnessBroker {
         &mut self,
         selected: &crate::provider::ExchangeId,
         text: String,
+        steering: Option<&[crate::exchange::command::InputId]>,
         sink: publication::SessionUpdateSink,
     ) -> Result<Option<TurnTransaction>> {
         anyhow::ensure!(
@@ -872,7 +873,7 @@ impl HarnessBroker {
                 params: json!({"text":text.clone()}),
             };
             let mut dispatch = self.begin_foreground_dispatch(request, sink)?;
-            let resume = self.prepare_selected_continuation(selected, text)?;
+            let resume = self.prepare_selected_continuation(selected, text, steering)?;
             let TurnTransaction::Admitting(admission) = &mut dispatch else {
                 unreachable!()
             };

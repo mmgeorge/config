@@ -66,7 +66,7 @@ function HarnessSnapshot.apply(state, result)
       state.question_saving, state.question_failure = nil, nil
     end
     state.restore_applying, state.activity = nil, nil
-    state.stop_request_id, state.cleanup_notice = nil, nil
+    state.stop_request_id, state.steering_interrupt_id, state.cleanup_notice = nil, nil, nil
     if state.presentation and state.presentation.transcript then
       state.presentation.status_view:resize()
     end

@@ -499,6 +499,7 @@ impl InputDeliveryRun {
                                         .as_ref()
                                         .expect("resumed compaction retains its selected exchange"),
                                     prompt,
+                                    None,
                                     publication,
                                 )
                                 .map_err(OperationFailure::Domain)?

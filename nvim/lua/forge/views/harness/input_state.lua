@@ -118,11 +118,9 @@ end
 -- after a cancellation and for every steer. An automatic submission from this view therefore awaits
 -- its claim undrawn, in `awaiting_claim`, until the notice delay shows that it waits, unless a
 -- running turn will take it as steering: `M.perform` lists that one under steering from the start.
--- The queue draws
--- every other unsettled message: one the user queued, one that failed or is reserved for an edit,
--- any message while the queue is paused, and messages another view submitted. Input the host
--- produces for a task, such as its planning or continuation input, is claimed as promptly as an
--- automatic submission, so `render` enters it in `awaiting_claim` too. An unanswered
+-- The queue draws other unsettled user messages: one the user queued, one that failed or is
+-- reserved for an edit, any user message while the queue is paused, and messages another view
+-- submitted. An unanswered
 -- draft ignores a pause, because the host resumes the queue when it admits an automatic one.
 local function waits_in_queue(input, entry)
   if input.follow_up[entry.id] or not input.awaiting_claim[entry.id] then return true end
@@ -130,7 +128,7 @@ local function waits_in_queue(input, entry)
   return entry.error ~= nil or entry.reservation ~= nil or input.suspended or entry.delivery ~= "queued"
 end
 
--- Place every unsettled message in exactly one list, moving it only forward.
+-- Place unsettled user messages in the editor lists without exposing host scheduling entries.
 --
 -- An automatic submission that a running turn will take is listed in `pending_steer` from the
 -- moment it is submitted, because the host steers it into that turn once the provider can take
@@ -184,7 +182,9 @@ local function render(state)
   if not (input.running_steer and require("forge.views.harness.activity").busy(state)) then input.running_steer = {} end
   for _, entry in ipairs(input.confirmed) do
     known[entry.id] = true
-    if entry.delivery == "accepted" then
+    if host_produced(entry) then
+      place(entry, nil)
+    elseif entry.delivery == "accepted" then
       if input.running_steer[entry.id] and not input.removing[entry.id] then place(entry, steering) end
     else
       local destination
@@ -199,11 +199,6 @@ local function render(state)
       elseif entry.resend_unsettled == true then
         destination = nil
       else
-        if host_produced(entry) and entry.delivery == "queued" and not input.follow_up[entry.id]
-          and not input.awaiting_claim[entry.id] then
-          input.awaiting_claim[entry.id] = true
-          notice_overdue(state, input, entry.id)
-        end
         destination = unclaimed_destination(entry)
       end
       place(entry, destination)

@@ -1416,7 +1416,8 @@ T["queue_clear_discards_waiting_and_failed_follow_ups"] = function()
     eq(spec.params.control_revision, 4)
   end
   eq(vim.tbl_map(function(entry) return entry.id end, state.input.drafts), { "pending" })
-  eq(vim.tbl_map(function(entry) return entry.id end, state.queue), { "continuation", "pending" })
+  eq(vim.tbl_map(function(entry) return entry.id end, state.queue), { "pending" })
+  eq(vim.iter(state.input.confirmed):any(function(entry) return entry.id == "continuation" end), true)
   eq(state.input.suspended, true)
 end
 

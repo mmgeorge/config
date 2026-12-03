@@ -1,7 +1,7 @@
 use std::process::{ExitStatus, Stdio};
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 struct HostProcess {
     process: tokio::process::Child,
@@ -16,7 +16,7 @@ impl HostProcess {
         let mut process = tokio::process::Command::new(env!("CARGO_BIN_EXE_forge"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::inherit())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
@@ -102,7 +102,7 @@ impl HostProcess {
         }
     }
 
-    async fn finish(mut self) -> (Vec<Value>, ExitStatus, String) {
+    async fn finish(mut self) -> (Vec<Value>, ExitStatus) {
         self.input.take();
         let mut messages = Vec::new();
         loop {
@@ -115,15 +115,7 @@ impl HostProcess {
             messages.push(serde_json::from_slice(&frame).unwrap());
         }
         let status = self.process.wait().await.unwrap();
-        let mut error = String::new();
-        self.process
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut error)
-            .await
-            .unwrap();
-        (messages, status, error)
+        (messages, status)
     }
 }
 
@@ -131,11 +123,20 @@ impl HostProcess {
 async fn eof_cancels_active_producers_before_waiting_for_output_drainage() {
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let mut host = HostProcess::start().await;
-    host.start_blocked_request(workspace.path(), data.path())
-        .await;
-    let (messages, status, error) = host.finish().await;
-    assert!(status.success(), "{error}");
+    let deadline = std::time::Duration::from_secs(3);
+    let mut host = tokio::time::timeout(deadline, HostProcess::start())
+        .await
+        .expect("host did not acknowledge initialization");
+    tokio::time::timeout(
+        deadline,
+        host.start_blocked_request(workspace.path(), data.path()),
+    )
+    .await
+    .expect("host did not acknowledge the request behind the blocked producer");
+    let (messages, status) = tokio::time::timeout(deadline, host.finish())
+        .await
+        .expect("host did not drain output after EOF");
+    assert!(status.success(), "{status}");
     let cancelled = messages
         .iter()
         .find(|message| message["id"].as_u64() == Some(3))

@@ -41,6 +41,11 @@ Each syntax snapshot caches its complete root declaration list. Parsers and curs
 
 `PlanSurrogate` supplies grammar-specific repairs for body-free signatures and the coordinate-preserving Rust public macro substitution. It also synthesizes Lua function signatures and qualified table members from captured source nodes.
 
+Lua functions assigned to bracket-indexed keys keep their assignment syntax in
+the plan. For example, `T["Interrupt"] = function(key) end` preserves the key
+and parameters without the implementation. Lua does not allow bracketed keys
+after the `function` keyword in a named declaration.
+
 The Rust navigation boundary uses one-based lines and zero-based UTF-8 byte columns. The Lua adapter converts columns to each client's position encoding, and source digests guard both directions. An LSP result describes current project source, and cannot prove that a changed virtual signature type-checks.
 
 ## Syntax analysis

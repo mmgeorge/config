@@ -164,21 +164,6 @@ impl Attachment {
 }
 
 impl InputAttachment {
-    /// Recover the visible selection for an acknowledged steering message sent in a new turn.
-    pub(crate) fn selection_for_redelivery(&self, text: &str) -> Result<AttachmentSelection> {
-        let start = text
-            .find(self.label.as_str())
-            .context("steering attachment label is missing")?;
-        Ok(AttachmentSelection {
-            id: crate::plan::digest(&serde_json::to_vec(&self.attachment)?),
-            label: self.label.clone(),
-            name: self.attachment.name.clone(),
-            media_type: self.attachment.media_type.clone(),
-            start,
-            end: start + self.label.len(),
-        })
-    }
-
     /// Prepare admitted file contents and context for a provider-neutral request.
     pub(crate) fn prepare(
         &self,
@@ -259,30 +244,35 @@ pub(crate) async fn resolve_input(root: &Path, params: &Value) -> Result<Vec<Inp
         return Ok(Vec::new());
     }
     let root = root.to_owned();
-    tokio::task::spawn_blocking(move || {
-        selected
-            .into_iter()
-            .map(|selected| {
-                ensure!(
-                    !selected.label.contains(['\n', '\r']) && !selected.label.is_empty(),
-                    "attachment label is invalid"
-                );
-                let attachment = Attachment::load(&root, &selected.id)?;
-                ensure!(
-                    attachment.name == selected.name
-                        && attachment.media_type == selected.media_type,
-                    "attachment selection does not match retained metadata"
-                );
-                Ok(InputAttachment {
-                    label: selected.label,
-                    attachment,
-                    root: root.clone(),
-                })
+    tokio::task::spawn_blocking(move || resolve_selections(&root, selected))
+        .await
+        .context("attachment admission worker failed")?
+}
+
+/// Resolve explicit selections against the retained attachment objects.
+pub(crate) fn resolve_selections(
+    root: &Path,
+    selected: Vec<AttachmentSelection>,
+) -> Result<Vec<InputAttachment>> {
+    selected
+        .into_iter()
+        .map(|selected| {
+            ensure!(
+                !selected.label.contains(['\n', '\r']) && !selected.label.is_empty(),
+                "attachment label is invalid"
+            );
+            let attachment = Attachment::load(root, &selected.id)?;
+            ensure!(
+                attachment.name == selected.name && attachment.media_type == selected.media_type,
+                "attachment selection does not match retained metadata"
+            );
+            Ok(InputAttachment {
+                label: selected.label,
+                attachment,
+                root: root.to_owned(),
             })
-            .collect()
-    })
-    .await
-    .context("attachment admission worker failed")?
+        })
+        .collect()
 }
 
 fn media_type(source: &Path) -> Result<String> {

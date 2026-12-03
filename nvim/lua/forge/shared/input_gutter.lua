@@ -17,7 +17,7 @@ local function release(state, window)
   if previous and vim.api.nvim_win_is_valid(window) then
     for option, value in pairs(previous) do
       local applied = option == "statuscolumn" and state.statuscolumn or presentation[option]
-      if vim.wo[window][option] == applied then vim.wo[window][option] = value end
+      if vim.wo[window][option] == applied then vim.wo[window][0][option] = value end
     end
   end
   state.window[window] = nil
@@ -30,11 +30,11 @@ local function attach(state, window)
     local current = vim.wo[window][option]
     previous[option] = current
     if current == value and state.baseline then previous[option] = state.baseline[option] end
-    vim.wo[window][option] = value
+    vim.wo[window][0][option] = value
   end
   local current = vim.wo[window].statuscolumn
   previous.statuscolumn = current == state.statuscolumn and state.baseline and state.baseline.statuscolumn or current
-  vim.wo[window].statuscolumn = state.statuscolumn
+  vim.wo[window][0].statuscolumn = state.statuscolumn
   state.baseline = state.baseline or previous
   state.window[window] = previous
 end
@@ -53,7 +53,7 @@ function M.apply(window, highlight)
     state.statuscolumn = column
     for displayed in pairs(state.window) do
       if vim.api.nvim_win_is_valid(displayed) and vim.api.nvim_win_get_buf(displayed) == buffer then
-        vim.wo[displayed].statuscolumn = column
+        vim.wo[displayed][0].statuscolumn = column
       end
     end
   end

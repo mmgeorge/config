@@ -334,11 +334,7 @@ T["unanswered_submission_surfaces_after_the_notice_delay"] = function()
   eq(#state.queue, 1)
 end
 
--- The host produces a task's planning and continuation input itself, and an idle owner claims it
--- at once; drawing it as a queued follow-up flashed a row for the moment before that claim. Such
--- input waits out the notice delay like this view's own submissions, while input another view
--- submitted, and everything in a paused queue, still shows at once.
-T["host_produced_input_surfaces_only_after_the_notice_delay"] = function()
+T["host_produced_input_never_appears_in_the_user_queue"] = function()
   local deferred = dofile("nvim/lua/forge/tests/support/deferred.lua")
   local fixture = placement_fixture("host-produced-input", "idle")
   local state, input = fixture.state, fixture.input
@@ -362,25 +358,29 @@ T["host_produced_input_surfaces_only_after_the_notice_delay"] = function()
   timers.fire(input.submission_notice_delay_ms)
   for _, render in ipairs(fixture.renders) do eq(render.queue + render.handoff, 0) end
 
-  -- Unclaimed past the delay, it shows as waiting.
-  local continuation = { id = "task-input:continue", text = "Continue the plan", revision = 1, delivery = "queued",
+  local continuation = { id = "task-input:continue", text = "Goal continued", revision = 1, delivery = "queued",
     intent = "auto", purpose = { kind = "task_continuation", revision = "plan", id = "continue",
       completed_turn_id = "turn", reason = "budget" } }
   publish(continuation)
   eq(#state.queue, 0)
-  eq(timers.fire(input.submission_notice_delay_ms), 1)
-  eq(#state.queue, 1)
+  timers.fire(input.submission_notice_delay_ms)
+  eq(#state.queue, 0)
+  eq(#state.pending_submit, 0)
 
-  -- Another view's submission and a paused queue's task input both show at once.
+  -- The user message stays visible while Forge claims its continuation.
   local foreign = { id = "other-view", text = "From another tab", revision = 1, delivery = "queued",
     intent = "auto", purpose = { kind = "user" } }
   publish(foreign)
-  eq(#state.queue, 2)
-  local paused = { id = "task-input:paused", text = "Resume the plan", revision = 1, delivery = "queued",
-    intent = "auto", purpose = { kind = "task_continuation", revision = "plan", id = "paused",
-      completed_turn_id = "turn", reason = "paused" } }
-  publish(paused, true)
-  eq(#state.queue, 3)
+  for _, delivery in ipairs({ "queued", "delivering", "failed", "accepted" }) do
+    continuation.revision = continuation.revision + 1
+    continuation.delivery = delivery
+    continuation.route = delivery == "delivering" and "turn" or nil
+    publish(continuation, true)
+    eq(vim.tbl_map(function(entry) return entry.id end, state.queue), { foreign.id })
+    eq(#state.pending_handoff, 0)
+    eq(#state.pending_steer, 0)
+  end
+  eq(#state.input.confirmed, 3)
 end
 
 T["submission_after_a_cancellation_never_renders_a_queue_row"] = function()

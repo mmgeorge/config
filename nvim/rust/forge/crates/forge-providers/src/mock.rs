@@ -3055,7 +3055,19 @@ async fn run_prompt_inner(
             .map(|attachment| attachment.context.clone()),
     );
     prompt_parts.push(render_turn(&request.input));
+    if request.input.user_input().is_some()
+        && request.input.restarted_steering_ids().next().is_some()
+    {
+        prompt_parts.push(forge_provider_api::forge::input_block(&request.input));
+    }
     let prompt = prompt_parts.join("\n\n");
+    // A leading collection barrier also applies when the prompt is interrupted
+    // during the initial response hold, before any response steps execute.
+    if let Some(TestPromptStep::CollectionBarrier { id }) =
+        script.as_ref().and_then(|script| script.steps.first())
+    {
+        *session.collection_barrier.lock().await = Some(id.clone());
+    }
     let hold = tokio::select! {
         result = control.arrive(&owner, request.execution, prompt.clone()) => result,
         _ = cancelled.wait_for(|value| *value) => Err(ProviderError::Cancelled),

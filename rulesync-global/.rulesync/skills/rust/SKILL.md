@@ -12,7 +12,8 @@ description: >-
 ## Required conventions
 
 - **Validate once:** Keep validated fields private and enforce invariants in fallible constructors or `TryFrom` (routing deserialization through `#[serde(try_from = "...")]` or Facet's proxy). Use newtypes or standard types (`Duration`, `PathBuf`, `NonZero*`) for confusable primitives, `Option` instead of sentinels, and `From`/`TryFrom` instead of lossy `as` casts.
-- **Enums over strings:** Treat `String` or `&str` for a finite set of cases as a code smell. Use exhaustive enums for closed cases, choices, states, and boundary contracts instead of `kind: String`, `bool` parameters, `serde_json::Value`, or co-dependent `Option`s, boxing large variants when `clippy::large_enum_variant` fires. Parse external protocols inside the receiving adapter, separating provider observations, internal state, and wire notifications, and modeling open external vocabularies with `Missing` and `Unknown(raw)`.
+- **Enums over strings:** Treat `String` or `&str` for a finite set of cases as a code smell. Use exhaustive enums for closed cases, choices, states, and boundary contracts instead of `kind: String`, `bool` parameters, `serde_json::Value`, or co-dependent `Option`s, boxing large variants when `clippy::large_enum_variant` fires. Parse external protocols inside the receiving adapter, separating provider observations, internal state, and wire notifications. Preserve unrecognized values in an `Unknown(raw)` variant when callers need them.
+- **Optional results:** Use `Option<T>` for presence or absence, and `Result<Option<T>, E>` for a fallible lookup or parse. Use `Ok(None)` when no declaration was found and `Err` when a declaration was rejected, including when the caller can report the rejection as a warning. Do not invent a `Missing` / `Parsed(T)` / `Rejected(E)` enum or nest another `Result` to represent the same cases.
 - **Exhaustive matching and conversions:** Match crate-owned enums without `_`, and destructure structs completely instead of using `..Default::default()`.
 - **Ownership and lifetimes:** Consume `self` to enforce call order, tie acquire/release pairs to `Drop` guards, prefer generics or associated types over `dyn Trait` downcasting, and reserve `expect` for invariants types cannot express.
 - **Protect mutable state:** Keep mutable fields and interior mutability (`RefMut`, lock guards) private, expose `&[T]`, `&str`, or iterators for reads, combine check-then-act, and finish every fallible step before mutating `self`. Never add `Deref<Target = str>`, `PartialEq<&str>`, or `AsRef<str>` escape hatches on typed values.
@@ -22,6 +23,7 @@ description: >-
 
 ## Naming
 
+- **Imports:** Use the shortest unambiguous name. Import and use `Result` directly if only one `Result` type is needed and the name is unambiguous. If both formatting and I/O results are needed, import `std::{fmt, io}` and use `fmt::Result` and `io::Result`. Add more path segments only when needed to avoid collisions or shadowing, rather than renaming imports with `use ... as ...`.
 - **Methods:** Use `noun_verb` (`source_get`, `source_remove`), omitting the noun when the receiver makes the target clear (`get`, `get_mut`). Put context parameters first after the receiver.
 - **Types and fields:** Name fields by contents (`sources`, `assets`, never `data`), name monotonic counts `<domain>_count`, and skip single-caller `with_*` constructors or `Typed` prefixes.
 

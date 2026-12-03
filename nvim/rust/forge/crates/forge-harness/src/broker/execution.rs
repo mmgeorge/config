@@ -7,7 +7,6 @@ use crate::plan::{PlanExecutionPromptKind, PlanExecutionRecord, PlanExecutionSta
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 
 /// Explain the reduced progress evidence when no repository baseline exists.
 pub(super) const CHECKPOINT_WARNING: &str =
@@ -176,14 +175,25 @@ pub(crate) struct ExecutionScanJob {
     execution: PlanExecutionRecord,
     design: crate::plan::DeclarationDesign,
     workspace: PathBuf,
-    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Retain the task permit alongside a completed scan until its broker commit.
 pub(crate) struct ExecutionScanResult {
     permit: crate::task::TaskPermit,
-    execution: PlanExecutionRecord,
-    progress: SemanticProgress,
+    execution_id: String,
+    phase: crate::plan::PlanPhase,
+    progress: Result<SemanticProgress>,
+}
+
+/// Identify why a periodic progress observation no longer owns a publication.
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ScanDiscard {
+    TaskChanged,
+    PhasePending,
+    TurnFinishing,
+    Collecting,
+    RevisionReview,
 }
 
 /// Own workspace checkpoint inputs for an unlocked capture.
@@ -394,29 +404,27 @@ impl ExecutionConformanceJob {
 
 impl ExecutionScanJob {
     /// Scan immutable inputs without holding the broker or its task-store locks.
-    pub(super) async fn run(self) -> Result<ExecutionScanResult> {
+    pub(super) async fn run(self) -> ExecutionScanResult {
         let Self {
             permit,
             execution,
             design,
             workspace,
-            cancelled,
         } = self;
         let progress = if execution.phase == crate::plan::PlanPhase::Verify {
             tokio::task::spawn_blocking(move || SemanticProgress::scan(&design, &workspace))
-                .await??
+                .await
+                .context("execution scan worker failed")
+                .and_then(|result| result)
         } else {
-            SemanticProgress::default()
+            Ok(SemanticProgress::default())
         };
-        anyhow::ensure!(
-            !cancelled.load(Ordering::Acquire),
-            "execution interrupted during semantic comparison"
-        );
-        Ok(ExecutionScanResult {
+        ExecutionScanResult {
             permit,
-            execution,
+            execution_id: execution.id,
+            phase: execution.phase,
             progress,
-        })
+        }
     }
 }
 
@@ -605,35 +613,82 @@ impl HarnessBroker {
             execution,
             design,
             workspace: PathBuf::from(&self.session.workspace),
-            cancelled: self.turn_cancellation.requested_flag(),
         })
     }
 
     /// Commit a completed scan only if its captured task permit is still current.
-    pub(super) fn commit_execution_scan(&mut self, result: ExecutionScanResult) -> Result<Value> {
+    pub(super) fn commit_execution_scan(
+        &mut self,
+        scope: &crate::provider::InvocationScope,
+        result: ExecutionScanResult,
+        hold: Option<ScanDiscard>,
+    ) -> Result<Option<Value>> {
         let ExecutionScanResult {
             permit,
-            mut execution,
+            execution_id,
+            phase,
             progress,
         } = result;
-        permit.validate(self.task_controller.current()?.as_ref())?;
+        let current = self.task_controller.current()?;
+        let scan_ok = progress.is_ok();
+        let discarded = |broker: &Self, cause: ScanDiscard, current: Option<&crate::task::Task>| {
+            broker.trace.record_info(&broker.session.id, "execution.scan.discarded", &json!({
+                "disposition": cause, "exchange_id":scope.exchange_id, "turn_id":scope.turn_id,
+                "execution_id":execution_id, "task_id":permit.task_id(),
+                "previous_revision":permit.revision(), "current_revision":current.map(|task| &task.revision),
+                "previous_phase":phase, "current_phase":current.and_then(|task| match &task.workflow {
+                    crate::task::WorkflowSnapshot::Execute { execution } => Some(execution.record.phase),
+                    _ => None,
+                }),
+                "current_task_id":current.map(|task| &task.id), "success":scan_ok,
+            }));
+        };
+        let stale = permit.validate(current.as_ref()).is_err();
+        if let Some(cause) = stale
+            .then_some(ScanDiscard::TaskChanged)
+            .or(hold)
+            .or_else(|| {
+                self.turn_cancellation
+                    .is_requested()
+                    .then_some(ScanDiscard::Collecting)
+            })
+        {
+            discarded(self, cause, current.as_ref());
+            return Ok(None);
+        }
+        let current = current.context("execution scan has no task")?;
+        let crate::task::WorkflowSnapshot::Execute { execution } = &current.workflow else {
+            anyhow::bail!("execution scan requires an execution task");
+        };
         anyhow::ensure!(
-            !self.turn_cancellation.is_requested(),
-            "execution interrupted during semantic comparison"
+            execution.record.id == execution_id,
+            "scan does not belong to current execution"
         );
-        execution.progress = progress;
+        // A periodic scan owns only progress, not the other fields captured before it ran.
+        let mut execution = execution.record.clone();
+        execution.progress = progress?;
         if execution.baseline_checkpoint.is_none() {
             execution.progress.warning.push(CHECKPOINT_WARNING.into());
         }
-        self.task_controller.apply(
+        if let Err(error) = self.task_controller.apply(
             &mut self.store,
             &permit,
             crate::task::TaskEvent::ExecutionUpdated(Box::new(execution.clone())),
             self.clock.now_ms(),
-        )?;
-        Ok(
+        ) {
+            if !error.is::<crate::task::StaleTask>() {
+                return Err(error);
+            }
+            discarded(
+                self,
+                ScanDiscard::TaskChanged,
+                self.task_controller.current()?.as_ref(),
+            );
+            return Ok(None);
+        }
+        Ok(Some(
             json!({"execution_id":execution.id,"phase":execution.phase,"revision":execution.revision,"progress":execution.progress}),
-        )
+        ))
     }
 
     /// Capture the control authority and all inputs needed by its unlocked evidence job.
@@ -1466,13 +1521,23 @@ impl HarnessBroker {
                     }
                 },
                 title,
-                terminal_request: phase_completion.then_some(request_id),
+                terminal_request: phase_completion.then(|| request_id.clone()),
             },
             now_ms,
         )?;
         execution = settled.record;
         let interaction = settled.exchange;
         *current_interaction = interaction;
+        if phase_completion {
+            let task = self.task_controller.current()?;
+            self.trace.record_info(&self.session.id, "execution.phase_committed", &json!({
+                "operation":"plan_phase_done", "request_id":request_id, "task_id":permit.task_id(),
+                "exchange_id":current_interaction.id, "execution_id":execution.id,
+                "previous_revision":permit.revision(), "current_revision":task.as_ref().map(|t| &t.revision),
+                "previous_phase":current.phase, "current_phase":execution.phase, "state":execution.state,
+                "generation":execution.generation,
+            }));
+        }
         if !phase_completion && execution.state == crate::plan::PlanExecutionState::Active {
             return self.revision_review_response(&execution_id);
         }

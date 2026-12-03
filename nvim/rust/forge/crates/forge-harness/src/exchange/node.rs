@@ -201,6 +201,9 @@ impl InputIntent {
 /// Retains acknowledged user input in exchange order.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ExchangeInput {
+    /// Retained attachments of a queue-only steer adopted before native dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) adopted_attachments: Option<Vec<crate::attachment::InputAttachment>>,
     #[serde(default)]
     pub question: Option<QuestionInput>,
     pub intent: InputIntent,

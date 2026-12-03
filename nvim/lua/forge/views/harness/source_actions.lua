@@ -57,8 +57,6 @@ function M.open_link(workspace, destination)
   end
   local window, origin = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
   local pinned = vim.wo[window].winfixbuf
-  local presentation = require("forge.window_presentation")
-  local inherited = presentation.capture_inheritance(window)
   vim.cmd("normal! m'")
   vim.wo[window].winfixbuf = false
   local opened, failure = pcall(vim.api.nvim_cmd, {
@@ -80,7 +78,6 @@ function M.open_link(workspace, destination)
   else
     vim.wo[window].winfixbuf = pinned
   end
-  presentation.restore_inheritance(window, inherited)
   local target_line = math.max(1, math.min(tonumber(line) or 1, vim.api.nvim_buf_line_count(0)))
   vim.api.nvim_win_set_cursor(window, { target_line, 0 })
 end

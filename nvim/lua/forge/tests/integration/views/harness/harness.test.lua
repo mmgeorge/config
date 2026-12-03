@@ -14,6 +14,22 @@ local check_tool_path = vim.fs.normalize(vim.fn.fnamemodify("nvim/lua/forge/test
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["source_opened_from_transcript_or_composer_keeps_editor_gutter"] = function()
+  local root = temp.directory("harness-gutter")
+  vim.wo.number, vim.wo.relativenumber, vim.wo.statuscolumn = true, true, "%l "
+  local _, transcript, _, composer = require("forge.views.harness.layout").open("gutter")
+  for _, window in ipairs({ transcript, composer }) do
+    vim.api.nvim_set_current_win(window)
+    eq({ vim.wo.number, vim.wo.relativenumber }, { false, false })
+    local file = window == transcript and "transcript.lua" or "composer.lua"
+    vim.fn.writefile({ "return true" }, root .. "/" .. file)
+    require("forge.views.harness.source_actions").open_file(root, { path = file })
+    eq(vim.fn.expand("%:t"), file)
+    eq({ vim.wo.number, vim.wo.relativenumber, vim.wo.statuscolumn }, { true, true, "%l " })
+    vim.cmd.tabclose()
+  end
+end
+
 T["at_completion_searches_files_and_directories_without_git"] = function()
   local errors = notify.capture({ min_level = vim.log.levels.ERROR })
   local root = temp.directory("completion")
@@ -5946,9 +5962,11 @@ end
 -- requires-forge-host
 T["interrupt_sends_acknowledged_steering_before_queued_follow_ups"] = function()
   local workspace = temp.directory("interrupt-steering")
+  vim.fn.writefile({ vim.json.encode({ checks = vim.empty_dict() }) }, workspace .. "/.forge.json")
   host.start({ config = true })
   local mock_provider = dofile("nvim/lua/forge/tests/support/mock_provider.lua")
-  vim.cmd.lcd(workspace)
+  local diagnostics = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+  vim.fn.chdir(workspace)
   require("forge").setup({ diff_logging = false, harness = { provider = "mock" } })
   require("forge.views.harness").open()
   local state = require("forge.session").harness
@@ -5959,11 +5977,20 @@ T["interrupt_sends_acknowledged_steering_before_queued_follow_ups"] = function()
   end
   wait_until(function()
     return state.ready and state.session and state.presentation and state.presentation.ready
-  end, "Harness did not start")
+  end, "Harness did not start", { timeout_ms = 10000, errors = diagnostics })
   local first = mock_provider.hold(state.session.id)
   buffer.set(state.composer_buf, { "Wait on the first turn" })
   controller.submit()
   eq(first:wait().prompt, "Wait on the first turn")
+  local function exchanges()
+    local done, result, failure
+    require("forge.client").request({ session_id = state.session.id, method = "session.exchange.list", params = {} },
+      function(value, error) done, result, failure = true, value, error end)
+    wait_until(function() return done end, "exchange list did not arrive")
+    eq(failure, nil)
+    return result
+  end
+  local original = exchanges()[1].id
   eq(status_text():find("<C-i> interrupt", 1, true), nil)
 
   buffer.set(state.composer_buf, { "Ordinary follow-up" })
@@ -5975,10 +6002,37 @@ T["interrupt_sends_acknowledged_steering_before_queued_follow_ups"] = function()
     return #state.pending_steer == 0 and status:find("Steering active turn", 1, true)
       and status:find("<C-i> interrupt", 1, true) and status:find("<C-c> cancel", 1, true)
   end, "acknowledged steering did not offer Interrupt")
+  buffer.set(state.composer_buf, { "Then apply this clarification" })
+  controller.steer_submit()
+  wait_until(function()
+    return #state.pending_steer == 0 and status_text():find("Then apply this clarification", 1, true)
+  end, "the second steer did not reach the status view")
+  buffer.set(state.composer_buf, { "Keep my unsent draft" })
 
   local next_turn = mock_provider.hold(state.session.id)
   keymap.invoke("<C-i>", { window = state.composer_win })
-  eq(next_turn:wait().prompt, "Prioritize this steer")
+  local replacement = next_turn:wait().prompt
+  eq(replacement:find("Wait on the first turn", 1, true) ~= nil, true)
+  local first_at = assert(replacement:find("Prioritize this steer", 1, true))
+  local second_at = assert(replacement:find("Then apply this clarification", 1, true))
+  eq(first_at < second_at, true)
+  eq(select(2, replacement:gsub("<steering_message>", "")), 2)
+  eq(buffer.text(state.composer_buf), "Keep my unsent draft")
+  -- The provider reaches its barrier before the host necessarily saves its start event.
+  local history
+  wait_until(function()
+    history = exchanges()
+    return #history ~= 1 or #history[1].turn == 2
+  end, "replacement invocation did not reach history", { context = function() return vim.inspect(history) end })
+  eq(#history, 1)
+  eq(history[1].id, original)
+  eq(history[1].state, "running")
+  eq(#history[1].turn, 2)
+  local steers = {}
+  for _, node in ipairs(history[1].node_list) do
+    if node.kind == "exchange_input" then steers[#steers + 1] = node.prompt.text end
+  end
+  eq(steers, { "Prioritize this steer", "Then apply this clarification" })
   wait_until(function()
     return not status_text():find("<C-i> interrupt", 1, true)
       and vim.iter(state.queue):any(function(entry) return entry.text == "Ordinary follow-up" end)
@@ -5986,6 +6040,55 @@ T["interrupt_sends_acknowledged_steering_before_queued_follow_ups"] = function()
 
   keymap.invoke("<C-c>", { window = state.composer_win })
   wait_until(function() return state.input and state.input.suspended end, "Cancel did not pause the queue")
+  eq(host.stop(), true)
+end
+
+-- requires-forge-host
+T["cancel_during_steering_restart_prevents_replacement"] = function()
+  local workspace = temp.directory("cancel-steering-restart")
+  vim.fn.writefile({ vim.json.encode({ checks = vim.empty_dict() }) }, workspace .. "/.forge.json")
+  local client = host.start({ config = true }).client
+  local mock_provider = dofile("nvim/lua/forge/tests/support/mock_provider.lua")
+  local diagnostics = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+  vim.fn.chdir(workspace)
+  require("forge").setup({ harness = { provider = "mock" } })
+  require("forge.views.harness").open()
+  local state = require("forge.session").harness
+  local controller = require("forge.views.harness.controller")
+  wait_until(function() return state.ready and state.presentation and state.presentation.ready end, "session did not open",
+    { timeout_ms = 10000, errors = diagnostics })
+  local function rpc(method, params)
+    local done, result, failure
+    client.request({ session_id = state.session.id, method = method, params = params }, function(value, err)
+      done, result, failure = true, value, err
+    end)
+    wait_until(function() return done end, method .. " did not finish")
+    eq(failure, nil)
+    return result
+  end
+  local function mock(params) return rpc("session.provider.mock_response", params) end
+  mock({ operation = "script", script = { steps = {
+    { kind = "collection_barrier", id = "collect" },
+  }, terminal = "completed" } })
+  local running = mock_provider.hold(state.session.id)
+  buffer.set(state.composer_buf, { "Original request" })
+  controller.submit()
+  running:wait()
+  buffer.set(state.composer_buf, { "Pending clarification" })
+  controller.steer_submit()
+  wait_until(function() return #state.pending_steer == 0 and controller.interrupt_steering_ids(state) ~= nil end, "no acknowledged steer")
+  buffer.set(state.composer_buf, { "My draft" })
+  controller.interrupt_turn()
+  controller.interrupt_turn()
+  mock({ operation = "wait", id = "collect" })
+  controller.cancel_turn()
+  mock({ operation = "release", id = "collect" })
+  wait_until(function() return state.input.suspended and not state.stop_request_id and state.status.kind == "idle" end,
+    "cancel did not settle the handoff")
+  local history = rpc("session.exchange.list", {})
+  eq(#history, 1)
+  eq(history[1].state, "cancelled")
+  eq(buffer.text(state.composer_buf), "My draft")
   eq(host.stop(), true)
 end
 

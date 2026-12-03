@@ -29,11 +29,12 @@ end
 
 ---@param win integer
 function M.configure_gutterless_window(win)
-  vim.wo[win].number = false
-  vim.wo[win].relativenumber = false
-  vim.wo[win].signcolumn = "no"
-  vim.wo[win].foldcolumn = "0"
-  vim.wo[win].statuscolumn = ""
+  local options = vim.wo[win][0]
+  options.number = false
+  options.relativenumber = false
+  options.signcolumn = "no"
+  options.foldcolumn = "0"
+  options.statuscolumn = ""
 end
 
 ---Depth of deliberate Insert-mode focus changes in progress, during which composer entry keeps
@@ -132,13 +133,14 @@ end
 ---@param win integer
 function M.configure_transcript_window(win)
   vim.wo[win].winfixheight = false
-  vim.wo[win].wrap = true
-  vim.wo[win].linebreak = true
-  vim.wo[win].showbreak = ""
-  vim.wo[win].breakindent = M.transcript_wrapping.indent
-  vim.wo[win].breakindentopt = M.transcript_wrapping.options
-  vim.wo[win].foldmethod = "manual"
-  vim.wo[win].foldenable = false
+  local options = vim.wo[win][0]
+  options.wrap = true
+  options.linebreak = true
+  options.showbreak = ""
+  options.breakindent = M.transcript_wrapping.indent
+  options.breakindentopt = M.transcript_wrapping.options
+  options.foldmethod = "manual"
+  options.foldenable = false
   -- Tail following positions the window in whole lines; smooth scrolling would let Neovim's own
   -- cursor scroll start the window inside a wrapped line, and the two would alternate per update.
   vim.api.nvim_set_option_value("smoothscroll", false, { scope = "local", win = win })
@@ -176,9 +178,10 @@ function M.open(timeline_key, open_mode)
   local composer_win = vim.api.nvim_get_current_win()
   local composer_buf = M.create_composer_buffer(timeline_key)
   vim.api.nvim_win_set_buf(composer_win, composer_buf)
-  vim.wo[composer_win].wrap = true
-  vim.wo[composer_win].linebreak = true
-  vim.wo[composer_win].showbreak = ""
+  local composer_options = vim.wo[composer_win][0]
+  composer_options.wrap = true
+  composer_options.linebreak = true
+  composer_options.showbreak = ""
   -- Local scope only: assigning through `vim.wo[win]` also sets the global value, which every
   -- later window, including another Harness tab's transcript, would inherit.
   vim.api.nvim_set_option_value("smoothscroll", true, { scope = "local", win = composer_win })

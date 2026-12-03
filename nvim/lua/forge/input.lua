@@ -35,7 +35,7 @@ local function present(view)
     applied.breakindent = view.wrapping.indent
     applied.breakindentopt = view.wrapping.options
   end
-  for name, value in pairs(applied) do vim.wo[view.window][name] = value end
+  for name, value in pairs(applied) do vim.wo[view.window][0][name] = value end
   for _, name in ipairs({ "foldmethod", "foldexpr", "foldenable", "foldlevel", "foldtext", "fillchars" }) do
     applied[name] = vim.wo[view.window][name]
   end

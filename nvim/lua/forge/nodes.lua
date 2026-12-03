@@ -375,9 +375,10 @@ function M.attach(session, window)
   local saved = { session = session }
   for _, name in ipairs({ "foldmethod", "foldenable", "foldcolumn" }) do saved[name] = vim.wo[window][name] end
   window_state[window] = saved
-  vim.wo[window].foldenable = false
-  vim.wo[window].foldmethod = "manual"
-  vim.wo[window].foldcolumn = "0"
+  local options = vim.wo[window][0]
+  options.foldenable = false
+  options.foldmethod = "manual"
+  options.foldcolumn = "0"
 end
 
 function M.release(window)
@@ -385,7 +386,7 @@ function M.release(window)
   if not saved then return end
   window_state[window] = nil
   if vim.api.nvim_win_is_valid(window) then
-    for _, name in ipairs({ "foldmethod", "foldenable", "foldcolumn" }) do vim.wo[window][name] = saved[name] end
+    for _, name in ipairs({ "foldmethod", "foldenable", "foldcolumn" }) do vim.wo[window][0][name] = saved[name] end
   end
 end
 

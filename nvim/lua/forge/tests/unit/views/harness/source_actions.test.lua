@@ -1,12 +1,11 @@
 local MiniTest = require("mini.test")
 local isolation = dofile("nvim/lua/forge/tests/support/isolation.lua")
+local temp = dofile("nvim/lua/forge/tests/support/temp.lua")
 local eq = MiniTest.expect.equality
 local T = MiniTest.new_set({ hooks = isolation.hooks({ post_case = function() vim.fn.setqflist({}, "f") end }) })
 
 T["quickfix_preserves_severity_and_known_positions"] = function()
-  local root = vim.fn.tempname()
-  vim.fn.mkdir(root, "p")
-  MiniTest.finally(function() vim.fn.delete(root, "rf") end)
+  local root = temp.directory("source-quickfix")
   vim.fn.writefile({ "aπz", "end" }, root .. "/source file.rs")
   require("forge.views.harness.source_actions").quickfix(root, {
     title = "Compiler",
@@ -52,7 +51,6 @@ T["empty_result_keeps_the_existing_quickfix_list"] = function()
 end
 
 T["markdown_source_link_jumps_in_place_and_returns_to_the_label"] = function()
-  local temp = dofile("nvim/lua/forge/tests/support/temp.lua")
   local root = temp.directory("source-link")
   local path = vim.fs.joinpath(root, "source file.rs")
   vim.fn.writefile({ "one", "two", "three" }, path)

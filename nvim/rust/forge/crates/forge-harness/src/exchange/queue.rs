@@ -283,11 +283,8 @@ impl CommandQueue {
     pub(super) fn pending_stop(&self) -> Option<&CommandId> {
         self.order.iter().find(|id| {
             self.pending.get(*id).is_some_and(|queued| {
-                matches!(
-                    queued.record.request.command,
-                    super::command::Command::CancelExchange(_)
-                        | super::command::Command::Task(super::command::TaskCommand::Pause(_))
-                )
+                matches!(&queued.record.request.command, super::command::Command::CancelExchange(request) if request.steering.is_empty())
+                    || matches!(&queued.record.request.command, super::command::Command::Task(super::command::TaskCommand::Pause(_)))
             })
         })
     }
