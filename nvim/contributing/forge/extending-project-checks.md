@@ -19,7 +19,9 @@ After building the host, run `nu --no-config-file nvim/rust/forge/tests/explicit
 This fixture starts a mock-provider session in a temporary workspace. It checks
 legacy-format errors, replacement without a restart, inspection, refusal of
 unsupported selectors, single-file mutation, and passing and failing exact
-nextest selections. It does not use a running editor or a live provider.
+nextest selections. It also checks that `.forge/checks.json` takes precedence
+over an unchanged root `.forge.json`. It does not use a running editor or a
+live provider.
 
 When adding a test filter mapping, describe the runner's matching semantics in
 `description` and bind `{filter}` as one argv element. For example, a Vitest

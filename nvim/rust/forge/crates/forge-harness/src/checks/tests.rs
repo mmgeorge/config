@@ -467,3 +467,54 @@ async fn revoked_callback_cannot_write_check_configuration() -> Result<()> {
     assert_eq!(std::fs::read(workspace.path().join(".forge.json"))?, before);
     Ok(())
 }
+/// Prefer the dedicated file, including an explicit empty list, and surface parse errors.
+#[test]
+fn check_document_prefers_dedicated_file_over_legacy_settings() -> anyhow::Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let root = workspace.path();
+    save_nextest(root);
+    assert_eq!(
+        super::config::read_document(root)?["checks"][0]["name"],
+        "unit"
+    );
+
+    std::fs::create_dir(root.join(".forge"))?;
+    let path = root.join(super::CHECK_CONFIG_PATH);
+    std::fs::write(&path, r#"{"checks":[]}"#)?;
+    assert_eq!(
+        super::config::read_document(root)?["checks"],
+        serde_json::json!([])
+    );
+    std::fs::write(&path, "{")?;
+    let error = super::config::read_document(root).unwrap_err();
+    assert!(error.to_string().contains(".forge/checks.json"));
+    Ok(())
+}
+
+/// Read shared definitions and helper digests through `.forge`, but not through nested links.
+#[cfg(unix)]
+#[test]
+fn check_document_reads_a_linked_forge_directory() -> anyhow::Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let shared = tempfile::tempdir()?;
+    let config = shared.path().join("checks.json");
+    std::fs::write(
+        &config,
+        r#"{"checks":[{"name":"shared","builtin":"rust-nextest"}]}"#,
+    )?;
+    std::fs::create_dir(shared.path().join("checks"))?;
+    std::fs::write(shared.path().join("checks/sample.nu"), "print 'shared'")?;
+    std::os::unix::fs::symlink(shared.path(), workspace.path().join(".forge"))?;
+
+    let snapshot = ConfigSnapshot::load(workspace.path())?;
+    assert_eq!(snapshot.explicit.unwrap()[0].name(), "shared");
+    assert!(
+        snapshot
+            .helper_digest
+            .contains_key(".forge/checks/sample.nu")
+    );
+    std::os::unix::fs::symlink(config, shared.path().join("checks/linked.nu"))?;
+    let error = ConfigSnapshot::load(workspace.path()).unwrap_err();
+    assert!(error.to_string().contains("symlinks"));
+    Ok(())
+}

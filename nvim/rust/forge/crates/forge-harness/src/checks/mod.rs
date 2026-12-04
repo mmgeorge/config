@@ -36,6 +36,7 @@ pub use activity::{CheckActivity, CheckCommandActivity};
 pub(crate) use applicability::ChangeInventory;
 pub use applicability::{CheckApplicability, CheckTrigger};
 pub(crate) use automatic::AutomaticChecks;
+pub(crate) use config::CHECK_CONFIG_PATH;
 #[cfg(test)]
 pub(crate) use config::configure_fixture;
 pub use config::{

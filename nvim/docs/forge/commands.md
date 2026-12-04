@@ -1567,7 +1567,7 @@ Restart recovery suspends unfinished delivery and reconciles provider evidence;
 it does not automatically duplicate an uncertain send.
 
 `/checks` opens project checks. `Space` toggles whether agents can use the
-selected check and saves the change to `.forge.json`. `●` means available and
+selected check and saves the change to `.forge/checks.json`. `●` means available and
 `○` means ignored. `Tab` expands or collapses details, and `J` asks before
 deleting the selected check. These keys appear in the quick-help footer.
 `/checks edit on` and

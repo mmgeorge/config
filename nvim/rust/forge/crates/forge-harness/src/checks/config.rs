@@ -3,8 +3,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::ErrorKind,
     path::{Component, Path, PathBuf},
 };
+
+/// Workspace-relative path for check definitions.
+pub(crate) const CHECK_CONFIG_PATH: &str = ".forge/checks.json";
 
 #[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -482,11 +486,8 @@ impl ConfigSnapshot {
             definitions,
         };
         let mut helper_digest = BTreeMap::new();
-        collect_helpers(
-            workspace,
-            &workspace.join(".forge/checks"),
-            &mut helper_digest,
-        )?;
+        let directory = checks_directory(workspace)?;
+        collect_helpers(&directory, &directory.join("checks"), &mut helper_digest)?;
         let digest = crate::plan::digest(&serde_json::to_vec(&(&explicit, &helper_digest))?);
         Ok(Self {
             digest,
@@ -497,21 +498,62 @@ impl ConfigSnapshot {
     }
 }
 
-/// Reads the shared repository settings object while preserving unrelated fields.
+/// Load the dedicated checks document, or project just the legacy checks when it is absent.
+///
+/// Invalid or unreadable files fail instead of enabling a fallback.
 pub(crate) fn read_document(workspace: &Path) -> Result<serde_json::Value> {
-    let path = workspace.join(".forge.json");
-    reject_links(workspace, &path)?;
-    let source = match std::fs::read(&path) {
-        Ok(source) => source,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(serde_json::json!({}));
+    let directory = checks_directory(workspace)?;
+    if let Some(document) = read_json_document(&directory, "checks.json")
+        .with_context(|| format!("load {CHECK_CONFIG_PATH}"))?
+    {
+        return Ok(document);
+    }
+    let checks = read_json_document(workspace, ".forge.json")?
+        .and_then(|mut document| document.as_object_mut()?.remove("checks"));
+    Ok(match checks {
+        Some(checks) => serde_json::json!({ "checks": checks }),
+        None => serde_json::json!({}),
+    })
+}
+
+/// Resolve the top-level `.forge` directory for reads without accepting links below it.
+fn checks_directory(workspace: &Path) -> Result<PathBuf> {
+    let directory = workspace.join(".forge");
+    match std::fs::symlink_metadata(&directory) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            let target = directory
+                .canonicalize()
+                .context("resolve linked .forge directory")?;
+            ensure!(
+                std::fs::metadata(&target)?.is_dir(),
+                "linked .forge must point to a directory"
+            );
+            Ok(target)
         }
-        Err(error) => return Err(error).context("read .forge.json"),
+        Ok(metadata) => {
+            ensure!(metadata.is_dir(), ".forge must be a directory");
+            Ok(directory)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(directory),
+        Err(error) => Err(error).context("inspect .forge directory"),
+    }
+}
+
+/// Read a JSON object from a regular file, treating only a missing file as absent.
+fn read_json_document(workspace: &Path, relative: &str) -> Result<Option<serde_json::Value>> {
+    let path = workspace.join(relative);
+    reject_links(workspace, &path)?;
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("inspect {relative}")),
     };
+    ensure!(metadata.is_file(), "{relative} must be a regular file");
+    let source = std::fs::read(&path).with_context(|| format!("read {relative}"))?;
     let document: serde_json::Value =
-        serde_json::from_slice(&source).context("invalid .forge.json")?;
-    ensure!(document.is_object(), ".forge.json must contain an object");
-    Ok(document)
+        serde_json::from_slice(&source).with_context(|| format!("invalid {relative}"))?;
+    ensure!(document.is_object(), "{relative} must contain an object");
+    Ok(Some(document))
 }
 
 /// Rejects absolute and parent-relative paths before joining a project directory.
@@ -532,11 +574,11 @@ pub(crate) fn relative_path(path: &str) -> Result<PathBuf> {
 }
 
 fn collect_helpers(
-    workspace: &Path,
+    config_directory: &Path,
     directory: &Path,
     result: &mut BTreeMap<String, String>,
 ) -> Result<()> {
-    reject_links(workspace, directory)?;
+    reject_links(config_directory, directory)?;
     if !directory.exists() {
         return Ok(());
     }
@@ -551,15 +593,18 @@ fn collect_helpers(
         let kind = entry.file_type()?;
         ensure!(!kind.is_symlink(), "checks helpers cannot be symlinks");
         if kind.is_dir() {
-            collect_helpers(workspace, &entry.path(), result)?;
+            collect_helpers(config_directory, &entry.path(), result)?;
         } else if kind.is_file() {
             let source = std::fs::read(entry.path())?;
             result.insert(
-                entry
-                    .path()
-                    .strip_prefix(workspace)?
-                    .to_string_lossy()
-                    .replace('\\', "/"),
+                format!(
+                    ".forge/{}",
+                    entry
+                        .path()
+                        .strip_prefix(config_directory)?
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                ),
                 crate::plan::digest(&source),
             );
         }

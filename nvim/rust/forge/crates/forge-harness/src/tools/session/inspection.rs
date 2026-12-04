@@ -520,7 +520,7 @@ impl HarnessInspectionScope {
             "forge_lua":source.as_ref().map(|root|root.join("lua/forge")),
             "documentation":source.as_ref().map(|root|root.join("contributing/forge/README.md")),
             "permissions":self.permission_path,"sessions_database":crate::storage::state::database(&self.data_root),
-            "settings_database":self.data_root.join("settings.db"),"project_checks":Path::new(&session.workspace).join(".forge.json"),
+            "settings_database":self.data_root.join("settings.db"),"project_checks":Path::new(&session.workspace).join(crate::checks::CHECK_CONFIG_PATH),
             "session_log":self.trace.session_status(&session.id).path});
         Ok(result)
     }

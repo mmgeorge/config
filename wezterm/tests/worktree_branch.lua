@@ -617,7 +617,13 @@ assert_equal(current_action.spec.spawn.cwd, 'D:/code/test-wt/storage.git', 'Git 
 assert_equal(current_spawn_contains('--worktree-path D:/code/test-wt/mmgeorge/named-storage'), true,
   'bare worktree placement must not depend on the storage directory name')
 assert_equal(current_spawn_contains('--seed-source D:/code/test-wt .forge.json'), true,
-  'Forge config must be copied from beside bare storage without a default-branch checkout')
+  'Root Forge settings must be copied from beside bare storage without a default-branch checkout')
+local shared_forge
+for _, spec in ipairs(worktree.settings.layouts.by_repo.webgis.new_worktree_setup.symlinks) do
+  if spec.path == '.forge' then shared_forge = spec end
+end
+assert_equal(shared_forge and shared_forge.target, '.forge', 'WebGIS must link the shared Forge directory')
+assert_equal(shared_forge and shared_forge.target_base, 'worktree_parent', 'Forge must resolve beside bare storage')
 worktree.settings.layouts.by_repo['test-wt'] = nil
 
 

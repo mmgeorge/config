@@ -64,9 +64,18 @@ Diagnostic timeline rows preserve one-based UTF-8 byte columns in file actions. 
 The `/checks` ignore toggle routes directly to the check configuration writer
 without acquiring the session execution permit or a source-write reservation.
 Definition edits share a per-workspace configuration lock and validate the
-editor's revision before atomically replacing `.forge.json`. An admitted run
-keeps its existing definition. Agent check tools reload the saved definitions
-on their next request and omit ignored entries.
+editor's revision before atomically replacing `.forge/checks.json` in the
+workspace. The reader consults the root `.forge.json` only if the dedicated
+file is missing and projects only its `checks` field. The first save of legacy
+checks creates the dedicated file without modifying repository settings.
+Managed helpers remain under `.forge/checks/`. An admitted run keeps its
+existing definition. Agent check tools reload the saved definitions on their
+next request and omit ignored entries.
+
+The reader follows a link at the top-level `.forge` directory so worktrees can
+share checks and helpers. It rejects links below that directory and records
+helper digests under workspace-relative names. The writer rejects a linked
+`.forge` directory instead of publishing outside the worktree.
 
 Run preparation borrows the saved configuration until an enablement override
 changes a definition. Discovery compares retained definitions in their

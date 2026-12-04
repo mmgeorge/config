@@ -103,7 +103,7 @@ function Checks.open(state, host)
     local configured = type(result.snapshot) == "table" and result.snapshot.config or nil
     if type(configured) ~= "table" then return nil, "Invalid checks response: missing configuration" end
     if type(configured.version) == "number" then
-      return nil, "Checks schema mismatch: expected named trigger/action entries. Rebuild and restart Forge, then update .forge.json."
+      return nil, "Checks schema mismatch: rebuild and restart Forge, then check .forge/checks.json."
     end
     local source = {}
     for id, specification in pairs(configured) do
@@ -289,7 +289,7 @@ function Checks.open(state, host)
     local check = context.option and context.option.value
     if busy or load_error or not check or not check.category then return end
     local params = { check_id = check.id, expected_revision = catalog.revision }
-    require("forge.infra.confirm").open({ ("Delete %s from .forge.json?"):format(check.name) }, function()
+    require("forge.infra.confirm").open({ ("Delete %s from project checks?"):format(check.name) }, function()
       if closed or not state.session or state.session.id ~= session_id then return end
       if busy then
         notifications.warn("Checks are refreshing. Try deleting again.", "Harness checks")

@@ -105,6 +105,11 @@ M.settings = {
               target = 'screenshots',
               target_base = 'worktree_parent',
             },
+            {
+              path = '.forge',
+              target = '.forge',
+              target_base = 'worktree_parent',
+            },
           },
         },
         tabs = {
@@ -124,13 +129,6 @@ M.settings = {
                     'pnpm install',
                   },
                 },
-              },
-            },
-          },
-          { title = 'copilot',
-            first_run_commands = {
-              commands = {
-                'load-env { "COPILOT_CUSTOM_INSTRUCTIONS_DIRS": "/Users/matt9222/Developer/webgis/prompts", "COPILOT_SKILLS_DIR": "/Users/matt9222/Developer/webgis/skills" }; co',
               },
             },
           },

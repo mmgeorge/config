@@ -127,7 +127,7 @@ struct Mapping {
 /// Distinguish an unsupported historical configuration from a malformed new one.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "checks_format_outdated: The checks format in .forge.json is out of date. Recreate \"checks\" as a list of command or builtin definitions."
+    "checks_format_outdated: Recreate \"checks\" in .forge/checks.json as a list of command or builtin definitions."
 )]
 pub(super) struct OutdatedChecksFormat;
 

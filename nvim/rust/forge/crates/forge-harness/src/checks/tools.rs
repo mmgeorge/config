@@ -1,4 +1,4 @@
-use super::{CheckSupervisor, ConfigSnapshot, RunRequest};
+use super::{CHECK_CONFIG_PATH, CheckSupervisor, ConfigSnapshot, RunRequest};
 use crate::provider::ScopeOwner;
 use crate::{
     provider::{HarnessEventSink, PromptMode},
@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    io::Write,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -349,7 +350,7 @@ impl CheckToolScope {
                     .iter()
                     .map(|helper| helper.path.clone())
                     .collect();
-                let target_list = std::iter::once(".forge.json")
+                let target_list = std::iter::once(CHECK_CONFIG_PATH)
                     .chain(request.helpers.iter().map(|helper| helper.path.as_str()))
                     .map(
                         |path| crate::permissions::matcher::PermissionTarget::Write {
@@ -555,7 +556,7 @@ impl ConfigureChecks {
         let document = super::config::read_document(workspace)?;
         ensure!(
             crate::plan::digest(&serde_json::to_vec(&document)?) == self.expected_revision,
-            ".forge.json changed since setup began"
+            "{CHECK_CONFIG_PATH} configuration changed since setup began"
         );
         self.replacement(&document["checks"])?;
         let before = serde_json::to_string_pretty(&visible_checks(&document["checks"]))?;
@@ -569,8 +570,8 @@ impl ConfigureChecks {
             &similar::TextDiff::from_lines(&before, &after)
                 .unified_diff()
                 .header(
-                    ".forge.json checks (current)",
-                    ".forge.json checks (proposed)",
+                    &format!("{CHECK_CONFIG_PATH} (current)"),
+                    &format!("{CHECK_CONFIG_PATH} (proposed)"),
                 )
                 .to_string(),
         ));
@@ -913,6 +914,9 @@ impl CheckSupervisor {
             );
         }
         let config_lock = crate::repository_access::lock_check_config(&self.workspace)?;
+        let destination = self.workspace.join(CHECK_CONFIG_PATH);
+        super::config::reject_links(&self.workspace, &destination)
+            .context("Check edits require a local .forge directory and checks.json file")?;
         let original = super::config::read_document(&self.workspace)?;
         let expected_revision = match &edit {
             DefinitionEdit::Replace(request) => &request.expected_revision,
@@ -922,7 +926,7 @@ impl CheckSupervisor {
         };
         ensure!(
             crate::plan::digest(&serde_json::to_vec(&original)?) == *expected_revision,
-            ".forge.json changed since the check configuration was loaded"
+            "{CHECK_CONFIG_PATH} configuration changed since it was loaded"
         );
         let mut document = original.clone();
         let (definition_count, captured_helpers) = match edit {
@@ -999,25 +1003,15 @@ impl CheckSupervisor {
         let replacement = serde_json::to_vec_pretty(&document)?;
         ensure!(
             super::config::read_document(&self.workspace)? == original,
-            ".forge.json changed during validation"
+            "{CHECK_CONFIG_PATH} configuration changed during validation"
         );
-        let destination = self.workspace.join(".forge.json");
-        ensure!(
-            !destination.exists()
-                || !std::fs::symlink_metadata(&destination)?
-                    .file_type()
-                    .is_symlink(),
-            ".forge.json cannot be a symlink"
-        );
+        let directory = destination.parent().context("checks file has no parent")?;
         for (path, previous, _) in &helpers {
             ensure!(
                 std::fs::read(path).ok().as_ref() == previous.as_ref(),
                 "helper changed during validation"
             );
         }
-        let temporary = self
-            .workspace
-            .join(format!(".forge.json.{}.tmp", uuid::Uuid::new_v4()));
         ensure!(
             editing.is_none_or(|permission| permission.load(Ordering::Acquire)),
             "Check editing was disabled before configuration publication"
@@ -1029,7 +1023,7 @@ impl CheckSupervisor {
             );
             ensure!(
                 super::config::read_document(&self.workspace)? == original,
-                ".forge.json changed before setup publication"
+                "{CHECK_CONFIG_PATH} configuration changed before setup publication"
             );
             for (path, previous, _) in &helpers {
                 ensure!(
@@ -1037,17 +1031,22 @@ impl CheckSupervisor {
                     "helper changed before setup publication"
                 );
             }
+            super::config::reject_links(&self.workspace, &destination)?;
+            std::fs::create_dir_all(directory)?;
+            let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+            temporary.write_all(&replacement)?;
             for (path, _, source) in &helpers {
                 super::config::reject_links(&self.workspace, path)?;
                 std::fs::create_dir_all(path.parent().unwrap())?;
                 std::fs::write(path, source)?;
             }
-            std::fs::write(&temporary, &replacement)?;
             ensure!(
                 super::config::read_document(&self.workspace)? == original,
-                ".forge.json changed before setup publication"
+                "{CHECK_CONFIG_PATH} configuration changed before setup publication"
             );
-            std::fs::rename(&temporary, &destination)?;
+            temporary
+                .persist(&destination)
+                .map_err(|error| error.error)?;
             Ok::<_, anyhow::Error>(())
         };
         let publication = || {
@@ -1061,9 +1060,6 @@ impl CheckSupervisor {
                             std::fs::remove_file(path)?;
                         }
                     }
-                }
-                if temporary.exists() {
-                    std::fs::remove_file(&temporary)?;
                 }
             }
             result

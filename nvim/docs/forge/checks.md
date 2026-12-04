@@ -2,7 +2,7 @@
 
 ## Explicit checks
 
-Configure `.forge.json` with a `checks` list. Each definition names one
+Configure `.forge/checks.json` at the workspace root with a `checks` list. Each definition names one
 `command` or `builtin`. Command definitions list literal argv for each supported
 operation and selector. Forge captures stdout, stderr, and exit status. A
 repository command does not need to implement a Forge event protocol.
@@ -43,9 +43,25 @@ command outcome. `docs/checks.md` uses one invocation JSON object per line, in
 execution order. Submission validates configuration and selector shape without
 starting commands.
 
+If `.forge/checks.json` is missing, Forge reads `checks` from the root
+`.forge.json`. A saved check edit writes the dedicated file and leaves
+`.forge.json` untouched. To move the checks manually, copy the `checks` list
+into `.forge/checks.json` and leave unrelated root settings in place. If both
+files exist, the dedicated file takes precedence, even if its list is empty.
+An invalid dedicated file produces an error rather than falling back.
+
+Worktrees can link a shared `.forge` directory. Forge reads definitions and
+helpers through the directory link but does not write through it. Edit shared
+definitions at the source. The checks file and managed helper paths inside
+`.forge` must not be links.
+
+For WebGIS, place the shared `.forge` directory beside the bare Git directory,
+in the same parent as `screenshots`. WezTerm links both directories when it
+creates a worktree. It does not add links to existing worktrees.
+
 An old `checks` object does not prevent the session from opening. Checks tools
-report `checks_format_outdated` until you recreate the definitions as a list.
-Forge does not rewrite the old file.
+report `checks_format_outdated` until you recreate the definitions as a list
+in `.forge/checks.json`.
 
 ## Checks during Implement
 
@@ -60,7 +76,7 @@ The `checks` list preserves definition order. Each name is unique. Set
 Set `"ignore": true` on a check to hide it from the agent's check catalog and
 exclude it from plan selection and execution. Omit `ignore` or set it to `false`
 to make the check available. `/checks` still lists ignored definitions. Press
-`Space` on a row to write the opposite value directly to `.forge.json`, without
+`Space` on a row to write the opposite value directly to `.forge/checks.json`, without
 deleting the check or enabling `/checks edit on`. You can toggle it while the
 session or a check is active. Already-admitted runs continue unchanged. The
 new setting applies to subsequent agent catalog, lookup, and run requests.

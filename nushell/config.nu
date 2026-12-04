@@ -354,6 +354,8 @@ def "wt init" [
     }
 }
 
+use worktree-prune.nu ["wt prune" "wt remove" "gt branch prune"]
+
 def get_git_branch [] {
   let branch_res = (do { git branch --show-current } | complete)
   if $branch_res.exit_code != 0 or ($branch_res.stdout | str trim | is-empty) {
