@@ -4419,10 +4419,13 @@ fn session_event_text(event: &SessionEventKind) -> String {
             source_session_id,
             source_session_name,
             unfinished_exchange_omitted,
+            retained_ordinal,
         } => {
             // The omission leads the line: a session ID and name fill most of a transcript row,
             // and a wrapped event folds every row after its first.
-            let mut text = if *unfinished_exchange_omitted {
+            let mut text = if let Some(ordinal) = retained_ordinal {
+                format!("Forked after Exchange {ordinal} from {source_session_id}")
+            } else if *unfinished_exchange_omitted {
                 format!("Forked before the unfinished exchange of {source_session_id}")
             } else {
                 format!("Forked from {source_session_id}")

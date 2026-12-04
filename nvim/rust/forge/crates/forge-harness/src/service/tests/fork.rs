@@ -43,6 +43,7 @@ async fn interrupted_fork(
     registry: &Arc<super::super::SessionControllerRegistry>,
     source_session_id: &str,
     source_is_executing: bool,
+    params: serde_json::Value,
 ) -> Result<(Arc<SessionController>, String)> {
     let provider = registry.runtime.provider_handle();
     let capability = &provider.descriptor().capability;
@@ -52,7 +53,7 @@ async fn interrupted_fork(
         registry.initialize.provider.kind.as_str(),
         capability,
         source_session_id,
-        &json!({}),
+        &params,
         crate::broker::ForkOptions {
             target: crate::broker::ForkTarget::Conversation,
             source_is_executing: &|| source_is_executing,
@@ -112,7 +113,7 @@ async fn failed_fork_refuses_input_while_its_source_cannot_be_copied() -> Result
         fixture
             .hold_turn(&source, &source_id, 30, "Start the forked work")
             .await?;
-        let (child, child_id) = interrupted_fork(&registry, &source_id, false).await?;
+        let (child, child_id) = interrupted_fork(&registry, &source_id, false, json!({})).await?;
 
         let submitted = fixture
             .service
@@ -165,6 +166,86 @@ struct RunningSourceFixture {
     reader: tokio::task::JoinHandle<Result<()>>,
     // Declared last: fields drop in order, and Windows cannot delete files still open.
     _root: tempfile::TempDir,
+}
+
+/// Keep the selected exchange in both histories without changing the source.
+#[tokio::test]
+async fn fork_at_uses_the_selected_exchange_not_the_last_settled_exchange() -> Result<()> {
+    let fixture = RunningSourceFixture::start().await?;
+    let scenario = async {
+        fixture
+            .release(&fixture.session_id, &fixture.hold_id)
+            .await?;
+        settle_exchanges(&fixture.controller, &fixture.session_id, 2).await?;
+        let store = crate::storage::HistoryReader::current(&fixture.controller.data_root)?;
+        let exchanges = store.list_exchange(&fixture.session_id)?;
+        let retained = &exchanges[0];
+        let checkpoints = fixture.native_checkpoints(&fixture.session_id).await?;
+        assert_eq!(checkpoints.len(), 2);
+
+        let session_count = store.list_session(None)?.len();
+        let refused = fixture
+            .fork_with(json!({"retained_exchange_id": "stale-exchange-id"}))
+            .await
+            .err()
+            .context("an unknown selection must not fork at the tip")?;
+        assert!(
+            refused.to_string().contains("no longer available"),
+            "{refused:#}"
+        );
+        assert_eq!(store.list_session(None)?.len(), session_count);
+
+        let params = json!({
+            "session_id": fixture.session_id,
+            "retained_exchange_id": retained.id,
+        });
+        let (child, child_id) = fixture.fork_with(params.clone()).await?;
+        let timeline = serde_json::to_string(&child.broker.lock().await.snapshot()?.timeline)?;
+        assert!(timeline.contains(&retained.id), "{timeline}");
+        assert!(timeline.contains("\"retained_ordinal\":1"), "{timeline}");
+        assert!(!timeline.contains("Keep working on the task"), "{timeline}");
+        assert_eq!(
+            fixture.native_checkpoints(&child_id).await?,
+            checkpoints[..1]
+        );
+
+        let registry = fixture.service.registry().await?;
+        let (retry, retry_id) =
+            interrupted_fork(&registry, &fixture.session_id, false, params).await?;
+        let hold = fixture
+            .hold_turn(
+                &fixture.controller,
+                &fixture.session_id,
+                30,
+                "Advance the source",
+            )
+            .await?;
+        submit_input(
+            &fixture.service,
+            &retry,
+            &retry_id,
+            31,
+            "fork-retry",
+            "Continue in the fork",
+            &fixture.sink,
+        )
+        .await?;
+        settle_exchanges(&retry, &retry_id, 1).await?;
+        let retry_checkpoints = fixture.native_checkpoints(&retry_id).await?;
+        assert_eq!(retry_checkpoints.len(), 2);
+        assert_eq!(retry_checkpoints[0], checkpoints[0]);
+        assert_eq!(
+            fixture.native_checkpoints(&fixture.session_id).await?,
+            checkpoints
+        );
+        let timeline = serde_json::to_string(&retry.broker.lock().await.snapshot()?.timeline)?;
+        assert!(!timeline.contains("Keep working on the task"), "{timeline}");
+        assert!(!timeline.contains("Advance the source"), "{timeline}");
+        fixture.release(&fixture.session_id, &hold).await?;
+        Ok(())
+    }
+    .await;
+    fixture.finish(scenario).await
 }
 
 impl RunningSourceFixture {
@@ -461,7 +542,8 @@ async fn failed_fork_retries_on_the_next_input() -> Result<()> {
     let fixture = RunningSourceFixture::start().await?;
     let scenario = async {
         let registry = fixture.service.registry().await?;
-        let (child, child_id) = interrupted_fork(&registry, &fixture.session_id, true).await?;
+        let (child, child_id) =
+            interrupted_fork(&registry, &fixture.session_id, true, json!({})).await?;
 
         submit_input(
             &fixture.service,
@@ -496,7 +578,8 @@ async fn fork_reads_the_checkpoint_when_the_live_conversation_is_executing() -> 
     let fixture = RunningSourceFixture::start().await?;
     let scenario = async {
         let registry = fixture.service.registry().await?;
-        let (child, child_id) = interrupted_fork(&registry, &fixture.session_id, true).await?;
+        let (child, child_id) =
+            interrupted_fork(&registry, &fixture.session_id, true, json!({})).await?;
 
         fixture
             .fork_from_live_conversation(&child, &child_id)
@@ -531,7 +614,7 @@ async fn cancelling_a_forked_source_stops_its_turn_cleanly() -> Result<()> {
     let scenario = async {
         let registry = fixture.service.registry().await?;
         let source_id = fixture.session_id.clone();
-        let (child, child_id) = interrupted_fork(&registry, &source_id, true).await?;
+        let (child, child_id) = interrupted_fork(&registry, &source_id, true, json!({})).await?;
         fixture
             .fork_from_live_conversation(&child, &child_id)
             .await?;
@@ -868,7 +951,8 @@ async fn a_preparing_fork_names_its_preparation_in_the_status() -> Result<()> {
     let fixture = RunningSourceFixture::start().await?;
     let scenario = async {
         let registry = fixture.service.registry().await?;
-        let (child, _child_id) = interrupted_fork(&registry, &fixture.session_id, true).await?;
+        let (child, _child_id) =
+            interrupted_fork(&registry, &fixture.session_id, true, json!({})).await?;
         assert_eq!(status_phase(&child).await?, SessionPhase::Idle);
 
         let reopened = {

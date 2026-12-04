@@ -447,6 +447,9 @@ List exchanges available for review.
   and `execution_exchange_id`, the stored record used for latest-history
   validation in rollback requests. Its `rollback_unavailable` explains that
   the provider did not record a checkpoint at the internal boundary.
+  `fork_unavailable`, when present, explains why the row cannot be used as an
+  inclusive native fork boundary. Only the last row of a split execution
+  exchange can use that execution's checkpoint.
 - **Boundary:** Listing does not roll back or resume an exchange.
 - **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/broker/mod.rs`](../../../rust/forge/crates/forge-harness/src/broker/mod.rs).
 
@@ -537,6 +540,14 @@ Create a new session from an explicitly selected source session.
 Accepts optional source `session_id`, `name`, and `aside` in parameters, with required outer source-session context. The source must use the configured backend and support native fork. `aside: true` marks the child as an aside of the source: its snapshot's `session.aside` names the origin, and its primary agent receives the `<aside>` standing section, the session-history tools, and `origin_message`. Returns a child [BrokerSnapshot](runtime-schemas.md#brokersnapshot) with `fork_performance` containing `total_ms`, phase timings, and `provider_pending`. The child and inherited timeline are durably created before the provider-native fork finishes. A `session_created` event identifies the child; later fork events resolve its readiness gate. Child provider work must wait for that gate and can fail independently of the initial response. Live task selection is not inherited. This operation uses the same provider, not a cross-provider replay.
 
 A source whose turn is running forks at its last finished exchange: the child omits the unfinished exchange, and its `forked` timeline event carries `unfinished_exchange_omitted: true`. `provider_pending` is `false` when the source has neither run nor inherited a provider turn, as before its first prompt or during its first turn, because the child then starts on a fresh provider conversation and is ready at once. The request fails, and creates no session, when the source's child agents are running, when its last finished exchange recorded no provider checkpoint, or when it is a fork that inherited provider turns and is inside its first turn. A child whose native fork failed is retried by its next provider-bound request, so `provider_fork_failed` does not end the child's life.
+
+Pass optional `retained_exchange_id` from `session.exchange.list` to fork through
+that exchange instead. The host checks that it is still a current, finished
+exchange with a usable checkpoint. An unknown ID, an inherited row, or an internal
+boundary in a split exchange fails before creating a child. The `forked` event
+includes `retained_ordinal` for the selected row. The first provider attempt and
+any retry use the same checkpoint. The source conversation and workspace do not
+change.
 
 ## `session.goal.clear`
 

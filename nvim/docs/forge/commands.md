@@ -851,6 +851,16 @@ conversation**, and a message sent meanwhile waits under it as `[submitting]` an
 copy finishes. If the provider fork fails, the child keeps its tab, and sending or
 retrying a message in it attempts the fork again, showing the same status while it does.
 
+`/fork-at` opens the exchange picker used by `/undo`. It starts on the newest
+available exchange and shows each exchange's time, edit counts, and prompt or task
+notice. Moving the selection scrolls and highlights that exchange in the transcript.
+Press Enter to open a child whose conversation includes the selected exchange and
+nothing after it. There is no restore prompt, and neither the source conversation
+nor the workspace files change. Inherited history is not selectable. Exchanges
+without a usable provider checkpoint show why they are unavailable. Codex, GitHub
+Copilot, and Claude Code support this command. Claude cannot fork through a
+checkpoint made unreachable by compaction. Antigravity does not support native forks.
+
 `/btw <question>` opens an aside: a fork in a new tab whose agent is told that you are
 asking about the session you came from. The question is sent to the aside at once, and
 the origin session keeps running undisturbed. The aside's agent reads the origin's

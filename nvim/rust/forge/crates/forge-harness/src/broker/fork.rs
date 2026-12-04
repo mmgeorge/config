@@ -1,6 +1,6 @@
 use super::{HarnessBroker, resolve_fork_name};
-use crate::exchange::HistoryDisposition;
-use crate::exchange::rollback::NativeBoundary;
+use crate::exchange::rollback::{NativeBoundary, RewindProvider};
+use crate::exchange::{Exchange, HistoryDisposition};
 use crate::provider::{
     PromptMode, ProviderCapability, ProviderForkRequest, ProviderForkResult, ProviderInput,
     ProviderRequest, ProviderTimingRecord,
@@ -21,13 +21,36 @@ use uuid::Uuid;
 
 /// Selects how much of the source conversation a fork copies.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ForkBoundary {
+enum ForkBoundary<'a> {
     /// The source provider is idle, so the fork copies its whole conversation.
     Current,
     /// The source provider is executing, so the fork stops at the last finished exchange. A native
     /// fork cannot copy a turn that still runs, and the child must not inherit an exchange that no
     /// runtime will ever settle.
     Settled,
+    /// The last visible conversation section to include in the child.
+    AfterExchange(&'a str),
+}
+
+/// Resolve the selected visible exchange to its stored execution record and display ordinal.
+fn retained_exchange<'a>(exchanges: &'a [Exchange], id: &str) -> Result<(&'a Exchange, u64)> {
+    let mut extra = 0;
+    for exchange in exchanges {
+        let at_end = match exchange.conversation_sections() {
+            Some(mut sections) => {
+                let at_end = sections
+                    .next_back()
+                    .is_some_and(|section| section.id() == id);
+                extra += u64::try_from(sections.count())?;
+                at_end
+            }
+            None => exchange.id == id,
+        };
+        if at_end {
+            return Ok((exchange, exchange.ordinal + extra));
+        }
+    }
+    anyhow::bail!("The selected exchange is no longer available as a fork boundary")
 }
 
 /// Identify the new conversation or the saved review chain that owns the fork.
@@ -118,7 +141,13 @@ pub fn prepare_provider_fork(
     let fork_started = Instant::now();
     let persistence_started = Instant::now();
     let mut store = crate::storage::writer::HistoryWriter::lease_for(data_root)?;
-    let boundary = if (options.source_is_executing)() {
+    let boundary = if let Some(selected) = params.get("retained_exchange_id") {
+        let id = selected
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .context("retained_exchange_id must be a nonempty string")?;
+        ForkBoundary::AfterExchange(id)
+    } else if (options.source_is_executing)() {
         ForkBoundary::Settled
     } else {
         ForkBoundary::Current
@@ -148,9 +177,28 @@ pub fn prepare_provider_fork(
         .unwrap_or_default()
         .as_millis() as i64;
     let plan_file = crate::plan::PlanFileStore::new(data_root, &source.workspace)?;
-    let (history, native_boundary, source_inherits_provider_turn, unfinished_exchange_omitted) =
+    let (history, native_boundary, source_inherits_provider_turn, unfinished_exchange_omitted, retained_ordinal) =
         store.read_snapshot(|| {
             let interaction = store.list_exchange(&source.id)?;
+            let session_event_list = store.list_session_event(&source.id)?;
+            let retained = match boundary {
+                ForkBoundary::AfterExchange(id) => {
+                    let (exchange, ordinal) = retained_exchange(&interaction, id)?;
+                    let provider = RewindProvider {
+                        label: &source.provider_label,
+                        capability,
+                        native_history: source.provider_session_id.is_some(),
+                        newest_session_compaction_ms: RewindProvider::newest_session_compaction(
+                            &session_event_list,
+                        ),
+                    };
+                    let checkpoint = provider
+                        .fork_checkpoint(&interaction, exchange)
+                        .map_err(anyhow::Error::msg)?;
+                    Some((exchange.id.clone(), exchange.ordinal, ordinal, checkpoint.to_owned()))
+                }
+                ForkBoundary::Current | ForkBoundary::Settled => None,
+            };
             // An executing source keeps its unfinished exchanges: the native fork stops before them,
             // and no runtime of the child would ever settle their copies.
             let omitted_exchange_id = interaction
@@ -162,10 +210,13 @@ pub fn prepare_provider_fork(
                 })
                 .map(|exchange| exchange.id.clone())
                 .collect::<HashSet<_>>();
-            let native_boundary = NativeBoundary::after(interaction.iter().filter(|exchange| {
-                exchange.disposition() == HistoryDisposition::Current
-                    && !omitted_exchange_id.contains(&exchange.id)
-            }));
+            let native_boundary = match &retained {
+                Some((_, _, _, checkpoint)) => NativeBoundary::Checkpoint(checkpoint.clone()),
+                None => NativeBoundary::after(interaction.iter().filter(|exchange| {
+                    exchange.disposition() == HistoryDisposition::Current
+                        && !omitted_exchange_id.contains(&exchange.id)
+                })),
+            };
             let plan_list = store.list_plan(&source.id)?;
             let agent_run_list = store
                 .list_agent_run(&source.id)?
@@ -189,7 +240,7 @@ pub fn prepare_provider_fork(
                 resolution_list: store.list_plan_resolution(&source.id)?,
                 agent_run_list,
                 agent_exchange_list,
-                session_event_list: store.list_session_event(&source.id)?,
+                session_event_list,
                 plan_file: &plan_file,
             })?;
             let mut timeline = TimelineProjector::with_history(
@@ -204,8 +255,24 @@ pub fn prepare_provider_fork(
             // The projector nests the events, checks, and agents an exchange owns inside its entry,
             // so removing the entry removes everything that belongs to the unfinished exchange.
             timeline.retain(|entry| {
-            !matches!(entry, TimelineEntry::Exchange { id, .. } if omitted_exchange_id.contains(id))
-        });
+                !matches!(entry, TimelineEntry::Exchange { id, .. } if omitted_exchange_id.contains(id))
+            });
+            if let Some((id, execution_ordinal, _, _)) = &retained {
+                let cutoff = timeline
+                    .iter()
+                    .position(|entry| matches!(entry, TimelineEntry::Exchange { id: entry_id, .. } if entry_id == id))
+                    .context("The selected exchange is missing from the source timeline")?;
+                // Exchange ordinals break ties when display entries share an opening timestamp.
+                let mut index = 0;
+                timeline.retain(|entry| {
+                    let keep = match entry {
+                        TimelineEntry::Exchange { exchange, .. } => exchange.ordinal <= *execution_ordinal,
+                        _ => index < cutoff,
+                    };
+                    index += 1;
+                    keep
+                });
+            }
             let timeline = store.with_fork_history(&source.id, timeline, &plan_file)?;
             // A fork child's native conversation holds the turns its own fork copied, and those reach
             // this timeline only as inherited entries, never through the child's exchange list.
@@ -237,6 +304,7 @@ pub fn prepare_provider_fork(
                 native_boundary,
                 source_inherits_provider_turn,
                 !omitted_exchange_id.is_empty(),
+                retained.map(|(_, _, ordinal, _)| ordinal),
             ))
         })?;
 
@@ -246,6 +314,10 @@ pub fn prepare_provider_fork(
     };
     // A settled fork must name an immutable position, because the live conversation is moving.
     let copies_native_history = match (boundary, &native_boundary) {
+        (ForkBoundary::AfterExchange(_), NativeBoundary::Checkpoint(_)) => true,
+        (ForkBoundary::AfterExchange(_), _) => {
+            anyhow::bail!("The selected exchange has no recorded provider checkpoint")
+        }
         // A provider writes a conversation when its first turn runs, so a source that neither ran
         // nor inherited a turn has none to copy: the Claude CLI and the Codex app-server both
         // reject that fork. The child opens fresh provider history, which is the same conversation.
@@ -313,6 +385,9 @@ pub fn prepare_provider_fork(
     child.name = resolve_fork_name(params, &source.name, &existing_name_set);
     child.provider_session_id = None;
     child.provider_checkpoint_id = None;
+    if retained_ordinal.is_some() {
+        child.context_usage = None;
+    }
     child.provider_fork_state = if copies_native_history {
         ProviderForkState::Preparing {
             source_session_id: source.id.clone(),
@@ -340,7 +415,9 @@ pub fn prepare_provider_fork(
                 &fork_point,
                 match boundary {
                     ForkBoundary::Current => None,
-                    ForkBoundary::Settled => fork_point.checkpoint_id.clone(),
+                    ForkBoundary::Settled | ForkBoundary::AfterExchange(_) => {
+                        fork_point.checkpoint_id.clone()
+                    }
                 },
             )
         })
@@ -358,6 +435,7 @@ pub fn prepare_provider_fork(
                 source_session_id: source.id.clone(),
                 source_session_name: source.name.clone(),
                 unfinished_exchange_omitted,
+                retained_ordinal,
             },
         },
     )?;

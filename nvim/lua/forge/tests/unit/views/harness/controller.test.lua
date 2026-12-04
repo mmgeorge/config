@@ -2401,6 +2401,66 @@ local function undo_scene(interaction, busy, earlier_exchanges)
   return scene
 end
 
+T["fork_at_previews_an_exchange_and_forks_without_rollback_choices"] = function()
+  local controller = require("forge.views.harness.controller")
+  local state = require("forge.session").harness
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local requests, specs, preview = {}, {}, {}
+  state.session = { id = "source" }
+  state.capability = { native_fork = true }
+  state.composer_buf = buffer.scratch()
+  stub(state, "presentation", { exchange_preview = function()
+    return {
+      show = function(id, height) preview[#preview + 1] = { id, height } end,
+      close = function() preview.closed = true end,
+    }
+  end })
+  stub(require("forge.views.picker"), "open", function(spec) specs[#specs + 1] = spec end)
+  local child
+  stub(require("forge.views.harness.session_navigation"), "open_fork", function(result) child = result.session.id end)
+  stub(require("forge.client"), "request", function(spec, callback)
+    if spec.method == "session.prompt.history.record" then return end
+    requests[#requests + 1] = spec
+    if spec.method == "session.exchange.list" then
+      callback({
+        { id = "first", ordinal = 1, disposition = "current", prompt = "First", state = "complete",
+          elapsed_ms = 2000, edits = { file_count = 1, additions = 4, deletions = 2 } },
+        { id = "second", ordinal = 2, disposition = "current", prompt = "Second", state = "complete" },
+        { id = "running", ordinal = 3, disposition = "current", prompt = "In progress", state = "running",
+          fork_unavailable = "This exchange has not finished" },
+      })
+    elseif spec.method == "session.fork" then
+      callback({ session = { id = "child" } })
+    end
+  end)
+
+  buffer.set(state.composer_buf, { "/fork-at" })
+  controller.submit()
+  eq(requests[1] and requests[1].method, "session.exchange.list")
+  eq(#specs, 1)
+  local spec = specs[1]
+  local page = spec.page_list[1]
+  eq(page.title, "Fork at")
+  eq(page.selected_index, 2)
+  eq(page.option_list[1].columns, { "2s", "1 · +4 −2", "First" })
+  eq(page.option_list[3].disabled_reason, "This exchange has not finished")
+  spec.on_change({ option = page.option_list[1], preview_height = 8 })
+  eq(preview[1], { "first", 8 })
+  spec.on_dispose()
+  eq(preview.closed, true)
+  eq(#requests, 1)
+
+  buffer.set(state.composer_buf, { "/fork-at" })
+  controller.submit()
+  spec = specs[2]
+  spec.on_confirm({ option = spec.page_list[1].option_list[1] })
+  eq(#requests, 3)
+  eq(requests[3].method, "session.fork")
+  eq(requests[3].params, { session_id = "source", retained_exchange_id = "first" })
+  eq(#specs, 2)
+  eq(child, "child")
+end
+
 -- `/undo` during a running turn opens the interaction list; confirming a rollback collects the
 -- turn on the host, so the editor neither refuses the command nor discards it.
 T["undo_during_a_running_turn_opens_the_interaction_list"] = function()

@@ -685,7 +685,15 @@ both previews beside the model and drops them when the working phase ends.
 
 The picker float covers the lower rows of the transcript window, so a preview that rested its final row on the window's last row would hide the latest exchange behind the picker. The picker reports the rows it leaves uncovered as `preview_height` with every selection change. `session_picker.lua` passes that count to `SessionPreview.render`, and `layout.position_tail` rests the preview's final row on the last uncovered row. The preview's scroll boundary reads the same count through `layout.attach_scroll_boundary`; a boundary measured against the whole window would pull the tail back behind the picker on the next scroll event. `SessionPreview.open` clears the window's `scrolloff` for the preview's lifetime so the cursor margin cannot move the tail, and `SessionPreview.close` restores it. The host builds a preview from the session's last 20 timeline entries and keeps their final 200 rows (`preview_lines`), so the preview always ends where the session ends and a long session loses its earliest rows instead.
 
-The `/undo` picker lists exchanges in transcript order and uses the shared picker's initial selection and viewport to open at the newest exchange. Navigation stops at the ends of the list, so Up moves toward earlier exchanges in both the picker and the Main transcript. The presentation resolves the opening by block identity, marks its first row, and uses the picker's uncovered height when scrolling and clamping the window. It opens folded top-level responses in that exchange through the normal section expansion request, so the host supplies the full text and retains the expansion for the presentation. The picker retains focus, and closing it clears the mark and restores the prior transcript position.
+`/undo` and `/fork-at` share exchange rows and preview behavior. The list follows
+transcript order and navigation stops at either end. `/undo` starts at the newest
+exchange and presents rollback scopes on confirmation. `/fork-at` starts at
+the newest available checkpoint and sends the selected exchange directly to
+`session.fork`. The presentation resolves the opening by block identity, marks
+its first row, and uses the picker's uncovered height when scrolling and
+clamping the window. It opens folded top-level responses in that exchange
+through the normal section expansion request. The picker retains focus, and
+closing it clears the mark and restores the prior transcript position.
 
 `session_navigation.lua` keeps a closed or displaced view's buffers in `state_by_session_id` so a later resume restores its transcript and draft.
 

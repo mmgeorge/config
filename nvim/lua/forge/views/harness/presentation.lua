@@ -1099,7 +1099,7 @@ function M.open(options, callback)
     end)
   end
 
-  ---Reveal the root exchange's opening and responses while the rollback picker owns focus.
+  ---Reveal the root exchange's opening and responses while the exchange picker owns focus.
   ---@param window integer
   ---@return ForgeHarnessExchangePreview?
   function owner.exchange_preview(window)

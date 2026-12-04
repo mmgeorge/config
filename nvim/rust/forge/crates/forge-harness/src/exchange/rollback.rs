@@ -51,6 +51,30 @@ pub(crate) struct RewindProvider<'session> {
 }
 
 impl RewindProvider<'_> {
+    /// Get the checkpoint at the end of a current, finished exchange for a separate fork.
+    pub(crate) fn fork_checkpoint<'exchange>(
+        &self,
+        exchanges: &[Exchange],
+        exchange: &'exchange Exchange,
+    ) -> Result<&'exchange str, &'static str> {
+        if !self.capability.native_fork {
+            return Err("The current provider does not support session fork");
+        }
+        if !exchange.is_finished() || exchange.disposition() != HistoryDisposition::Current {
+            return Err("This exchange is no longer current and finished");
+        }
+        let checkpoint = exchange
+            .native_checkpoint()
+            .filter(|_| self.native_history)
+            .ok_or("This exchange has no recorded provider checkpoint")?;
+        if self.capability.conversation_rewind_stops_at_compaction
+            && compacted_after(exchanges, exchange, self)
+        {
+            return Err("The provider cannot fork before its context was compacted");
+        }
+        Ok(checkpoint)
+    }
+
     /// Find when the newest session-row compaction that may have replaced native history started.
     ///
     /// A failed compaction left the history in place. An unconfirmed one may have replaced it,
@@ -212,6 +236,9 @@ pub(crate) struct ExchangeRollbackReview {
     /// Why rolling back to this exchange cannot rewind the provider; absent when it can.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) rollback_unavailable: Option<String>,
+    /// Why a fork through this row cannot copy the provider's history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fork_unavailable: Option<&'static str>,
     /// Identify the stored record used to validate the latest history boundary.
     #[serde(skip_serializing_if = "Option::is_none")]
     execution_exchange_id: Option<String>,
@@ -239,20 +266,26 @@ impl ExchangeRollbackReview {
         plan_list: &[crate::plan::PlanRecord],
         provider: &RewindProvider<'_>,
     ) -> Vec<Self> {
-        let unavailable = (0..exchanges.len())
-            .map(|position| {
-                let exchange = &exchanges[position];
-                (exchange.is_finished() && exchange.disposition() == HistoryDisposition::Current)
+        let unavailable = exchanges
+            .iter()
+            .enumerate()
+            .map(|(position, exchange)| {
+                let rollback = (exchange.is_finished()
+                    && exchange.disposition() == HistoryDisposition::Current)
                     .then(|| rewind_target(&exchanges, position, provider).err())
                     .flatten()
-                    .map(|failure| failure.to_string())
+                    .map(|failure| failure.to_string());
+                (
+                    rollback,
+                    provider.fork_checkpoint(&exchanges, exchange).err(),
+                )
             })
             .collect::<Vec<_>>();
         let mut extra = 0u64;
         exchanges
             .into_iter()
             .zip(unavailable)
-            .flat_map(|(exchange, rollback_unavailable)| {
+            .flat_map(|(exchange, (rollback_unavailable, fork_unavailable))| {
                 let sections = if let Some(sections) = exchange.conversation_sections() {
                     sections
                         .map(|section| section.snapshot())
@@ -260,6 +293,7 @@ impl ExchangeRollbackReview {
                 } else {
                     vec![exchange]
                 };
+                let section_count = sections.len();
                 sections
                     .into_iter()
                     .enumerate()
@@ -269,23 +303,31 @@ impl ExchangeRollbackReview {
                         } else {
                             Some("No provider checkpoint separates these exchanges".into())
                         };
-                        (index, exchange, unavailable)
+                        let fork_unavailable = if index + 1 == section_count {
+                            fork_unavailable
+                        } else {
+                            Some("No provider checkpoint separates these exchanges")
+                        };
+                        (index, exchange, unavailable, fork_unavailable)
                     })
             })
-            .map(|(index, mut exchange, rollback_unavailable)| {
-                extra += u64::from(index != 0);
-                exchange.ordinal += extra;
-                Self {
-                    elapsed_ms: exchange.elapsed(now_ms),
-                    edits: captured_edit_stats(&exchange),
-                    task_command: task_command(&exchange, plan_list),
-                    paused: exchange.is_parked(),
-                    execution_exchange_id: (index != 0)
-                        .then(|| exchange.execution_exchange_id().to_owned()),
-                    exchange,
-                    rollback_unavailable,
-                }
-            })
+            .map(
+                |(index, mut exchange, rollback_unavailable, fork_unavailable)| {
+                    extra += u64::from(index != 0);
+                    exchange.ordinal += extra;
+                    Self {
+                        elapsed_ms: exchange.elapsed(now_ms),
+                        edits: captured_edit_stats(&exchange),
+                        task_command: task_command(&exchange, plan_list),
+                        paused: exchange.is_parked(),
+                        execution_exchange_id: (index != 0)
+                            .then(|| exchange.execution_exchange_id().to_owned()),
+                        exchange,
+                        rollback_unavailable,
+                        fork_unavailable,
+                    }
+                },
+            )
             .collect()
     }
 }
@@ -660,6 +702,7 @@ mod tests {
         };
         let exchanges = fixture();
         let capability = crate::provider::ProviderCapability {
+            native_fork: true,
             native_conversation_rewind: true,
             conversation_rewind_requires_checkpoint: true,
             conversation_rewind_stops_at_compaction: true,
@@ -685,6 +728,13 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(unavailable, [true, true, true, false]);
         assert_eq!(review[2].rollback_unavailable, Some(refusal.to_string()));
+        assert_eq!(
+            review
+                .iter()
+                .map(|entry| entry.fork_unavailable.is_some())
+                .collect::<Vec<_>>(),
+            [true, true, false, false]
+        );
 
         // A compaction recorded as a session row after the last exchange replaced it as well.
         let idle = RewindProvider {
@@ -695,6 +745,7 @@ mod tests {
             rewind_target(&exchanges, 3, &idle).unwrap_err().to_string(),
             refusal.to_string()
         );
+        assert!(idle.fork_checkpoint(&exchanges, &exchanges[3]).is_err());
 
         // A provider that rewinds across a compaction offers every target after the first.
         let crosses = crate::provider::ProviderCapability {

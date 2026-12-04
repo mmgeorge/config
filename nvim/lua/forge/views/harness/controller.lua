@@ -1563,6 +1563,7 @@ end
 
 ---@class ForgeHarnessForkOptions
 ---@field aside_prompt string? Opens the fork as an aside of the current session and sends this question to it.
+---@field retained_exchange_id? string Last exchange to copy instead of the current conversation tip.
 ---@field restore_draft? fun(): boolean Returns the submitted `/fork` or `/btw` command to the
 ---  composer when the fork is refused, from `composer_draft.take`.
 
@@ -1599,6 +1600,7 @@ function M.fork_session(name, options)
   local params = { session_id = active_session.id }
   if name and name ~= "" then params.name = name end
   if aside_prompt then params.aside = true end
+  if options then params.retained_exchange_id = options.retained_exchange_id end
   local fork_started = perf.now()
   client.request({ session_id = active_session.id, method = "session.fork", params = params }, function(result, request_error)
     if request_error then
@@ -1989,22 +1991,64 @@ local function confirm_rollback(first_removed, latest_exchange_id, retained_ordi
   end)
 end
 
----@param edits? { file_count: integer, additions: integer, deletions: integer }
----@param file_width integer
----@param additions_width integer
----@return string, table[]?
-local function undo_edit_cell(edits, file_width, additions_width)
-  if type(edits) ~= "table" then return string.rep(" ", file_width - 1) .. "—" end
-  if edits.file_count == 0 then return "" end
-  local file_count = ("%" .. file_width .. "d"):format(edits.file_count)
-  local additions = tostring(edits.additions)
-  local deletions = "−" .. edits.deletions
-  local separator = string.rep(" ", additions_width - #additions + 1)
-  local prefix = file_count .. " · "
-  local added = "+" .. additions
-  return prefix .. added .. separator .. deletions, {
-    { prefix }, { added, "ForgeAddRange" }, { separator }, { deletions, "ForgeDeleteRange" },
-  }
+local function open_exchange_picker(state, title, option_list, selected_index, empty_text, choose)
+  open_choice_picker(state, title, nil, option_list, choose, {
+    empty_text = empty_text,
+    selected_index = selected_index,
+    wrap_selection = false,
+    assign_choice_keys = false,
+    height_ratio = 0.3,
+    column_headers = { "Time", "Edits", "Details" },
+    flexible_column = 3,
+    preview = state.presentation and state.presentation.exchange_preview
+      and state.presentation.exchange_preview(state.transcript_win),
+  })
+end
+
+---Open an exchange picker that forks immediately after the selected exchange.
+---@param restore_draft? fun(): boolean
+function M.open_fork_at_picker(restore_draft)
+  local state = harness_state()
+  local session_id, generation = state.session and state.session.id, client.host_get_generation()
+  if not session_id then
+    if restore_draft then restore_draft() end
+    return
+  end
+  if not (state.capability and state.capability.native_fork == true) then
+    if restore_draft then restore_draft() end
+    notifications.warn("The current provider does not support session fork", "ForgeHarness")
+    return
+  end
+  local function is_current()
+    return harness_state() == state and state.session and state.session.id == session_id
+      and client.host_get_generation() == generation
+  end
+  client.request({ session_id = session_id, method = "session.exchange.list", params = {} }, function(exchanges, err)
+    if not is_current() then return end
+    if err then
+      if restore_draft then restore_draft() end
+      notifications.error(err, "Harness fork")
+      return
+    end
+    local exchange_picker = require("forge.views.harness.exchange_picker")
+    local rows = exchange_picker.current(exchanges)
+    local options, selected = {}, nil
+    exchange_picker.append(options, rows, function(exchange)
+      return {
+        value = { id = exchange.id },
+        unavailable = exchange.fork_unavailable,
+        disabled_reason = exchange.fork_unavailable,
+      }
+    end)
+    for index = #options, 1, -1 do
+      if not options[index].disabled_reason then selected = index break end
+    end
+    open_exchange_picker(state, "Fork at", options, selected or #options, "This session has no exchanges available to fork.",
+      function(destination)
+        if not is_current() then return end
+        M.fork_session(nil, { retained_exchange_id = destination.id, restore_draft = restore_draft })
+      end)
+  end)
 end
 
 ---Open interaction history before choosing a rollback scope.
@@ -2031,18 +2075,8 @@ local function open_exchange_undo_picker(recovery, refused)
       refused()
       return
     end
-    local current_exchange_list = {}
-    local file_width, additions_width = 1, 1
-    for _, interaction in ipairs(interaction_list or {}) do
-      if interaction.disposition == "current" and interaction.state ~= "queued" then
-        current_exchange_list[#current_exchange_list + 1] = interaction
-        local edits = interaction.edits
-        if type(edits) == "table" then
-          file_width = math.max(file_width, #tostring(edits.file_count))
-          additions_width = math.max(additions_width, #tostring(edits.additions))
-        end
-      end
-    end
+    local exchange_picker = require("forge.views.harness.exchange_picker")
+    local current_exchange_list = exchange_picker.current(interaction_list)
     local option_list = {}
     if recovery and not recovery.pending then
       option_list[#option_list + 1] = { id = "undo-file-restore", label = "Undo last file restore",
@@ -2058,30 +2092,20 @@ local function open_exchange_undo_picker(recovery, refused)
         value = { first_removed = first_exchange },
       }
     end
-    for index, interaction in ipairs(current_exchange_list) do
-      local first_removed = current_exchange_list[index + 1]
-      local host_notice = require("forge.render.harness.exchange_opening").notice(interaction.opening)
-      local prompt = host_notice or vim.trim(tostring(interaction.prompt or ""):gsub("%s+", " "))
-      local unavailable = first_removed and first_removed.rollback_unavailable
-      local label_suffix = not first_removed and " · latest" or unavailable and " · unavailable" or ""
-      local detail = prompt ~= "" and prompt or "[empty prompt]"
-      local elapsed = type(interaction.elapsed_ms) == "number" and ("%ds"):format(math.floor(interaction.elapsed_ms / 1000))
-        or "—"
-      local edit_summary, edit_segments = undo_edit_cell(interaction.edits, file_width, additions_width)
-      option_list[#option_list + 1] = {
-        id = interaction.id,
-        label = "Exchange " .. tostring(interaction.ordinal) .. label_suffix,
-        columns = { elapsed, edit_summary, unavailable and (unavailable .. " · " .. detail) or detail },
-        column_segments = { { { elapsed, "ForgePickerDuration" } }, edit_segments },
+    exchange_picker.append(option_list, current_exchange_list, function(interaction, first_removed)
+      return {
+        suffix = not first_removed and " · latest" or nil,
+        unavailable = first_removed and first_removed.rollback_unavailable,
         disabled_reason = not first_removed and "There are no later exchanges to roll back" or nil,
         value = { id = interaction.id, retained_ordinal = interaction.ordinal, first_removed = first_removed },
       }
-    end
-    open_choice_picker(
+    end)
+    open_exchange_picker(
       state,
       "Undo",
-      nil,
       option_list,
+      #option_list,
+      "This session has no exchanges available to undo.",
       function(destination)
         if harness_state() ~= state or not state.session or state.session.id ~= session_id
           or client.host_get_generation() ~= generation then return end
@@ -2101,18 +2125,7 @@ local function open_exchange_undo_picker(recovery, refused)
             confirm_rollback(removed, latest.execution_exchange_id or latest.id, destination.retained_ordinal)
           end
         end
-      end,
-      {
-        empty_text = "This session has no exchanges available to undo.",
-        selected_index = #option_list,
-        wrap_selection = false,
-        assign_choice_keys = false,
-        height_ratio = 0.3,
-        column_headers = { "Time", "Edits", "Details" },
-        flexible_column = 3,
-        preview = state.presentation and state.presentation.exchange_preview
-          and state.presentation.exchange_preview(state.transcript_win),
-      }
+      end
     )
   end)
 end
@@ -2657,6 +2670,10 @@ function M.submit()
   end
   if text == "/fork" then
     M.fork_session(nil, { restore_draft = take_fork_command(state) })
+    return
+  end
+  if text == "/fork-at" then
+    M.open_fork_at_picker(take_fork_command(state))
     return
   end
   if text == "/new" or text == "/clear" then

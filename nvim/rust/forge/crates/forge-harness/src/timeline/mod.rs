@@ -56,6 +56,9 @@ pub enum SessionEventKind {
         /// The source was executing, so its unfinished exchange is absent from this session.
         #[serde(default)]
         unfinished_exchange_omitted: bool,
+        /// Display ordinal of an explicitly selected exchange in the source timeline.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retained_ordinal: Option<u64>,
     },
 }
 
