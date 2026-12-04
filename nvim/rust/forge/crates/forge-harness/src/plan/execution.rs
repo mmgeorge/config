@@ -311,6 +311,8 @@ pub enum ExecutionOperation {
 /// Associates one broker request with the execution generation captured at turn start.
 pub struct ExecutionControl {
     pub(crate) task_permit: crate::task::TaskPermit,
+    /// Identify the authenticated invocation that requested the operation.
+    pub(crate) scope: crate::provider::InvocationScope,
     pub execution_id: String,
     pub generation: u64,
     pub operation: ExecutionOperation,
@@ -339,7 +341,11 @@ impl std::fmt::Debug for ExecutionControlSender {
 
 impl ExecutionControlSender {
     /// Await a committed broker result before acknowledging the provider's request.
-    pub async fn send(&self, operation: ExecutionOperation) -> Result<Value> {
+    pub async fn send(
+        &self,
+        scope: &crate::provider::InvocationScope,
+        operation: ExecutionOperation,
+    ) -> Result<Value> {
         let task_permit = self
             .task_controller
             .admit_dispatched(crate::task::TaskKind::Implement, &self.task_permit)?;
@@ -360,6 +366,7 @@ impl ExecutionControlSender {
         self.sender
             .send(ExecutionControl {
                 task_permit,
+                scope: scope.clone(),
                 execution_id: self.execution_id.clone(),
                 generation: self.generation,
                 operation,

@@ -13,8 +13,8 @@ use crate::{
 };
 
 /// Select one saved plan at the exact document, model, user, and review revision observed by its caller.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(try_from = "RawPlanSelection", into = "RawPlanSelection")]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(try_from = "RawPlanSelection")]
 pub(crate) struct PlanSelection {
     id: PlanId,
     session_id: String,
@@ -205,31 +205,21 @@ impl TryFrom<RawPlanSelection> for PlanSelection {
     }
 }
 
-impl From<PlanSelection> for RawPlanSelection {
-    /// Preserve captured authority without recomputing any current plan revision.
-    fn from(selection: PlanSelection) -> Self {
-        let PlanSelection {
-            id,
-            session_id,
-            document_version,
-            model_revision,
-            user_revision,
-            state,
-            accepted_revision,
-            review_digest,
-            review_evidence,
-        } = selection;
-        Self {
-            id,
-            session_id,
-            document_version,
-            model_revision,
-            user_revision,
-            state,
-            accepted_revision,
-            review_digest,
-            review_evidence,
-        }
+impl Serialize for PlanSelection {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        let mut selection = serializer.serialize_struct("RawPlanSelection", 9)?;
+        selection.serialize_field("id", self.id.as_str())?;
+        selection.serialize_field("session_id", &self.session_id)?;
+        selection.serialize_field("document_version", &self.document_version)?;
+        selection.serialize_field("model_revision", &self.model_revision)?;
+        selection.serialize_field("user_revision", &self.user_revision)?;
+        selection.serialize_field("state", &self.state)?;
+        selection.serialize_field("accepted_revision", &self.accepted_revision)?;
+        selection.serialize_field("review_digest", &self.review_digest)?;
+        selection.serialize_field("review_evidence", &self.review_evidence)?;
+        selection.end()
     }
 }
 
@@ -343,7 +333,7 @@ impl PlanSourceGuard {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPlanSelection {
     id: PlanId,
@@ -381,4 +371,25 @@ impl ReviewFingerprint {
 struct RawPlanRevisionSelection {
     source: PlanSelection,
     revision: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PlanSelection;
+
+    #[test]
+    fn plan_selection_codec_preserves_journal_fields_and_validates_authority()
+    -> serde_json::Result<()> {
+        let wire = concat!(
+            r#"{"id":"plan","session_id":"session","document_version":3,"model_revision":2,"#,
+            r#""user_revision":1,"state":"awaiting_review","accepted_revision":null,"#,
+            r#""review_digest":"captured","review_evidence":null}"#,
+        );
+        let selection: PlanSelection = serde_json::from_str(wire)?;
+        assert_eq!(serde_json::to_string(&selection)?, wire);
+
+        let invalid = wire.replace(r#""accepted_revision":null"#, r#""accepted_revision":0"#);
+        assert!(serde_json::from_str::<PlanSelection>(&invalid).is_err());
+        Ok(())
+    }
 }

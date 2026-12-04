@@ -110,13 +110,21 @@ async fn submit(
                 // The immutable review lives independently of the editable amendment.
                 design.authoring_fingerprint = None;
             }
+            let scope = runtime
+                .context
+                .question_invocation
+                .as_ref()
+                .context("amendment submission requires an authenticated invocation")?;
             let response = execution
-                .send(crate::plan::execution::ExecutionOperation::Submit {
-                    baseline: Box::new(original),
-                    document: Box::new(document),
-                    reason: reason.to_owned(),
-                    resolution_remaining: deadline.remaining()?,
-                })
+                .send(
+                    scope,
+                    crate::plan::execution::ExecutionOperation::Submit {
+                        baseline: Box::new(original),
+                        document: Box::new(document),
+                        reason: reason.to_owned(),
+                        resolution_remaining: deadline.remaining()?,
+                    },
+                )
                 .await?;
             let message = if response["plan_state"] == "accepted" {
                 format!(

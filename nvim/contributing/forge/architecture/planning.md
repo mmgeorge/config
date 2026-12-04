@@ -130,6 +130,9 @@ Acceptance creates a durable `PlanAcceptance` and reuses the question picker for
 
 When a review edit leaves the selected work unchanged, execution retains the submitted revision and its digest. The working review keeps its own document version and digest.
 
+The command journal encodes the captured plan selection by reference. Recovery
+validates the stored selection before reusing its revision and review evidence.
+
 When an observation edits the active task, the task controller compares its
 draft with the original revision and workflow contract. A prepared replacement
 moves its snapshot into the transition. After validation, the controller
@@ -149,6 +152,6 @@ The implementer chooses which checks to run through the configured check tools a
 
 `plan_complete` captures implementation state outside the broker mutation lock and compares the accepted declarations and configuration together. The comparison also inspects supported files changed outside the plan for unplanned contract changes. An ordinary mismatch returns expected and observed differences in the current call, retains findings, and keeps the turn editable. An unavailable comparison reports its cause. If a submitted amendment awaits review, the tool returns `review_pending` before comparison. An unsubmitted draft has no bearing on the accepted contract.
 
-On a match, the broker records a terminal receipt bound to the task, turn, accepted revision, and source snapshot. After normal native completion and resource collection, the finalizer captures the workspace again under shared repository access. It rechecks the task and accepted revision before committing completion, the implementation differences report, and retirement together. Changes to source, task authority, or the accepted revision invalidate the receipt. Duplicate delivery reuses its committed disposition. Restart recovery abandons requests whose native turn did not settle.
+On a match, the broker records a terminal receipt bound to the task, authenticated tool invocation, accepted revision, and source snapshot. A foreground exchange can contain several native invocations. The finalizer requires both the requesting invocation and the foreground's last turn to have completed normally. It captures the workspace again under shared repository access and rechecks the task and accepted revision before committing completion, the implementation differences report, and retirement together. Changes to source, task authority, or the accepted revision invalidate the receipt. Duplicate delivery reuses its committed disposition. Restart recovery abandons requests whose native invocation did not settle.
 
-The workflow change starts disposable state at `state/v91/`. Running hosts retain their version lease. Save drafts needed in a new session before starting a host on the new version. Persistent settings and permissions live outside this state directory.
+The built host selects `state/vN/` using `storage::state::VERSION`. Running hosts retain their version lease. Save drafts needed in a new session before starting a host on a new version. Persistent settings and permissions live outside this state directory.

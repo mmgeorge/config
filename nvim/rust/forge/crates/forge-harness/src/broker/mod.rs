@@ -8677,6 +8677,7 @@ impl HarnessBroker {
     ) -> ForegroundAction {
         let crate::plan::execution::ExecutionControl {
             task_permit,
+            scope,
             execution_id,
             generation,
             operation,
@@ -8686,14 +8687,22 @@ impl HarnessBroker {
             &operation,
             crate::plan::execution::ExecutionOperation::Submit { .. }
         );
-        match self.prepare_execution_control(
-            &execution_id,
-            generation,
-            &task_permit,
-            operation,
-            &transaction.state.interaction,
-            &transaction.state.scope,
-        ) {
+        let job = (|| {
+            anyhow::ensure!(
+                scope.thread_id == transaction.state.scope.thread_id
+                    && scope.exchange_id == transaction.state.scope.exchange_id,
+                "execution control belongs to another foreground"
+            );
+            self.prepare_execution_control(
+                &execution_id,
+                generation,
+                &task_permit,
+                operation,
+                &transaction.state.interaction,
+                &scope,
+            )
+        })();
+        match job {
             Ok(job) => ForegroundAction::Effect(ForegroundJob::ExecutionControl {
                 job: Box::new(job),
                 response,

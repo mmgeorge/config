@@ -1014,14 +1014,26 @@ impl HarnessBroker {
                 && !self.requires_explicit_continuation(interaction)?,
             "phase request cannot advance a stopped or non-normal turn"
         );
-        anyhow::ensure!(
-            pending.proposal.exchange.scope.exchange_id.as_str() == interaction.id
-                && interaction
-                    .turn
-                    .last()
-                    .is_some_and(|turn| turn.provider().scope == pending.proposal.exchange.scope),
-            "completion request belongs to another invocation"
-        );
+        let scope = &pending.proposal.exchange.scope;
+        let invocation_completed = scope.exchange_id.as_str() == interaction.id
+            && interaction.turn.iter().any(|turn| {
+                turn.provider().scope == *scope
+                    && matches!(
+                        turn.state(),
+                        crate::turn::TurnState::Finished {
+                            outcome: crate::turn::TurnOutcome::Completed {
+                                stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+                            },
+                        }
+                    )
+            });
+        if !invocation_completed {
+            return Err(CompletionRefused(
+                "The invocation that requested completion did not settle normally in this exchange."
+                    .into(),
+            )
+            .into());
+        }
         let checkpoint = pending
             .proposal
             .checkpoint

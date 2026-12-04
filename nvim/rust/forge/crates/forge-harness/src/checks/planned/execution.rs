@@ -174,8 +174,20 @@ impl PlannedTestExecution {
 
     /// Invalidate the complete resolution when its source or configuration changes.
     pub(crate) fn invalidate(&mut self, reason: String) {
-        let entries = self.entries().to_vec();
-        let inventories = self.inventories().to_vec();
+        let (entries, inventories) =
+            match std::mem::replace(&mut self.state, ResolutionState::Pending) {
+                ResolutionState::Pending => (Vec::new(), Vec::new()),
+                ResolutionState::Resolved {
+                    entries,
+                    inventories,
+                    ..
+                }
+                | ResolutionState::Invalidated {
+                    entries,
+                    inventories,
+                    ..
+                } => (entries, inventories),
+            };
         self.state = ResolutionState::Invalidated {
             reason,
             entries,
@@ -1013,9 +1025,17 @@ mod tests {
         let restored: PlannedTestExecution =
             serde_json::from_value(serde_json::to_value(&execution).unwrap()).unwrap();
         assert!(restored.satisfied());
+        let entries = execution.entries().as_ptr();
+        let inventories = execution.inventories().as_ptr();
         execution.invalidate("source changed".into());
         assert!(!execution.satisfied());
         assert_eq!(execution.findings(), vec!["source changed"]);
+        assert_eq!(execution.entries().as_ptr(), entries);
+        assert_eq!(execution.inventories().as_ptr(), inventories);
+        execution.invalidate("check configuration changed".into());
+        assert_eq!(execution.findings(), vec!["check configuration changed"]);
+        assert_eq!(execution.entries().as_ptr(), entries);
+        assert_eq!(execution.inventories().as_ptr(), inventories);
     }
 
     /// A missing planned test fails the gate without stopping execution or selecting nothing:

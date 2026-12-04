@@ -105,6 +105,11 @@ Only the builtin supplies observed test case outcomes. Failed case identities
 belong to the originating check. A missing report is not an empty suite.
 The check history and plan snapshots share the host's versioned state directory.
 
+When resolution inputs change, planned test execution replaces the
+invalidation reason and transfers the retained case results and discovery
+inventories into the invalidated state. Diagnostics can still inspect the
+evidence, while the completion gate requires a fresh resolution.
+
 The live registry and persistence worker share one immutable snapshot of a
 run's progress. The registry indexes evidence by task and check definition.
 Automatic verification reads matching attempts in reverse start order and

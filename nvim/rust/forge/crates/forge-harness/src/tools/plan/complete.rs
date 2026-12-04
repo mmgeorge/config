@@ -30,10 +30,18 @@ pub(super) async fn execute(
     let summary = invocation.arguments["summary"]
         .as_str()
         .context("completion requires a summary")?;
+    let scope = runtime
+        .context
+        .question_invocation
+        .as_ref()
+        .context("plan completion requires an authenticated invocation")?;
     let response = execution
-        .send(crate::plan::execution::ExecutionOperation::Complete {
-            summary: summary.into(),
-        })
+        .send(
+            scope,
+            crate::plan::execution::ExecutionOperation::Complete {
+                summary: summary.into(),
+            },
+        )
         .await?;
     runtime.terminal = true;
     let message = format!(
