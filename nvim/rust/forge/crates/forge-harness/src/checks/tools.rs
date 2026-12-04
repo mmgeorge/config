@@ -308,7 +308,7 @@ impl CheckToolScope {
                         "name":definition.name(), "type":definition.category(),
                         "operations":definition.capabilities()
                     })).collect::<Vec<_>>(),
-                    "builtins":["rust-nextest"], "check_editing":self.editing_enabled()
+                    "builtins":super::explicit::Builtin::ALL, "check_editing":self.editing_enabled()
                 })
             }
             "check_definition_details" => {

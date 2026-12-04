@@ -1,7 +1,8 @@
 # Extending project checks
 
 Use the [project checks reference](../../docs/forge/checks.md) to choose one
-command category and its selectors, or use `builtin: "rust-nextest"`. For
+command category and its selectors, or use `builtin: "rust-nextest"` or
+`builtin: "vitest"`. For
 command checks, the check runner owns the child process, log, exit status, and
 cancellation. No stdin or JSONL adapter protocol is required.
 
@@ -27,6 +28,15 @@ When adding a test filter mapping, describe the runner's matching semantics in
 `description` and bind `{filter}` as one argv element. For example, a Vitest
 path filter and a nextest test-name filter accept the same input shape but
 search different things. Verify a hit and a miss without widening either run.
+
+To exercise the Vitest builtin with a real runner, use a pnpm package with
+Vitest 5 already installed. Configure the package as the check directory and
+run a single spec from the repository root using a `file` selector. Include
+two specs, with a slow test followed by a failure in the selected file. Verify
+that a fixed total appears while the first test is running, the other file does not
+run, and the final case report records the failure. Run a file outside the
+configured suite to check that no match fails rather than falling back to
+the whole suite.
 
 ## Source map
 

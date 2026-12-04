@@ -2116,10 +2116,11 @@ impl CheckSupervisor {
     ) -> Result<()> {
         use super::adapter::{
             AdapterContext, AdapterError, AdapterProcesses, AdapterProgress, AdapterResult,
-            RustNextestAdapter, RustNextestOptions,
+            RustNextestAdapter, RustNextestOptions, VitestAdapter,
         };
+        use super::explicit::Builtin;
         use super::explicit::execute::{
-            CheckAdapter, CommandAdapter, ExecutionContext, NextestAdapter, Outcome,
+            BuiltinAdapter, BuiltinRunner, CheckAdapter, CommandAdapter, ExecutionContext, Outcome,
         };
         let CheckSelection::Explicit { invocation } = &command.selection else {
             anyhow::bail!("explicit execution requires an explicit invocation");
@@ -2140,12 +2141,17 @@ impl CheckSupervisor {
             None if command.operation.is_some() => {
                 anyhow::bail!("command arguments were not resolved")
             }
-            None => Box::new(NextestAdapter(
+            None => Box::new(BuiltinAdapter(
                 definition,
-                RustNextestAdapter::new(RustNextestOptions {
-                    locked: true,
-                    ..RustNextestOptions::default()
-                })?,
+                match definition.builtin().context("missing builtin adapter")? {
+                    Builtin::RustNextest => BuiltinRunner::Nextest(RustNextestAdapter::new(
+                        RustNextestOptions {
+                            locked: true,
+                            ..RustNextestOptions::default()
+                        },
+                    )?),
+                    Builtin::Vitest => BuiltinRunner::Vitest(VitestAdapter),
+                },
             )),
         };
         backend.definition().validate_invocation(invocation)?;

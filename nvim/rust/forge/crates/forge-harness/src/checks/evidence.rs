@@ -78,7 +78,8 @@ impl<'run> CheckInputs<'run> {
             super::CheckRunner::Adapter(
                 super::adapter::AdapterConfig::Script(_)
                 | super::adapter::AdapterConfig::RustFormat(_)
-                | super::adapter::AdapterConfig::RustNextest(_),
+                | super::adapter::AdapterConfig::RustNextest(_)
+                | super::adapter::AdapterConfig::Vitest,
             ) => false,
         }
     }

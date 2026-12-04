@@ -131,6 +131,28 @@ IDs or a filter matching no eligible cases fail before tests start.
 {"check":"rust-test","operation":"run","select":{"type":"filter","filter":"checks::owner::"}}
 ```
 
+The `vitest` builtin runs the package's installed Vitest 5 through `pnpm exec`.
+Set `directory` to the pnpm package containing the Vitest configuration. For
+example, add this definition to WebGIS's shared `.forge/checks.json`:
+
+```json
+{"name":"core-vitest","directory":"packages/core-packages/core","builtin":"vitest"}
+```
+
+The builtin supports `run` with `all` or `file`. File paths are relative to the
+repository root. Forge rejects a file filter that would run other files and
+reports a no-match run as failed. The status shows `Discovering tests` until
+Vitest knows the case count, then `0/238 tests · 0 failed`, for example, before
+the first case runs. The total stays fixed as cases finish. When the selection
+includes multiple modules, Forge asks Vitest to collect them before execution.
+A single module needs no extra collection pass. The run details retain
+individual results, durations, and failure messages.
+
+Browser tests run headless. Install the package and prepare any generated
+dependencies before invoking the builtin. In WebGIS, `webgis start` prepares
+those dependencies in the current worktree. The dev server does not need to
+stay running because Vitest starts its own test server.
+
 ## Edit and inspect
 
 Enable check editing before using `check_definition_edit`. Submit the complete

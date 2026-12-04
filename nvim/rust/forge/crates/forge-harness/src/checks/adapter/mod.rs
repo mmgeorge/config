@@ -7,6 +7,7 @@ mod result;
 mod rust_format;
 mod rust_nextest;
 mod script;
+mod vitest;
 
 pub use catalog::{
     AdapterCatalogEntry, AdapterConfig, CategoryAdapter, DiagnosticAdapter, catalog,
@@ -24,3 +25,4 @@ pub use result::{AdapterProgress, AdapterResult};
 pub use rust_format::{RustFormatAdapter, RustFormatOptions};
 pub use rust_nextest::{RustNextestAdapter, RustNextestOptions};
 pub use script::{ScriptAdapter, ScriptAdapterConfig};
+pub(super) use vitest::VitestAdapter;

@@ -73,10 +73,29 @@ impl<'de> Deserialize<'de> for Definition {
     }
 }
 
+/// Identify a builtin named in a saved check definition.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-enum Builtin {
+pub(super) enum Builtin {
     RustNextest,
+    Vitest,
+}
+
+impl Builtin {
+    /// Get the builtins available in the saved check schema.
+    pub(super) const ALL: [Self; 2] = [Self::RustNextest, Self::Vitest];
+
+    /// Get the adapter configuration retained in check evidence.
+    fn adapter_config(self) -> super::adapter::AdapterConfig {
+        use super::adapter::{AdapterConfig, RustNextestOptions};
+        match self {
+            Self::RustNextest => AdapterConfig::RustNextest(RustNextestOptions {
+                locked: true,
+                ..RustNextestOptions::default()
+            }),
+            Self::Vitest => AdapterConfig::Vitest,
+        }
+    }
 }
 
 /// Define the operations appropriate to a command's category.
@@ -299,6 +318,9 @@ impl Definition {
             Backend::Builtin {
                 builtin: Builtin::RustNextest,
             } => Ok("rust-nextest".into()),
+            Backend::Builtin {
+                builtin: Builtin::Vitest,
+            } => Ok(super::adapter::VitestAdapter::COMMAND.into()),
         }
     }
 
@@ -317,34 +339,38 @@ impl Definition {
         self.directory.as_deref().unwrap_or(".")
     }
 
+    /// Get the builtin selected by this definition, if any.
+    pub(super) fn builtin(&self) -> Option<Builtin> {
+        match &self.backend {
+            Backend::Command { .. } => None,
+            Backend::Builtin { builtin } => Some(*builtin),
+        }
+    }
+
     /// Get the category declared by the command or supplied by the builtin.
     pub(super) fn category(&self) -> CheckCategory {
         match &self.backend {
             Backend::Command { command } => command.category(),
-            Backend::Builtin {
-                builtin: Builtin::RustNextest,
-            } => CheckCategory::Test,
+            Backend::Builtin { .. } => CheckCategory::Test,
         }
     }
 
     /// Project the default operation into the supervisor's saved command metadata.
     pub(super) fn supervisor_definition(&self) -> Result<super::CheckDefinition> {
         let directory = self.directory().to_owned();
-        let runner = match self.bind(
-            Path::new("."),
-            &Invocation {
-                check: self.name.clone(),
-                operation: self.default_operation(),
-                select: Selector::All,
-            },
-        )? {
-            Some(command) => super::CheckRunner::Command(command),
-            None => super::CheckRunner::Adapter(super::adapter::AdapterConfig::RustNextest(
-                super::adapter::RustNextestOptions {
-                    locked: true,
-                    ..Default::default()
-                },
-            )),
+        let runner = match self.builtin() {
+            Some(builtin) => super::CheckRunner::Adapter(builtin.adapter_config()),
+            None => super::CheckRunner::Command(
+                self.bind(
+                    Path::new("."),
+                    &Invocation {
+                        check: self.name.clone(),
+                        operation: self.default_operation(),
+                        select: Selector::All,
+                    },
+                )?
+                .context("command definition has no argv")?,
+            ),
         };
         Ok(super::CheckDefinition {
             id: self.name.clone(),
@@ -404,6 +430,14 @@ impl Definition {
                     invocation.select.nextest_selection()?;
                 }
             }
+            Backend::Builtin {
+                builtin: Builtin::Vitest,
+            } => ensure!(
+                invocation.operation == Operation::Run
+                    && matches!(invocation.select, Selector::All | Selector::File { .. }),
+                "{}: vitest supports run.all and run.file",
+                self.name
+            ),
         }
         Ok(())
     }
@@ -468,6 +502,9 @@ impl Definition {
                 "run":[{"type":"all","fields":[]},{"type":"package","fields":["package"]},{"type":"case","fields":["ids"]},
                 {"type":"filter","fields":["filter"],"description":"Match fully qualified Rust test names by case-sensitive literal substring across test binaries. Example: checks::owner::. Does not match file paths."}]
             }),
+            Backend::Builtin {
+                builtin: Builtin::Vitest,
+            } => json!({"run":[{"type":"all","fields":[]},{"type":"file","fields":["path"]}]}),
         }
     }
 }
@@ -634,6 +671,38 @@ pub(super) fn confined(workspace: &Path, relative: &str, file: bool) -> Result<P
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Advertise only selectors the Vitest builtin will admit.
+    #[test]
+    fn vitest_accepts_only_all_and_file_runs() -> Result<()> {
+        let definition: Definition = serde_json::from_value(json!({
+            "name": "core-vitest",
+            "directory": "packages/core",
+            "builtin": "vitest"
+        }))?;
+        let mut request = Invocation {
+            check: "core-vitest".into(),
+            operation: Operation::Run,
+            select: Selector::All,
+        };
+        assert!(definition.validate_invocation(&request).is_ok());
+        request.select = Selector::File {
+            path: "packages/core/two words.spec.ts".into(),
+        };
+        assert!(definition.validate_invocation(&request).is_ok());
+        request.select = Selector::Filter {
+            filter: "case name".into(),
+        };
+        assert!(definition.validate_invocation(&request).is_err());
+        assert_eq!(
+            definition.capabilities()["run"],
+            json!([
+                {"type":"all", "fields":[]},
+                {"type":"file", "fields":["path"]}
+            ])
+        );
+        Ok(())
+    }
 
     #[test]
     fn rejects_old_maps_and_distinguishes_empty_lists() -> Result<()> {

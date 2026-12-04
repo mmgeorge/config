@@ -91,11 +91,30 @@ admission, even when the plan selected the check earlier. The editor saves
 `ignore` through the same revision-checked configuration writer as deletion.
 Agent configuration replacements preserve ignored entries.
 
-The validated definition selects a fixed CLI template or the nextest builtin.
+The validated definition selects a fixed CLI template or a builtin test adapter.
 Test command definitions advertise their own filter semantics. The nextest builtin
 lists matching compiled cases before execution, rejects incomplete exact-ID
 selections, and translates a name filter as literal text rather than a raw
 nextest expression.
+
+The Vitest builtin starts pnpm in the configured package directory. The host
+supplies a bundled JavaScript reporter and creates an endpoint for each run,
+using a private Unix socket or a local Windows named pipe. The reporter
+authenticates with a per-run token and sends JSON Lines independently of
+stdout and stderr. The host drains both channels while the CLI runs. The
+reporter verifies the resolved file selection before tests run because Vitest's
+positional filter matches substrings.
+
+Vitest normally interleaves collection and execution across modules. For a
+multi-module selection, the reporter requests runtime collection of the selected
+specifications before execution so the inventory includes dynamically registered
+cases. For one module, its normal collection callback supplies the complete
+inventory. In both paths the reporter seals the inventory before the first case
+starts. The status uses the same fixed total and failure count as Nextest. The final
+report reconciles the terminal event with the CLI exit. An interrupted or
+incomplete run retains the cases it observed without counting unreported cases
+as passes.
+
 The supervisor freezes the working directory and selection under the requesting
 exchange and retains the process owner through cancellation and log collection.
 Each admitted run has its own cancellation handle and repository reservation.
@@ -110,7 +129,7 @@ of one definition. Tests described in prose do not schedule extra commands.
 
 A command's exit records an outcome even when the process fails. A progress
 sink is always available, but a check is not required to publish updates.
-Only the builtin supplies observed test case outcomes. Failed case identities
+Builtin test adapters supply observed test case outcomes. Failed case identities
 belong to the originating check. A missing report is not an empty suite.
 The check history and plan snapshots share the host's versioned state directory.
 

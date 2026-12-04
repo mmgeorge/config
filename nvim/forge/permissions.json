@@ -3,6 +3,7 @@
   "permission": {
     "bash": {
       "= git --version": "allow",
+      "= rulesync generate --help": "allow",
       "= rustup target list --installed": "allow",
       "Compare-Object": "allow",
       "Compare-Object *": "allow",

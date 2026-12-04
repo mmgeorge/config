@@ -1,7 +1,7 @@
 use super::{
     AdapterContext, AdapterError, BuildAdapter, FormatAdapter, LintAdapter, PathSelection, RunExit,
     RustFormatAdapter, RustFormatOptions, RustNextestAdapter, RustNextestOptions, ScriptAdapter,
-    ScriptAdapterConfig, TestAdapter, TypeCheckAdapter,
+    ScriptAdapterConfig, TestAdapter, TypeCheckAdapter, VitestAdapter,
     events::{DiagnosticCategory, DiagnosticSink},
 };
 use crate::checks::CheckCategory;
@@ -15,6 +15,7 @@ pub enum AdapterConfig {
     Script(ScriptAdapterConfig),
     RustNextest(RustNextestOptions),
     RustFormat(RustFormatOptions),
+    Vitest,
 }
 
 impl AdapterConfig {
@@ -35,6 +36,14 @@ impl AdapterConfig {
                 Ok(CategoryAdapter::Test(Box::new(RustNextestAdapter::new(
                     options.clone(),
                 )?)))
+            }
+            Self::Vitest => {
+                if category != CheckCategory::Test {
+                    return Err(AdapterError::Protocol(
+                        "vitest requires the test category".into(),
+                    ));
+                }
+                Ok(CategoryAdapter::Test(Box::new(VitestAdapter)))
             }
             Self::RustFormat(options) => {
                 if category != CheckCategory::Format {
@@ -77,6 +86,7 @@ impl AdapterConfig {
             },
             Self::Script(options) => &options.command,
             Self::RustFormat(_) => return "rustfmt (cargo fmt --all for full workspace)".into(),
+            Self::Vitest => return VitestAdapter::COMMAND.into(),
         };
         crate::checks::invocation::display(&command[0], &command[1..])
     }
@@ -161,6 +171,13 @@ pub fn catalog() -> Vec<AdapterCatalogEntry> {
             options: schemars::schema_for!(RustNextestOptions),
         },
         AdapterCatalogEntry {
+            kind: "vitest",
+            categories: &[CheckCategory::Test],
+            summary: "Runs the package's installed Vitest with live per-case progress.",
+            use_when: "Vitest 5 is installed in a pnpm package with its test dependencies ready.",
+            options: schemars::schema_for!(()),
+        },
+        AdapterCatalogEntry {
             kind: "script",
             categories: &[
                 CheckCategory::TypeCheck,
@@ -200,7 +217,7 @@ mod tests {
             command: vec!["nu".into(), "--stdin".into(), "adapter.nu".into()],
         });
         let entries = catalog();
-        assert_eq!(entries.len(), 3);
+        assert_eq!(entries.len(), 4);
         let supports = |kind, category| {
             entries
                 .iter()
@@ -229,6 +246,10 @@ mod tests {
                     .build(category)
                     .is_ok(),
                 supports("rust_format", category)
+            );
+            assert_eq!(
+                AdapterConfig::Vitest.build(category).is_ok(),
+                supports("vitest", category)
             );
         }
     }

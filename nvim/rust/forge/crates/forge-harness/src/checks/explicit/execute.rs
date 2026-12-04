@@ -1,9 +1,12 @@
-use std::{path::{Path, PathBuf}, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
-use super::{Definition, Invocation, ScopeBinding};
+use super::{Definition, Invocation, ScopeBinding, Selector};
 use crate::checks::{
     adapter::{
-        AdapterContext, AdapterError, ProcessSpec, RunExit, RustNextestAdapter,
+        AdapterContext, AdapterError, ProcessSpec, RunExit, RustNextestAdapter, VitestAdapter,
         events::{TestEventSink, TestProgress, TestRunResult},
     },
     invocation::CheckInvocation,
@@ -96,11 +99,17 @@ impl CheckAdapter for CommandAdapter<'_> {
     }
 }
 
-/// Run nextest using exact item selection and translate its native observations.
-pub(in crate::checks) struct NextestAdapter<'a>(pub &'a Definition, pub RustNextestAdapter);
+/// Select the event producer for an admitted builtin test check.
+pub(in crate::checks) enum BuiltinRunner {
+    Nextest(RustNextestAdapter),
+    Vitest(VitestAdapter),
+}
+
+/// Run a builtin and retain its observed cases independently of the process exit.
+pub(in crate::checks) struct BuiltinAdapter<'a>(pub &'a Definition, pub BuiltinRunner);
 
 #[async_trait::async_trait]
-impl CheckAdapter for NextestAdapter<'_> {
+impl CheckAdapter for BuiltinAdapter<'_> {
     fn definition(&self) -> &Definition {
         self.0
     }
@@ -110,15 +119,47 @@ impl CheckAdapter for NextestAdapter<'_> {
         context: &ExecutionContext<'_>,
         request: &Invocation,
     ) -> Result<ExecutionResult, AdapterError> {
-        let selection = match &request.select {
-            super::Selector::Filter { .. } => Default::default(),
-            selector => selector.nextest_selection()?,
+        let selection = match (&self.1, &request.select) {
+            (BuiltinRunner::Nextest(_), Selector::Filter { .. }) | (BuiltinRunner::Vitest(_), _) => {
+                Default::default()
+            }
+            (BuiltinRunner::Nextest(_), selector) => selector.nextest_selection()?,
         };
         let mut events =
             TestEventSink::new(selection.clone(), &context.adapter.scratch.join("cases"))?;
         let mut progress = events.progress_subscribe();
         let result = {
-            let run = self.1.run_selected(&context.adapter, &selection, Some(&request.select), &mut events);
+            let run = async {
+                match &self.1 {
+                    BuiltinRunner::Nextest(adapter) => {
+                        adapter
+                            .run_selected(
+                                &context.adapter,
+                                &selection,
+                                Some(&request.select),
+                                &mut events,
+                            )
+                            .await
+                    }
+                    BuiltinRunner::Vitest(adapter) => {
+                        let file = match &request.select {
+                            Selector::All => None,
+                            Selector::File { path } => Some(
+                                super::confined(context.adapter.workspace, path, true)
+                                    .map_err(|error| AdapterError::Selection(format!("{error:#}")))?,
+                            ),
+                            Selector::Package { .. } | Selector::Filter { .. } | Selector::Case(_) => {
+                                return Err(AdapterError::Selection(
+                                    "vitest supports run.all and run.file".into(),
+                                ));
+                            }
+                        };
+                        adapter
+                            .run_file(&context.adapter, file.as_deref(), &mut events)
+                            .await
+                    }
+                }
+            };
             tokio::pin!(run);
             loop {
                 tokio::select! {

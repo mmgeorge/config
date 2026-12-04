@@ -41,6 +41,8 @@ impl StreamEvent for TestEvent {
             Self::Output { id: Some(_), .. }
             | Self::Phase { .. }
             | Self::Plan { .. }
+            | Self::Collected { .. }
+            | Self::CollectionFinished
             | Self::Started { .. }
             | Self::Finished { .. }
             | Self::Complete

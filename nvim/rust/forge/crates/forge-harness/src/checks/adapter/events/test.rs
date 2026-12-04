@@ -29,6 +29,12 @@ pub enum TestEvent {
         #[serde(default)]
         items: Vec<TestItem>,
     },
+    /// Add a collected batch without publishing a final total.
+    Collected {
+        items: Vec<TestItem>,
+    },
+    /// Seal incremental collection before completing the run.
+    CollectionFinished,
     Started {
         id: TestItemId,
     },
@@ -172,7 +178,7 @@ pub struct TestEventSink {
     cases: BTreeMap<TestItemId, CaseResult>,
     items: BTreeMap<TestItemId, TestItem>,
     running: BTreeSet<TestItemId>,
-    planned: bool,
+    plan: TestPlan,
     complete: bool,
     unsupported: bool,
     record_count: usize,
@@ -184,6 +190,31 @@ pub struct TestEventSink {
     case_bytes: BTreeMap<TestItemId, usize>,
     output_truncated_bytes: u64,
     progress_sender: Option<tokio::sync::watch::Sender<Arc<TestProgress>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TestPlan {
+    Pending,
+    Collecting,
+    Sealed,
+}
+
+/// Create a result slot for a case that has not finished.
+fn pending_case(id: TestItemId, item: Option<TestItem>) -> Result<CaseResult, AdapterError> {
+    if item.as_ref().is_some_and(|item| !item.case) {
+        return Err(AdapterError::Protocol(
+            "planned case is marked as a group".into(),
+        ));
+    }
+    Ok(CaseResult {
+        id,
+        status: None,
+        duration_ms: None,
+        failures: Vec::new(),
+        item,
+        output: None,
+        output_truncated_bytes: 0,
+    })
 }
 
 impl TestEventSink {
@@ -199,7 +230,7 @@ impl TestEventSink {
             cases: BTreeMap::new(),
             items: BTreeMap::new(),
             running: BTreeSet::new(),
-            planned: false,
+            plan: TestPlan::Pending,
             complete: false,
             unsupported: false,
             record_count: 0,
@@ -284,7 +315,7 @@ impl TestEventSink {
             .cloned()
             .collect();
         if !cancelled && !self.unsupported {
-            if self.error.is_none() && (!self.planned || !self.complete) {
+            if self.error.is_none() && (self.plan != TestPlan::Sealed || !self.complete) {
                 self.protocol_error
                     .get_or_insert_with(|| "test stream is missing plan or complete".into());
             }
@@ -348,6 +379,16 @@ impl TestEventSink {
                 widened,
                 items,
             } => self.plan_accept(cases, widened, items),
+            TestEvent::Collected { items } => self.collection_accept(items),
+            TestEvent::CollectionFinished => {
+                if self.plan == TestPlan::Sealed {
+                    return Err(AdapterError::Protocol(
+                        "test collection already sealed".into(),
+                    ));
+                }
+                self.plan_seal();
+                Ok(())
+            }
             TestEvent::Started { id } => {
                 self.case_get(&id)?;
                 if self.cases[&id].status.is_some() || !self.running.insert(id) {
@@ -405,8 +446,8 @@ impl TestEventSink {
                 Ok(())
             }
             TestEvent::Complete => {
-                if (!self.planned && self.error.is_none())
-                    || (self.error.is_none() && self.progress.finished != self.cases.len())
+                if self.error.is_none()
+                    && (self.plan != TestPlan::Sealed || self.progress.finished != self.cases.len())
                 {
                     return Err(AdapterError::Protocol(
                         "completion before plan or terminal case results".into(),
@@ -434,7 +475,7 @@ impl TestEventSink {
         widened: Option<String>,
         items: Vec<TestItem>,
     ) -> Result<(), AdapterError> {
-        if self.planned {
+        if self.plan != TestPlan::Pending {
             return Err(AdapterError::Protocol("duplicate test plan".into()));
         }
         if cases.len() > ITEM_LIMIT {
@@ -450,20 +491,7 @@ impl TestEventSink {
         let mut results = BTreeMap::new();
         for id in cases {
             let item = items.get(&id).cloned();
-            if item.as_ref().is_some_and(|item| !item.case) {
-                return Err(AdapterError::Protocol(
-                    "planned case is marked as a group".into(),
-                ));
-            }
-            let result = CaseResult {
-                id: id.clone(),
-                status: None,
-                duration_ms: None,
-                failures: Vec::new(),
-                item,
-                output: None,
-                output_truncated_bytes: 0,
-            };
+            let result = pending_case(id.clone(), item)?;
             if results.insert(id, result).is_some() {
                 return Err(AdapterError::Protocol("duplicate planned case".into()));
             }
@@ -471,14 +499,52 @@ impl TestEventSink {
         self.cases = results;
         self.items = items;
         self.widened = widened;
-        self.planned = true;
-        Arc::make_mut(&mut self.progress).total = Some(self.cases.len());
+        self.plan_seal();
         Ok(())
+    }
+
+    /// Register a self-contained batch before accepting its case updates.
+    fn collection_accept(&mut self, items: Vec<TestItem>) -> Result<(), AdapterError> {
+        if self.plan == TestPlan::Sealed {
+            return Err(AdapterError::Protocol(
+                "test collection already sealed".into(),
+            ));
+        }
+        if self.items.len().saturating_add(items.len()) > ITEM_LIMIT {
+            return Err(AdapterError::Protocol(
+                "test tree exceeds 100000 items".into(),
+            ));
+        }
+        validate_tree(&items)?;
+        let mut results = Vec::new();
+        for item in &items {
+            if self.items.contains_key(&item.id) {
+                return Err(AdapterError::Protocol(format!(
+                    "duplicate collected item {}",
+                    item.id.as_str()
+                )));
+            }
+            if item.case {
+                results.push(pending_case(item.id.clone(), Some(item.clone()))?);
+            }
+        }
+        self.cases
+            .extend(results.into_iter().map(|case| (case.id.clone(), case)));
+        self.items
+            .extend(items.into_iter().map(|item| (item.id.clone(), item)));
+        self.plan = TestPlan::Collecting;
+        Ok(())
+    }
+
+    /// Publish the final denominator after the adapter closes collection.
+    fn plan_seal(&mut self) {
+        self.plan = TestPlan::Sealed;
+        Arc::make_mut(&mut self.progress).total = Some(self.cases.len());
     }
 
     /// Require a previously announced case for case-specific events.
     fn case_get(&self, id: &TestItemId) -> Result<(), AdapterError> {
-        if !self.planned || !self.cases.contains_key(id) {
+        if !self.cases.contains_key(id) {
             return Err(AdapterError::Protocol(format!(
                 "unplanned case {}",
                 id.as_str()
