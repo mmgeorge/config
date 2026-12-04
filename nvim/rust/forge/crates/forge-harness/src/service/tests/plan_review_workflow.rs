@@ -1189,18 +1189,24 @@ async fn acceptance_after_an_undone_check_toggle_creates_no_revision() -> Result
     let fixture = ReviewFixture::open(true).await?;
     let config_path = fixture.root.path().join(".forge.json");
     let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path)?)?;
-    config["checks"]["build"] = json!({
-        "trigger": {}, "action": { "category": "custom", "command": "must-not-run" }
-    });
+    config["checks"] = json!([{"name":"build","command":{"type":"build","run":{
+        "select":[{"type":"all","argv":["must-not-run"]}]
+    }}}]);
     std::fs::write(&config_path, serde_json::to_vec(&config)?)?;
     let mut plan = fixture.plan_in_review().await?;
-    for (id, enabled) in [(20, true), (21, false)] {
+    for (id, invocations) in [
+        (
+            20,
+            json!([{"check":"build","operation":"run","select":{"type":"all"}}]),
+        ),
+        (21, json!([])),
+    ] {
         fixture
             .dispatch(
                 id,
                 "session.plan.check.update",
                 json!({"plan_id":plan.id,"digest":plan.review_digest,
-                    "expected_version":plan.document_version,"enabled":{"build":enabled}}),
+                    "expected_version":plan.document_version,"invocations":invocations}),
             )
             .await?;
         let reply = fixture.response(id).await?;
@@ -1279,8 +1285,7 @@ async fn cancelled_plan_leaves_no_artifact_or_authoring_directory() -> Result<()
     fixture.finish().await
 }
 
-/// Check setup grants check editing to its own exchange without changing the session
-/// setting, so cancelling setup leaves the setting as the user chose it.
+/// Planning without definitions starts drafting without changing the editing preference.
 #[tokio::test]
 async fn check_setup_leaves_the_check_editing_setting_unchanged() -> Result<()> {
     use crate::provider::mock_response::MockResponseCommand;
@@ -1313,7 +1318,7 @@ async fn check_setup_leaves_the_check_editing_setting_unchanged() -> Result<()> 
     .await??;
     assert_eq!(
         fixture.plan()?.map(|plan| plan.state),
-        Some(crate::plan::PlanState::ConfiguringChecks)
+        Some(crate::plan::PlanState::Generating)
     );
     let check_editing = || {
         fixture
@@ -1342,9 +1347,9 @@ async fn edits_a_discussion_delivered_retire_with_the_revision_it_led_to() -> Re
     let fixture = ReviewFixture::open(true).await?;
     let config_path = fixture.root.path().join(".forge.json");
     let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path)?)?;
-    config["checks"]["build"] = json!({
-        "trigger": {}, "action": { "category": "custom", "command": "must-not-run" }
-    });
+    config["checks"] = json!([{"name":"build","command":{"type":"build","run":{
+        "select":[{"type":"all","argv":["must-not-run"]}]
+    }}}]);
     std::fs::write(&config_path, serde_json::to_vec(&config)?)?;
     let plan = fixture.plan_in_review().await?;
     fixture
@@ -1352,7 +1357,8 @@ async fn edits_a_discussion_delivered_retire_with_the_revision_it_led_to() -> Re
             20,
             "session.plan.check.update",
             json!({"plan_id":plan.id,"digest":plan.review_digest,
-                "expected_version":plan.document_version,"enabled":{"build":true}}),
+                "expected_version":plan.document_version,
+                "invocations":[{"check":"build","operation":"run","select":{"type":"all"}}]}),
         )
         .await?;
     let reply = fixture.response(20).await?;

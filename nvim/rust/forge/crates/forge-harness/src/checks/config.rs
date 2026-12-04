@@ -42,18 +42,6 @@ impl<'de> Deserialize<'de> for CheckCategory {
 }
 
 impl CheckCategory {
-    /// Get the configuration spelling used by diagnostics and adapter contracts.
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::TypeCheck => "typecheck",
-            Self::Test => "test",
-            Self::Format => "format",
-            Self::Lint => "lint",
-            Self::Build => "build",
-            Self::Custom => "custom",
-        }
-    }
-
     pub(crate) fn priority(self) -> u8 {
         match self {
             Self::TypeCheck => 0,
@@ -304,12 +292,6 @@ impl CheckConfig {
             relative_path(&definition.directory)?;
             if let Some(operation) = definition.runner.command() {
                 ensure!(
-                    definition.category == CheckCategory::Custom,
-                    "{}: category `{}` requires an adapter, not a plain command; choose an adapter from check_definition_list, or use `custom`",
-                    definition.id,
-                    definition.category.as_str()
-                );
-                ensure!(
                     !operation.command.trim().is_empty()
                         && !operation.command.contains(['\0', '\r', '\n']),
                     "invalid command for {}",
@@ -414,46 +396,50 @@ pub struct ConfigSnapshot {
     pub digest: String,
     pub config: CheckConfig,
     pub helper_digest: BTreeMap<String, String>,
+    /// Current explicit definitions as authored, independent of the supervisor's projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit: Option<Vec<super::explicit::Definition>>,
 }
 
 impl ConfigSnapshot {
     /// Reads saved configuration without inventing defaults or requiring a Git repository.
     pub fn load(workspace: &Path) -> Result<Self> {
         let document = read_document(workspace)?;
-        let checks = document
-            .get("checks")
-            .context("checks_not_configured: enable /checks edit on and request configuration in chat, then retry submission")?;
-        if let Some(checks) = checks.as_object() {
-            for (id, check) in checks {
-                if check["action"]["category"] == "check" {
-                    anyhow::bail!(
-                        "{id}: category `check` was renamed to `typecheck`; choose an adapter from check_definition_list, or use `custom` for a plain command"
-                    );
-                }
-                if let Some(inputs) = check["action"]["inputs"].as_object() {
-                    for (name, input) in inputs {
-                        ensure!(
-                            input["source"] != "planned_cases",
-                            "{id}: input `{name}` uses removed source `planned_cases`; remove this input and use a test adapter with adapter IDs"
-                        );
-                    }
-                }
-            }
-        }
-        let config: CheckConfig =
-            serde_json::from_value(checks.clone()).context("invalid checks configuration")?;
-        config.validate()?;
+        Self::from_definitions(workspace, &super::explicit::definitions(&document)?)
+    }
+
+    /// Capture executable definitions, excluding those ignored in project settings.
+    pub(super) fn from_definitions(
+        workspace: &Path,
+        definitions: &[super::explicit::Definition],
+    ) -> Result<Self> {
+        let explicit: Vec<_> = definitions
+            .iter()
+            .filter(|definition| !definition.ignored())
+            .cloned()
+            .collect();
+        let mut definitions: Vec<_> = explicit
+            .iter()
+            .map(super::explicit::Definition::supervisor_definition)
+            .collect::<Result<_>>()?;
+        // The persisted supervisor catalog is keyed by name. Keep the authored list order in `explicit`.
+        definitions.sort_by(|left, right| left.id.cmp(&right.id));
+        let config = CheckConfig {
+            version: 2,
+            definitions,
+        };
         let mut helper_digest = BTreeMap::new();
         collect_helpers(
             workspace,
             &workspace.join(".forge/checks"),
             &mut helper_digest,
         )?;
-        let digest = crate::plan::digest(&serde_json::to_vec(&(&config, &helper_digest))?);
+        let digest = crate::plan::digest(&serde_json::to_vec(&(&explicit, &helper_digest))?);
         Ok(Self {
             digest,
             config,
             helper_digest,
+            explicit: Some(explicit),
         })
     }
 }
@@ -553,7 +539,7 @@ pub(crate) fn reject_links(workspace: &Path, destination: &Path) -> Result<()> {
 pub(crate) fn configure_fixture(workspace: &Path) {
     let mut document = read_document(workspace).unwrap();
     if document.get("checks").is_none() {
-        document["checks"] = serde_json::json!({});
+        document["checks"] = serde_json::json!([]);
         std::fs::write(
             workspace.join(".forge.json"),
             serde_json::to_vec(&document).unwrap(),

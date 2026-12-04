@@ -823,7 +823,10 @@ impl ExchangeDriver {
             Err(tokio::sync::TryAcquireError::Closed) => return Ok(CandidateAdmission::Waiting),
             Err(tokio::sync::TryAcquireError::NoPermits) => {}
         }
-        if !steerable || !steering_input_eligible(&message, services)? {
+        if !steerable
+            || !steering_admission.admits(&message.purpose)
+            || !steering_input_eligible(&message, services)?
+        {
             return Ok(CandidateAdmission::WaitExecution);
         }
         let Ok(order) = self.steering_order.clone().try_acquire_owned() else {
@@ -1991,7 +1994,19 @@ enum ForegroundProgress {
 #[derive(Clone, Copy)]
 enum SteeringAdmission {
     Open,
+    HistoricalCheck,
     Closed,
+}
+
+impl SteeringAdmission {
+    /// Keep ordinary follow-ups queued while an older check consumes its own results.
+    fn admits(self, purpose: &crate::input::InputPurpose) -> bool {
+        match self {
+            Self::Open => true,
+            Self::HistoricalCheck => !matches!(purpose, crate::input::InputPurpose::User),
+            Self::Closed => false,
+        }
+    }
 }
 
 impl From<Option<&ActiveTurn>> for SteeringAdmission {
@@ -1999,6 +2014,10 @@ impl From<Option<&ActiveTurn>> for SteeringAdmission {
     fn from(foreground: Option<&ActiveTurn>) -> Self {
         if foreground.is_some_and(|runtime| !runtime.transaction.accepts_steering()) {
             Self::Closed
+        } else if foreground.is_some_and(|runtime| {
+            matches!(&runtime.transaction, TurnTransaction::Running { transaction, .. } if transaction.historical_check)
+        }) {
+            Self::HistoricalCheck
         } else {
             Self::Open
         }

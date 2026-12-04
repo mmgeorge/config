@@ -144,4 +144,27 @@ T["whole_suite_scope"] = function()
   picker.close()
 end
 
+T["explicit_selection_removes_only_the_selected_invocation"] = function()
+  local picker = require("forge.views.picker")
+  local first = { check = "tests", operation = "run", select = { type = "case", id = "crate first" } }
+  local second = { check = "tests", operation = "run", select = { type = "case", id = "crate second" } }
+  local review = {
+    win = vim.api.nvim_get_current_win(), plan = { state = "awaiting_review" },
+    owner = { document = "explicit-review", checks = {
+      { id = "tests", name = "tests", stage = "run", enabled = true, available = true,
+        invocation = first, reason = "crate first" },
+      { id = "tests", name = "tests", stage = "run", enabled = true, available = true,
+        invocation = second, reason = "crate second" },
+    } },
+  }
+  local submitted
+  require("forge.views.plan_review.checks").open(review, function(changes, receive)
+    submitted = changes
+    receive(false)
+  end)
+  keymap.invoke("<Space>")
+  eq(submitted, { invocations = { second } })
+  picker.close()
+end
+
 return T

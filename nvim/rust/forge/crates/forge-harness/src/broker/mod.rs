@@ -683,6 +683,8 @@ impl<T: Send + 'static> ForegroundWait<T> {
 
 /// Own all resources polled during one foreground request outside the broker lock.
 pub(crate) struct ForegroundTransaction {
+    /// A check result resumed this exchange after a later conversation exchange.
+    pub(crate) historical_check: bool,
     pub(crate) live_host_receiver: tokio::sync::mpsc::Receiver<crate::provider::LiveHostEffect>,
     pub(crate) live_host: Option<live_host_effect::LiveHostState>,
     pub(crate) state: OwnedForegroundTransaction,
@@ -3738,7 +3740,9 @@ impl HarnessBroker {
             RuntimeMethod::SessionCheckList | RuntimeMethod::SessionCheckStatus => {
                 Box::pin(self.project_checks(method, params))
             }
-            RuntimeMethod::SessionCheckDelete => Box::pin(self.delete_check(params)),
+            RuntimeMethod::SessionCheckDelete | RuntimeMethod::SessionCheckIgnoreSet => {
+                Box::pin(self.edit_check(method, params))
+            }
             RuntimeMethod::SessionCommandApply => self.transition_task(params),
             RuntimeMethod::SessionProviderModelList => Box::pin(self.list_provider_model()),
             RuntimeMethod::SessionAgentStart => Box::pin(self.start_agent(params)),
@@ -6552,10 +6556,8 @@ impl HarnessBroker {
                 return Err(anyhow::Error::new(TurnCancelled));
             }
             if let Some(id) = self.check_runner.active()? {
-                let running = self.check_runner.status(&id, 30_000, false).await?;
-                if running.state == CheckState::Running {
-                    continue;
-                }
+                self.check_runner.status(&id, 30_000, false).await?;
+                continue;
             }
             self.check_runner.refresh_changes().await?;
             let mut run = self.check_runner.prepare_request(

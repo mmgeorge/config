@@ -271,16 +271,12 @@ impl ExchangeStop {
     }
 
     /// Prompt preparation collects the previous provider invocation. Commands and shutdown
-    /// also collect the session's independently owned check process.
-    fn collect_check(services: &OwnerServices, collect: bool) -> anyhow::Result<Option<String>> {
+    /// also collect the session's independently owned check processes.
+    fn collect_checks(services: &OwnerServices, collect: bool) -> anyhow::Result<Vec<String>> {
         if !collect {
-            return Ok(None);
+            return Ok(Vec::new());
         }
-        let check = services.checks.active()?;
-        if let Some(id) = &check {
-            services.checks.cancel_for_collection(id)?;
-        }
-        Ok(check)
+        services.checks.cancel_active_for_collection()
     }
 
     /// Collect for an identified internal input without manufacturing a public command.
@@ -465,8 +461,8 @@ impl ExchangeStop {
                     }
                     StopIntent::Reconfigure { .. } => None,
                 };
-                let check =
-                    Self::collect_check(services, !matches!(self.id, TransitionIdentity::Input(_)))
+                let checks =
+                    Self::collect_checks(services, !matches!(self.id, TransitionIdentity::Input(_)))
                         .map_err(transition_failure)?;
                 let TransitionStage::Preparing { ownership } =
                     std::mem::replace(&mut self.stage, TransitionStage::Consumed)
@@ -498,7 +494,7 @@ impl ExchangeStop {
                 let has_collection_work =
                     matches!(foreground, TurnStatus::Running(_) | TurnStatus::Local)
                         || self.invocation.is_some()
-                        || check.is_some()
+                        || !checks.is_empty()
                         || (matches!(children, ChildCollectionPolicy::Collect)
                             && services.children.collection_count().has_work());
                 if has_collection_work {
@@ -539,7 +535,7 @@ impl ExchangeStop {
                         collect_resources(
                             &services,
                             child_operation.as_ref(),
-                            check,
+                            checks,
                             children,
                             generation,
                             invocation,
@@ -1096,12 +1092,12 @@ impl RetainedTransition {
             | TransitionStage::Preparing { .. }
             | TransitionStage::Settling { .. }
             | TransitionStage::Consumed => {
-                let check = ExchangeStop::collect_check(services, self.collect_checks)
+                let checks = ExchangeStop::collect_checks(services, self.collect_checks)
                     .map_err(collection_failure)?;
                 collect_resources(
                     services,
                     self.child_operation.as_ref(),
-                    check,
+                    checks,
                     self.intent.children(),
                     self.generation.clone(),
                     self.invocation.clone(),
@@ -1417,7 +1413,7 @@ fn collection_completed_signal(
 async fn collect_resources(
     services: &OwnerServices,
     child_operation: Option<&TransitionIdentity>,
-    check: Option<String>,
+    check_ids: Vec<String>,
     child_policy: ChildCollectionPolicy,
     generation: Option<ProviderGenerationPermit>,
     invocation: Option<InvocationCollection>,
@@ -1449,7 +1445,7 @@ async fn collect_resources(
         Ok(())
     };
     let checks = async {
-        if let Some(check) = check {
+        for check in check_ids {
             loop {
                 let run = services.checks.status(&check, 60_000, true).await?;
                 if run.state != crate::checks::CheckState::Running {

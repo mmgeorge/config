@@ -330,7 +330,7 @@ local function submit(review, method, params)
   end)
 end
 
-local function update_checks(review, enabled, tests, receive, test_scopes)
+local function update_checks(review, enabled, tests, receive, test_scopes, invocations)
   if review.plan.historical_revision or review.plan.state ~= "awaiting_review" then
     notice("Only plans awaiting review can change checks")
     if receive then receive(false) end
@@ -339,7 +339,7 @@ local function update_checks(review, enabled, tests, receive, test_scopes)
   -- The host decodes `enabled` and `test_scopes` as maps; `vim.json` encodes an empty table as an
   -- array, so an empty map must be sent as `vim.empty_dict()`.
   local function map(value) return value and next(value) and value or vim.empty_dict() end
-  local queued = review.owner.submit("session.plan.check.update", { enabled = map(enabled), tests = tests or {}, test_scopes = map(test_scopes), expected_version = review.owner.version }, function(result, failure)
+  local queued = review.owner.submit("session.plan.check.update", { invocations = invocations, enabled = map(enabled), tests = tests or {}, test_scopes = map(test_scopes), expected_version = review.owner.version }, function(result, failure)
     local applied = false
     if failure then notice(failure) else applied = adopt_revision(review, result) end
     if receive then receive(applied) end
@@ -419,7 +419,7 @@ local function commands(review)
   command_set.register(set, "visual_line_with_gutter", review.owner.gutter_selection.start)
   command_set.register(set, "delete_tests", function() delete_tests(review) end)
   command_set.register(set, "checks", function()
-    require("forge.views.plan_review.checks").open(review, function(changes, receive) update_checks(review, changes.enabled or {}, nil, receive, changes.test_scopes) end)
+    require("forge.views.plan_review.checks").open(review, function(changes, receive) update_checks(review, changes.enabled or {}, nil, receive, changes.test_scopes, changes.invocations) end)
   end)
   for _, name in ipairs({
     "open", "jump_entity", "references", "rename_entity", "entity_info", "schema",

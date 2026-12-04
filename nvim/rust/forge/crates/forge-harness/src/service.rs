@@ -3022,28 +3022,10 @@ async fn route_request(
         return Ok(());
     }
     if let Some(operation) = CheckOperation::from_method(method) {
-        if method == RuntimeMethod::SessionCheckList {
-            controller.checks.refresh_changes().await?;
-        }
-        let session = crate::storage::writer::HistoryWriter::lease_for(
-            PathBuf::from(&registry.initialize.data_root).as_path(),
-        )?
-        .load_session(&session_id)?
-        .context("checks session is missing")?;
         let task = controller.task_controller.current()?;
         let task_id = task.as_ref().map(|task| task.id.as_str());
         let result = match operation {
-            CheckOperation::List => {
-                let settings = crate::settings::SettingsStore::open(
-                    PathBuf::from(&registry.initialize.data_root).as_path(),
-                )?
-                .get(&session.workspace, &session.id, &session.provider)?
-                .desired;
-                controller
-                    .checks
-                    .catalog_preview(task_id, session.shell, &settings)
-                    .await?
-            }
+            CheckOperation::List => controller.checks.catalog(task_id)?,
             CheckOperation::Status => {
                 let wait_for_completion = request.params["wait_for_completion"]
                     .as_bool()

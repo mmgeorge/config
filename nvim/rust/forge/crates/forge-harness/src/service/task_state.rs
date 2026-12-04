@@ -668,6 +668,7 @@ fn decode_plan_edit(request: &Request) -> Result<crate::exchange::command::PlanE
         name: Option<String>,
         #[serde(default)]
         tests: Vec<crate::plan::DesignTestSelection>,
+        invocations: Option<Vec<forge_protocol::checks::Invocation>>,
         #[serde(default)]
         enabled: std::collections::BTreeMap<String, bool>,
         #[serde(default)]
@@ -681,6 +682,7 @@ fn decode_plan_edit(request: &Request) -> Result<crate::exchange::command::PlanE
         entity_name,
         name,
         tests,
+        invocations,
         enabled,
         test_scopes,
     } = serde_json::from_value(request.params.clone())?;
@@ -696,6 +698,7 @@ fn decode_plan_edit(request: &Request) -> Result<crate::exchange::command::PlanE
         },
         "session.plan.test.delete" => PlanEditChange::DeleteTests { tests },
         "session.plan.check.update" => PlanEditChange::UpdateChecks {
+            invocations,
             enabled,
             test_scopes,
             tests,
@@ -765,10 +768,14 @@ pub(super) async fn normalize_review_retry(
                     "session.plan.test.delete"
                 }
                 PlanEditChange::UpdateChecks {
+                    invocations,
                     enabled,
                     test_scopes,
                     tests,
                 } => {
+                    if let Some(invocations) = invocations {
+                        original["invocations"] = json!(invocations);
+                    }
                     original["enabled"] = json!(enabled);
                     original["test_scopes"] = json!(test_scopes);
                     original["tests"] = json!(tests);

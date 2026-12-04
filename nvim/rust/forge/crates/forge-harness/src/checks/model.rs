@@ -384,6 +384,9 @@ impl<RunContext, CommandContext> CheckRun<RunContext, CommandContext> {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 /// Retains configured identity, requested coverage, and the handler's resolved coverage.
 pub struct CheckCommand {
+    /// Process outcome, absent while waiting or when no process outcome was established.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<forge_protocol::checks::ProcessOutcome>,
     /// Record whether this invocation verifies inputs or prepares changed source.
     pub purpose: super::CheckPurpose,
     /// Retain source snapshots even when preparation fails or is interrupted.
@@ -433,6 +436,19 @@ pub enum PreparationSnapshot {
 impl CheckCommand {
     /// Includes this invocation's exact tests or its single selected file.
     pub(crate) fn label(&self) -> String {
+        if let super::CheckSelection::Explicit { invocation } = &self.selection {
+            use super::explicit::{CaseAddress, Selector};
+            let scope = match &invocation.select {
+                Selector::All => "all".into(),
+                Selector::File { path } => format!("file {path}"),
+                Selector::Package { package } => format!("package {package}"),
+                Selector::Case(CaseAddress::Id { id }) => format!("case {id}"),
+                Selector::Case(CaseAddress::InFile { path, name }) => {
+                    format!("case {name} in {path}")
+                }
+            };
+            return format!("{} · {scope}", self.name);
+        }
         let names: Vec<&str> = match &self.selection {
             super::CheckSelection::Files { files } if files.len() == 1 => vec![files[0].as_str()],
             super::CheckSelection::Tests { tests } if tests.ids.len() == 1 => {

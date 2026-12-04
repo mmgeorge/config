@@ -708,8 +708,12 @@ impl SessionPresentation {
         self.timeline.revision()
     }
 
-    pub(crate) fn update_checks(&mut self, run: &crate::checks::CheckRun) -> Result<TimelinePatch> {
-        let patch = self.timeline.update_checks(run)?;
+    pub(crate) fn update_checks(
+        &mut self,
+        run: &crate::checks::CheckRun,
+        activity: Option<crate::checks::CheckActivity>,
+    ) -> Result<TimelinePatch> {
+        let patch = self.timeline.update_checks(run, activity)?;
         self.project_patch(&patch);
         Ok(patch)
     }
@@ -3701,7 +3705,7 @@ mod tests {
             "workspace_identity":null, "workspace_digest":{}, "commands":[]
         }))?;
         clock.0.store(1_000, std::sync::atomic::Ordering::Relaxed);
-        owner.update_checks(&run)?;
+        owner.update_checks(&run, crate::checks::CheckActivity::from_run(&run))?;
         let mut headings = Vec::new();
         for now_ms in [1_000, 2_000, 4_500] {
             clock.0.store(now_ms, std::sync::atomic::Ordering::Relaxed);
@@ -3794,7 +3798,7 @@ mod tests {
             "workspace_identity":null, "workspace_digest":{},
             "commands":[command("typecheck"), command("lint")]
         }))?;
-        owner.update_checks(&run)?;
+        owner.update_checks(&run, crate::checks::CheckActivity::from_run(&run))?;
         let checking = status_rows(&mut owner)?;
         assert!(
             checking[0] == "Working · 0s · 0/2 checks finished" && checking.len() == 3,

@@ -479,7 +479,7 @@ impl ExchangeDriver {
             }
         }
         // Revalidate tool candidates after this update's command has closed any collection gate.
-        if let Some(request) = pending_check_tools.pop_front() {
+        if let Some(request) = check_runs.next_tool(pending_check_tools, admission.open_check_tools) {
             if !admission.open_check_tools {
                 request.reject(crate::checks::owner::CheckOwnerFailure::Unavailable);
             } else {

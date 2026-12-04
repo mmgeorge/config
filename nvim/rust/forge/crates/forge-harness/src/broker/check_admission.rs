@@ -586,10 +586,11 @@ impl AutomaticCheckRefresh {
         if self.cancelled.requested.load(Ordering::Acquire) {
             return Err(TurnCancelled.into());
         }
-        if let Some(id) = self.supervisor.active()?
-            && self.supervisor.status(&id, 30_000, false).await?.state == CheckState::Running
-        {
-            return Ok(AutomaticCheckRefreshResult::Running(self));
+        if let Some(id) = self.supervisor.active()? {
+            self.supervisor.status(&id, 30_000, false).await?;
+            if self.supervisor.active()?.is_some() {
+                return Ok(AutomaticCheckRefreshResult::Running(self));
+            }
         }
         self.supervisor.refresh_changes().await?;
         Ok(AutomaticCheckRefreshResult::Ready(self))
@@ -607,9 +608,7 @@ impl AutomaticCheckCancellation {
     /// Close dispatch and request process interruption without claiming collection.
     pub(crate) fn cancel(&self) -> Result<()> {
         self.cancelled.request();
-        if self.supervisor.active()?.as_deref() == Some(self.run_id.as_str()) {
-            self.supervisor.cancel(&self.run_id)?;
-        }
+        self.supervisor.cancel_if_active(&self.run_id)?;
         Ok(())
     }
 }
@@ -655,11 +654,12 @@ impl TaskCheckRun {
 
     /// Run the prepared task verification without holding its admitting broker.
     pub(crate) async fn run(self) -> Result<TaskCheckResult> {
+        let prepared = self.capture.supervisor.resolve(self.run).await?;
         let run = self
             .capture
             .supervisor
             .run(
-                self.run,
+                prepared,
                 self.capture.sink.clone(),
                 Some(self.capture.cancelled.subscribe()),
                 Some(self.deadline),
@@ -688,10 +688,11 @@ mod tests {
         let data = tempfile::tempdir()?;
         std::fs::write(
             workspace.path().join(".forge.json"),
-            serde_json::to_vec(&json!({"checks":{"format":{
-                "trigger":{"auto":true},
-                "action":{"category":"format","adapter":{"script":{"command":["unused-formatter"]}}}
-            }}}))?,
+            serde_json::to_vec(
+                &json!({"checks":[{"name":"format","command":{"type":"format","check":{
+                    "select":[{"type":"all","argv":["unused"]},{"type":"file","argv":["unused","{path}"]}]
+                }}}]}),
+            )?,
         )?;
         let mut broker = HarnessBroker::initialize(serde_json::from_value(json!({
             "workspace":workspace.path(),"data_root":data.path(),"client_id":"disabled-checks",
@@ -768,8 +769,8 @@ mod tests {
             crate::provider::PromptMode::Chat,
             None,
         )?;
-        assert!(transaction.is_some());
-        assert!(matches!(action, AutomaticCheckAction::Refresh(_)));
+        assert!(transaction.is_none());
+        assert!(matches!(action, AutomaticCheckAction::Finish(_)));
         Ok(())
     }
 

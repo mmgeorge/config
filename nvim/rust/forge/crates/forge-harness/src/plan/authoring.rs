@@ -1340,7 +1340,7 @@ mod tests {
         let temporary = tempfile::tempdir()?;
         fs::write(
             temporary.path().join(".forge.json"),
-            r#"{"checks":{"test":{"trigger":{"auto":true},"action":{"category":"test","adapter":{"script":{"command":["unused-test-runner"]}}}}}}"#,
+            r#"{"checks":[{"name":"test","builtin":"rust-nextest"}]}"#,
         )?;
         let files = PlanFileStore::new(temporary.path().join("storage"), temporary.path())?;
         let prepared = files.prepare_entry("session", "Document a plan.".into(), None, 1)?;
@@ -1353,6 +1353,10 @@ mod tests {
         fs::write(
             directory.join("docs/tests.md"),
             "## tests.rs\n- new `checks_state`: State stays independent.\n- new `checks_order`: Order stays stable.\n",
+        )?;
+        fs::write(
+            directory.join("docs/checks.md"),
+            r#"{"check":"test","operation":"run","select":{"type":"all"}}"#,
         )?;
         let original = files.read_working_document("session", &plan_id)?;
         let mut document = files.authoring_import("session", &original)?;
@@ -1391,82 +1395,6 @@ mod tests {
             files.render_review(&reviewed)?.markdown
         );
         files.capture_review_source("session", &plan_id, None, &checksum)?;
-        Ok(())
-    }
-
-    /// Toggling a check off and on again leaves the plan the planner submitted. The planned
-    /// tests select the test check without `docs/checks.md` naming it, and the toggle regenerates
-    /// that file, which a planner on Windows wrote with CRLF line endings, so the edited document
-    /// spells the same selection differently and carries another authoring fingerprint; neither
-    /// makes it a different plan.
-    #[tokio::test]
-    async fn undone_check_toggle_plans_the_submitted_work() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        fs::write(
-            temporary.path().join(".forge.json"),
-            r#"{"checks":{"test":{"trigger":{"auto":true},"action":{"category":"test","adapter":{"script":{"command":["unused-test-runner"]}}}}}}"#,
-        )?;
-        let files = PlanFileStore::new(temporary.path().join("storage"), temporary.path())?;
-        let prepared = files.prepare_entry("session", "Document a plan.".into(), None, 1)?;
-        let plan_id = prepared.record.id;
-        let directory = files.authoring_directory("session", &plan_id);
-        let crlf = |text: &str| text.replace('\n', "\r\n");
-        fs::write(
-            directory.join("docs/overview.md"),
-            crlf(
-                "# Plan\n\n## Objective\nKeep state.\n\n## Background\nNo changes yet.\n\n## Design\nRetain the public contract.\n",
-            ),
-        )?;
-        fs::write(
-            directory.join("docs/tests.md"),
-            crlf("## tests.rs\n- new `checks_state`: State stays independent.\n"),
-        )?;
-        fs::write(directory.join("docs/checks.md"), crlf("\n"))?;
-        let original = files.read_working_document("session", &plan_id)?;
-        let mut document = files.authoring_import("session", &original)?;
-        let validated = document
-            .design
-            .as_ref()
-            .unwrap()
-            .validated(temporary.path(), &document.title)
-            .await?;
-        document.design = Some(validated.into_design());
-        let (submitted, _, mut checksum) = files.submit_validated_document_revision_if_unchanged(
-            "session",
-            &plan_id,
-            1,
-            original.version,
-            &original,
-            document,
-        )?;
-        let mut reviewed = submitted.clone();
-        for enabled in [false, true] {
-            let (edited, _, edited_checksum) = files
-                .update_checks(
-                    "session",
-                    &plan_id,
-                    reviewed.version,
-                    &checksum,
-                    super::super::PlanCheckSelection {
-                        enabled: &BTreeMap::from([("test".to_owned(), enabled)]),
-                        test_scopes: &BTreeMap::new(),
-                        removed_tests: &[],
-                    },
-                    None,
-                )
-                .await?;
-            (reviewed, checksum) = (edited, edited_checksum);
-        }
-        assert_ne!(
-            reviewed, submitted,
-            "the toggles must respell the selection for this case to prove anything"
-        );
-        assert!(
-            files
-                .read_submitted_document("session", &plan_id, 1)?
-                .plans_same_work(&reviewed)?,
-            "an undone check toggle changed the planned work"
-        );
         Ok(())
     }
 

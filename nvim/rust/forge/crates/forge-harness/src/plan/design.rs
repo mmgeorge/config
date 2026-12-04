@@ -337,7 +337,12 @@ impl DeclarationDesign {
         design.parsed = Some(parsed);
         let configuration = crate::checks::ConfigSnapshot::load(workspace)?;
         let artifacts = measure("declarations.artifacts", None, || {
-            super::design_artifact::parse_authored(title, &design, &configuration.config)
+            super::design_artifact::parse_authored_with_checks(
+                title,
+                &design,
+                &configuration.config,
+                configuration.explicit.as_deref(),
+            )
         })?;
         if !structure.is_empty() {
             crate::declaration::DeclarationValidationError::ensure_empty(
@@ -448,6 +453,7 @@ impl DeclarationDesign {
             self.changed_paths(),
             &self.document.tests,
             &self.document.checks,
+            &self.document.check_invocations,
             &self.document.disabled_checks,
             &self.document.test_scopes,
             manifests,
@@ -456,6 +462,40 @@ impl DeclarationDesign {
 
     /// Projects plan choices independently of repository defaults and trigger applicability.
     pub(crate) fn check_options(&self) -> Result<Vec<serde_json::Value>> {
+        if let Some(snapshot) = &self.check_configuration
+            && let Some(definitions) = &snapshot.explicit
+        {
+            use forge_protocol::checks::{Invocation, Selector};
+            let selected = &self.document.check_invocations;
+            let mut rows = Vec::new();
+            let mut append = |invocation: &Invocation, enabled| -> Result<()> {
+                let definition = definitions
+                    .iter()
+                    .find(|item| item.name() == invocation.check)
+                    .context("reviewed check is missing its definition")?;
+                rows.push(serde_json::json!({
+                    "id": invocation.check, "name": invocation.check,
+                    "stage": definition.default_operation(), "enabled": enabled,
+                    "available": true, "invocation": invocation,
+                    "reason": serde_json::to_string(&invocation.select)?
+                }));
+                Ok(())
+            };
+            for invocation in selected {
+                append(invocation, true)?;
+            }
+            for definition in definitions {
+                let full = Invocation {
+                    check: definition.name().to_owned(),
+                    operation: definition.default_operation(),
+                    select: Selector::All,
+                };
+                if !selected.contains(&full) {
+                    append(&full, false)?;
+                }
+            }
+            return Ok(rows);
+        }
         let preview = if self.check_preview_current()? {
             self.check_preview.as_slice()
         } else {

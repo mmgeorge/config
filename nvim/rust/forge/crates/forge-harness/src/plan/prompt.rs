@@ -111,7 +111,9 @@ impl PlanPrompt {
         edits.retain(|edit| {
             !matches!(
                 edit,
-                PlanEdit::SetCheck { .. } | PlanEdit::SetTestScope { .. }
+                PlanEdit::SetCheck { .. }
+                    | PlanEdit::SetTestScope { .. }
+                    | PlanEdit::SetCheckInvocations { .. }
             )
         });
         TurnInput::new(TurnKind::PlanReview {

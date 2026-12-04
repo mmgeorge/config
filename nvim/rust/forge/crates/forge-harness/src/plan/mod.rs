@@ -1037,6 +1037,7 @@ pub struct PlanAnnotation {
 
 /// Selects enabled checks and removed test declarations in one plan edit.
 pub(crate) struct PlanCheckSelection<'selection> {
+    pub invocations: Option<&'selection [forge_protocol::checks::Invocation]>,
     pub enabled: &'selection std::collections::BTreeMap<String, bool>,
     pub test_scopes: &'selection std::collections::BTreeMap<String, PlanTestScope>,
     pub removed_tests: &'selection [DesignTestSelection],
@@ -1844,6 +1845,7 @@ impl PlanFileStore {
             expected_version,
             expected_digest,
             PlanCheckSelection {
+                invocations: None,
                 enabled: &std::collections::BTreeMap::new(),
                 test_scopes: &std::collections::BTreeMap::new(),
                 removed_tests: selected,
@@ -1864,6 +1866,7 @@ impl PlanFileStore {
         trace: Option<&PlanEditTrace>,
     ) -> Result<(PlanDocument, RenderedPlan, String)> {
         let PlanCheckSelection {
+            invocations,
             enabled: changes,
             test_scopes,
             removed_tests: tests,
@@ -1888,13 +1891,43 @@ impl PlanFileStore {
             .design
             .as_mut()
             .context("check selection requires a declaration design")?;
-        if !changes.is_empty() || !test_scopes.is_empty() {
-            let config = &design
+        if let Some(requests) = invocations {
+            let definitions = design
                 .check_configuration
                 .as_ref()
-                .context("plan has no configured checks")?
-                .config;
-            design.document.set_checks(config, changes, test_scopes)?;
+                .and_then(|snapshot| snapshot.explicit.as_deref())
+                .context("explicit check definitions are required")?;
+            let mut names = Vec::new();
+            for request in requests {
+                let definition = definitions
+                    .iter()
+                    .find(|definition| definition.name() == request.check)
+                    .with_context(|| format!("unknown check: {}", request.check))?;
+                anyhow::ensure!(
+                    request.operation != forge_protocol::checks::Operation::Fix,
+                    "fix is not a verification operation"
+                );
+                definition.validate_invocation(request)?;
+                if !names.contains(&request.check) {
+                    names.push(request.check.clone());
+                }
+            }
+            design.document.checks = names;
+            design.document.check_invocations = requests.to_vec();
+            design_artifact::revert_authored(PlanArtifact::Checks, design);
+        }
+        if !changes.is_empty() || !test_scopes.is_empty() {
+            let snapshot = design
+                .check_configuration
+                .as_ref()
+                .context("plan has no configured checks")?;
+            anyhow::ensure!(
+                snapshot.explicit.is_none(),
+                "Edit the ordered invocations in docs/checks.md to change check coverage"
+            );
+            design
+                .document
+                .set_checks(&snapshot.config, changes, test_scopes)?;
             design_artifact::revert_authored(PlanArtifact::Checks, design);
         }
         if !tests.is_empty() {

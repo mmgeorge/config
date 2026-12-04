@@ -37,6 +37,12 @@ pub enum CheckResultState {
 /// Preserve one selected command's outcome without copying its complete log.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CheckOutcome {
+    /// Requested scope and operation, retained exactly as admitted by the check owner.
+    #[serde(default, flatten, skip_serializing_if = "Option::is_none")]
+    pub invocation: Option<forge_protocol::checks::Invocation>,
+    /// Process outcome, independent of evidence validation and workflow status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<forge_protocol::checks::ProcessOutcome>,
     /// Saved check definition or command identity.
     pub id: String,
     /// Human-readable check label.
@@ -52,7 +58,11 @@ pub struct CheckOutcome {
     /// Execution, configuration, or coverage failure.
     pub error: Option<String>,
     /// Test case counts when a test adapter supplied results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tests: Option<CheckTestCounts>,
+    /// Observed case outcomes, absent when the runner only reports process status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_report: Option<CheckTestReport>,
     /// Diagnostics omitted by the adapter's existing retention policy.
     pub omitted_diagnostics: usize,
     /// Actionable diagnostics and test failures retained by the check.
@@ -119,6 +129,21 @@ pub struct CheckTestCounts {
     pub unfinished: usize,
 }
 
+/// Summarize observed terminal cases independently of the command's exit.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CheckTestReport {
+    /// Whether the runner accounted for all selected cases.
+    pub complete: bool,
+    /// Observed passing cases.
+    pub passed: usize,
+    /// Observed failed, timed-out, or errored cases.
+    pub failed: usize,
+    /// Observed skipped cases.
+    pub skipped: usize,
+    /// Exact identities scoped to the check that produced them.
+    pub failed_cases: Vec<String>,
+}
+
 impl CheckResult {
     /// Render typed outcomes inside the shared escaped Harness envelope.
     pub(super) fn write(&self, writer: &mut Writer) {
@@ -144,11 +169,39 @@ impl CheckResult {
                 attributes.push(("exit_code", exit.to_string()));
             }
             writer.open("check", &attributes);
+            if let Some(request) = &check.invocation {
+                writer.element(
+                    "invocation",
+                    &[],
+                    &serde_json::to_string(request).expect("serializable check invocation"),
+                );
+            }
+            if let Some(outcome) = &check.outcome {
+                writer.element(
+                    "outcome",
+                    &[],
+                    &serde_json::to_string(outcome).expect("serializable process outcome"),
+                );
+            }
             writer.element("label", &[], &check.label);
             if let Some(error) = &check.error {
                 writer.element("error", &[], error);
             }
-            if let Some(tests) = &check.tests {
+            if let Some(report) = &check.test_report {
+                writer.open(
+                    "test_report",
+                    &[
+                        ("complete", report.complete.to_string()),
+                        ("passed", report.passed.to_string()),
+                        ("failed", report.failed.to_string()),
+                        ("skipped", report.skipped.to_string()),
+                    ],
+                );
+                for case in &report.failed_cases {
+                    writer.element("failed_case", &[], case);
+                }
+                writer.close();
+            } else if let Some(tests) = &check.tests {
                 writer.element(
                     "tests",
                     &[

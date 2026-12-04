@@ -183,7 +183,7 @@ fn render(artifact: PlanArtifact, title: &str, document: &DesignDocument) -> Res
             .unwrap_or_else(|| legacy_overview_text(title, document)),
         PlanArtifact::Flows => document.flows.clone(),
         PlanArtifact::Tests => tests_text(&document.tests),
-        PlanArtifact::Checks => checks_text(document),
+        PlanArtifact::Checks => checks_text(document)?,
         PlanArtifact::Walkthrough => serde_json::to_string_pretty(&document.walkthrough)?,
         PlanArtifact::Findings | PlanArtifact::Evidence | PlanArtifact::Verification => {
             bail!("{} is generated from execution state", artifact.path())
@@ -256,6 +256,7 @@ pub(crate) fn changed_artifacts(
         PlanArtifact::Tests => old.tests != new.tests,
         PlanArtifact::Checks => {
             old.checks != new.checks
+                || old.check_invocations != new.check_invocations
                 || old.disabled_checks != new.disabled_checks
                 || old.test_scopes != new.test_scopes
         }
@@ -280,10 +281,21 @@ pub(crate) struct ParsedArtifacts {
 }
 
 /// Parse every authored artifact into a document, reporting each problem at its line.
+#[cfg(test)]
 pub(crate) fn parse_authored(
     title: &str,
     design: &DeclarationDesign,
     config: &crate::checks::CheckConfig,
+) -> Result<ParsedArtifacts> {
+    parse_authored_with_checks(title, design, config, None)
+}
+
+/// Validate explicit invocations as authored, without running a discovery step.
+pub(crate) fn parse_authored_with_checks(
+    title: &str,
+    design: &DeclarationDesign,
+    config: &crate::checks::CheckConfig,
+    explicit: Option<&[crate::checks::explicit::Definition]>,
 ) -> Result<ParsedArtifacts> {
     let text = |artifact| authored_text(artifact, title, design);
     let mut diagnostic = Vec::new();
@@ -326,14 +338,24 @@ pub(crate) fn parse_authored(
             diagnostic: &mut diagnostic,
         },
     );
-    document.checks = parse_checks(
-        &text(PlanArtifact::Checks)?,
-        Some(config),
-        &mut ArtifactReport {
-            path: PlanArtifact::Checks.path(),
-            diagnostic: &mut diagnostic,
-        },
-    );
+    let checks_text = text(PlanArtifact::Checks)?;
+    let mut checks_report = ArtifactReport {
+        path: PlanArtifact::Checks.path(),
+        diagnostic: &mut diagnostic,
+    };
+    if let Some(definitions) = explicit {
+        document.check_invocations =
+            parse_check_invocations(&checks_text, definitions, &mut checks_report);
+        document.checks = document
+            .check_invocations
+            .iter()
+            .map(|request| request.check.clone())
+            .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        document.checks.retain(|name| seen.insert(name.clone()));
+    } else {
+        document.checks = parse_checks(&checks_text, Some(config), &mut checks_report);
+    }
     let mut walkthrough_report = ArtifactReport {
         path: PlanArtifact::Walkthrough.path(),
         diagnostic: &mut diagnostic,
@@ -347,10 +369,14 @@ pub(crate) fn parse_authored(
         .document
         .disabled_checks
         .iter()
-        .filter(|id| !document.checks.contains(id))
+        .filter(|id| explicit.is_none() && !document.checks.contains(id))
         .cloned()
         .collect();
-    document.test_scopes = design.document.test_scopes.clone();
+    if explicit.is_none() {
+        document.test_scopes = design.document.test_scopes.clone();
+    } else {
+        document.test_scopes.clear();
+    }
     for id in document.test_scopes.keys() {
         if !config.definitions.iter().any(|check| {
             &check.id == id
@@ -406,14 +432,29 @@ pub(crate) fn preview_authored(design: &DeclarationDesign) -> DesignDocument {
         );
     }
     if let Some((text, path)) = parse(PlanArtifact::Checks) {
-        document.checks = parse_checks(
-            &text,
-            None,
-            &mut ArtifactReport {
-                path,
-                diagnostic: &mut ignored,
-            },
-        );
+        if text.lines().any(|line| line.trim_start().starts_with('{')) {
+            document.check_invocations = text
+                .lines()
+                .filter_map(|line| {
+                    serde_json::from_str::<crate::checks::explicit::Invocation>(line).ok()
+                })
+                .collect();
+            document.checks = document
+                .check_invocations
+                .iter()
+                .map(|request| request.check.clone())
+                .collect();
+        } else {
+            document.check_invocations.clear();
+            document.checks = parse_checks(
+                &text,
+                None,
+                &mut ArtifactReport {
+                    path,
+                    diagnostic: &mut ignored,
+                },
+            );
+        }
     }
     if let Some((text, path)) = parse(PlanArtifact::Walkthrough) {
         document.walkthrough = parse_walkthrough(
@@ -1055,9 +1096,17 @@ fn parse_tests(
     files.into_iter().map(|(_, file, _)| file).collect()
 }
 
-/// Render the checks the plan adds, one ID per line.
-fn checks_text(document: &DesignDocument) -> String {
-    document.checks.iter().map(|id| format!("{id}\n")).collect()
+/// Render explicit check invocations without changing their order.
+fn checks_text(document: &DesignDocument) -> Result<String> {
+    if !document.check_invocations.is_empty() {
+        let mut text = String::new();
+        for invocation in &document.check_invocations {
+            text.push_str(&serde_json::to_string(invocation)?);
+            text.push('\n');
+        }
+        return Ok(text);
+    }
+    Ok(document.checks.iter().map(|id| format!("{id}\n")).collect())
 }
 
 /// Parse the checks requested by the plan and include their declared prerequisites.
@@ -1065,6 +1114,49 @@ fn checks_text(document: &DesignDocument) -> String {
 /// A line's presence selects its check. A leading `- ` is accepted. With a configuration, each ID
 /// must name an enabled check, and Harness adds every unlisted prerequisite after the listed IDs,
 /// so the agent can name just the checks it wants to run.
+fn parse_check_invocations(
+    text: &str,
+    definitions: &[crate::checks::explicit::Definition],
+    report: &mut ArtifactReport<'_>,
+) -> Vec<crate::checks::explicit::Invocation> {
+    use crate::checks::explicit::{Invocation, Operation};
+    let mut invocations = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let invocation: Invocation = match serde_json::from_str(line) {
+            Ok(invocation) => invocation,
+            Err(error) => {
+                report.syntax(
+                    index + 1,
+                    line,
+                    format!("expected one check invocation JSON object per line: {error}"),
+                );
+                continue;
+            }
+        };
+        let result = definitions
+            .iter()
+            .find(|definition| definition.name() == invocation.check)
+            .ok_or_else(|| anyhow::anyhow!("unknown check: {}", invocation.check))
+            .and_then(|definition| {
+                anyhow::ensure!(
+                    invocation.operation != Operation::Fix,
+                    "fix is not a verification operation"
+                );
+                definition.validate_invocation(&invocation)
+            });
+        if let Err(error) = result {
+            report.check(index + 1, line, format!("{error:#}"));
+        } else {
+            invocations.push(invocation);
+        }
+    }
+    invocations
+}
+
 fn parse_checks(
     text: &str,
     config: Option<&crate::checks::CheckConfig>,

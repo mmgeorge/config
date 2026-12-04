@@ -910,6 +910,12 @@
       "admission": "ordinary",
       "recovery": "none"
     },
+    "session.check.ignore.set": {
+      "session_context": "required",
+      "readiness": "runtime",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
     "session.check.override": {
       "session_context": "required",
       "readiness": "runtime",

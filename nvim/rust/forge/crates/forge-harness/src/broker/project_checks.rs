@@ -147,25 +147,13 @@ impl HarnessBroker {
         method: RuntimeMethod,
         params: Value,
     ) -> Result<(Value, Vec<SessionEvent>)> {
-        self.check_runner.refresh_changes().await?;
         let task_id = self
             .task_controller
             .current()?
             .filter(|task| !task.status().terminal())
             .map(|task| task.id.as_str().to_owned());
         let result = match method {
-            RuntimeMethod::SessionCheckList => {
-                let settings = crate::settings::SettingsStore::open(&self.data_root)?
-                    .get(
-                        &self.session.workspace,
-                        &self.session.id,
-                        &self.session.provider,
-                    )?
-                    .desired;
-                self.check_runner
-                    .catalog_preview(task_id.as_deref(), self.session.shell, &settings)
-                    .await?
-            }
+            RuntimeMethod::SessionCheckList => self.check_runner.catalog(task_id.as_deref())?,
             RuntimeMethod::SessionCheckStatus => {
                 let wait_for_completion = params["wait_for_completion"].as_bool().unwrap_or(false);
                 let wait_ms = params["wait_ms"]
@@ -186,16 +174,26 @@ impl HarnessBroker {
         Ok((result, Vec::new()))
     }
 
-    /// Publish the editor-confirmed deletion through the shared check configuration writer.
-    pub(super) async fn delete_check(
+    /// Publish an editor action through the shared check configuration writer.
+    pub(super) async fn edit_check(
         &mut self,
+        method: RuntimeMethod,
         params: Value,
     ) -> Result<(Value, Vec<SessionEvent>)> {
+        use crate::checks::UserDefinitionChange;
+        let change = match method {
+            RuntimeMethod::SessionCheckDelete => UserDefinitionChange::Delete,
+            RuntimeMethod::SessionCheckIgnoreSet => UserDefinitionChange::SetIgnore(
+                params["ignore"].as_bool().context("ignore must be a boolean")?,
+            ),
+            _ => anyhow::bail!("unknown check configuration operation"),
+        };
         let result = self
             .check_runner
-            .delete_definition(
+            .edit_definition(
                 required_text(&params, "check_id")?,
                 required_text(&params, "expected_revision")?,
+                change,
                 self.event_sink.as_ref(),
             )
             .await?;

@@ -1,4 +1,4 @@
-use super::{CheckConfig, CheckScope};
+use super::{CheckConfig, CheckScope, explicit::ScopeBinding};
 use anyhow::{Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,10 @@ pub enum CheckSelection {
     Paths {
         paths: super::adapter::PathSelection,
     },
+    /// One explicitly configured invocation, retained with its run.
+    Explicit {
+        invocation: super::explicit::Invocation,
+    },
 }
 
 impl CheckSelection {
@@ -30,6 +34,7 @@ impl CheckSelection {
         match self {
             Self::All => {}
             Self::Inputs { .. } => {}
+            Self::Explicit { invocation } => invocation.select.validate()?,
             Self::Tests { tests } => tests.normalize()?,
             Self::Paths { paths } => paths.normalize()?,
             Self::Files { files } => {
@@ -50,6 +55,7 @@ impl CheckSelection {
             Self::Files { files } => files.is_empty(),
             Self::Tests { .. } => false,
             Self::Paths { .. } => false,
+            Self::Explicit { .. } => false,
         }
     }
 
@@ -58,8 +64,28 @@ impl CheckSelection {
         match self {
             Self::Tests { tests } => tests.is_all(),
             Self::Paths { paths } => paths.paths.is_empty(),
-            Self::All | Self::Inputs { .. } | Self::Files { .. } => self.empty(),
+            Self::All | Self::Inputs { .. } | Self::Files { .. } | Self::Explicit { .. } => {
+                self.empty()
+            }
         }
+    }
+}
+
+impl From<super::explicit::Invocation> for RunRequest {
+    /// Preserve the requested operation and scope through owner admission.
+    fn from(invocation: super::explicit::Invocation) -> Self {
+        let purpose = if invocation.operation == super::explicit::Operation::Fix {
+            super::CheckPurpose::Prepare
+        } else {
+            super::CheckPurpose::Verify
+        };
+        let name = invocation.check.clone();
+        Self::Selected(SelectedChecks {
+            purpose,
+            ids: vec![name.clone()],
+            include: Vec::new(),
+            selections: BTreeMap::from([(name, CheckSelection::Explicit { invocation })]),
+        })
     }
 }
 

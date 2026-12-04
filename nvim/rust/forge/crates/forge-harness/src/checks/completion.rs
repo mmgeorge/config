@@ -2,6 +2,7 @@ use super::adapter::events::{CaseStatus, Severity};
 use super::{CheckRun, CheckState};
 use forge_provider_api::forge::{
     CheckDiagnostic, CheckOutcome, CheckResult, CheckResultState, CheckSeverity, CheckTestCounts,
+    CheckTestReport,
 };
 
 /// Project collected evidence without claiming it validates a later workspace snapshot.
@@ -18,6 +19,7 @@ pub(crate) fn result(run: &CheckRun, exchange_id: &str) -> CheckResult {
             .map(|command| {
                 let mut diagnostics = Vec::new();
                 let mut tests = None;
+                let mut test_report = None;
                 let mut omitted_diagnostics = 0;
                 let mut error = command.error.clone();
                 match &command.result {
@@ -54,13 +56,17 @@ pub(crate) fn result(run: &CheckRun, exchange_id: &str) -> CheckResult {
                             skipped: 0,
                             unfinished: 0,
                         };
+                        let mut failed_cases = Vec::new();
                         for case in &result.cases {
                             match case.status {
                                 Some(CaseStatus::Passed) => counts.passed += 1,
                                 Some(CaseStatus::Skipped) => counts.skipped += 1,
                                 Some(
                                     CaseStatus::Failed | CaseStatus::TimedOut | CaseStatus::Errored,
-                                ) => counts.failed += 1,
+                                ) => {
+                                    counts.failed += 1;
+                                    failed_cases.push(case.id.as_str().to_owned());
+                                }
                                 None => counts.unfinished += 1,
                             }
                             diagnostics.extend(case.failures.iter().map(|failure| {
@@ -75,7 +81,26 @@ pub(crate) fn result(run: &CheckRun, exchange_id: &str) -> CheckResult {
                                 }
                             }));
                         }
-                        tests = Some(counts);
+                        if run
+                            .context
+                            .as_ref()
+                            .is_some_and(|context| context.snapshot.explicit.is_some())
+                        {
+                            if counts.total != counts.unfinished {
+                                test_report = Some(CheckTestReport {
+                                    complete: counts.unfinished == 0
+                                        && result.not_found.is_empty()
+                                        && !result.cancelled
+                                        && result.protocol_error.is_none(),
+                                    passed: counts.passed,
+                                    failed: counts.failed,
+                                    skipped: counts.skipped,
+                                    failed_cases,
+                                });
+                            }
+                        } else {
+                            tests = Some(counts);
+                        }
                     }
                     Some(super::adapter::AdapterResult::Format(result)) => {
                         error = error
@@ -110,6 +135,18 @@ pub(crate) fn result(run: &CheckRun, exchange_id: &str) -> CheckResult {
                     None => {}
                 }
                 CheckOutcome {
+                    invocation: command.context.as_ref().and_then(|context| {
+                        match &context.selection {
+                            super::CheckSelection::Explicit { invocation } => {
+                                Some(invocation.clone())
+                            }
+                            _ => None,
+                        }
+                    }),
+                    outcome: command
+                        .context
+                        .as_ref()
+                        .and_then(|context| context.outcome.clone()),
                     id: command.context.as_ref().map_or_else(
                         || command.id.clone(),
                         |context| context.definition_id.clone(),
@@ -127,6 +164,7 @@ pub(crate) fn result(run: &CheckRun, exchange_id: &str) -> CheckResult {
                     exit_code: command.exit_code,
                     error,
                     tests,
+                    test_report,
                     omitted_diagnostics,
                     diagnostics,
                 }

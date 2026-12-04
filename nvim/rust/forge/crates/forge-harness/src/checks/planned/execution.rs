@@ -671,6 +671,7 @@ mod tests {
         };
         let helpers = BTreeMap::<String, String>::new();
         let snapshot = ConfigSnapshot {
+            explicit: None,
             digest: crate::plan::digest(&serde_json::to_vec(&(&config, &helpers))?),
             config,
             helper_digest: helpers,

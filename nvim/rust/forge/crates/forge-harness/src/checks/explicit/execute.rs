@@ -1,0 +1,165 @@
+use std::path::{Path, PathBuf};
+
+use super::{Definition, Invocation, ScopeBinding};
+use crate::checks::{
+    adapter::{
+        AdapterContext, AdapterError, ProcessSpec, RunExit, RustNextestAdapter, TestAdapter,
+        events::{TestEventSink, TestProgress, TestRunResult},
+    },
+    invocation::CheckInvocation,
+};
+
+/// Publish optional execution observations without changing the execution outcome.
+pub(in crate::checks) trait ProgressSink: Send + Sync {
+    fn publish(&self, update: TestProgress);
+}
+
+impl ProgressSink for tokio::sync::watch::Sender<Option<TestProgress>> {
+    fn publish(&self, update: TestProgress) {
+        self.send_replace(Some(update));
+    }
+}
+
+/// Bind check execution to Forge-owned processes and progress delivery.
+pub(in crate::checks) struct ExecutionContext<'a> {
+    pub adapter: AdapterContext<'a>,
+    pub log: &'a Path,
+    pub progress: &'a dyn ProgressSink,
+}
+
+/// Retain the process result independently of observed test results.
+pub(in crate::checks) struct ExecutionResult {
+    pub outcome: Outcome,
+    pub log: PathBuf,
+    pub test_report: Option<TestRunResult>,
+}
+
+/// Distinguish process failures from a command that exits unsuccessfully.
+pub(in crate::checks) enum Outcome {
+    Exited(RunExit),
+    Terminated,
+    LaunchFailed(String),
+    TimedOut,
+    Cancelled,
+    RunnerFailed(AdapterError),
+}
+
+/// Execute one already validated operation under the check's owner.
+#[async_trait::async_trait]
+pub(in crate::checks) trait CheckAdapter: Send + Sync {
+    /// Get the validated configuration used for capability inspection.
+    fn definition(&self) -> &Definition;
+
+    /// Execute one admitted invocation and retain its process outcome.
+    async fn execute(
+        &self,
+        context: &ExecutionContext<'_>,
+        request: &Invocation,
+    ) -> Result<ExecutionResult, AdapterError>;
+}
+
+/// Run configured argv with closed stdin and capture its logs without a wire protocol.
+pub(in crate::checks) struct CommandAdapter<'a>(pub &'a Definition, pub &'a CheckInvocation);
+
+#[async_trait::async_trait]
+impl CheckAdapter for CommandAdapter<'_> {
+    fn definition(&self) -> &Definition {
+        self.0
+    }
+
+    async fn execute(
+        &self,
+        context: &ExecutionContext<'_>,
+        _request: &Invocation,
+    ) -> Result<ExecutionResult, AdapterError> {
+        let invoked = context
+            .adapter
+            .processes
+            .spawn(ProcessSpec {
+                program: &self.1.program,
+                args: &self.1.args,
+                directory: context.adapter.directory,
+                env: &[],
+                stdin: None,
+                log_stdout: true,
+            })
+            .await;
+        let result = match invoked {
+            Ok(mut process) => process.wait().await,
+            Err(error) => Err(error),
+        };
+        Ok(ExecutionResult {
+            outcome: outcome(result)?,
+            log: context.log.to_owned(),
+            test_report: None,
+        })
+    }
+}
+
+/// Run nextest using exact item selection and translate its native observations.
+pub(in crate::checks) struct NextestAdapter<'a>(pub &'a Definition, pub RustNextestAdapter);
+
+#[async_trait::async_trait]
+impl CheckAdapter for NextestAdapter<'_> {
+    fn definition(&self) -> &Definition {
+        self.0
+    }
+
+    async fn execute(
+        &self,
+        context: &ExecutionContext<'_>,
+        request: &Invocation,
+    ) -> Result<ExecutionResult, AdapterError> {
+        let selection = request.select.nextest_selection()?;
+        let mut events =
+            TestEventSink::new(selection.clone(), &context.adapter.scratch.join("cases"))?;
+        let mut progress = events.progress_subscribe();
+        let result = {
+            let run = self.1.run(&context.adapter, &selection, &mut events);
+            tokio::pin!(run);
+            loop {
+                tokio::select! {
+                    result = &mut run => break result,
+                    changed = progress.changed() => {
+                        if changed.is_ok() {
+                            context.progress.publish(progress.borrow_and_update().clone());
+                        }
+                    }
+                }
+            }
+        };
+        if let Err(error) = &result {
+            events.failure(error);
+        }
+        context.progress.publish(events.progress());
+        let report = events.finish(
+            result.as_ref().ok().copied(),
+            matches!(result, Err(AdapterError::Cancelled)),
+        );
+        let outcome = outcome(result)?;
+        Ok(ExecutionResult {
+            outcome,
+            log: context.log.to_owned(),
+            test_report: Some(report),
+        })
+    }
+}
+
+fn outcome(result: Result<RunExit, AdapterError>) -> Result<Outcome, AdapterError> {
+    Ok(match result {
+        Ok(exit) if exit.code.is_none() => Outcome::Terminated,
+        Ok(exit) => Outcome::Exited(exit),
+        Err(AdapterError::Cancelled) => Outcome::Cancelled,
+        Err(AdapterError::Timeout | AdapterError::InactivityTimeout) => Outcome::TimedOut,
+        Err(error @ (AdapterError::Launch(_) | AdapterError::ToolLaunch { .. })) => {
+            Outcome::LaunchFailed(error.to_string())
+        }
+        Err(error @ (AdapterError::Storage(_) | AdapterError::Process(_))) => return Err(error),
+        Err(
+            error @ (AdapterError::Unsupported(_)
+            | AdapterError::Protocol(_)
+            | AdapterError::Selection(_)
+            | AdapterError::Command { .. }),
+        ) => Outcome::RunnerFailed(error),
+    })
+}

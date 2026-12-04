@@ -1,393 +1,107 @@
 {
-  "checks": {
-    "lua-adapter-test": {
-      "trigger": {
-        "auto": true,
-        "paths": [
-          ".forge/checks/lua-tests.nu",
-          ".forge/checks/lua-adapter.test.nu"
-        ]
-      },
-      "action": {
-        "command": [
-          "nu",
-          "--no-config-file",
-          "-c",
-          "source .forge/checks/lua-adapter.test.nu; run_adapter_tests"
-        ],
-        "label": "Verify Lua test adapter",
-        "category": "custom"
+  "checks": [
+    {
+      "name": "lua-adapter-test",
+      "command": {"type": "custom", "run": {"select": [
+        {"type": "all", "argv": ["nu", "--no-config-file", "-c", "source .forge/checks/lua-adapter.test.nu; run_adapter_tests"]}
+      ]}}
+    },
+    {
+      "name": "lua-host-test",
+      "command": {
+        "type": "test",
+        "run": {"select": [
+          {"type": "all", "argv": ["nu", "--no-config-file", ".forge/checks/cli.nu", "lua-partition", "host"]},
+          {"type": "file", "argv": ["nu", "--no-config-file", ".forge/checks/cli.nu", "lua-partition", "host", "{path}"]}
+        ]}
       }
     },
-    "lua-host-test": {
-      "trigger": {
-        "auto": true,
-        "paths": [
-          "nvim/lua/forge/**",
-          "nvim/lua/github/**",
-          "nvim/lua/rust_sidecar/**",
-          "nvim/lua/markdown_math/**",
-          "nvim/lua/markdown_code.lua",
-          "nvim/lua/plugins/forge.lua",
-          "nvim/lua/*/tests/**/*.lua",
-          ".forge/checks/lua-tests.nu",
-          "nvim/lua/git/**"
-        ],
-        "exclude": [
-          "nvim/lua/*/tests/fixtures/**",
-          "nvim/lua/*/tests/support/**",
-          "nvim/lua/*/tests/plans/**"
-        ]
-      },
-      "action": {
-        "adapter": {
-          "script": {
-            "command": [
-              "nu",
-              "--stdin",
-              "--no-config-file",
-              ".forge/checks/lua-tests.nu",
-              "adapter",
-              "--partition",
-              "host"
-            ]
-          }
-        },
-        "label": "Run Lua tests requiring the Forge host",
-        "category": "test",
-        "after": [
-          "rust-build"
-        ]
+    {
+      "name": "lua-test",
+      "command": {
+        "type": "test",
+        "run": {"select": [
+          {"type": "all", "argv": ["nu", "--no-config-file", ".forge/checks/cli.nu", "lua-partition", "non-host"]},
+          {"type": "file", "argv": ["nu", "--no-config-file", ".forge/checks/cli.nu", "lua-partition", "non-host", "{path}"]}
+        ]}
       }
     },
-    "lua-language-check": {
-      "trigger": {},
-      "action": {
-        "command": [
-          "nu",
-          "--no-config-file",
-          ".forge/checks/lua-language-check.nu",
-          "{server}",
-          "{logpath}"
-        ],
-        "inputs": {
-          "logpath": {
-            "type": "string",
-            "description": "Scratch directory outside the checkout for LuaLS logs",
-            "required": true
-          },
-          "server": {
-            "type": "string",
-            "description": "Executable from a standalone LuaLS installation",
-            "required": false,
-            "default": "lua-language-server"
-          }
-        },
-        "label": "Type-check Forge Lua",
-        "category": "custom"
+    {
+      "name": "lua-language-check",
+      "command": {"type": "typecheck", "check": {"select": [
+        {"type": "all", "argv": ["nu", "--no-config-file", ".forge/checks/cli.nu", "luals"]}
+      ]}}
+    },
+    {
+      "name": "nushell-check",
+      "command": {"type": "typecheck", "check": {"select": [
+        {"type": "all", "argv": ["nu", "--no-config-file", ".forge/checks/nushell-syntax.nu"]},
+        {"type": "file", "argv": ["nu", "--no-config-file", ".forge/checks/nushell-syntax.nu", "{path}"]}
+      ]}}
+    },
+    {
+      "name": "rulesync-global-preview",
+      "command": {"type": "custom", "run": {"select": [
+        {"type": "all", "argv": ["rulesync", "generate", "--dry-run", "--config", "rulesync-global/rulesync.jsonc", "--input-roots", "rulesync-global/.rulesync", "--global"]}
+      ]}}
+    },
+    {
+      "name": "rulesync-local-preview",
+      "command": {"type": "custom", "run": {"select": [
+        {"type": "all", "argv": ["rulesync", "generate", "--dry-run"]}
+      ]}}
+    },
+    {
+      "name": "rust-build",
+      "directory": "nvim/rust/forge",
+      "command": {"type": "build", "run": {"select": [
+        {"type": "all", "argv": ["cargo", "build", "--profile", "dev", "--locked", "--bin", "forge"]}
+      ]}}
+    },
+    {
+      "name": "rust-build-release",
+      "directory": "nvim/rust/forge",
+      "command": {"type": "build", "run": {"select": [
+        {"type": "all", "argv": ["cargo", "build", "--profile", "release", "--locked", "--bin", "forge"]}
+      ]}}
+    },
+    {
+      "name": "rust-check",
+      "directory": "nvim/rust/forge",
+      "command": {"type": "typecheck", "check": {"select": [
+        {"type": "all", "argv": ["cargo", "check", "--profile", "dev", "--locked", "--workspace", "--all-targets"]},
+        {"type": "package", "argv": ["cargo", "check", "--profile", "dev", "--locked", "--all-targets", "--package", "{package}"]}
+      ]}}
+    },
+    {
+      "name": "rust-format",
+      "directory": "nvim/rust/forge",
+      "command": {
+        "type": "format",
+        "check": {"select": [
+          {"type": "all", "argv": ["cargo", "fmt", "--all", "--", "--check"]},
+          {"type": "file", "argv": ["rustfmt", "--edition", "2024", "--unstable-features", "--skip-children", "--check", "--", "{path}"]}
+        ]},
+        "fix": {"select": [
+          {"type": "all", "argv": ["cargo", "fmt", "--all"]},
+          {"type": "file", "argv": ["rustfmt", "--edition", "2024", "--unstable-features", "--skip-children", "--", "{path}"]}
+        ]}
       }
     },
-    "lua-test": {
-      "trigger": {
-        "auto": true,
-        "paths": [
-          "nvim/lua/forge/**",
-          "nvim/lua/github/**",
-          "nvim/lua/rust_sidecar/**",
-          "nvim/lua/markdown_math/**",
-          "nvim/lua/markdown_code.lua",
-          "nvim/lua/plugins/forge.lua",
-          "nvim/lua/*/tests/**/*.lua",
-          ".forge/checks/lua-tests.nu",
-          "nvim/lua/git/**"
-        ],
-        "exclude": [
-          "nvim/lua/*/tests/fixtures/**",
-          "nvim/lua/*/tests/support/**",
-          "nvim/lua/*/tests/plans/**"
-        ]
-      },
-      "action": {
-        "adapter": {
-          "script": {
-            "command": [
-              "nu",
-              "--stdin",
-              "--no-config-file",
-              ".forge/checks/lua-tests.nu",
-              "adapter",
-              "--partition",
-              "non-host"
-            ]
-          }
-        },
-        "label": "Run Lua tests without the Forge host",
-        "category": "test"
-      }
+    {
+      "name": "rust-lint",
+      "directory": "nvim/rust/forge",
+      "command": {"type": "lint", "check": {"select": [
+        {"type": "all", "argv": ["cargo", "clippy", "--profile", "dev", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"]},
+        {"type": "package", "argv": ["cargo", "clippy", "--profile", "dev", "--locked", "--all-targets", "--package", "{package}", "--", "-D", "warnings"]}
+      ]}, "fix": {"select": [
+        {"type": "all", "argv": ["cargo", "clippy", "--fix", "--allow-staged", "--allow-dirty", "--profile", "dev", "--locked", "--workspace", "--all-targets"]}
+      ]}}
     },
-    "nushell-check": {
-      "trigger": {
-        "auto": true,
-        "paths": [
-          "**/*.nu"
-        ],
-        "exclude": [
-          "**/target/**",
-          "**/node_modules/**"
-        ]
-      },
-      "action": {
-        "adapter": {
-          "script": {
-            "command": [
-              "nu",
-              "--stdin",
-              "--no-config-file",
-              ".forge/checks/nushell-syntax.nu",
-              "adapter"
-            ]
-          }
-        },
-        "label": "Check Nushell syntax",
-        "category": "typecheck"
-      }
-    },
-    "rulesync-global-preview": {
-      "trigger": {
-        "auto": true,
-        "paths": [
-          "rulesync-global/**"
-        ],
-        "exclude": [
-          "**/target/**",
-          "**/node_modules/**"
-        ]
-      },
-      "action": {
-        "command": [
-          "rulesync",
-          "generate",
-          "--dry-run",
-          "--config",
-          "rulesync-global/rulesync.jsonc",
-          "--input-roots",
-          "rulesync-global/.rulesync",
-          "--global"
-        ],
-        "label": "Preview global Rulesync",
-        "category": "custom"
-      }
-    },
-    "rulesync-global-update": {
-      "trigger": {},
-      "action": {
-        "command": [
-          "rulesync",
-          "generate",
-          "--config",
-          "rulesync-global/rulesync.jsonc",
-          "--input-roots",
-          "rulesync-global/.rulesync",
-          "--global"
-        ],
-        "label": "Update global Rulesync",
-        "category": "custom",
-        "prepare": true,
-        "after": [
-          "rulesync-global-preview"
-        ]
-      }
-    },
-    "rulesync-local-preview": {
-      "trigger": {
-        "auto": true,
-        "paths": [
-          ".rulesync/**",
-          "rulesync.jsonc"
-        ],
-        "exclude": [
-          "**/target/**",
-          "**/node_modules/**"
-        ]
-      },
-      "action": {
-        "command": [
-          "rulesync",
-          "generate",
-          "--dry-run"
-        ],
-        "label": "Preview local Rulesync",
-        "category": "custom"
-      }
-    },
-    "rulesync-local-update": {
-      "trigger": {},
-      "action": {
-        "command": [
-          "rulesync",
-          "generate"
-        ],
-        "label": "Update local Rulesync",
-        "category": "custom",
-        "prepare": true,
-        "after": [
-          "rulesync-local-preview"
-        ]
-      }
-    },
-    "rust-build": {
-      "trigger": {
-        "auto": true,
-        "paths": [
-          "nvim/rust/forge/**"
-        ],
-        "exclude": [
-          "**/target/**",
-          "**/node_modules/**"
-        ]
-      },
-      "action": {
-        "adapter": {
-          "script": {
-            "command": [
-              "nu",
-              "--stdin",
-              "--no-config-file",
-              ".forge/checks/cargo.nu",
-              "adapter",
-              "--bin",
-              "forge"
-            ]
-          }
-        },
-        "directory": "nvim/rust/forge",
-        "label": "Build Rust executable",
-        "category": "build"
-      }
-    },
-    "rust-build-release": {
-      "trigger": {},
-      "action": {
-        "adapter": {
-          "script": {
-            "command": [
-              "nu",
-              "--stdin",
-              "--no-config-file",
-              ".forge/checks/cargo.nu",
-              "adapter",
-              "--bin",
-              "forge",
-              "--release"
-            ]
-          }
-        },
-        "directory": "nvim/rust/forge",
-        "label": "Build Rust executable (release)",
-        "category": "build"
-      }
-    },
-    "rust-check": {
-      "trigger": {
-        "auto": true,
-        "paths": [
-          "nvim/rust/forge/**"
-        ],
-        "exclude": [
-          "**/target/**",
-          "nvim/rust/forge/**/*.md"
-        ]
-      },
-      "action": {
-        "adapter": {
-          "script": {
-            "command": [
-              "nu",
-              "--stdin",
-              "--no-config-file",
-              ".forge/checks/cargo.nu",
-              "adapter"
-            ]
-          }
-        },
-        "directory": "nvim/rust/forge",
-        "label": "Type-check Rust workspace",
-        "category": "typecheck"
-      }
-    },
-    "rust-format": {
-      "trigger": {
-        "auto": true,
-        "paths": [
-          "nvim/rust/forge/**"
-        ],
-        "exclude": [
-          "**/target/**",
-          "nvim/rust/forge/**/*.md"
-        ]
-      },
-      "action": {
-        "adapter": {
-          "script": {
-            "command": [
-              "nu",
-              "--stdin",
-              "--no-config-file",
-              ".forge/checks/cargo.nu",
-              "adapter"
-            ]
-          }
-        },
-        "directory": "nvim/rust/forge",
-        "label": "Check Rust formatting",
-        "category": "format"
-      }
-    },
-    "rust-lint": {
-      "trigger": {},
-      "action": {
-        "adapter": {
-          "script": {
-            "command": [
-              "nu",
-              "--stdin",
-              "--no-config-file",
-              ".forge/checks/cargo.nu",
-              "adapter"
-            ]
-          }
-        },
-        "directory": "nvim/rust/forge",
-        "label": "Lint Rust workspace",
-        "category": "lint"
-      }
-    },
-    "rust-test": {
-      "trigger": {
-        "auto": true,
-        "paths": [
-          "nvim/rust/forge/**"
-        ],
-        "exclude": [
-          "**/target/**",
-          "nvim/rust/forge/**/*.md"
-        ]
-      },
-      "action": {
-        "adapter": {
-          "rust_nextest": {
-            "cargo_profile": "dev",
-            "nextest_profile": "default",
-            "locked": true,
-            "features": [],
-            "all_features": false,
-            "cargo_args": []
-          }
-        },
-        "directory": "nvim/rust/forge",
-        "label": "Run Rust tests",
-        "category": "test"
-      }
+    {
+      "name": "rust-test",
+      "directory": "nvim/rust/forge",
+      "builtin": "rust-nextest"
     }
-  }
+  ]
 }

@@ -17,12 +17,21 @@ local category_priority = { typecheck = 0, test = 1, format = 2, lint = 3, build
 ---@field directory string
 ---@field action {command?: string|string[], adapter?: table, inputs?: table<string, {type: string, description: string, required?: boolean, default?: any, source?: string}>, prepare?: boolean, directory?: string, after?: string[]}
 ---@field depends_on string[]
+---@field explicit? ForgeSavedCheckDefinition
+
+---@class ForgeSavedCheckDefinition
+---@field name string
+---@field ignore? boolean
+---@field builtin? string
+---@field directory? string
+---@field command? table
 
 ---@class ForgeCheckCatalog
 ---@field configured boolean
 ---@field revision string
+---@field definitions? ForgeSavedCheckDefinition[]
 ---@field error? string|userdata
----@field snapshot? {config: table<string, {trigger: table, action: table}>}|userdata
+---@field snapshot? {config: table<string, {trigger: table, action: table}>, explicit?: table[]}|userdata
 ---@field overrides {enabled: table<string, boolean>, scopes: table<string, string>, auto?: table<string, boolean>}
 ---@field history table[]
 ---@field active_run? string|userdata
@@ -80,6 +89,17 @@ function Checks.open(state, host)
   local function decode_definitions(result)
     if type(result) ~= "table" then return nil, "Invalid checks response: expected a catalog" end
     if not result.configured or type(result.error) == "string" then return {} end
+    local explicit = result.definitions
+    if type(explicit) == "table" then
+      return vim.tbl_map(function(definition)
+        local command = definition.command
+        return {
+          id = definition.name, name = definition.name,
+          category = command and command.type or "test", directory = definition.directory or ".",
+          explicit = definition,
+        }
+      end, explicit)
+    end
     local configured = type(result.snapshot) == "table" and result.snapshot.config or nil
     if type(configured) ~= "table" then return nil, "Invalid checks response: missing configuration" end
     if type(configured.version) == "number" then
@@ -204,6 +224,17 @@ function Checks.open(state, host)
       end
       add(name, command)
     end
+    if check.explicit then
+      local definition = check.explicit
+      if definition.builtin then add("builtin", definition.builtin) end
+      local command = definition.command or {}
+      for _, operation in ipairs({ "run", "check", "fix" }) do
+        for _, mapping in ipairs(command[operation] and command[operation].select or {}) do
+          add_command(operation .. "." .. mapping.type, mapping.argv)
+        end
+      end
+      return result
+    end
     if check.action.adapter then
       local adapter = next(check.action.adapter)
       add("adapter", adapter)
@@ -232,7 +263,7 @@ function Checks.open(state, host)
   local function change(field_name, direction)
     if load_error then return end
     local check = selected()
-    if not check then return end
+    if not check or check.explicit then return end
     local enabled, automatic = effective(check)
     local overrides = vim.deepcopy(catalog.overrides)
     if field_name == "enabled" then overrides.enabled[check.id] = not enabled
@@ -243,7 +274,18 @@ function Checks.open(state, host)
     request("session.check.override", overrides, function() refresh() end)
   end
 
-  local delete_action = { id = "delete", key = "J", desc = "Delete selected check", callback = function(context)
+  local ignore_action = {
+    id = "ignore", command = "toggle_field", label = "toggle", show_hint = true, desc = "Toggle whether the agent can use the selected check",
+    callback = function(context)
+      local check = context.option and context.option.value
+      if busy or load_error or not check or not check.explicit then return end
+      request("session.check.ignore.set", {
+        check_id = check.id, expected_revision = catalog.revision, ignore = check.explicit.ignore ~= true,
+      }, refresh, refresh)
+    end,
+  }
+
+  local delete_action = { id = "delete", key = "J", label = "delete", show_hint = true, desc = "Delete selected check", callback = function(context)
     local check = context.option and context.option.value
     if busy or load_error or not check or not check.category then return end
     local params = { check_id = check.id, expected_revision = catalog.revision }
@@ -259,17 +301,24 @@ function Checks.open(state, host)
 
   build_spec = function()
     local rows = {}
+    local explicit = type(catalog.definitions) == "table"
     if type(catalog.active_run) == "string" then rows[#rows + 1] = { id = "cancel", label = "Cancel current work (including checks)", wrap_label = true } end
     if load_error or (catalog.configured and type(catalog.error) == "string") then
       rows[#rows + 1] = { id = "error", label = "Fix checks: " .. (load_error or catalog.error), wrap_label = true }
     end
     for _, check in ipairs(definition_list) do
+      if check.explicit then
+        rows[#rows + 1] = { id = check.id, label = check.name, value = check,
+          columns = { (check.explicit.ignore == true and "○ " or "● ") .. check.name, check.category, check.directory },
+          child_field_list = expanded[check.id] and details(check) or nil }
+      else
       local enabled, automatic = effective(check)
       local focus = selected_id == check.id and active_field
       rows[#rows + 1] = { id = check.id, label = check.name, value = check,
         columns = { (enabled and "● " or "○ ") .. check.name, check.category,
           field.render(automatic and "Yes" or "No", focus == "auto"), check.area },
         child_field_list = expanded[check.id] and details(check) or nil }
+      end
     end
     local history = {}
     for index = #(catalog.history or {}), 1, -1 do
@@ -285,11 +334,11 @@ function Checks.open(state, host)
     return { owner = owner, host = host,
       page_list = {
         { id = "checks", title = "Project checks · " .. (load_error and "Unavailable" or catalog.configured and (present(catalog.snapshot) and "Configured" or "Configuration error") or "Unconfigured"),
-          column_headers = { "Check", "Category", "Auto", "Directory" }, option_list = rows,
+          column_headers = explicit and { "Check", "Category", "Directory" } or { "Check", "Category", "Auto", "Directory" },
+          option_list = rows,
           empty_text = "No checks configured. Enable /checks edit on, then request configuration in chat.",
-          action_list = {
+          action_list = explicit and { ignore_action, delete_action } or {
             { id = "toggle", key = "<Space>", desc = "Enable or disable selected check", callback = function() change("enabled", 1) end },
-            { id = "field", key = "<Tab>", desc = "Focus automatic selection", callback = function() active_field = "auto" picker.update(build_spec()) end },
             { id = "previous", command = "previous_value", desc = "Toggle automatic selection", callback = function() change(active_field, -1) end },
             { id = "next", command = "next_value", desc = "Toggle automatic selection", callback = function() change(active_field, 1) end },
             delete_action,
@@ -310,7 +359,7 @@ function Checks.open(state, host)
         return false
       end,
       action_list = {
-        { id = "details", key = "i", desc = "Expand or collapse selected details",
+        { id = "details", key = "<Tab>", label = "details", show_hint = true, desc = "Expand or collapse selected details",
           callback = function(context) if context.option then expanded[context.option.id] = not expanded[context.option.id] picker.update(build_spec()) end end },
         { id = "refresh", key = "R", desc = "Refresh project checks", callback = function() refresh() end },
       },

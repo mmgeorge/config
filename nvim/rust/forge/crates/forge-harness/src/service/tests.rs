@@ -31,11 +31,10 @@ async fn check_deletion_preserves_other_definitions_and_rejects_stale_requests()
     let fixture = tempfile::tempdir()?;
     let path = fixture.path().join(".forge.json");
     let original = json!({
-        "checks": {
-            "base": {"action": {"category": "custom", "command": ["unused"]}},
-            "keep": {"enabled": true, "action": {"category": "custom", "command": ["unused"], "after": ["base"]}},
-            "remove": {"action": {"category": "custom", "command": ["unused"]}}
-        },
+        "checks": [
+            {"name": "keep", "builtin": "rust-nextest"},
+            {"name": "remove", "builtin": "rust-nextest", "ignore": true}
+        ],
         "other": {"setting": true}
     });
     let source = serde_json::to_vec(&original)?;
@@ -51,7 +50,7 @@ async fn check_deletion_preserves_other_definitions_and_rejects_stale_requests()
     let (sink, mut output) = forge_protocol::outbound::channel();
     for (request_id, check_id, expected_revision, error) in [
         (2, "remove", "stale", Some(".forge.json changed")),
-        (3, "base", revision.as_str(), Some("keep depends on it")),
+        (3, "missing", revision.as_str(), Some("unknown check")),
         (4, "remove", revision.as_str(), None),
     ] {
         service
@@ -75,9 +74,63 @@ async fn check_deletion_preserves_other_definitions_and_rejects_stale_requests()
         }
     }
     let mut expected = original;
-    expected["checks"].as_object_mut().unwrap().remove("remove");
+    expected["checks"].as_array_mut().unwrap().remove(1);
     let saved: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
     assert_eq!(saved, expected);
+    service.shutdown(Duration::from_secs(5)).await?;
+    Ok(())
+}
+
+/// Persist only the selected check's ignore flag and reject stale edits.
+#[tokio::test]
+async fn check_ignore_updates_disk_and_execution_catalog() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let path = fixture.path().join(".forge.json");
+    let mut expected = json!({
+        "checks": [
+            {"name": "build", "command": {"type": "build", "run": {
+                "select": [{"type": "all", "argv": ["unused"]}]
+            }}},
+            {"name": "tests", "builtin": "rust-nextest"}
+        ],
+        "other": {"setting": true}
+    });
+    std::fs::write(&path, serde_json::to_vec(&expected)?)?;
+    let service = service();
+    let opened = service.open_session(1, initialize(&fixture, "mock")).await?;
+    let session_id = opened.result().context("session result missing")?["session"]["id"]
+        .as_str()
+        .context("session id missing")?;
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    let mut revision = crate::plan::digest(&serde_json::to_vec(&expected)?);
+    for (request_id, ignore) in [(2, true), (3, false), (4, true)] {
+        service
+            .dispatch(
+                Some(session_id.into()),
+                Request {
+                    id: request_id,
+                    method: "session.check.ignore.set".into(),
+                    params: json!({"check_id":"build", "expected_revision":revision, "ignore":ignore}),
+                },
+                &sink,
+            )
+            .await?;
+        let response = response_for(&mut output, request_id).await?;
+        if request_id == 4 {
+            let message = response["error"]["message"].as_str().unwrap_or("");
+            assert!(message.contains(".forge.json changed"), "{response}");
+        } else {
+            let catalog = &response["result"];
+            assert_eq!(catalog["definitions"][0]["ignore"], ignore, "{response}");
+            assert_eq!(catalog["snapshot"]["explicit"].as_array().unwrap().len(), if ignore { 1 } else { 2 });
+            if request_id == 2 {
+                revision = catalog["revision"].as_str().unwrap().to_owned();
+            }
+            expected["checks"][0]["ignore"] = json!(ignore);
+        }
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert_eq!(saved, expected);
+    }
     service.shutdown(Duration::from_secs(5)).await?;
     Ok(())
 }

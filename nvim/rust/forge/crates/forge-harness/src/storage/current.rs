@@ -70,6 +70,21 @@ impl SqliteStore {
         Ok(state)
     }
 
+    /// Check whether retained conversation history follows this exchange for the same agent.
+    pub(crate) fn has_later_current_exchange(&self, exchange: &Exchange) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM exchange_record \
+             WHERE session_id=?1 AND agent_id=?2 AND ordinal>?3 \
+             AND coalesce(json_extract(payload,'$.disposition'),'current')='current')",
+            params![
+                exchange.session_id,
+                exchange.agent_id,
+                i64::try_from(exchange.ordinal)?
+            ],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn latest_exchange(&self, session_id: &str) -> Result<Option<Exchange>> {
         let read = || {
             Ok(self.list_exchange_payload("SELECT payload FROM exchange_record WHERE session_id=?1 AND agent_id=?2 ORDER BY ordinal DESC LIMIT 1",params![session_id,HarnessSession::primary_agent_id(session_id)])?.pop())

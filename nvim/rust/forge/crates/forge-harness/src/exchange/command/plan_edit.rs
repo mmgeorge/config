@@ -30,6 +30,8 @@ pub(crate) enum PlanEditChange {
     },
     /// Update enabled checks and remove selected planned tests.
     UpdateChecks {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        invocations: Option<Vec<forge_protocol::checks::Invocation>>,
         enabled: BTreeMap<String, bool>,
         test_scopes: BTreeMap<String, crate::plan::PlanTestScope>,
         tests: Vec<crate::plan::DesignTestSelection>,
@@ -141,10 +143,14 @@ impl TryFrom<StoredPlanEdit> for PlanEdit {
                 tests.as_slice()
             }
             PlanEditChange::UpdateChecks {
+                invocations,
                 enabled,
                 test_scopes,
                 tests,
             } => {
+                if invocations.is_some() && (!enabled.is_empty() || !test_scopes.is_empty()) {
+                    return Err(TaskCommandFailure::InvalidPlanSelection);
+                }
                 if request.expected_version.is_none() || request.digest.is_none() {
                     return Err(TaskCommandFailure::InvalidPlanSelection);
                 }

@@ -1721,7 +1721,7 @@ fn submit_check_result(controller: &SessionController, owner: &str, run: &str) -
     Ok(())
 }
 
-/// Late results steer their resumed owner even after a newer conversation exchange settled.
+/// Late results steer their resumed owner, but a user follow-up belongs after the newer exchange.
 #[tokio::test]
 async fn check_results_steer_resumed_exchange_below_newer_history() -> Result<()> {
     use crate::provider::mock_response::MockResponseCommand;
@@ -1768,29 +1768,48 @@ async fn check_results_steer_resumed_exchange_below_newer_history() -> Result<()
         }
     })
     .await;
+    steered.context("second result never reached the resumed turn")??;
+    let controller = &fixture.controller;
+    let control = controller
+        .coordinator
+        .control
+        .clone()
+        .acquire_owned()
+        .await?;
+    let followup = "Why did that command wait?";
+    let input = queued_offer_input(controller, "followup", followup, None)?;
+    let offered = controller
+        .exchange_owner
+        .offer_steering(
+            crate::exchange::SteeringDeliveryOffer {
+                input,
+                control,
+                order: Arc::new(tokio::sync::Semaphore::new(1))
+                    .acquire_owned()
+                    .await?,
+            },
+            fixture.sink.clone(),
+        )
+        .await?;
     fixture
         .control(MockResponseCommand::Release { id: barrier })
         .await?;
-    steered.context("second result never reached the resumed turn")??;
-    let exchanges = fixture.settled_exchanges(2).await?;
-    assert_eq!(
-        exchanges
-            .iter()
-            .find(|exchange| exchange.id == owner)
-            .context("check owner")?
-            .turn
-            .len(),
-        2
+    assert!(
+        !offered,
+        "user prompt was steered into the older check exchange"
     );
-    assert_eq!(
-        exchanges
-            .iter()
-            .find(|exchange| exchange.id != owner)
-            .context("later exchange")?
-            .turn
-            .len(),
-        1
-    );
+    let exchanges = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        fixture.settled_exchanges(3),
+    )
+    .await
+    .context("queued follow-up did not start a new exchange")??;
+    assert_eq!(exchanges.len(), 3);
+    assert_eq!(exchanges[2].prompt, followup);
+    assert_eq!(exchanges[0].id, owner);
+    assert_eq!(exchanges[0].turn.len(), 2);
+    assert_eq!(exchanges[1].turn.len(), 1);
+    assert_eq!(exchanges[2].turn.len(), 1);
     fixture.finish().await
 }
 

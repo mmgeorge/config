@@ -309,10 +309,25 @@ impl PlanTestScope {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PlanEdit {
-    Rename { from: String, to: String },
-    RemoveTest { file: String, name: String },
-    SetCheck { id: String, enabled: bool },
-    SetTestScope { id: String, scope: PlanTestScope },
+    Rename {
+        from: String,
+        to: String,
+    },
+    RemoveTest {
+        file: String,
+        name: String,
+    },
+    SetCheck {
+        id: String,
+        enabled: bool,
+    },
+    SetCheckInvocations {
+        invocations: Vec<forge_protocol::checks::Invocation>,
+    },
+    SetTestScope {
+        id: String,
+        scope: PlanTestScope,
+    },
 }
 
 impl std::fmt::Display for PlanEdit {
@@ -323,6 +338,11 @@ impl std::fmt::Display for PlanEdit {
             Self::RemoveTest { file, name } => {
                 write!(formatter, "Removed planned test {file}::{name}")
             }
+            Self::SetCheckInvocations { invocations } => write!(
+                formatter,
+                "Set {} explicit plan check invocations",
+                invocations.len()
+            ),
             Self::SetCheck { id, enabled } => write!(
                 formatter,
                 "{} plan check {id}",
@@ -902,6 +922,11 @@ fn write_plan_review(
                 PlanEdit::SetCheck { id, enabled } => writer.empty(
                     "set_check",
                     &[("id", id.clone()), ("enabled", enabled.to_string())],
+                ),
+                PlanEdit::SetCheckInvocations { invocations } => writer.element(
+                    "set_check_invocations",
+                    &[],
+                    &serde_json::to_string(invocations).expect("serializable check invocations"),
                 ),
                 PlanEdit::SetTestScope { id, scope } => writer.empty(
                     "set_test_scope",

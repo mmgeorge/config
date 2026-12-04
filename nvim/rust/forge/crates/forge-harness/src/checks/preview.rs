@@ -31,6 +31,30 @@ pub(crate) async fn plan(
     let Some(snapshot) = &design.check_configuration else {
         return Ok(Vec::new());
     };
+    if let Some(definitions) = &snapshot.explicit {
+        return design
+            .document
+            .check_invocations
+            .iter()
+            .map(|invocation| {
+                let definition = definitions
+                    .iter()
+                    .find(|definition| definition.name() == invocation.check)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("unknown planned check: {}", invocation.check)
+                    })?;
+                Ok(CheckPreview {
+                    id: invocation.check.clone(),
+                    category: definition.category(),
+                    command: definition.template(invocation)?,
+                    scope: CheckScope::All,
+                    reason: serde_json::to_string(&invocation.select)?,
+                    pending: false,
+                    selected: true,
+                })
+            })
+            .collect();
+    }
     let files = design.changed_paths();
     let mut config = snapshot.config.clone();
     for check in &mut config.definitions {

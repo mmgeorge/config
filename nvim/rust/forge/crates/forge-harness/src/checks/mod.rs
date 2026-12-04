@@ -7,6 +7,7 @@ pub(crate) mod completion;
 mod config;
 mod discovery;
 mod evidence;
+pub(crate) mod explicit;
 mod failure;
 mod inputs;
 mod invocation;
@@ -60,5 +61,5 @@ pub use selection::{CheckRunRequest, CheckSelection, RunRequest, SelectedChecks}
 pub(crate) use supervisor::{CheckAdmission, CheckDeadline};
 pub use supervisor::{CheckSupervisor, CheckSupervisorContext};
 pub(crate) use tools::CheckAuthority;
-pub(crate) use tools::{CheckOverrides, ConfigureChecks};
+pub(crate) use tools::{CheckOverrides, ConfigureChecks, UserDefinitionChange};
 pub(crate) use tools::{CheckToolLease, CheckToolScope};

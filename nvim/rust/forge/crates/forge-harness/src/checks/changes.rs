@@ -27,16 +27,6 @@ impl CheckChanges {
         &self.objects
     }
 
-    /// Returns the identity whose initial checkpoint owns current changes.
-    pub(super) fn owner(&self) -> Result<Option<String>> {
-        Ok(self
-            .baseline
-            .lock()
-            .map_err(|_| anyhow::anyhow!("check baseline lock poisoned"))?
-            .as_ref()
-            .map(|baseline| baseline.owner.clone()))
-    }
-
     /// Captures inputs through the same repository boundary as task applicability.
     pub(super) async fn snapshot(&self) -> Result<Option<CheckpointRecord>> {
         let baseline = self

@@ -38,6 +38,7 @@ pub use turn::{
 
 pub use check::{
     CheckDiagnostic, CheckOutcome, CheckResult, CheckResultState, CheckSeverity, CheckTestCounts,
+    CheckTestReport,
 };
 use writer::Writer;
 

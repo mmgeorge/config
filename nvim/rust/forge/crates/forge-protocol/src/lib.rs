@@ -3,6 +3,7 @@
 //! Outbound frame limits govern individual deliveries, not complete request content.
 //! Bounded reads retain each complete JSONL request before decoding.
 
+pub mod checks;
 pub mod contract;
 pub mod credit;
 pub mod frame;

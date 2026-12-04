@@ -52,7 +52,7 @@ A new filesystem draft starts with an empty `docs/overview.md`. Submission requi
 | `docs/overview.md` | Free-form Markdown with an optional `# Title` and an optional `## Manual checks` checklist. |
 | `docs/flows.md` | One `## Title` per independent flow, a short description stating when it starts and what it accomplishes, and one `mermaid` block that opens with `sequenceDiagram`, `flowchart`, or `stateDiagram-v2`. |
 | `docs/tests.md` | One `## path` per file with `- change \`name\` [target: t]: scenario` items. |
-| `docs/checks.md` | One saved check ID per line, each selecting a check to run during Checking. `parse_checks` appends every unlisted prerequisite after the listed IDs, and listing an automatic check is harmless. |
+| `docs/checks.md` | One `check_run` request as a JSON object per line, in execution order. Each request names a check, operation, and selector. Fix operations are not verification. |
 | `docs/walkthrough.json` | An ordered JSON array of entries with changed-file `path`, required declaration `symbol`, optional plain-text `title`, and Markdown `comment`. Starts as `[]`. |
 
 Submission resolves walkthrough anchors against the proposed declarations and saves the qualified symbol names. Renamed files use the destination path. Deleted files use the captured path and baseline declarations. JSON errors identify the line and column, and an unknown or ambiguous symbol reports the valid candidates in that file. Each resolved declaration can have one walkthrough comment. Blank or absent walkthrough files represent an empty tour.

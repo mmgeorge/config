@@ -439,14 +439,6 @@ impl ExchangeDriver {
                         .send(Err(crate::checks::owner::CheckOwnerFailure::Unavailable));
                 }
             }
-            Some(crate::checks::owner::CheckOwnerEvent::Discover(request)) => {
-                let request = crate::checks::owner::PendingCheckTool::Discover(request);
-                if pending_check_tools.len() < OWNER_QUEUE_CAPACITY {
-                    pending_check_tools.push_back(request);
-                } else {
-                    request.reject(crate::checks::owner::CheckOwnerFailure::Unavailable);
-                }
-            }
             Some(crate::checks::owner::CheckOwnerEvent::CancelTool {
                 scope,
                 run_id,

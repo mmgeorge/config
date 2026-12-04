@@ -27,7 +27,7 @@ Author the plan inside the supplied planning directory using normal read tools a
   docs/overview.md   design narrative (starts empty)
   docs/flows.md      runtime flows (starts empty)
   docs/tests.md      test coverage (starts empty)
-  docs/checks.md     saved check IDs (starts empty)
+  docs/checks.md     ordered check invocations (starts empty)
   docs/walkthrough.json   ordered inline review comments (starts as [])
   files/<path>       one proposal per added, modified, or deleted repository file
 ```
@@ -184,7 +184,7 @@ Write one `## path/to/file` heading per file with test entries in the format bel
 
 ### `docs/checks.md`
 
-List one saved check ID per line to select checks for plan execution. Discover IDs with `check_definition_list`. Harness adds prerequisites automatically. This file does not configure or authorize checks.
+Write one `check_run` request as a JSON object per line, in execution order. Use `check_definition_list` to inspect supported operations and selectors. For example, `{"check":"rust-build","operation":"run","select":{"type":"all"}}`. Do not list fixes or rely on inferred prerequisites. The scenarios in `docs/tests.md` do not schedule checks.
 
 ### `docs/walkthrough.json`
 

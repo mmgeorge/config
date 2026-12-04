@@ -1707,17 +1707,17 @@ do
   for _, page in ipairs(instance.spec.page_list) do
     for _, option in ipairs(page.option_list) do options[option.id] = option end
   end
-  instance.spec.on_field_action({ field = options["automatic-checks"].fields[1] }, "toggle", 1)
+  assert(options["automatic-checks"] == nil)
+  instance.spec.on_field_action({ field = options["status-thoughts"].fields[1] }, "toggle", 1)
   instance.spec.on_field_action({ field = options["shell"].fields[1] }, "change", 1)
   assert(#configured == 2, "configuration picker blocked a second edit before acknowledgement")
-  assert(configured[1].params.automatic_checks == true)
+  assert(configured[1].params.status_thoughts ~= nil)
   assert(configured[2].params.shell ~= nil)
   assert(not (picker._state_for_test().spec.page_list[1].subtitle or ""):find("Changes pending", 1, true))
   configured[1].completed(false)
   assert(not (picker._state_for_test().spec.page_list[1].subtitle or ""):find("Changes pending", 1, true),
     "configuration displayed pending status after an older completion")
   state.session.shell = configured[2].params.shell
-  state.automatic_checks = true
   configured[2].completed(true)
   assert(not (picker._state_for_test().spec.page_list[1].subtitle or ""):find("Changes pending", 1, true))
   picker.close()

@@ -45,8 +45,6 @@ local configuration_field_description = {
   ["background-threshold"] = "Context size in tokens that triggers automatic background compaction.",
   ["shell"] = "Shell used to run project checks.",
   ["check-editing"] = "Allow the assistant to edit project checks. Also controlled by /checks edit on/off.",
-  ["automatic-checks"] = "Automatically run configured project checks.",
-  ["check-timing"] = "Run checks between queued work items or after the queue finishes.",
   ["approval-mode"] = "Tool approval policy: Ask prompts for requests not covered by rules; Deny rejects them; Approve allows them. Explicit deny rules still apply.",
   ["read-access"] = "Directories the assistant may read.",
   ["readable-directories"] = "Edit additional readable directories, one directory per line.",
@@ -432,8 +430,6 @@ function M.open(state, host, resume_state, defaults)
     active.status_thoughts = state.status_thoughts == true
     active.show_token_usage = state.show_token_usage ~= false
     active.show_transcript_guides = state.show_transcript_guides ~= false
-    active.check_timing = state.check_timing or "after_queue"
-    active.automatic_checks = state.automatic_checks == true
     local configuration_revision = 0
     local cli = active.provider_label or active.provider
     local build_spec
@@ -482,8 +478,6 @@ function M.open(state, host, resume_state, defaults)
         active.status_thoughts = state.status_thoughts == true
         active.show_token_usage = state.show_token_usage ~= false
         active.show_transcript_guides = state.show_transcript_guides ~= false
-        active.check_timing = state.check_timing or "after_queue"
-        active.automatic_checks = state.automatic_checks == true
         -- The response can precede the session publication, so state.session may still hold an
         -- older value. An applied configuration committed exactly the requested fields; access
         -- alone is resolved against provider capability and is shown as the saved preference.
@@ -656,10 +650,6 @@ function M.open(state, host, resume_state, defaults)
         configure({ show_token_usage = not active.show_token_usage })
       elseif id == "transcript-guides" then
         configure({ show_transcript_guides = not active.show_transcript_guides })
-      elseif id == "check-timing" then
-        configure({ check_timing = active.check_timing == "between_work" and "after_queue" or "between_work" })
-      elseif id == "automatic-checks" then
-        configure({ automatic_checks = active.automatic_checks == false })
       elseif id == "logging" then
         return_state = picker.capture_state()
         select_log_level(session_id, status, host, reopen)
@@ -895,10 +885,6 @@ function M.open(state, host, resume_state, defaults)
             }),
             row("models", "commit-model", "Commit model", "Model", commit_fields),
             row("models", "background-model", "Background model", "Model", background_fields),
-            row("workflow", "automatic-checks", "Checks", "Automatic", {
-              field("automatic-checks", "toggle", active.automatic_checks == true, "Enabled"),
-              field("check-timing", "choice", active.check_timing == "between_work" and "Between queued work" or "After queue", "Timing"),
-            }),
             row("workflow", "check-execution", "Checks", "Execution", {
               field("shell", "choice", active.shell == "nushell" and "Nushell" or "System", "Shell"),
             }),

@@ -21,7 +21,7 @@ For an explicit release build, use `rust-build-release` or `:ForgeBuildRelease`.
 
 ## Tests
 
-Lua tests that launch Forge require a current executable. `lua-host-test` declares `rust-build` as a prerequisite; `lua-test` runs without it.
+Lua tests that launch Forge require a current executable. Run `rust-build` before `lua-host-test` when the executable needs updating. Forge does not start the build implicitly. `lua-test` runs without a host build.
 
 Use `rust-test` for Rust tests and [Editor tests](editor-tests.md) for Lua selection and fixtures. See [Verification by area](verification-by-area.md) for targeted coverage and [Check adapter integration](extending-project-checks.md#check-adapter-process-integration) for runner and process tests.
 

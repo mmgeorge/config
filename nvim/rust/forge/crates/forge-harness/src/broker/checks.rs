@@ -306,6 +306,14 @@ impl HarnessBroker {
             .map(|task| task.id.as_str().to_owned());
         let overrides = self.check_runner.overrides(task_id.as_deref())?;
         let mut snapshot = crate::checks::ConfigSnapshot::load(Path::new(&self.session.workspace))?;
+        if snapshot.explicit.is_some() {
+            return Ok(ExecutionCheckSelection {
+                task_id,
+                snapshot,
+                enabled: Default::default(),
+                overrides: Default::default(),
+            });
+        }
         for definition in &mut snapshot.config.definitions {
             if let Some(auto) = overrides.auto.get(&definition.id) {
                 definition.auto = *auto;
@@ -354,9 +362,21 @@ impl HarnessBroker {
         if context.snapshot != selection.snapshot
             || context.overrides != selection.enabled
             || context.task_overrides != selection.overrides
-            || !run.planned_tests.as_ref().is_some_and(|planned| {
-                planned.matches_request(&design.document.tests, &design.document.test_scopes)
-            })
+            || if context.snapshot.explicit.is_some() {
+                !run.commands
+                    .iter()
+                    .filter(|command| command.selected)
+                    .filter_map(|command| command.context.as_ref())
+                    .filter_map(|context| match &context.selection {
+                        crate::checks::CheckSelection::Explicit { invocation } => Some(invocation),
+                        _ => None,
+                    })
+                    .eq(&design.document.check_invocations)
+            } else {
+                !run.planned_tests.as_ref().is_some_and(|planned| {
+                    planned.matches_request(&design.document.tests, &design.document.test_scopes)
+                })
+            }
         {
             return Ok(ExecutionCheckEvidenceJob::Invalid);
         }
@@ -575,6 +595,26 @@ impl HarnessBroker {
         } = self
             .execution_check_selection(design)
             .map_err(CheckPreparationFailure::classify)?;
+        if snapshot.explicit.is_some() {
+            return self
+                .check_runner
+                .prepare_explicit_plan(
+                    snapshot,
+                    crate::checks::CheckAdmission {
+                        owner: crate::timeline::TimelineOwner::exchange(interaction),
+                        request: Default::default(),
+                        overrides: enabled,
+                        task_overrides: overrides,
+                        inventory,
+                        shell,
+                        trigger: "Plan execution".into(),
+                        task_id,
+                        revision: execution.revision,
+                    },
+                    &design.document.check_invocations,
+                )
+                .map_err(CheckPreparationFailure::classify);
+        }
         let mut included_checks = design.document.checks.clone();
         for (id, scope) in &design.document.test_scopes {
             let definition = snapshot
@@ -658,6 +698,19 @@ impl HarnessBroker {
             && let Some(planned) = &mut run.planned_tests
         {
             planned.invalidate("Workspace changed after test execution; run Check again".into());
+        }
+        if scan.workspace_identity != run.workspace_identity
+            && run
+                .context
+                .as_ref()
+                .is_some_and(|context| context.snapshot.explicit.is_some())
+        {
+            for command in &mut run.commands {
+                if command.selected && command.state == CheckState::Passed {
+                    command.state = CheckState::Stale;
+                    command.error = Some("Workspace changed after verification".into());
+                }
+            }
         }
         if run.state == CheckState::Interrupted {
             execution.state = PlanExecutionState::Paused;
@@ -1024,10 +1077,8 @@ mod tests {
         let workspace = super::super::test::repository();
         std::fs::write(
             workspace.path().join(".forge.json"),
-            serde_json::to_vec(&json!({"checks":{"lint":{
-                "trigger":{"auto":true,"paths":["docs/**"]},
-                "action":{"category":"lint","adapter":{"script":{"command":["unused"]}}}
-            }}}))?,
+            serde_json::to_vec(&json!({"checks":[{"name":"lint","command":{"type":"lint",
+                "check":{"select":[{"type":"all","argv":["rustc","--version"]}]}}}]}))?,
         )?;
         let data = tempfile::tempdir()?;
         let mut broker =
@@ -1039,6 +1090,12 @@ mod tests {
         design.document.background = "A check fixture".into();
         design.document.design = "Keep state in its owner.".into();
         design.document.checks.push("lint".into());
+        design
+            .document
+            .check_invocations
+            .push(serde_json::from_value(json!({
+                "check":"lint","operation":"check","select":{"type":"all"}
+            }))?);
         design.proposed_source.insert(
             "src/owner.rs".into(),
             "/// Own application state.\npub struct Owner;\n".into(),
@@ -1184,7 +1241,7 @@ mod tests {
         let (mut state, scan) = broker.begin_owned_task_checks()?;
         let scan = scan.run().await?;
         let run = broker.prepare_owned_task_check_run(&mut state, scan)?;
-        // The only configured check matches no changed path, so this launches no process.
+        // The accepted invocation runs even when no path changed.
         let result = run.run().await?;
         let scan = broker.prepare_task_check_postscan(&state)?.run().await?;
         let mut finalization = broker.prepare_task_check_finalization(state, result, scan)?;
@@ -1196,6 +1253,8 @@ mod tests {
             "the task did not complete"
         );
         assert_eq!(completed.owner.exchange_id(), Some("implement-exchange"));
+        assert_eq!(completed.commands.len(), 1);
+        assert_eq!(completed.commands[0].exit_code, Some(0));
         Ok(())
     }
 

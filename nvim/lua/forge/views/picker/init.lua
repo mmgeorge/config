@@ -455,10 +455,10 @@ render_view = function(instance)
   local help_keys = picker_keys(instance, "help")
   local footer = #help_keys > 0 and (table.concat(help_keys, "/") .. " help") or ""
   local action_hints = {}
-  for _, action in ipairs(instance.spec.action_list or {}) do
+  for _, action in ipairs(action_list(instance, false)) do
     if action.show_hint then
       local key = action.command and picker_keys(instance, action.command)[1] or action.key
-      if key then table.insert(action_hints, key .. " " .. action.label) end
+      if key then table.insert(action_hints, key .. " " .. (action.label or action.desc or action.id or "action")) end
     end
   end
   if #action_hints > 0 then footer = vim.trim(table.concat(action_hints, "  ") .. "  " .. footer) end

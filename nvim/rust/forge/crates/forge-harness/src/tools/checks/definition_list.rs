@@ -8,11 +8,9 @@ pub(super) const NAME: &str = "check_definition_list";
 pub(super) fn definition() -> ControlToolDefinition {
     ControlToolDefinition {
         name: NAME,
-        description: "Discover saved check definitions before choosing or editing a check. Call with no arguments. Get \
-                check_id, label, category, enablement, automatic selection, declared inputs with descriptions, \
-                configuration revision, live automatic-check policy, and whether check editing is currently enabled, without history, logs, or previews. Use \
-                check_definition_details with a listed check_id for the full definition, check_run to execute it, \
-                or check_definition_edit to publish changes. Use check_list instead to find running jobs.",
+        description: "List saved checks, their categories, and the operations and selectors each supports. \
+                Does not run commands or list test cases. Use check_definition_details with a listed check name \
+                for argv templates and directory, or check_run to execute an invocation.",
         input_schema: strict_object_input_schema(vec![], &[]),
     }
 }

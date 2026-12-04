@@ -2,306 +2,71 @@ use super::*;
 use anyhow::Result;
 use std::sync::{Arc, Mutex};
 
-fn definition(id: &str, command: &str) -> CheckDefinition {
-    CheckDefinition {
-        auto: true,
-        id: id.into(),
-        name: id.into(),
-        category: CheckCategory::Custom,
-        enabled: true,
-        area: "Project".into(),
-        trigger: CheckTrigger::AnyChange,
-        scope: CheckScope::All,
-        directory: ".".into(),
-        runner: CheckRunner::Command(CheckOperation {
-            prepare: false,
-            args: None,
-            inputs: None,
-            command: command.into(),
-        }),
-        depends_on: Vec::new(),
-    }
+/// Write a command check for lifecycle tests that do not exercise a native runner.
+fn save_command(workspace: &std::path::Path, name: &str) {
+    let document = serde_json::json!({"checks":[{"name":name,"command":{"type":"custom",
+        "run":{"select":[{"type":"all","argv":["unused"]}]}}}]});
+    std::fs::write(workspace.join(".forge.json"), document.to_string()).unwrap();
 }
 
-fn save(workspace: &std::path::Path, definitions: Vec<CheckDefinition>) {
-    std::fs::write(workspace.join(".forge.json"),serde_json::to_vec(&serde_json::json!({"branch_prefix":"feature","checks":CheckConfig { version: 2, definitions }})).unwrap()).unwrap();
+/// Configure the builtin for tests that retain case results without invoking nextest.
+fn save_nextest(workspace: &std::path::Path) {
+    std::fs::write(
+        workspace.join(".forge.json"),
+        r#"{"checks":[{"name":"unit","builtin":"rust-nextest"}]}"#,
+    )
+    .unwrap();
 }
 
-/// Matching change triggers cannot add work to an empty or explicitly scoped plan.
+/// Preserve repeated selections in the accepted order without admitting unrelated commands.
 #[test]
-fn plan_runs_only_requested_checks_and_transitive_dependencies() -> Result<()> {
+fn plan_invocations_keep_scope_and_order() -> Result<()> {
     let workspace = tempfile::tempdir()?;
     let data = tempfile::tempdir()?;
     crate::storage::layout::prepare(data.path())?;
-    let mut format = definition("format", "unused");
-    format.category = CheckCategory::Format;
-    format.runner = CheckRunner::Adapter(adapter::AdapterConfig::Script(
-        adapter::ScriptAdapterConfig {
-            command: vec!["unused".into()],
-        },
-    ));
-    format.depends_on.push("build".into());
-    let mut build = definition("build", "unused");
-    build.depends_on.push("generate".into());
-    save(
-        workspace.path(),
-        vec![
-            format,
-            build,
-            definition("generate", "unused"),
-            definition("unrelated", "unused"),
-        ],
-    );
+    std::fs::write(
+        workspace.path().join(".forge.json"),
+        r#"{"checks":[
+        {"name":"unit","builtin":"rust-nextest"},
+        {"name":"build","command":{"type":"build","run":{"select":[{"type":"all","argv":["unused"]}]}}}
+    ]}"#,
+    )?;
     let runner = make_runner(workspace.path(), data.path());
-    let paths = CheckSelection::Paths {
-        paths: adapter::PathSelection {
-            paths: vec!["one.rs".into()],
+    let requests = serde_json::from_value::<Vec<explicit::Invocation>>(serde_json::json!([
+        {"check":"unit","operation":"run","select":{"type":"case","id":"crate a"}},
+        {"check":"build","operation":"run","select":{"type":"all"}},
+        {"check":"unit","operation":"run","select":{"type":"case","id":"crate b"}}
+    ]))?;
+    let snapshot = ConfigSnapshot::load(workspace.path())?;
+    let run = runner.prepare_explicit_plan(
+        snapshot.clone(),
+        CheckAdmission {
+            request: Default::default(),
+            owner: runner.session_owner(),
+            overrides: Default::default(),
+            task_overrides: Default::default(),
+            inventory: ChangeInventory::Known(vec!["other.rs".into()]),
+            shell: Default::default(),
+            trigger: "explicit".into(),
+            task_id: None,
+            revision: 1,
         },
-    };
-    for selected in [false, true] {
-        let request = if selected {
-            SelectedChecks {
-                ids: vec!["format".into()],
-                selections: [("format".into(), paths.clone())].into(),
-                ..Default::default()
-            }
-        } else {
-            SelectedChecks::default()
-        };
-        let run = runner.prepare_plan(
-            ConfigSnapshot::load(workspace.path())?,
-            CheckAdmission {
-                request: RunRequest::Selected(request),
-                owner: runner.session_owner(),
-                overrides: Default::default(),
-                task_overrides: Default::default(),
-                inventory: ChangeInventory::Known(vec!["one.rs".into(), "two.rs".into()]),
-                shell: Default::default(),
-                trigger: "Plan execution".into(),
-                task_id: None,
-                revision: 1,
-            },
-        )?;
-        let commands: Vec<_> = run
-            .commands
-            .iter()
-            .filter(|command| command.selected)
-            .collect();
-        if selected {
-            assert_eq!(
-                commands
-                    .iter()
-                    .map(|command| command.context.definition_id.as_str())
-                    .collect::<Vec<_>>(),
-                ["generate", "build", "format"]
-            );
-            assert_eq!(commands[2].context.selection, paths);
-        } else {
-            assert!(commands.is_empty());
-        }
-    }
-    Ok(())
-}
-
-/// Reject invalid fix batches before admission, preserving read-only dependency purpose.
-#[test]
-fn apply_preflight_rejects_mixed_categories_and_implicit_mutations() -> Result<()> {
-    let workspace = tempfile::tempdir()?;
-    let data = tempfile::tempdir()?;
-    crate::storage::layout::prepare(data.path())?;
-    let mut prerequisite = definition("prerequisite", "unused");
-    let mut formatter = definition("format", "unused");
-    formatter.category = CheckCategory::Format;
-    formatter.runner = CheckRunner::Adapter(adapter::AdapterConfig::Script(
-        adapter::ScriptAdapterConfig {
-            command: vec!["unused".into()],
-        },
-    ));
-    formatter.depends_on = vec![prerequisite.id.clone()];
-    save(
-        workspace.path(),
-        vec![formatter.clone(), prerequisite.clone()],
-    );
-    let runner = make_runner(workspace.path(), data.path());
-    let prepare = |names: Vec<String>| {
-        runner.prepare(
-            ConfigSnapshot::load(workspace.path())?,
-            CheckAdmission {
-                owner: runner.session_owner(),
-                request: RunRequest::Selected(SelectedChecks {
-                    purpose: CheckPurpose::Prepare,
-                    selections: names
-                        .iter()
-                        .map(|id| (id.clone(), CheckSelection::All))
-                        .collect(),
-                    ids: names,
-                    ..Default::default()
-                }),
-                overrides: Default::default(),
-                task_overrides: Default::default(),
-                inventory: super::ChangeInventory::Known(Vec::new()),
-                shell: Default::default(),
-                trigger: "apply preflight".into(),
-                task_id: None,
-                revision: 0,
-            },
-        )
-    };
-    let run = prepare(vec!["format".into()])?;
-    assert_eq!(run.commands[0].context.definition_id, "prerequisite");
-    assert_eq!(run.commands[0].context.purpose, CheckPurpose::Verify);
-    assert_eq!(run.commands[1].context.purpose, CheckPurpose::Prepare);
-    assert!(prepare(vec!["format".into(), "prerequisite".into()]).is_err());
-    prerequisite.category = CheckCategory::Custom;
-    let CheckRunner::Command(operation) = &mut prerequisite.runner else {
-        unreachable!()
-    };
-    operation.prepare = true;
-    save(workspace.path(), vec![formatter, prerequisite]);
-    assert!(prepare(vec!["format".into()]).is_err());
-    assert!(runner.history()?.is_empty());
-    Ok(())
-}
-
-/// Schedule each run's actual preparation operations before unrelated verification.
-#[test]
-fn preparation_order_follows_operations_and_keeps_dependency_checks_readonly() -> Result<()> {
-    let workspace = tempfile::tempdir()?;
-    let data = tempfile::tempdir()?;
-    crate::storage::layout::prepare(data.path())?;
-    let config: CheckConfig = serde_json::from_value(serde_json::json!({
-        "compiler":{"action":{"category":"typecheck","adapter":{"script":{"command":["unused"]}}}},
-        "build":{"action":{"category":"build","adapter":{"script":{"command":["unused"]}}}},
-        "prepare":{"action":{"category":"custom","command":["unused"],"prepare":true,"after":["build"]}},
-        "format":{"action":{"category":"format","after":["build"],"adapter":{"script":{"command":["unused"]}}}},
-        "lint":{"action":{"category":"lint","after":["format"],"adapter":{"script":{"command":["unused"]}}}}
-    }))?;
-    save(workspace.path(), config.definitions);
-    let runner = make_runner(workspace.path(), data.path());
-    let prepare = |request| {
-        runner.prepare(
-            ConfigSnapshot::load(workspace.path())?,
-            CheckAdmission {
-                owner: runner.session_owner(),
-                request,
-                overrides: Default::default(),
-                task_overrides: Default::default(),
-                inventory: super::ChangeInventory::Known(Vec::new()),
-                shell: Default::default(),
-                trigger: "operation order".into(),
-                task_id: None,
-                revision: 0,
-            },
-        )
-    };
-    let mut reordered = ConfigSnapshot::load(workspace.path())?.config;
-    let mut alpha = reordered
-        .definitions
-        .iter()
-        .find(|definition| definition.id == "compiler")
-        .unwrap()
-        .clone();
-    alpha.id = "alpha".into();
-    reordered.definitions.push(alpha);
-    reordered.definitions.reverse();
-    assert_eq!(
-        reordered
-            .order()?
-            .into_iter()
-            .map(|index| reordered.definitions[index].id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["build", "prepare", "alpha", "compiler", "format", "lint"]
-    );
-    let ordinary = prepare(RunRequest::All)?;
-    let actual = ordinary
+        &requests,
+    )?;
+    let restored: CheckRun = serde_json::from_value(serde_json::to_value(run.into_record())?)?;
+    assert_eq!(restored.context.as_ref().unwrap().snapshot, snapshot);
+    let selected: Vec<_> = restored
         .commands
         .iter()
         .map(|command| {
-            (
-                command.context.definition_id.as_str(),
-                command.context.purpose,
-            )
+            assert!(command.selected);
+            match &command.context.as_ref().unwrap().selection {
+                CheckSelection::Explicit { invocation } => invocation.clone(),
+                other => panic!("unexpected selection {other:?}"),
+            }
         })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        actual,
-        vec![
-            ("build", CheckPurpose::Verify),
-            ("prepare", CheckPurpose::Prepare),
-            ("compiler", CheckPurpose::Verify),
-            ("format", CheckPurpose::Verify),
-            ("lint", CheckPurpose::Verify)
-        ]
-    );
-    let restored: CheckRun = serde_json::from_value(serde_json::to_value(ordinary.into_record())?)?;
-    let custom = restored
-        .commands
-        .iter()
-        .find(|command| command.context.as_ref().unwrap().definition_id == "prepare")
-        .unwrap();
-    assert_eq!(
-        custom.context.as_ref().unwrap().purpose,
-        CheckPurpose::Prepare
-    );
-    assert!(
-        custom
-            .context
-            .as_ref()
-            .unwrap()
-            .operation
-            .as_ref()
-            .unwrap()
-            .prepare
-    );
-    for (names, expected) in [
-        (
-            vec!["lint"],
-            vec![
-                ("build", CheckPurpose::Verify),
-                ("format", CheckPurpose::Verify),
-                ("lint", CheckPurpose::Prepare),
-            ],
-        ),
-        (
-            vec!["format", "lint"],
-            vec![
-                ("build", CheckPurpose::Verify),
-                ("format", CheckPurpose::Prepare),
-                ("lint", CheckPurpose::Prepare),
-            ],
-        ),
-    ] {
-        let request = RunRequest::Selected(SelectedChecks {
-            purpose: CheckPurpose::Prepare,
-            ids: names.iter().map(|id| (*id).into()).collect(),
-            selections: names
-                .iter()
-                .map(|id| ((*id).into(), CheckSelection::All))
-                .collect(),
-            ..Default::default()
-        });
-        let run = prepare(request)?;
-        assert_eq!(
-            run.commands
-                .iter()
-                .filter(|command| command.selected)
-                .map(|command| (
-                    command.context.definition_id.as_str(),
-                    command.context.purpose
-                ))
-                .collect::<Vec<_>>(),
-            expected
-        );
-        assert_eq!(run.commands[0].context.definition_id, "build");
-        assert!(
-            !run.commands
-                .iter()
-                .find(|command| command.context.definition_id == "prepare")
-                .unwrap()
-                .selected
-        );
-    }
-    assert!(runner.history()?.is_empty());
+        .collect();
+    assert_eq!(selected, requests);
     Ok(())
 }
 
@@ -323,75 +88,52 @@ fn make_runner(workspace: &std::path::Path, data: &std::path::Path) -> Arc<Check
     .unwrap()
 }
 
-/// Keep implicit empty inputs inert while admitting explicitly requested whole coverage.
+/// Admit two readers before either worker runs, then cancel only the requested one.
 #[tokio::test]
-async fn adapter_empty_defaults_skip_but_explicit_empty_selectors_admit_all() -> Result<()> {
+async fn verification_runs_overlap_and_cancel_independently() -> Result<()> {
     let workspace = tempfile::tempdir()?;
     let data = tempfile::tempdir()?;
     crate::storage::layout::prepare(data.path())?;
-    let config: CheckConfig = serde_json::from_value(serde_json::json!({
-        "unit":{"action":{"category":"test","adapter":{"script":{"command":["unused"]}}}},
-        "compiler":{"action":{"category":"typecheck","adapter":{"script":{"command":["unused"]}}}}
-    }))?;
-    save(workspace.path(), config.definitions);
+    std::fs::write(
+        workspace.path().join(".forge.json"),
+        r#"{"checks":[{"name":"verify","command":{"type":"custom","run":{"select":[
+          {"type":"all","argv":["git","--version"]}
+        ]}}}]}"#,
+    )?;
     let runner = make_runner(workspace.path(), data.path());
-    for (id, explicit) in [
-        (
-            "unit",
-            CheckSelection::Tests {
-                tests: Default::default(),
-            },
-        ),
-        (
-            "compiler",
-            CheckSelection::Paths {
-                paths: Default::default(),
-            },
-        ),
-    ] {
-        for selection in [None, Some(explicit)] {
-            let is_explicit = selection.is_some();
-            let run = runner.prepare(
-                ConfigSnapshot::load(workspace.path())?,
-                CheckAdmission {
-                    owner: runner.session_owner(),
-                    request: RunRequest::Selected(SelectedChecks {
-                        ids: vec![id.into()],
-                        selections: selection
-                            .map(|selection| [(id.into(), selection)].into())
-                            .unwrap_or_default(),
-                        ..Default::default()
-                    }),
-                    overrides: Default::default(),
-                    task_overrides: Default::default(),
-                    inventory: super::ChangeInventory::Known(Vec::new()),
-                    shell: Default::default(),
-                    trigger: "empty selection".into(),
-                    task_id: None,
-                    revision: 0,
-                },
-            )?;
-            let run = runner.resolve(run).await?;
-            let command = run
-                .commands
-                .iter()
-                .find(|command| command.context.definition_id == id)
-                .unwrap();
-            assert_eq!(
-                command.state,
-                if is_explicit {
-                    CheckState::Pending
-                } else {
-                    CheckState::Skipped
-                }
-            );
-            assert!(command.started_at_ms.is_none());
-            if !is_explicit {
-                assert_eq!(command.error.as_deref(), Some("No matching task changes"));
-            }
-        }
-    }
-    assert!(runner.history()?.is_empty());
+    let prepare = || {
+        let invocation: explicit::Invocation = serde_json::from_value(serde_json::json!({
+            "check":"verify", "operation":"run", "select":{"type":"all"}
+        }))?;
+        runner.prepare_request(
+            runner.session_owner(),
+            invocation.into(),
+            None,
+            Default::default(),
+            "concurrent verification".into(),
+        )
+    };
+    let first_run = runner.resolve(prepare()?).await?;
+    let second_run = runner.resolve(prepare()?).await?;
+    let (first, first_result) = runner.launch_owned(first_run, None, None)?;
+    let (second, second_result) = runner.launch_owned(second_run, None, None)?;
+    assert_ne!(first, second);
+    assert_eq!(
+        runner.running_summaries()?["runs"].as_array().unwrap().len(),
+        2
+    );
+    let conflict = MutationReservation::acquire(data.path(), workspace.path()).unwrap_err();
+    assert!(conflict.to_string().contains("repository_busy"), "{conflict}");
+    runner.cancel(&second)?;
+    let (first_result, second_result) = tokio::join!(first_result, second_result);
+    let finished = first_result?.map_err(anyhow::Error::msg)?;
+    assert_eq!(finished.state, CheckState::Passed, "{:?}", finished.commands);
+    assert_eq!(
+        second_result?.map_err(anyhow::Error::msg)?.state,
+        CheckState::Interrupted
+    );
+    assert!(runner.active()?.is_none());
+    MutationReservation::acquire(data.path(), workspace.path())?.recorded()?;
     Ok(())
 }
 
@@ -407,13 +149,7 @@ fn removed_planned_case_input_reports_migration_without_changing_configuration()
     let path = workspace.path().join(".forge.json");
     std::fs::write(&path, &source)?;
     let error = ConfigSnapshot::load(workspace.path()).unwrap_err();
-    let message = format!("{error:#}");
-    assert!(
-        message.contains("legacy: input `cases`")
-            && message.contains("planned_cases")
-            && message.contains("test adapter"),
-        "{message}"
-    );
+    assert!(error.is::<explicit::OutdatedChecksFormat>());
     assert_eq!(std::fs::read(path)?, source);
     Ok(())
 }
@@ -424,7 +160,7 @@ fn custom_history_ignores_legacy_sidecars_and_excludes_other_versions() -> Resul
     let workspace = tempfile::tempdir()?;
     let data = tempfile::tempdir()?;
     crate::storage::layout::prepare(data.path())?;
-    save(workspace.path(), vec![definition("custom", "unused")]);
+    save_command(workspace.path(), "custom");
     let runner = make_runner(workspace.path(), data.path());
     let mut run = runner
         .prepare(
@@ -479,14 +215,7 @@ fn recovery_preserves_partial_results_and_committed_outcomes() -> Result<()> {
     let workspace = tempfile::tempdir()?;
     let data = tempfile::tempdir()?;
     crate::storage::layout::prepare(data.path())?;
-    let mut check = definition("unit", "unused");
-    check.category = CheckCategory::Test;
-    check.runner = CheckRunner::Adapter(adapter::AdapterConfig::Script(
-        adapter::ScriptAdapterConfig {
-            command: vec!["unused".into()],
-        },
-    ));
-    save(workspace.path(), vec![check]);
+    save_nextest(workspace.path());
     let runner = make_runner(workspace.path(), data.path());
     let admitted = runner
         .prepare(
@@ -589,41 +318,6 @@ fn recovery_preserves_partial_results_and_committed_outcomes() -> Result<()> {
     Ok(())
 }
 
-/// Freeze every task preference and reject stale discovery admission, including unchanged enablement.
-#[test]
-fn discovery_inputs_reject_changed_task_preferences_and_missing_retained_settings() -> Result<()> {
-    let workspace = tempfile::tempdir()?;
-    let data = tempfile::tempdir()?;
-    crate::storage::layout::prepare(data.path())?;
-    save(workspace.path(), vec![definition("check", "unused")]);
-    let runner = make_runner(workspace.path(), data.path());
-    let mut overrides = CheckOverrides::default();
-    overrides.enabled.insert("check".into(), true);
-    overrides.auto.insert("check".into(), false);
-    runner.set_overrides(Some("task"), overrides.clone())?;
-    let run = runner.prepare_request(
-        runner.session_owner(),
-        RunRequest::All,
-        Some("task".into()),
-        Default::default(),
-        "test".into(),
-    )?;
-    let captured = super::discovery::DiscoveryInputs::for_run(&runner, &run)?;
-    captured.validate(&runner)?;
-    assert_eq!(run.context.task_overrides, overrides);
-    let mut encoded = serde_json::to_value(run.clone().into_record())?;
-    encoded["context"]
-        .as_object_mut()
-        .unwrap()
-        .remove("task_overrides");
-    assert!(serde_json::from_value::<CheckRun>(encoded).is_err());
-    overrides.auto.insert("check".into(), true);
-    runner.set_overrides(Some("task"), overrides)?;
-    assert!(captured.validate(&runner).is_err());
-    assert!(super::discovery::DiscoveryInputs::for_run(&runner, &run).is_err());
-    Ok(())
-}
-
 /// A torn run record is skipped rather than failing the supervisor that session open builds.
 #[test]
 fn undecodable_check_record_does_not_block_session_open() -> Result<()> {
@@ -639,84 +333,6 @@ fn undecodable_check_record_does_not_block_session_open() -> Result<()> {
     Ok(())
 }
 
-/// Discovery and execution share admission, without adding synthetic history records.
-#[test]
-fn discovery_reservation_excludes_runs_and_releases_without_history() -> Result<()> {
-    use super::adapter::DiscoverMode::{Exact, Static};
-    let workspace = tempfile::tempdir()?;
-    let data = tempfile::tempdir()?;
-    crate::storage::layout::prepare(data.path())?;
-    save(workspace.path(), vec![definition("unit", "exit 0")]);
-    let runner = make_runner(workspace.path(), data.path());
-    let peer_data = tempfile::tempdir()?;
-    let peer = make_runner(workspace.path(), peer_data.path());
-    let preparation = reservation::CheckReservation::acquire(
-        &(workspace.path()).join("harness-state"),
-        workspace.path(),
-        CheckPurpose::Prepare,
-    )?;
-    assert!(
-        runner
-            .discovery_reserve("blocked-by-preparation", Exact)
-            .is_err()
-    );
-    assert!(
-        peer.discovery_reserve("different-data-root", Exact)
-            .is_err()
-    );
-    let static_discovery = runner.discovery_reserve("static-during-preparation", Static)?;
-    assert!(runner.discovery_reserve("other-static", Static).is_err());
-    assert!(
-        runner
-            .discovery_reserve("exact-during-static", Exact)
-            .is_err()
-    );
-    drop(static_discovery);
-    assert!(runner.history()?.is_empty());
-    drop(preparation);
-    let peer_reader = peer.discovery_reserve("peer-reader", Exact)?;
-    let reservation = runner.discovery_reserve("first-discovery", Exact)?;
-    assert!(
-        reservation::CheckReservation::acquire(
-            &(workspace.path()).join("harness-state"),
-            workspace.path(),
-            CheckPurpose::Prepare,
-        )
-        .is_err()
-    );
-    assert!(
-        runner
-            .discovery_reserve("second-discovery", Static)
-            .is_err()
-    );
-    let run = runner.prepare(
-        ConfigSnapshot::load(workspace.path())?,
-        CheckAdmission {
-            owner: runner.session_owner(),
-            request: RunRequest::Selected(SelectedChecks {
-                ids: vec!["unit".into()],
-                selections: [("unit".into(), CheckSelection::All)].into(),
-                ..Default::default()
-            }),
-            overrides: Default::default(),
-            task_overrides: Default::default(),
-            inventory: super::ChangeInventory::Known(Vec::new()),
-            shell: Default::default(),
-            trigger: "test discovery exclusion".into(),
-            task_id: None,
-            revision: 0,
-        },
-    )?;
-    let failure = runner.launch_owned(run, None, None).unwrap_err();
-    assert!(failure.to_string().contains("another check operation"));
-    assert!(runner.history()?.is_empty());
-    assert!(runner.active()?.is_none());
-    drop(reservation);
-    drop(peer_reader);
-    let _next = runner.discovery_reserve("next-discovery", Exact)?;
-    Ok(())
-}
-
 /// Replacing a downstream tool cannot reuse a script pass even when the recorded signature matches.
 #[test]
 fn script_evidence_does_not_reuse_an_undeclared_tool_identity() -> Result<()> {
@@ -725,14 +341,7 @@ fn script_evidence_does_not_reuse_an_undeclared_tool_identity() -> Result<()> {
     crate::storage::layout::prepare(data.path())?;
     let tool = data.path().join("external-tool");
     std::fs::write(&tool, "old tool")?;
-    let mut check = definition("unit", "unused");
-    check.category = CheckCategory::Test;
-    check.runner = CheckRunner::Adapter(adapter::AdapterConfig::Script(
-        adapter::ScriptAdapterConfig {
-            command: vec!["nu".into(), "--stdin".into(), "runner.nu".into()],
-        },
-    ));
-    save(workspace.path(), vec![check]);
+    save_nextest(workspace.path());
     let runner = make_runner(workspace.path(), data.path());
     let mut run = runner
         .prepare(
@@ -828,7 +437,7 @@ async fn revoked_callback_cannot_write_check_configuration() -> Result<()> {
     let workspace = tempfile::tempdir()?;
     let data = tempfile::tempdir()?;
     crate::storage::layout::prepare(data.path())?;
-    save(workspace.path(), vec![definition("unit", "exit 0")]);
+    save_command(workspace.path(), "unit");
     let before = std::fs::read(workspace.path().join(".forge.json"))?;
     let runner = make_runner(workspace.path(), data.path());
     let catalog = runner.catalog(None)?;
@@ -848,10 +457,7 @@ async fn revoked_callback_cannot_write_check_configuration() -> Result<()> {
             crate::timeline::TimelineOwner::session("checks-test"),
             crate::checks::ConfigureChecks {
                 expected_revision: catalog["revision"].as_str().unwrap().into(),
-                config: CheckConfig {
-                    version: 2,
-                    definitions: Vec::new(),
-                },
+                config: Vec::new(),
                 helpers: Vec::new(),
             },
             None,

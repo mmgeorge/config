@@ -43,7 +43,9 @@ export def --env host_initialize [] {
 }
 
 def --env host_tool_start [name: string, arguments: record] {
-  let previous = host_request 'session.exchange.list' | latest_tool | get -o item_id
+  let previous = host_request 'session.exchange.list' | each {|exchange|
+    executions $exchange | each {|tool| $tool.item_id }
+  } | flatten
   host_request 'session.provider.mock_response' {operation: 'script', script: {steps: [
     {kind: 'tool_call', name: $name, arguments: $arguments}
     {kind: 'message', content: 'response', text: 'adapter tool completed'}
@@ -52,12 +54,17 @@ def --env host_tool_start [name: string, arguments: record] {
   $previous
 }
 
-def --env host_tool_wait [previous: any] {
+def --env host_tool_wait [previous: list] {
   let deadline = (date now) + 30sec
   loop {
     let exchanges = host_request 'session.exchange.list'
-    let latest = $exchanges | latest_tool
-    if $latest.item_id? != $previous and $latest.final_snapshot? != null and ($exchanges | last | get state) == 'complete' { return $exchanges }
+    for exchange in ($exchanges | reverse) {
+      if $exchange.state != 'complete' { continue }
+      let completed = executions $exchange | where {|tool|
+        $tool.item_id not-in $previous and $tool.final_snapshot? != null
+      }
+      if not ($completed | is-empty) { return [$exchange] }
+    }
     if (date now) >= $deadline { error make {msg: 'Tool exchange did not complete'} }
     sleep 10ms
   }
@@ -72,13 +79,21 @@ export def tool_snapshot [exchanges: list] {
   $exchanges | latest_tool | get final_snapshot
 }
 
-# A tool submitted while a result is arriving can join the existing exchange.
+# Result delivery can steer a tool into an older exchange or create a newer tool-free follow-up.
+def executions [exchange: record] {
+  $exchange.entry | where kind == 'commentary' | get commentary.tool | flatten
+  | each {|tool| $tool.store.execution | values } | flatten
+}
+
 def latest_tool [] {
   let exchanges = $in
-  if ($exchanges | is-empty) { return null }
-  let tools = $exchanges | last | get entry | where kind == 'commentary' | get commentary.tool | flatten
-  if ($tools | is-empty) { return null }
-  $tools | last | get store.execution | values | last
+  for exchange in ($exchanges | reverse) {
+    let tools = executions $exchange
+    if not ($tools | is-empty) {
+      return ($tools | last)
+    }
+  }
+  null
 }
 
 def --env check_start [arguments: record] {

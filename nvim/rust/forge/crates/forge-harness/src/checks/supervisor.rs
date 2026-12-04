@@ -1,3 +1,4 @@
+use super::explicit::ScopeBinding;
 use super::model::{CheckCommand, CheckEventKind, CheckRunContext, PreparedCheckRun};
 use super::publication::{CheckNotification, CheckPublication};
 use super::{CheckRun, CheckSelection, CheckState, CommandCheck, ConfigSnapshot, RunRequest};
@@ -97,41 +98,24 @@ pub(crate) struct CheckSnapshot {
 
 struct CheckStateStore {
     records: BTreeMap<String, CheckRun>,
-    active: Option<ActiveCheck>,
-    discovery: Option<String>,
+    active: BTreeMap<String, ActiveCheck>,
     task: BTreeMap<String, tokio::task::JoinHandle<()>>,
     notified: std::collections::BTreeSet<String>,
 }
 
 struct ActiveCheck {
-    run_id: String,
     cancellation: Arc<CheckCancellation>,
     retired: bool,
 }
 
-/// Release exclusive discovery admission only after its worker has collected every process.
-pub(super) struct DiscoveryReservation {
-    supervisor: Arc<CheckSupervisor>,
-    id: String,
-    _workspace: Option<super::reservation::CheckReservation>,
-}
-
-impl Drop for DiscoveryReservation {
-    fn drop(&mut self) {
-        if let Ok(mut state) = self.supervisor.state.lock()
-            && state.discovery.as_ref() == Some(&self.id)
-        {
-            state.discovery = None;
-        }
-    }
-}
-
-impl DiscoveryReservation {
-    /// Keep exact discovery's source reservation alive through native collection.
-    pub(super) fn process_owner(&self) -> Option<Arc<dyn forge_shell::process::ProcessOwner>> {
-        self._workspace
-            .as_ref()
-            .map(super::reservation::CheckReservation::process_owner)
+impl CheckStateStore {
+    /// Keep the timeline on one visible run until that run exits or is retired.
+    fn visible_run(&self) -> Option<&CheckRun> {
+        self.active
+            .iter()
+            .filter(|(_, active)| !active.retired)
+            .filter_map(|(id, _)| self.records.get(id))
+            .min_by_key(|run| (run.started_at_ms, &run.id))
     }
 }
 
@@ -242,6 +226,7 @@ impl Drop for CheckProcess {
 }
 
 /// Captures task authority and concrete selectors before command admission.
+#[derive(Clone)]
 pub(crate) struct CheckAdmission {
     pub owner: crate::timeline::TimelineOwner,
     pub request: RunRequest,
@@ -334,8 +319,7 @@ impl CheckSupervisor {
             presentation,
             state: Mutex::new(CheckStateStore {
                 records,
-                active: None,
-                discovery: None,
+                active: BTreeMap::new(),
                 task: BTreeMap::new(),
                 notified: Default::default(),
             }),
@@ -412,47 +396,16 @@ impl CheckSupervisor {
         Ok(records)
     }
 
-    /// Returns the process-owning run without inferring activity from saved history.
+    /// Get one active run for callers that gate work on the session being idle.
     pub(crate) fn active(&self) -> Result<Option<String>> {
         Ok(self
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?
             .active
-            .as_ref()
-            .map(|active| active.run_id.clone()))
-    }
-
-    /// Reserve discovery atomically against both other discoveries and check runs.
-    pub(super) fn discovery_reserve(
-        self: &Arc<Self>,
-        id: &str,
-        mode: super::adapter::DiscoverMode,
-    ) -> Result<DiscoveryReservation> {
-        let workspace = match mode {
-            super::adapter::DiscoverMode::Static => None,
-            super::adapter::DiscoverMode::Exact => {
-                Some(super::reservation::CheckReservation::acquire(
-                    &self.data_root,
-                    &self.workspace,
-                    super::CheckPurpose::Verify,
-                )?)
-            }
-        };
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
-        ensure!(
-            state.active.is_none() && state.discovery.is_none(),
-            "another check operation is already active"
-        );
-        state.discovery = Some(id.to_owned());
-        Ok(DiscoveryReservation {
-            supervisor: Arc::clone(self),
-            id: id.to_owned(),
-            _workspace: workspace,
-        })
+            .keys()
+            .next()
+            .cloned())
     }
 
     /// Reads admission and its current record under one state lock.
@@ -470,11 +423,7 @@ impl CheckSupervisor {
             .revision();
         Ok(CheckSnapshot {
             history,
-            active_run: state
-                .active
-                .as_ref()
-                .filter(|active| !active.retired)
-                .map(|active| active.run_id.clone()),
+            active_run: state.visible_run().map(|run| run.id.clone()),
             revision,
         })
     }
@@ -564,30 +513,46 @@ impl CheckSupervisor {
 
     /// Requests cancellation without releasing process ownership before collection finishes.
     pub fn cancel(&self, id: &str) -> Result<()> {
+        ensure!(self.cancel_if_active(id)?, "check run is not active");
+        Ok(())
+    }
+
+    /// Cancel only the named run if it has been admitted and has not already finished.
+    pub(crate) fn cancel_if_active(&self, id: &str) -> Result<bool> {
         let state = self
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
-        let active = state.active.as_ref().context("no check run is active")?;
-        ensure!(
-            active.run_id == id,
-            "check run is not owned by this active request"
-        );
+        let Some(active) = state.active.get(id) else {
+            return Ok(false);
+        };
         active.cancellation.cancel();
-        Ok(())
+        Ok(true)
     }
 
-    /// Remove the active run from the conversation while retaining its process and history.
+    /// Retire every active run while retaining its process and history.
     pub(crate) fn retire_active(&self) -> Result<()> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
-        if let Some(active) = state.active.as_mut() {
+        for active in state.active.values_mut() {
             active.retired = true;
             active.cancellation.cancel();
         }
         Ok(())
+    }
+
+    /// Cancel all currently owned workers and capture the IDs to wait for during Stop.
+    pub(crate) fn cancel_active_for_collection(&self) -> Result<Vec<String>> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+        for active in state.active.values() {
+            active.cancellation.cancel();
+        }
+        Ok(state.active.keys().cloned().collect())
     }
 
     /// Request collection of the selected run, accepting natural completion under the same lock.
@@ -603,12 +568,8 @@ impl CheckSupervisor {
         }
         let active = state
             .active
-            .as_ref()
+            .get(id)
             .context("running check lost process ownership")?;
-        ensure!(
-            active.run_id == id,
-            "running check ownership changed before collection"
-        );
         active.cancellation.cancel();
         Ok(())
     }
@@ -629,6 +590,35 @@ impl CheckSupervisor {
         admission: CheckAdmission,
     ) -> Result<PreparedCheckRun> {
         self.prepare_selection(snapshot, admission, false)
+    }
+
+    /// Prepare plan invocations in authored order, including repeated use of one definition.
+    pub(crate) fn prepare_explicit_plan(
+        &self,
+        snapshot: ConfigSnapshot,
+        admission: CheckAdmission,
+        invocations: &[super::explicit::Invocation],
+    ) -> Result<PreparedCheckRun> {
+        let mut run = self.prepare_plan(snapshot.clone(), admission.clone())?;
+        run.commands.clear();
+        for invocation in invocations {
+            let mut invocation_admission = admission.clone();
+            invocation_admission.request = RunRequest::from(invocation.clone());
+            let mut step = self.prepare_plan(snapshot.clone(), invocation_admission)?;
+            let mut command = step
+                .commands
+                .drain(..)
+                .find(|command| command.selected)
+                .context("explicit plan invocation selected no check")?;
+            let position = run.commands.len();
+            let directory = self.root.join(&run.id);
+            command.id = format!("{}:{position}", run.id);
+            command.stdout = directory.join(format!("{position}.stdout"));
+            command.stderr = directory.join(format!("{position}.stderr"));
+            command.output = directory.join(format!("{position}.output"));
+            run.commands.push(command);
+        }
+        Ok(run)
     }
 
     fn prepare_selection(
@@ -672,8 +662,8 @@ impl CheckSupervisor {
                     matches!(
                         definition.category,
                         super::CheckCategory::Format | super::CheckCategory::Lint
-                    ) && matches!(definition.runner, super::CheckRunner::Adapter(_)),
-                    "{id} cannot apply fixes; only format and lint adapters support apply"
+                    ),
+                    "{id} cannot apply fixes; only format and lint checks support fixes"
                 );
             }
         }
@@ -780,7 +770,24 @@ impl CheckSupervisor {
             let empty_default = !request.is_all()
                 && !request.selections.contains_key(&definition.id)
                 && selection.default_empty();
-            let operation = definition.runner.command();
+            let explicit_operation = if let CheckSelection::Explicit { invocation } = &selection {
+                let explicit = run
+                    .context
+                    .snapshot
+                    .explicit
+                    .as_ref()
+                    .and_then(|definitions| {
+                        definitions.iter().find(|item| item.name() == definition.id)
+                    })
+                    .context("explicit check definition is missing")?;
+                super::explicit::confined(&self.workspace, explicit.directory(), false)?;
+                explicit.bind(&self.workspace, invocation)?
+            } else {
+                None
+            };
+            let operation = explicit_operation
+                .as_ref()
+                .or_else(|| definition.runner.command());
             let (state, error) = if !definition.enabled {
                 (CheckState::Skipped, Some("Disabled for this task".into()))
             } else if !applicability.selected {
@@ -818,6 +825,7 @@ impl CheckSupervisor {
                 id: format!("{id}:{position}"),
                 command: definition.runner.display(),
                 context: CheckCommand {
+                    outcome: None,
                     purpose: purposes[&definition.id],
                     preparation: None,
                     operation: operation.cloned(),
@@ -886,7 +894,7 @@ impl CheckSupervisor {
             .context("admitted check context is missing")?;
         ensure!(
             previous.state == CheckState::Running
-                && previous.planned_tests.is_some()
+                && (previous.planned_tests.is_some() || context.snapshot.explicit.is_some())
                 && previous
                     .commands
                     .iter()
@@ -1049,7 +1057,7 @@ impl CheckSupervisor {
         let deadline = match deadline {
             Some(deadline) => {
                 ensure!(
-                    run.planned_tests.is_some(),
+                    run.planned_tests.is_some() || run.context.snapshot.explicit.is_some(),
                     "a captured deadline requires a planned check attempt"
                 );
                 deadline.check()?;
@@ -1080,14 +1088,20 @@ impl CheckSupervisor {
         )?;
         if purpose == super::CheckPurpose::Prepare {
             super::discovery::DiscoveryInputs::for_run(self, &run)?;
+        } else if run.context.snapshot.explicit.is_some() {
+            ensure!(
+                ConfigSnapshot::load(&self.workspace)? == run.context.snapshot,
+                "check configuration changed before admission"
+            );
         }
         let mut state = self
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
         ensure!(
-            state.active.is_none() && state.discovery.is_none(),
-            "another check operation is already active"
+            !state.active.contains_key(&run.id),
+            "check run is already active: {}",
+            run.id
         );
         ensure!(
             !state.task.contains_key(&run.id),
@@ -1100,11 +1114,13 @@ impl CheckSupervisor {
         state
             .records
             .insert(run.id.clone(), run.clone().into_record());
-        state.active = Some(ActiveCheck {
-            run_id: run.id.clone(),
-            cancellation: Arc::clone(&cancelled),
-            retired: false,
-        });
+        state.active.insert(
+            run.id.clone(),
+            ActiveCheck {
+                cancellation: Arc::clone(&cancelled),
+                retired: false,
+            },
+        );
         Ok(AdmittedCheckRun {
             run,
             cancellation: cancelled,
@@ -1790,6 +1806,18 @@ impl CheckSupervisor {
             directory.starts_with(self.workspace.canonicalize()?),
             "check directory escapes the project"
         );
+        if matches!(context.selection, CheckSelection::Explicit { .. }) {
+            return Box::pin(self.execute_explicit(
+                run,
+                index,
+                context,
+                &directory,
+                target,
+                cancelled,
+                external_cancelled,
+            ))
+            .await;
+        }
         let adapter = run
             .context
             .snapshot
@@ -1960,6 +1988,187 @@ impl CheckSupervisor {
         result
     }
 
+    /// Run either explicit backend through the same process, log, and progress contract.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_explicit(
+        &self,
+        run: &mut PreparedCheckRun,
+        index: usize,
+        mut command: super::model::CheckCommand,
+        directory: &Path,
+        target: CheckExecutionContext<'_>,
+        cancelled: &Arc<CheckCancellation>,
+        external_cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<()> {
+        use super::adapter::{
+            AdapterContext, AdapterError, AdapterProcesses, AdapterProgress, AdapterResult,
+            RustNextestAdapter, RustNextestOptions,
+        };
+        use super::explicit::execute::{
+            CheckAdapter, CommandAdapter, ExecutionContext, NextestAdapter, Outcome,
+        };
+        let CheckSelection::Explicit { invocation } = &command.selection else {
+            anyhow::bail!("explicit execution requires an explicit invocation");
+        };
+        let definition = run
+            .context
+            .snapshot
+            .explicit
+            .as_ref()
+            .and_then(|definitions| {
+                definitions
+                    .iter()
+                    .find(|definition| definition.name() == invocation.check)
+            })
+            .context("admitted definition is missing")?;
+        let backend: Box<dyn CheckAdapter + '_> = match command.invocation.as_ref() {
+            Some(argv) => Box::new(CommandAdapter(definition, argv)),
+            None if command.operation.is_some() => {
+                anyhow::bail!("command arguments were not resolved")
+            }
+            None => Box::new(NextestAdapter(
+                definition,
+                RustNextestAdapter::new(RustNextestOptions {
+                    locked: true,
+                    ..RustNextestOptions::default()
+                })?,
+            )),
+        };
+        backend.definition().validate_invocation(invocation)?;
+        let deadline = match target.deadline {
+            Some(deadline) => deadline,
+            None => CheckDeadline::new(self.execution_timeout()?),
+        };
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let (progress_sink, mut progress) = tokio::sync::watch::channel(None);
+        let log = run.commands[index].output.clone();
+        let processes =
+            AdapterProcesses::new(command.category, stopped, deadline.instant(), log.clone())
+                .owner_bind(Some(target.process_owner.clone()));
+        let scratch = log.with_extension("adapter");
+        let workspace = dunce::canonicalize(&self.workspace)?;
+        let context = ExecutionContext {
+            adapter: AdapterContext {
+                workspace: &workspace,
+                directory,
+                processes: &processes,
+                scratch: &scratch,
+            },
+            log: &log,
+            progress: &progress_sink,
+        };
+        let (outcome, inactive) = {
+            let execution = backend.execute(&context, invocation);
+            tokio::pin!(execution);
+            let mut interrupted = false;
+            let mut inactive = false;
+            loop {
+                tokio::select! {
+                    result = &mut execution => break (result, inactive),
+                    _ = cancelled.wait(external_cancelled.cloned()), if !interrupted => {
+                        interrupted = true;
+                        stop.send_replace(true);
+                    }
+                    () = processes.watchdog.expired(), if !interrupted => {
+                        interrupted = true;
+                        inactive = true;
+                        stop.send_replace(true);
+                    }
+                    update = progress.changed() => {
+                        if update.is_ok() {
+                            run.commands[index].adapter_progress = progress.borrow_and_update().clone().map(AdapterProgress::Tests);
+                            processes.watchdog.update();
+                            if let Err(error) = self.update(&run.clone().into_record(), target.sink) {
+                                stop.send_replace(true);
+                                let _ = execution.as_mut().await;
+                                return Err(error);
+                            }
+                            target.publication.update(&run.clone().into_record());
+                        }
+                    }
+                }
+            }
+        };
+        drop(backend);
+        let check = &mut run.commands[index];
+        check.adapter_progress = progress.borrow().clone().map(AdapterProgress::Tests);
+        let result = outcome?;
+        check.output = result.log;
+        use forge_protocol::checks::ProcessOutcome;
+        command.outcome = match &result.outcome {
+            Outcome::Exited(exit) => exit.code.map(|code| ProcessOutcome::Exited { code }),
+            Outcome::Terminated => Some(ProcessOutcome::Terminated),
+            Outcome::LaunchFailed(message) => Some(ProcessOutcome::LaunchFailed {
+                message: message.clone(),
+            }),
+            Outcome::TimedOut => Some(ProcessOutcome::TimedOut),
+            Outcome::Cancelled if inactive => Some(ProcessOutcome::TimedOut),
+            Outcome::Cancelled => Some(ProcessOutcome::Cancelled),
+            Outcome::RunnerFailed(AdapterError::Command { code, .. }) => {
+                code.map(|code| ProcessOutcome::Exited { code })
+            }
+            Outcome::RunnerFailed(_) => None,
+        };
+        check.output_bytes = tokio::fs::metadata(&check.output)
+            .await
+            .map_or(0, |metadata| metadata.len());
+        match result.outcome {
+            Outcome::Exited(exit) => {
+                check.exit_code = exit.code;
+                check.state = if exit.success {
+                    CheckState::Passed
+                } else {
+                    CheckState::Failed
+                };
+                if let Some(report) = &result.test_report {
+                    check.state = report.state();
+                    check.error = report
+                        .error
+                        .clone()
+                        .or_else(|| report.protocol_error.clone())
+                        .or_else(|| {
+                            (!report.not_found.is_empty())
+                                .then(|| "requested test item was not found".into())
+                        })
+                        .or_else(|| {
+                            report
+                                .cases
+                                .is_empty()
+                                .then(|| "the selection matched no tests".into())
+                        });
+                }
+            }
+            Outcome::LaunchFailed(error) => {
+                check.state = CheckState::Blocked;
+                check.error = Some(error);
+            }
+            Outcome::Terminated => {
+                check.state = CheckState::Failed;
+                check.error = Some("check process terminated without an exit code".into());
+            }
+            Outcome::TimedOut => {
+                check.state = CheckState::Failed;
+                check.error = Some(AdapterError::Timeout.to_string());
+            }
+            Outcome::Cancelled if inactive => {
+                check.state = CheckState::Failed;
+                check.error = Some(AdapterError::InactivityTimeout.to_string());
+            }
+            Outcome::Cancelled => check.state = CheckState::Interrupted,
+            Outcome::RunnerFailed(error) => {
+                let error: anyhow::Error = error.into();
+                check.state = super::failure::classify(&error, CheckState::Failed);
+                check.error = Some(format!("{error:#}"));
+            }
+        }
+        if check.state == CheckState::Passed {
+            command.resolved = Some(command.selection.clone());
+        }
+        check.context = command;
+        check.result = result.test_report.map(AdapterResult::Tests);
+        Ok(())
+    }
+
     /// Execute an adapter with the command's cancellation, deadline, and publication ownership.
     #[allow(clippy::too_many_arguments)]
     async fn execute_adapter(
@@ -2004,6 +2213,9 @@ impl CheckSupervisor {
                 let resolved = match &context.selection {
                     CheckSelection::All => Ok(super::adapter::TestSelection::default()),
                     CheckSelection::Tests { tests } => Ok(tests.clone()),
+                    CheckSelection::Explicit { invocation } => {
+                        invocation.select.nextest_selection()
+                    }
                     CheckSelection::Files { .. }
                     | CheckSelection::Paths { .. }
                     | CheckSelection::Inputs { .. } => Err(AdapterError::Selection(
@@ -2082,7 +2294,9 @@ impl CheckSupervisor {
                         paths: files.clone(),
                     },
                     CheckSelection::Paths { paths } => paths.clone(),
-                    CheckSelection::Tests { .. } | CheckSelection::Inputs { .. } => {
+                    CheckSelection::Tests { .. }
+                    | CheckSelection::Inputs { .. }
+                    | CheckSelection::Explicit { .. } => {
                         anyhow::bail!("diagnostic adapter requires paths or all")
                     }
                 };
@@ -2169,7 +2383,9 @@ impl CheckSupervisor {
                         paths: files.clone(),
                     },
                     CheckSelection::Paths { paths } => paths.clone(),
-                    CheckSelection::Tests { .. } | CheckSelection::Inputs { .. } => {
+                    CheckSelection::Tests { .. }
+                    | CheckSelection::Inputs { .. }
+                    | CheckSelection::Explicit { .. } => {
                         anyhow::bail!("format adapter requires paths or all")
                     }
                 };
@@ -2332,26 +2548,22 @@ impl CheckSupervisor {
         if run.state == CheckState::Running
             && state
                 .active
-                .as_ref()
-                .is_some_and(|active| active.retired && active.run_id == run.id)
+                .get(&run.id)
+                .is_some_and(|active| active.retired)
         {
             drop(state);
             self.changed.notify_waiters();
             return Ok(());
         }
-        if run.state != CheckState::Running
-            && state
-                .active
-                .as_ref()
-                .is_some_and(|active| active.run_id == run.id)
-        {
-            state.active = None;
+        if run.state != CheckState::Running {
+            state.active.remove(&run.id);
         }
+        let activity = super::CheckActivity::from_run(state.visible_run().unwrap_or(run));
         let patch = self
             .presentation
             .lock()
             .map_err(|_| anyhow::anyhow!("check presentation lock poisoned"))?
-            .update_checks(run)?;
+            .update_checks(run, activity)?;
         let error = run
             .lifecycle
             .last()
@@ -2447,7 +2659,8 @@ impl CheckSupervisor {
             self.state
                 .lock()
                 .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?
-                .active = None;
+                .active
+                .remove(&id);
             return Err(error);
         }
         let supervisor = Arc::clone(self);

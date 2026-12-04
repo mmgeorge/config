@@ -617,7 +617,11 @@ impl TimelineStream {
     }
 
     /// Publish live checks under status and insert one history result after completion.
-    pub(crate) fn update_checks(&mut self, run: &crate::checks::CheckRun) -> Result<TimelinePatch> {
+    pub(crate) fn update_checks(
+        &mut self,
+        run: &crate::checks::CheckRun,
+        activity: Option<crate::checks::CheckActivity>,
+    ) -> Result<TimelinePatch> {
         ensure!(
             run.owner.session_id() == self.session_id,
             "check event crosses timeline sessions"
@@ -628,9 +632,8 @@ impl TimelineStream {
         );
         let base_revision = self.revision;
         let mut operation = Vec::new();
-        let activity = crate::checks::CheckActivity::from_run(run);
         let status_id = format!("{}:status", self.session_id);
-        if activity.is_none() {
+        if run.state != crate::checks::CheckState::Running {
             if let Some(owner) = run.owner.exchange_id() {
                 if let Some(index) = self.exchange_owner.get(owner).copied() {
                     let mut entry = self.entry_list[index].clone();

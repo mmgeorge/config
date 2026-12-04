@@ -48,6 +48,9 @@ pub struct DesignDocument {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     /// Adds configured checks explicitly, independently of automatic triggers.
     pub checks: Vec<String>,
+    /// Ordered, explicit commands to execute during Checking.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) check_invocations: Vec<crate::checks::explicit::Invocation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     /// Exclude these checks from this plan, including planned test discovery.
     pub disabled_checks: Vec<String>,
@@ -351,11 +354,7 @@ mod tests {
             "tests": {"enabled":false,"trigger":{},"action":{"category":"test","adapter":{"script":{"command":["unused"]}}}},
             "custom": {"trigger":{},"action":{"category":"custom","command":["unused"]}}
         });
-        std::fs::write(
-            workspace.path().join(".forge.json"),
-            serde_json::to_vec(&serde_json::json!({"checks":checks}))?,
-        )?;
-        let config = crate::checks::ConfigSnapshot::load(workspace.path())?.config;
+        let config: crate::checks::CheckConfig = serde_json::from_value(checks)?;
         let scopes = BTreeMap::from([("tests".into(), PlanTestScope::WholeSuite)]);
         let mut document = DesignDocument::default();
         document.set_checks(&config, &BTreeMap::new(), &scopes)?;
@@ -370,6 +369,7 @@ mod tests {
         let parsed = crate::plan::design_artifact::parse_authored("Scope", &design, &config)?;
         assert_eq!(parsed.document.test_scopes, scopes);
         let mut snapshot = crate::checks::ConfigSnapshot::load(workspace.path())?;
+        snapshot.config = config.clone();
         let test_check = snapshot
             .config
             .definitions

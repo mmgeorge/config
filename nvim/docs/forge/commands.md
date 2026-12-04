@@ -694,6 +694,9 @@ commentary, and an empty reply leaves the latest answer visible.
 When the agent replies while waiting for checks it requested, Forge shows that
 reply inside Thought. You can steer the work while the checks run. Once the
 agent has the complete results, its next answer can appear below Thought.
+If a late check result resumes an exchange after a newer conversation has
+finished, your next prompt waits and starts a new exchange after that
+conversation. It does not steer the older exchange.
 Response previews omit trailing blank lines and keep blank lines between text.
 Prompts fold when sent, and the two latest prior responses stay open during the
 current exchange. Submitting another prompt folds the third-to-last response.
@@ -1560,13 +1563,16 @@ Queued messages and operation receipts persist in the session's input journal.
 Restart recovery suspends unfinished delivery and reconciles provider evidence;
 it does not automatically duplicate an uncertain send.
 
-`/checks` opens project checks. `/checks edit on` and
+`/checks` opens project checks. `Space` toggles whether agents can use the
+selected check and saves the change to `.forge.json`. `●` means available and
+`○` means ignored. `Tab` expands or collapses details, and `J` asks before
+deleting the selected check. These keys appear in the quick-help footer.
+`/checks edit on` and
 `/checks edit off` toggle check-editing permission without sending a prompt.
 Request configuration changes in chat after enabling editing. The `forge-checks`
 skill supplies setup guidance. Bare `/checks edit` is not a command.
 The Harness winbar appends `ce` to the permissions code while editing is enabled.
-See [Project checks](checks.md) for
-publication approval, declared inputs, and repository callbacks.
+See [Project checks](checks.md) for publication approval, command templates, and explicit selectors.
 
 The winbar also shows the selected workflow and phase: `plan · draft`,
 `plan · review`, `exec · implement`, `exec · check`, `exec · resolve`,

@@ -191,6 +191,7 @@
       "fgrep *": "allow",
       "file": "allow",
       "file *": "allow",
+      "find *": "allow",
       "fzf *": "allow",
       "gh": "deny",
       "gh *": "deny",

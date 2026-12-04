@@ -217,6 +217,9 @@ fn check_results_are_data_with_explicit_source_identity() {
             state: CheckResultState::Failed,
             complete: true,
             checks: vec![CheckOutcome {
+                invocation: None,
+                outcome: None,
+                test_report: None,
                 id: "rust-check".into(),
                 label: "Rust".into(),
                 state: CheckResultState::Failed,

@@ -1032,13 +1032,7 @@ mod test {
         let workspace = context.workspace_root.clone().unwrap();
         std::fs::write(
             workspace.join(".forge.json"),
-            json!({"checks":{
-                "build":{"trigger":{"auto":true,"paths":["**"]},
-                    "action":{"adapter":{"script":{"command":["build"]}},"label":"Build","category":"build"}},
-                "unit":{"trigger":{"auto":false,"paths":["**"]},
-                    "action":{"adapter":{"script":{"command":["unit"]}},"label":"Unit","category":"test","after":["build"]}}
-            }})
-            .to_string(),
+            json!({"checks":[{"name":"unit","builtin":"rust-nextest"}]}).to_string(),
         )
         .unwrap();
         std::fs::write(workspace.join("Foo.rs"), "pub struct Foo;\n").unwrap();
@@ -1106,7 +1100,7 @@ mod test {
         runtime
             .invoke(edit(
                 2,
-                "*** Begin Patch\n*** Add File: plan:checks.md\n+unit\n*** End Patch",
+                "*** Begin Patch\n*** Add File: plan:checks.md\n+{\"check\":\"unit\",\"operation\":\"run\",\"select\":{\"type\":\"all\"}}\n*** End Patch",
             ))
             .await
             .unwrap();
@@ -1361,18 +1355,16 @@ mod test {
         let workspace = context.workspace_root.as_ref().unwrap();
         std::fs::write(
             workspace.join(".forge.json"),
-            json!({"checks":{
-                "unit":{"action":{"category":"test","adapter":{"script":{"command":["unused-test-adapter"]}}}},
-                "report":{"action":{"category":"custom","command":["report","{name}"],
-                    "inputs":{"name":{"type":"string","description":"Report name","required":true}}}}
-            }})
-            .to_string(),
+            json!({"checks":[{"name":"unit","builtin":"rust-nextest"}]}).to_string(),
         )
         .unwrap();
         let mut design = crate::plan::DeclarationDesign::open(workspace).unwrap();
         for (path, text) in [
             ("plan:overview.md", "# Deferred selection\n"),
-            ("plan:checks.md", "unit\nreport\n"),
+            (
+                "plan:checks.md",
+                r#"{"check":"unit","operation":"run","select":{"type":"case","id":"tests unknown_case"}}"#,
+            ),
             (
                 "plan:tests.md",
                 "## tests.rs\n- reused `case not in any inventory` [target: unit]: Verify behavior.\n",
@@ -1407,15 +1399,11 @@ mod test {
             "case not in any inventory"
         );
         assert!(design.submission_warnings.is_none());
-        let report = design
-            .check_preview
-            .iter()
-            .find(|check| check.id == "report")
-            .unwrap();
-        assert!(report.selected && report.pending);
-        assert_eq!(
-            report.reason,
-            "Command inputs will be resolved during Check"
+        assert_eq!(design.check_preview.len(), 1);
+        assert!(
+            design.check_preview[0]
+                .reason
+                .contains("tests unknown_case")
         );
     }
 

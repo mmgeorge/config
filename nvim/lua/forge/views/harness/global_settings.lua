@@ -40,7 +40,7 @@ function M.open(host)
         effort = config.options.harness.effort or "default", service_tier = "default", approval_mode = "ask",
         status_thoughts = true, show_token_usage = true, show_transcript_guides = true, session_tools = true,
         subagent_tools = false, lsp_tools = false,
-        check_editing = false, automatic_checks = false, check_timing = "after_queue", shell = "system",
+        check_editing = false, shell = "system",
         approval_timeout = { amount = 10, unit = "m" }, tool_timeout = { amount = 10, unit = "m" },
       }, global, snapshot.provider or {})
       -- The shared form reads a settings record here; this owner has no session identity.
@@ -49,7 +49,7 @@ function M.open(host)
       local state = { session = selected, capability = catalog and catalog.capability or descriptor.capability or {} }
       local function sync()
         for _, key in ipairs({ "status_thoughts", "show_token_usage", "show_transcript_guides", "session_tools", "subagent_tools", "lsp_tools",
-          "check_editing", "automatic_checks", "check_timing" }) do state[key] = selected[key] end
+          "check_editing" }) do state[key] = selected[key] end
         state.ask_model = selected.ask_model or {}
       end
       sync()

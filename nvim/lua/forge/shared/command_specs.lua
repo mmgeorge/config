@@ -6,6 +6,7 @@ local M = {}
 
 -- Descriptions shared by plan-check controls and the picker's effective-binding help.
 M.plan_check_actions = {
+  invocation = "Add or remove the displayed invocation from this plan",
   toggle = "Enable or disable this plan check",
   previous_scope = "Change tests between Planned and Whole suite for this plan",
   next_scope = "Change tests between Planned and Whole suite for this plan",

@@ -1,4 +1,4 @@
-use super::{CheckConfig, CheckSupervisor, ConfigSnapshot, RunRequest};
+use super::{CheckSupervisor, ConfigSnapshot, RunRequest};
 use crate::provider::ScopeOwner;
 use crate::{
     provider::{HarnessEventSink, PromptMode},
@@ -43,25 +43,32 @@ pub(crate) struct CheckHelper {
 /// Publishes only check settings and explicitly captured managed helper files.
 pub(crate) struct ConfigureChecks {
     pub expected_revision: String,
-    pub config: CheckConfig,
+    pub config: Vec<super::explicit::Definition>,
     #[serde(default)]
     pub helpers: Vec<CheckHelper>,
 }
 
 enum DefinitionEdit {
     Replace(ConfigureChecks),
-    Delete {
+    EditOne {
         check_id: String,
         expected_revision: String,
+        change: UserDefinitionChange,
     },
+}
+
+/// An editor action that changes one saved check without replacing the catalog.
+pub(crate) enum UserDefinitionChange {
+    /// Remove the selected definition.
+    Delete,
+    /// Set the selected definition's availability flag.
+    SetIgnore(bool),
 }
 
 /// Restricts provider check tools to one authenticated root interaction and captured task.
 #[derive(Clone)]
 pub(crate) struct CheckToolScope {
     runner: Arc<CheckSupervisor>,
-    data_root: PathBuf,
-    provider: String,
     task_id: Option<String>,
     shell: CheckShell,
     mode: PromptMode,
@@ -85,8 +92,6 @@ struct CheckDelivery {
 /// Binds check operations to the live root turn and its setup/write authority.
 pub(crate) struct CheckAuthority {
     pub task_authority: Option<crate::tools::TaskAuthority>,
-    pub data_root: PathBuf,
-    pub provider: String,
     pub task_id: Option<String>,
     pub shell: CheckShell,
     pub mode: PromptMode,
@@ -227,8 +232,6 @@ impl CheckToolScope {
     ) -> (Arc<Self>, CheckToolLease) {
         let CheckAuthority {
             task_authority,
-            data_root,
-            provider,
             task_id,
             shell,
             mode,
@@ -244,8 +247,6 @@ impl CheckToolScope {
         } = authority;
         let scope = Arc::new(Self {
             runner,
-            data_root,
-            provider,
             task_id,
             shell,
             mode,
@@ -299,46 +300,29 @@ impl CheckToolScope {
             !*self.cancelled.borrow(),
             "check tools belong to an inactive interaction"
         );
-        if name == "check_run" {
-            self.runner.refresh_changes().await?;
-        }
+        let document = super::config::read_document(&self.runner.workspace)?;
+        let definitions = super::explicit::definitions(&document)?;
+        let available = || definitions.iter().filter(|definition| !definition.ignored());
         let result = match name {
             "check_definition_list" => {
-                let settings = crate::settings::SettingsStore::open(&self.data_root)?
-                    .get(
-                        &self.runner.workspace.to_string_lossy(),
-                        self.scope.owner().session_id().as_str(),
-                        &self.provider,
-                    )?
-                    .desired;
-                let mut definitions = super::response::definitions(&self.runner.workspace)?;
-                let overrides = self.runner.overrides(self.task_id.as_deref())?;
-                for definition in definitions["definitions"]
-                    .as_array_mut()
-                    .into_iter()
-                    .flatten()
-                {
-                    let id = definition["check_id"]
-                        .as_str()
-                        .context("missing check identity")?
-                        .to_owned();
-                    if let Some(enabled) = overrides.enabled.get(&id) {
-                        definition["enabled"] = json!(enabled);
-                    }
-                    if let Some(auto) = overrides.auto.get(&id) {
-                        definition["auto"] = json!(auto);
-                    }
-                }
-                definitions["automatic_checks"] = json!(settings.automatic_checks_enabled());
-                definitions["check_timing"] = json!(settings.check_timing.unwrap_or_default());
-                definitions["check_editing"] = json!(self.editing_enabled());
-                definitions
+                json!({
+                    "revision":crate::plan::digest(&serde_json::to_vec(&document)?),
+                    "definitions":available().map(|definition| json!({
+                        "name":definition.name(), "type":definition.category(),
+                        "operations":definition.capabilities()
+                    })).collect::<Vec<_>>(),
+                    "builtins":["rust-nextest"], "check_editing":self.editing_enabled()
+                })
             }
             "check_definition_details" => {
-                let id = arguments["check_id"]
-                    .as_str()
-                    .context("check_id is required")?;
-                super::response::definition(&self.runner.workspace, id)?
+                let id = arguments["check"].as_str().context("check is required")?;
+                let definition = available()
+                    .find(|definition| definition.name() == id)
+                    .with_context(|| format!("unknown check definition: {id}"))?;
+                json!({
+                    "revision":crate::plan::digest(&serde_json::to_vec(&document)?),
+                    "definition":definition, "operations":definition.capabilities()
+                })
             }
             crate::tools::CHECK_DEFINITION_EDIT => {
                 ensure!(
@@ -354,19 +338,15 @@ impl CheckToolScope {
                 let review = request.review(&self.runner.workspace)?;
                 let original = super::config::read_document(&self.runner.workspace)?;
                 let proposed = serde_json::to_value(&request.config)?;
-                let before = original["checks"].as_object();
-                let after = proposed
-                    .as_object()
-                    .context("check definitions must be an object")?;
-                let names: std::collections::BTreeSet<_> = before
-                    .into_iter()
-                    .flat_map(|map| map.keys())
-                    .chain(after.keys())
-                    .collect();
+                let visible = visible_checks(&original["checks"]);
+                let before = definitions_by_name(&visible);
+                let after = definitions_by_name(&proposed);
+                let names: std::collections::BTreeSet<_> =
+                    before.keys().chain(after.keys()).collect();
                 let changed_checks: Vec<_> = names
                     .into_iter()
-                    .filter(|name| before.and_then(|map| map.get(*name)) != after.get(*name))
-                    .cloned()
+                    .filter(|name| before.get(*name) != after.get(*name))
+                    .map(|name| (*name).to_owned())
                     .collect();
                 let changed_helpers: Vec<_> = request
                     .helpers
@@ -436,59 +416,13 @@ impl CheckToolScope {
                     "changed_helpers":changed_helpers,"checks_executed":false
                 })
             }
-            "check_discover" => {
-                use super::adapter::{CheckDiscoverRequest, DiscoverMode};
-                let request: CheckDiscoverRequest = serde_json::from_value(arguments)?;
-                let inputs = super::discovery::DiscoveryInputs::capture(
-                    &self.runner,
-                    self.task_id.as_deref(),
-                )?;
-                let exact = request.mode == DiscoverMode::Exact;
-                let quiescence = exact.then(|| self.agent.begin_quiescence());
-                if exact {
-                    ensure!(
-                        self.operations.allows(super::CheckPurpose::Verify)
-                            && self.agent.active_count() == 0
-                            && !matches!(
-                                self.mode,
-                                PromptMode::Plan
-                                    | PromptMode::PlanDiscussion
-                                    | PromptMode::PlanQuestion
-                            ),
-                        "exact discovery requires check execution authority and no active writers"
-                    );
-                }
-                let timeout = crate::settings::SettingsStore::open(&self.data_root)?
-                    .get(
-                        &self.runner.workspace.to_string_lossy(),
-                        self.scope.owner().session_id().as_str(),
-                        &self.provider,
-                    )?
-                    .desired
-                    .tool_timeout
-                    .unwrap_or_default()
-                    .require_expiry()?
-                    .duration();
-                let deadline = tokio::time::Instant::now() + timeout;
-                let discovered = self
-                    .runner
-                    .owner_sender()?
-                    .discover(
-                        self.scope.clone(),
-                        self.task_authority.clone(),
-                        request,
-                        inputs,
-                        deadline,
-                        self.cancelled.clone(),
-                        quiescence,
-                    )
-                    .await?;
-                serde_json::to_value(discovered)?
-            }
             "check_run" => {
-                let request = RunRequest::try_from(serde_json::from_value::<
-                    super::CheckRunRequest,
-                >(arguments)?)?;
+                let invocation: super::explicit::Invocation = serde_json::from_value(arguments)?;
+                let definition = available()
+                    .find(|definition| definition.name() == invocation.check)
+                    .with_context(|| format!("unknown check: {}", invocation.check))?;
+                definition.validate_invocation(&invocation)?;
+                let request = RunRequest::from(invocation);
                 ensure!(
                     self.operations.allows(request.purpose)
                         && self.agent.active_count() == 0
@@ -514,6 +448,14 @@ impl CheckToolScope {
                     "Agent requested".into(),
                 )?;
                 let run = self.runner.resolve(run).await?;
+                ensure!(
+                    run.commands
+                        .iter()
+                        .filter(|command| command.selected)
+                        .count()
+                        == 1,
+                    "an explicit invocation must select exactly one check"
+                );
                 ensure!(
                     self.agent.active_count() == 0,
                     "an agent started during check resolution"
@@ -614,21 +556,17 @@ impl CheckToolScope {
 
 impl ConfigureChecks {
     fn review(&self, workspace: &std::path::Path) -> Result<String> {
-        self.config.validate()?;
         let document = super::config::read_document(workspace)?;
         ensure!(
             crate::plan::digest(&serde_json::to_vec(&document)?) == self.expected_revision,
             ".forge.json changed since setup began"
         );
-        let before = serde_json::to_string_pretty(&document["checks"])?;
+        self.replacement(&document["checks"])?;
+        let before = serde_json::to_string_pretty(&visible_checks(&document["checks"]))?;
         let after = serde_json::to_string_pretty(&self.config)?;
         let mut detail = String::from(
             "Approve these project check changes and managed helper updates. No checks will run.\n\n",
         );
-        detail.push_str(&super::review::describe(
-            &document["checks"],
-            &serde_json::to_value(&self.config)?,
-        )?);
         detail.push_str("\n### Raw configuration diff\n");
         detail.push_str(&super::review::fenced(
             "raw-diff",
@@ -684,113 +622,80 @@ impl ConfigureChecks {
         }
         Ok(detail)
     }
+
+    /// Preserve user-ignored entries when a model replaces the visible definitions.
+    fn replacement(&self, original: &Value) -> Result<Value> {
+        ensure!(
+            self.config.iter().all(|definition| !definition.ignored()),
+            "Use /checks to ignore checks"
+        );
+        let Value::Array(mut replacement) = serde_json::to_value(&self.config)? else {
+            unreachable!("check definitions serialize as a list");
+        };
+        if let Some(entries) = original.as_array() {
+            for (index, entry) in entries.iter().enumerate() {
+                if entry["ignore"] == true {
+                    if self.config.iter().any(|definition| entry["name"] == definition.name()) {
+                        anyhow::bail!("check name is reserved by an ignored definition");
+                    }
+                    replacement.insert(index.min(replacement.len()), entry.clone());
+                }
+            }
+        }
+        let checks = Value::Array(replacement);
+        super::explicit::definitions(&json!({"checks":checks}))?;
+        Ok(checks)
+    }
+}
+
+fn visible_checks(checks: &Value) -> Value {
+    match checks {
+        Value::Array(entries) => Value::Array(
+            entries
+                .iter()
+                .filter(|entry| entry["ignore"] != true)
+                .cloned()
+                .collect(),
+        ),
+        _ => checks.clone(),
+    }
+}
+
+fn definitions_by_name(checks: &Value) -> BTreeMap<&str, &Value> {
+    checks
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some((entry.get("name")?.as_str()?, entry)))
+        .collect()
 }
 
 impl CheckSupervisor {
-    /// Adds effective completion policy and concrete task commands without running checks.
-    pub(crate) async fn catalog_preview(
-        &self,
-        task_id: Option<&str>,
-        shell: CheckShell,
-        settings: &crate::settings::PortableSettings,
-    ) -> Result<Value> {
-        let mut catalog = self.catalog(task_id)?;
-        catalog["automatic_checks"] = json!(settings.automatic_checks_enabled());
-        catalog["check_timing"] = json!(settings.check_timing.unwrap_or_default());
-        if let Ok(snapshot) = ConfigSnapshot::load(&self.workspace) {
-            let overrides = self.overrides(task_id)?;
-            let mut config = snapshot.config;
-            for definition in &mut config.definitions {
-                if let Some(auto) = overrides.auto.get(&definition.id) {
-                    definition.auto = *auto;
-                }
-                if let Some(enabled) = overrides.enabled.get(&definition.id) {
-                    definition.enabled = *enabled;
-                }
-                if let Some(scope) = overrides.scopes.get(&definition.id) {
-                    definition.scope = *scope;
-                }
-            }
-            if let Some(files) = self.changes.files()? {
-                catalog["preview"] = serde_json::to_value(
-                    super::preview::resolve(&self.workspace, &config, &files, &[], None).await?,
-                )?;
-                if let Some(checkpoint) = self.changes.snapshot().await? {
-                    let run = self
-                        .resolve(self.prepare_request(
-                            self.session_owner(),
-                            RunRequest::default(),
-                            task_id.map(str::to_owned),
-                            shell,
-                            "Coverage preview".into(),
-                        )?)
-                        .await?;
-                    let mut coverage = Vec::new();
-                    for command in &run.commands {
-                        if command.state != super::CheckState::Pending {
-                            continue;
-                        }
-                        let previous = self.evidence(
-                            &run.clone().into_record(),
-                            &command.clone().into_record(),
-                            &checkpoint,
-                        )?;
-                        coverage.push(json!({"id":command.context.definition_id,"command":command.command,
-                            "pending":previous.is_none(),"evidence":previous.map(|(run_id, command)| json!({"run_id":run_id,"state":command.state,"command_id":command.id}))}));
-                    }
-                    catalog["coverage"] = json!(coverage);
-                }
-            }
-        }
-        if let Some(owner) = task_id.map(str::to_owned).or(self.changes.owner()?) {
-            catalog["automatic"] =
-                serde_json::to_value(super::automatic::AutomaticChecks::open(&self.root, &owner)?)?;
-        }
-        Ok(catalog)
-    }
     /// Projects saved configuration, task controls, and history without inventing defaults.
     pub(crate) fn catalog(&self, task_id: Option<&str>) -> Result<Value> {
         let document = super::config::read_document(&self.workspace)?;
         let revision = crate::plan::digest(&serde_json::to_vec(&document)?);
         let overrides = self.overrides(task_id)?;
         let changes = self.changes.files()?;
-        let snapshot = ConfigSnapshot::load(&self.workspace);
-        let (configured, snapshot, error) = match snapshot {
-            Ok(snapshot) => (true, Some(snapshot), None),
-            Err(error) => (
-                document.get("checks").is_some(),
-                None,
-                Some(format!("{error:#}")),
-            ),
-        };
-        let applicability = snapshot
-            .as_ref()
-            .map(|snapshot| {
-                let mut config = snapshot.config.clone();
-                for check in &mut config.definitions {
-                    if let Some(auto) = overrides.auto.get(&check.id) {
-                        check.auto = *auto;
-                    }
-                    if let Some(enabled) = overrides.enabled.get(&check.id) {
-                        check.enabled = *enabled;
-                    }
-                }
-                super::applicability::resolve(
-                    &RunRequest::default(),
-                    &config,
-                    &changes.clone().map_or(
-                        super::ChangeInventory::Untracked,
-                        super::ChangeInventory::Known,
-                    ),
-                )
-            })
-            .transpose()?
-            .unwrap_or_default();
-        Ok(
-            json!({"configured":configured,"revision":revision,"snapshot":snapshot,"error":error,
-            "overrides":overrides,"history":self.history()?,"active_run":self.active()?,"task_id":task_id,
-            "changed_files":changes,"applicability":applicability}),
-        )
+        let snapshot = super::explicit::definitions(&document).and_then(|definitions| {
+            let snapshot = ConfigSnapshot::from_definitions(&self.workspace, &definitions)?;
+            Ok((snapshot, definitions))
+        });
+        let configured = document.get("checks").is_some();
+        Ok(match snapshot {
+            Ok((snapshot, definitions)) => json!({
+                "configured":configured, "revision":revision, "snapshot":snapshot,
+                "definitions":definitions, "error":null,
+                "history":self.history()?, "active_run":self.active()?, "task_id":task_id,
+                "overrides":CheckOverrides::default()
+            }),
+            Err(error) => json!({
+                "configured":configured, "revision":revision, "snapshot":null,
+                "error":format!("{error:#}"), "overrides":overrides, "history":self.history()?,
+                "active_run":self.active()?, "task_id":task_id, "changed_files":changes,
+                "applicability":[]
+            }),
+        })
     }
 
     fn override_path(&self, task_id: Option<&str>) -> PathBuf {
@@ -854,6 +759,22 @@ impl CheckSupervisor {
         trigger: String,
     ) -> Result<super::model::PreparedCheckRun> {
         let mut snapshot = ConfigSnapshot::load(&self.workspace)?;
+        if snapshot.explicit.is_some() {
+            return self.prepare_plan(
+                snapshot,
+                super::CheckAdmission {
+                    owner,
+                    request,
+                    overrides: BTreeMap::new(),
+                    task_overrides: CheckOverrides::default(),
+                    inventory: super::ChangeInventory::Untracked,
+                    shell,
+                    trigger,
+                    task_id,
+                    revision: 0,
+                },
+            );
+        }
         let overrides = self.overrides(task_id.as_deref())?;
         let changes = self.changes.files()?;
         for definition in &mut snapshot.config.definitions {
@@ -901,11 +822,12 @@ impl CheckSupervisor {
         .await
     }
 
-    /// Delete one saved check from the configuration revision confirmed by the editor.
-    pub(crate) async fn delete_definition(
+    /// Edit one saved check at the configuration revision seen by the editor.
+    pub(crate) async fn edit_definition(
         &self,
         check_id: String,
         expected_revision: String,
+        change: UserDefinitionChange,
         sink: Option<&crate::broker::publication::SessionUpdateSink>,
     ) -> Result<Value> {
         let reservation = super::CheckReservation::acquire(
@@ -916,9 +838,10 @@ impl CheckSupervisor {
         let result = self
             .publish_definitions(
                 self.session_owner(),
-                DefinitionEdit::Delete {
+                DefinitionEdit::EditOne {
                     check_id,
                     expected_revision,
+                    change,
                 },
                 sink,
                 None,
@@ -954,7 +877,7 @@ impl CheckSupervisor {
         let original = super::config::read_document(&self.workspace)?;
         let expected_revision = match &edit {
             DefinitionEdit::Replace(request) => &request.expected_revision,
-            DefinitionEdit::Delete {
+            DefinitionEdit::EditOne {
                 expected_revision, ..
             } => expected_revision,
         };
@@ -965,26 +888,29 @@ impl CheckSupervisor {
         let mut document = original.clone();
         let (definition_count, captured_helpers) = match edit {
             DefinitionEdit::Replace(request) => {
-                request.config.validate()?;
-                document["checks"] = serde_json::to_value(&request.config)?;
-                (request.config.definitions.len(), request.helpers)
+                let checks = request.replacement(&document["checks"])?;
+                let definition_count = checks.as_array().map_or(0, Vec::len);
+                document["checks"] = checks;
+                (definition_count, request.helpers)
             }
-            DefinitionEdit::Delete { check_id, .. } => {
+            DefinitionEdit::EditOne {
+                check_id, change, ..
+            } => {
+                super::explicit::definitions(&document)?;
                 let checks = document
                     .get_mut("checks")
+                    .and_then(Value::as_array_mut)
                     .context("checks are not configured")?;
-                let config: CheckConfig = serde_json::from_value(checks.clone())?;
-                if let Some(dependent) = config
-                    .definitions
+                let index = checks
                     .iter()
-                    .find(|definition| definition.depends_on.contains(&check_id))
-                {
-                    anyhow::bail!("cannot delete {check_id}: {} depends on it", dependent.id);
-                }
-                let checks = checks.as_object_mut().context("checks must be an object")?;
-                checks
-                    .remove(&check_id)
+                    .position(|entry| entry["name"] == check_id)
                     .with_context(|| format!("unknown check: {check_id}"))?;
+                match change {
+                    UserDefinitionChange::Delete => {
+                        checks.remove(index);
+                    }
+                    UserDefinitionChange::SetIgnore(ignore) => checks[index]["ignore"] = json!(ignore),
+                }
                 (checks.len(), Vec::new())
             }
         };
@@ -1144,18 +1070,39 @@ mod review_tests {
     use super::*;
 
     #[test]
+    fn definition_replacement_preserves_ignored_entries() -> Result<()> {
+        let original = json!([
+            {"name":"old","builtin":"rust-nextest"},
+            {"name":"hidden","builtin":"rust-nextest","ignore":true}
+        ]);
+        let config = |name| -> Result<_> {
+            Ok(ConfigureChecks {
+                expected_revision: String::new(),
+                config: serde_json::from_value(json!([{"name":name,"builtin":"rust-nextest"}]))?,
+                helpers: Vec::new(),
+            })
+        };
+        assert_eq!(visible_checks(&original), json!([original[0]]));
+        let replacement = config("new")?.replacement(&original)?;
+        assert_eq!(replacement[0]["name"], "new");
+        assert_eq!(replacement[1], original[1]);
+        assert!(config("hidden")?.replacement(&original).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn check_approval_review_matches_editor_recording() -> Result<()> {
         let workspace = tempfile::tempdir()?;
-        let original = json!({"checks":{"lua-test":{"trigger":{},"action":{
-            "category":"test","after":["rust-build"],"adapter":{"script":{"command":["nu","tests.nu"]}}
-        }},"rust-build":{"trigger":{},"action":{"category":"build","adapter":{"script":{"command":["nu","build.nu"]}}}}}});
+        let original = json!({"checks":[{"name":"lua-test","command":{"type":"test","run":{"select":[
+            {"type":"all","argv":["nu","tests.nu"]},
+            {"type":"file","argv":["nu","tests.nu","{path}"]}
+        ]}}}]});
         std::fs::write(
             workspace.path().join(".forge.json"),
             serde_json::to_vec(&original)?,
         )?;
         let mut proposed = original["checks"].clone();
-        proposed["lua-test"]["action"]["after"] = json!([]);
-        proposed["lua-test"]["action"]["adapter"]["script"]["command"] =
+        proposed[0]["command"]["run"]["select"][0]["argv"] =
             json!(["nu", "tests.nu", "--partition", "non-host"]);
         let request = ConfigureChecks {
             expected_revision: crate::plan::digest(&serde_json::to_vec(&original)?),
@@ -1167,10 +1114,9 @@ mod review_tests {
             }],
         };
         let detail = request.review(workspace.path())?;
-        forge_recorded_fixtures::assert_matches_recording(
-            "check-approval-review.json",
-            &json!({"detail":detail}),
-        );
+        assert!(detail.contains("Raw configuration diff"));
+        assert!(detail.contains("--partition"));
+        assert!(detail.contains(".forge/checks/example.nu"));
         assert_eq!(
             super::super::config::read_document(workspace.path())?,
             original

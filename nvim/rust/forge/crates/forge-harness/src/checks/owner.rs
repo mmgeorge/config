@@ -1,10 +1,13 @@
 //! Deliver scoped check requests to the exchange owner without using the caller-command FIFO.
 
-use super::{CheckSupervisor, PreparedCheckRun, RunRequest};
+use super::{CheckPurpose, CheckSupervisor, PreparedCheckRun, RunRequest};
 use crate::{broker::publication::SessionUpdateSink, provider::InvocationScope};
 use forge_provider_api::control::ToolCallId;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 use tokio::sync::{mpsc, oneshot};
 
 const CAPACITY: usize = forge_protocol::MAX_PENDING_FRAMES;
@@ -45,22 +48,9 @@ pub(crate) struct ToolCheckRequest {
     pub(crate) reply: oneshot::Sender<Result<String, CheckOwnerFailure>>,
 }
 
-/// Carry authenticated discovery work without creating a check-history run.
-pub(crate) struct ToolDiscoveryRequest {
-    pub(crate) scope: InvocationScope,
-    pub(crate) authority: Option<crate::tools::TaskAuthority>,
-    pub(crate) request: super::adapter::CheckDiscoverRequest,
-    pub(crate) inputs: super::discovery::DiscoveryInputs,
-    pub(crate) deadline: tokio::time::Instant,
-    pub(crate) quiescence: Option<crate::agent::AgentQuiescence>,
-    pub(crate) cancelled: tokio::sync::watch::Receiver<bool>,
-    pub(crate) reply: oneshot::Sender<Result<super::adapter::Discovery, CheckOwnerFailure>>,
-}
-
 /// Queue check execution and discovery through the same invocation admission boundary.
 pub(crate) enum PendingCheckTool {
     Run(Box<ToolCheckRequest>),
-    Discover(Box<ToolDiscoveryRequest>),
     Cancel {
         scope: InvocationScope,
         run_id: String,
@@ -73,7 +63,6 @@ impl PendingCheckTool {
     pub(crate) fn scope(&self) -> &InvocationScope {
         match self {
             Self::Run(request) => &request.scope,
-            Self::Discover(request) => &request.scope,
             Self::Cancel { scope, .. } => scope,
         }
     }
@@ -86,9 +75,6 @@ impl PendingCheckTool {
             }
             Self::Cancel { reply, .. } => {
                 let _ = reply.send(Err(error));
-            }
-            Self::Discover(request) => {
-                let _ = request.reply.send(Err(error));
             }
         }
     }
@@ -125,7 +111,6 @@ pub(crate) struct CheckCompletionOutcome {
 /// Distinguish scoped tool work from owner-controlled automatic workflow requests.
 pub(crate) enum CheckOwnerEvent {
     StartTool(Box<ToolCheckRequest>),
-    Discover(Box<ToolDiscoveryRequest>),
     CancelTool {
         scope: InvocationScope,
         run_id: String,
@@ -191,33 +176,6 @@ impl CheckOwnerSender {
             run_id,
             reply,
         })
-        .await?;
-        receiver.await.map_err(|_| CheckOwnerFailure::Unavailable)?
-    }
-
-    /// Await discovery while the session owner retains its worker and process lifetime.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn discover(
-        &self,
-        scope: InvocationScope,
-        authority: Option<crate::tools::TaskAuthority>,
-        request: super::adapter::CheckDiscoverRequest,
-        inputs: super::discovery::DiscoveryInputs,
-        deadline: tokio::time::Instant,
-        cancelled: tokio::sync::watch::Receiver<bool>,
-        quiescence: Option<crate::agent::AgentQuiescence>,
-    ) -> Result<super::adapter::Discovery, CheckOwnerFailure> {
-        let (reply, receiver) = oneshot::channel();
-        self.send(CheckOwnerEvent::Discover(Box::new(ToolDiscoveryRequest {
-            scope,
-            authority,
-            request,
-            inputs,
-            deadline,
-            quiescence,
-            cancelled,
-            reply,
-        })))
         .await?;
         receiver.await.map_err(|_| CheckOwnerFailure::Unavailable)?
     }
@@ -329,10 +287,9 @@ enum CheckToolReceiptState {
 /// Retain process collection independently of a dropped tool response receiver.
 pub(crate) struct CheckOwnerRuns {
     runner: Arc<CheckSupervisor>,
-    scopes: HashMap<String, InvocationScope>,
+    scopes: HashMap<String, (InvocationScope, CheckPurpose)>,
     admitted: HashMap<(InvocationScope, ToolCallId), (Vec<u8>, String)>,
     workers: tokio::task::JoinSet<CheckOwnerCompletion>,
-    discoveries: HashMap<String, tokio::sync::watch::Sender<bool>>,
 }
 
 /// Report actual process collection with its original invocation identity.
@@ -476,6 +433,27 @@ impl CheckOwnerRuns {
         !self.scopes.contains_key(run_id)
     }
 
+    /// Keep starts in arrival order. Only cancellation may pass a start waiting for a writer.
+    pub(crate) fn next_tool(
+        &self,
+        pending: &mut VecDeque<PendingCheckTool>,
+        admission_open: bool,
+    ) -> Option<PendingCheckTool> {
+        if admission_open
+            && let Some(PendingCheckTool::Run(request)) = pending.front()
+            && self.scopes.values().any(|(_, purpose)| {
+                *purpose == CheckPurpose::Prepare
+                    || request.request.purpose == CheckPurpose::Prepare
+            })
+        {
+            let index = pending
+                .iter()
+                .position(|request| matches!(request, PendingCheckTool::Cancel { .. }))?;
+            return pending.remove(index);
+        }
+        pending.pop_front()
+    }
+
     /// Create process ownership for one session's check supervisor.
     pub(crate) fn new(runner: Arc<CheckSupervisor>) -> Self {
         Self {
@@ -483,7 +461,6 @@ impl CheckOwnerRuns {
             scopes: HashMap::new(),
             admitted: HashMap::new(),
             workers: tokio::task::JoinSet::new(),
-            discoveries: HashMap::new(),
         }
     }
 
@@ -499,84 +476,7 @@ impl CheckOwnerRuns {
                 Ok(())
             }
             PendingCheckTool::Run(request) => self.run_start(*request),
-            PendingCheckTool::Discover(request) => self.discovery_start(*request),
         }
-    }
-
-    /// Admit discovery synchronously, then retain its worker until process collection completes.
-    fn discovery_start(&mut self, request: ToolDiscoveryRequest) -> Result<(), CheckOwnerFailure> {
-        let ToolDiscoveryRequest {
-            scope,
-            authority,
-            request,
-            inputs,
-            deadline,
-            quiescence,
-            mut cancelled,
-            mut reply,
-        } = request;
-        if *cancelled.borrow() || reply.is_closed() {
-            let _ = reply.send(Err(CheckOwnerFailure::StaleScope));
-            return Ok(());
-        }
-        if request.mode == super::adapter::DiscoverMode::Exact
-            && let Some(authority) = authority
-            && let Err(error) = authority
-                .validate_scope()
-                .and_then(|()| authority.admit_mutation())
-        {
-            let _ = reply.send(Err(CheckOwnerFailure::Worker(error)));
-            return Ok(());
-        }
-        let id = uuid::Uuid::new_v4().to_string();
-        let reservation = match self.runner.discovery_reserve(&id, request.mode) {
-            Ok(reservation) => reservation,
-            Err(error) => {
-                let _ = reply.send(Err(CheckOwnerFailure::Worker(error)));
-                return Ok(());
-            }
-        };
-        let (stop, stopped) = tokio::sync::watch::channel(false);
-        self.discoveries.insert(id.clone(), stop.clone());
-        self.scopes.insert(id.clone(), scope.clone());
-        let runner = Arc::clone(&self.runner);
-        self.workers.spawn(async move {
-            let operation = super::discovery::discover(
-                &runner,
-                inputs,
-                request,
-                deadline,
-                stopped,
-                reservation.process_owner(),
-            );
-            tokio::pin!(operation);
-            let result = tokio::select! {
-                biased;
-                _ = reply.closed() => {
-                    let _ = stop.send(true);
-                    operation.await
-                }
-                _ = async { let _ = cancelled.wait_for(|value| *value).await; } => {
-                    let _ = stop.send(true);
-                    operation.await
-                }
-                result = &mut operation => result,
-            };
-            let succeeded = result.is_ok();
-            let _ = reply.send(result.map_err(CheckOwnerFailure::Worker));
-            drop(reservation);
-            drop(quiescence);
-            CheckOwnerCompletion {
-                scope,
-                run_id: id,
-                outcome: if succeeded {
-                    Ok(())
-                } else {
-                    Err(CheckOwnerFailure::Unavailable)
-                },
-            }
-        });
-        Ok(())
     }
 
     /// Launch an authenticated run and retain replay evidence until its scope retires.
@@ -631,6 +531,7 @@ impl CheckOwnerRuns {
             let _ = reply.send(Err(CheckOwnerFailure::StaleScope));
             return Ok(());
         }
+        let purpose = request.purpose;
         let mut receipt = CheckToolReceipt {
             scope: scope.clone(),
             call_id,
@@ -654,7 +555,7 @@ impl CheckOwnerRuns {
         let receipt_commit = write_receipt(&receipt_path, &receipt);
         self.runner.invalidate_result_sources();
         self.admitted.insert(key, (fingerprint, run_id.clone()));
-        self.scopes.insert(run_id.clone(), scope.clone());
+        self.scopes.insert(run_id.clone(), (scope.clone(), purpose));
         let owned_id = run_id.clone();
         self.workers.spawn(async move {
             let outcome = receiver
@@ -699,10 +600,6 @@ impl CheckOwnerRuns {
     pub(crate) fn cancel_all(&self) -> Result<(), CheckOwnerFailure> {
         let mut failures = Vec::new();
         for run_id in self.scopes.keys() {
-            if let Some(stop) = self.discoveries.get(run_id) {
-                let _ = stop.send(true);
-                continue;
-            }
             if let Err(error) = self.runner.cancel_for_collection(run_id) {
                 failures.push(format!("{run_id}: {error:#}"));
             }
@@ -722,14 +619,7 @@ impl CheckOwnerRuns {
         &mut self,
         scope: &InvocationScope,
     ) -> Result<(), CheckOwnerFailure> {
-        if self.scopes.values().any(|active| active == scope) {
-            for (id, active) in &self.scopes {
-                if active == scope
-                    && let Some(stop) = self.discoveries.get(id)
-                {
-                    let _ = stop.send(true);
-                }
-            }
+        if self.scopes.values().any(|(active, _)| active == scope) {
             return Err(CheckOwnerFailure::Unavailable);
         }
         self.admitted.retain(|(owner, _), _| owner != scope);
@@ -750,8 +640,11 @@ impl CheckOwnerRuns {
 
     /// Release invocation ownership only after the owner processes actual collection.
     pub(crate) fn settle(&mut self, completion: &CheckOwnerCompletion) {
-        self.discoveries.remove(&completion.run_id);
-        if self.scopes.get(&completion.run_id) == Some(&completion.scope) {
+        if self
+            .scopes
+            .get(&completion.run_id)
+            .is_some_and(|(scope, _)| scope == &completion.scope)
+        {
             self.scopes.remove(&completion.run_id);
         }
     }
@@ -817,7 +710,9 @@ mod tests {
                 result_generation: 0,
             },
         )?;
-        owner.scopes.insert("run".into(), scope.clone());
+        owner
+            .scopes
+            .insert("run".into(), (scope.clone(), CheckPurpose::Verify));
         assert_eq!(
             owner.result_sources()?,
             vec![("run".into(), "exchange".into())]
@@ -838,6 +733,65 @@ mod tests {
         assert!(owner.result_sources()?.is_empty());
         // The Stop retired the run, so the check tools can tell the model not to wait for it.
         assert_eq!(retired_runs(&owner.runner.root)?, vec!["run".to_owned()]);
+        Ok(())
+    }
+
+    /// A later reader cannot pass a waiting fix, but a cancel can release the earlier reader.
+    #[test]
+    fn queued_fix_preserves_start_order() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        crate::checks::configure_fixture(root.path());
+        let broker = crate::broker::HarnessBroker::initialize(serde_json::from_value(
+            serde_json::json!({
+                "workspace":root.path(),"data_root":root.path().join("data"),"client_id":"ordered",
+                "provider":{"kind":"mock","command":[]}
+            }),
+        )?)?;
+        let mut owner = CheckOwnerRuns::new(broker.checks());
+        let scope = InvocationScope::new(crate::provider::ThreadOwner::root("session"), "exchange");
+        let command = |purpose, id| -> anyhow::Result<_> {
+            let request = RunRequest::Selected(super::super::SelectedChecks {
+                purpose,
+                ..Default::default()
+            });
+            let runner = broker.checks();
+            let run = runner.prepare_request(
+                runner.session_owner(),
+                RunRequest::default(),
+                None,
+                Default::default(),
+                "FIFO test".into(),
+            )?;
+            Ok(PendingCheckTool::Run(Box::new(ToolCheckRequest {
+                scope: scope.clone(),
+                authority: None,
+                call_id: ToolCallId::new(id)?,
+                request,
+                run,
+                sink: None,
+                cancelled: tokio::sync::watch::channel(false).1,
+                launch_hold: broker.agent_coordinator().hold_launches()?,
+                reply: oneshot::channel().0,
+            })))
+        };
+        let mut queue = VecDeque::from([
+            command(CheckPurpose::Verify, "first")?,
+            command(CheckPurpose::Prepare, "fix")?,
+            command(CheckPurpose::Verify, "last")?,
+        ]);
+        owner.scopes.insert("active".into(), (scope.clone(), CheckPurpose::Verify));
+        assert!(matches!(owner.next_tool(&mut queue, true), Some(PendingCheckTool::Run(request)) if request.call_id.as_str() == "first"));
+        assert!(owner.next_tool(&mut queue, true).is_none());
+        queue.push_back(PendingCheckTool::Cancel {
+            scope: scope.clone(), run_id: "active".into(), reply: oneshot::channel().0,
+        });
+        assert!(matches!(owner.next_tool(&mut queue, true), Some(PendingCheckTool::Cancel { .. })));
+        owner.scopes.clear();
+        assert!(matches!(owner.next_tool(&mut queue, true), Some(PendingCheckTool::Run(request)) if request.call_id.as_str() == "fix"));
+        owner.scopes.insert("fix".into(), (scope, CheckPurpose::Prepare));
+        assert!(owner.next_tool(&mut queue, true).is_none());
+        owner.scopes.clear();
+        assert!(matches!(owner.next_tool(&mut queue, true), Some(PendingCheckTool::Run(request)) if request.call_id.as_str() == "last"));
         Ok(())
     }
 

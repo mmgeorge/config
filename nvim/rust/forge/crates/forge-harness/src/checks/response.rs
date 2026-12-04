@@ -1,4 +1,4 @@
-use super::{CheckConfig, CheckRun, CheckState, CommandCheck};
+use super::{CheckRun, CheckState, CommandCheck};
 use anyhow::{Context, Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -144,58 +144,6 @@ pub(crate) struct DetailRequest {
     pub results: bool,
     #[serde(default)]
     pub case: Option<super::adapter::TestItemId>,
-}
-
-pub(super) fn definitions(workspace: &std::path::Path) -> Result<Value> {
-    let document = super::config::read_document(workspace)?;
-    let revision = crate::plan::digest(&serde_json::to_vec(&document)?);
-    let Some(source) = document.get("checks") else {
-        return Ok(
-            json!({"configured":false,"revision":revision,"definitions":[],"adapters":super::adapter::catalog(),"error":null}),
-        );
-    };
-    let config = match serde_json::from_value::<CheckConfig>(source.clone()) {
-        Ok(config) => config,
-        Err(error) => {
-            return Ok(json!({
-                "configured":true,"revision":revision,"definitions":[],"adapters":super::adapter::catalog(),"error":error.to_string()
-            }));
-        }
-    };
-    let mut ordered: Vec<_> = config.definitions.iter().collect();
-    ordered.sort_by_key(|definition| (definition.category.priority(), &definition.id));
-    let definitions: Vec<_> = ordered
-        .into_iter()
-        .map(|definition| {
-            json!({
-                "check_id":definition.id,
-                "label":definition.name,
-                "category":definition.category,
-                "auto":definition.auto,
-                "enabled":definition.enabled,
-                "inputs":definition.runner.command().and_then(|command| command.inputs.as_ref()).cloned().unwrap_or_default()
-            })
-        })
-        .collect();
-    Ok(
-        json!({"configured":true,"revision":revision,"definitions":definitions,"adapters":super::adapter::catalog(),"error":null}),
-    )
-}
-
-pub(super) fn definition(workspace: &std::path::Path, id: &str) -> Result<Value> {
-    let document = super::config::read_document(workspace)?;
-    let source = document.get("checks").context("checks_not_configured")?;
-    // Inspection must remain available when legacy or invalid definitions need repair.
-    let source = source
-        .as_object()
-        .context("check definitions must be an object")?;
-    let definition = source
-        .get(id)
-        .with_context(|| format!("unknown check definition: {id}"))?;
-    Ok(json!({
-        "revision":crate::plan::digest(&serde_json::to_vec(&document)?),
-        "check_id":id,"definition":definition
-    }))
 }
 
 pub(super) fn summary(run: &CheckRun) -> Value {
@@ -444,6 +392,15 @@ pub(super) fn detail(run: &CheckRun, request: &DetailRequest) -> Result<Value> {
         },
         "stream":request.stream,"offset":request.cursor.offset,"text":text,"next_cursor":next
     });
+    if let Some(super::CheckSelection::Explicit { invocation }) =
+        context.map(|context| &context.selection)
+    {
+        page["command"]["operation"] = json!(invocation.operation);
+        page["command"]["select"] = json!(invocation.select);
+    }
+    if let Some(outcome) = context.and_then(|context| context.outcome.as_ref()) {
+        page["command"]["outcome"] = json!(outcome);
+    }
     if let Some(note) = note {
         page["note"] = Value::String(note);
     }
@@ -633,28 +590,19 @@ impl TextPreview {
 mod definition_tests {
     use super::*;
 
-    /// Preserve invalid authored definitions for revision-checked repair without accepting them for execution.
+    /// Reject a legacy catalog before returning definitions and pick up a user-authored replacement.
     #[test]
-    fn invalid_configuration_can_be_inspected_without_modification() -> Result<()> {
+    fn legacy_definition_inspection_requires_recreation() -> Result<()> {
+        use crate::checks::{config::read_document, explicit};
         let workspace = tempfile::tempdir()?;
         let path = workspace.path().join(".forge.json");
         let authored = r#"{"checks":{"legacy":{"trigger":{},"action":{"category":"check","command":["old-tool"]}},"broken":{"action":{"category":"unknown"}}},"other":{"keep":true}}"#;
         std::fs::write(&path, authored)?;
-        let listing = definitions(workspace.path())?;
-        assert!(listing["error"].is_string());
-        let legacy = definition(workspace.path(), "legacy")?;
-        assert_eq!(legacy["revision"], listing["revision"]);
-        assert_eq!(legacy["definition"]["action"]["category"], "check");
-        assert_eq!(
-            legacy["definition"]["action"]["command"],
-            json!(["old-tool"])
-        );
-        assert_eq!(
-            definition(workspace.path(), "broken")?["definition"]["action"]["category"],
-            "unknown"
-        );
-        assert!(definition(workspace.path(), "missing").is_err());
-        assert_eq!(std::fs::read_to_string(path)?, authored);
+        let error = explicit::definitions(&read_document(workspace.path())?).unwrap_err();
+        assert!(error.is::<explicit::OutdatedChecksFormat>());
+        assert_eq!(std::fs::read_to_string(&path)?, authored);
+        std::fs::write(path, r#"{"checks":[],"other":{"keep":true}}"#)?;
+        assert!(explicit::definitions(&read_document(workspace.path())?)?.is_empty());
         Ok(())
     }
 }

@@ -123,8 +123,6 @@ M.empty_diff_rows = {}
 ---@field check_editing? boolean
 ---@field tui_test? boolean
 ---@field tui_test_pending? boolean
----@field check_timing? 'after_queue'|'between_work'
----@field automatic_checks? boolean
 ---@field check_settings_request? integer
 ---@field checks_deferred? boolean
 ---@field initial_snapshot_pending? boolean Suppresses stale session presentation until startup synchronization.

@@ -354,48 +354,6 @@ mod tests {
         );
     }
 
-    /// Reject opaque commands in contract categories without changing authored settings.
-    #[test]
-    fn contract_categories_require_adapters_at_load_and_internal_validation() {
-        for category in ["typecheck", "test", "format", "lint", "build"] {
-            let root = tempfile::tempdir().unwrap();
-            let path = root.path().join(".forge.json");
-            let source = serde_json::to_vec(&serde_json::json!({"checks":{
-                "unit":{"action":{"category":category,"command":["unit"]}}
-            }}))
-            .unwrap();
-            std::fs::write(&path, &source).unwrap();
-            let error = super::super::ConfigSnapshot::load(root.path()).unwrap_err();
-            let message = format!("{error:#}");
-            assert!(
-                message.contains(&format!("unit: category `{category}` requires an adapter")),
-                "{message}"
-            );
-            assert!(message.contains("check_definition_list"), "{message}");
-            assert_eq!(std::fs::read(&path).unwrap(), source);
-
-            let mut config: CheckConfig = serde_json::from_value(adapter()).unwrap();
-            config.definitions[0].category = serde_json::from_value(category.into()).unwrap();
-            config.definitions[0].runner = CheckRunner::Command(CheckOperation {
-                prepare: false,
-                command: "unit".into(),
-                args: None,
-                inputs: None,
-            });
-            assert!(config.validate().is_err());
-        }
-        let mut value = adapter();
-        value["unit"]["action"]["category"] = "custom".into();
-        let error = serde_json::from_value::<CheckConfig>(value)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("unit: category `custom` requires a plain command"),
-            "{error}"
-        );
-        assert!(error.contains("check_definition_list"), "{error}");
-    }
-
     /// Preserve the adapter's rejection cause through Serde's configuration boundary.
     #[test]
     fn adapter_configuration_errors_name_the_check_and_original_cause() {
@@ -438,10 +396,7 @@ mod tests {
         let error = super::super::ConfigSnapshot::load(root.path())
             .unwrap_err()
             .to_string();
-        assert!(
-            error.contains("compiler: category `check` was renamed to `typecheck`"),
-            "{error}"
-        );
+        assert!(error.contains("checks_format_outdated"), "{error}");
         assert_eq!(std::fs::read(path).unwrap(), source);
     }
 
@@ -454,11 +409,8 @@ mod tests {
         std::fs::write(&path, source).unwrap();
         let error = super::super::ConfigSnapshot::load(root.path()).unwrap_err();
         let message = format!("{error:#}");
-        assert!(
-            message.contains("legacy: input callbacks are removed"),
-            "{message}"
-        );
-        assert!(message.contains("named argv inputs"), "{message}");
+        assert!(message.contains("checks_format_outdated"), "{message}");
+        assert!(message.contains("Recreate"), "{message}");
         assert_eq!(std::fs::read(path).unwrap(), source);
         let schema = serde_json::to_value(schemars::schema_for!(Action)).unwrap();
         assert!(schema["properties"].get("input").is_none());

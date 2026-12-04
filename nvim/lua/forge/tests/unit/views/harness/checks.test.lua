@@ -58,6 +58,38 @@ T["J confirms deletion of the check under the cursor"] = function()
   eq(vim.tbl_map(function(row) return row.id end, current().page_list[1].option_list), { "keep" })
 end
 
+T["Space toggles whether the selected project check is ignored"] = function()
+  require("forge.infra.config").setup({})
+  local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
+  local picker = require("forge.views.picker")
+  MiniTest.finally(function() pcall(picker.close, false) end)
+  local definitions = { { name = "first" }, { name = "second", ignore = true }, { name = "third", ignore = false } }
+  local current, requests = open({}, { definitions = definitions }, {
+    ["session.check.ignore.set"] = function(spec, callback)
+      definitions[2].ignore = spec.params.ignore
+      callback({})
+    end,
+  }, picker)
+  local function marker_list()
+    return vim.tbl_map(function(row) return row.columns[1] end, current().page_list[1].option_list)
+  end
+  eq(marker_list(), { "● first", "○ second", "● third" })
+  local buffer = picker._state_for_test().buf
+  local text = table.concat(vim.api.nvim_buf_get_lines(buffer, 0, -1, false), "\n")
+  assert(text:find("<Space> toggle", 1, true), text)
+  assert(text:find("J delete", 1, true), text)
+  assert(text:find("<Tab> details", 1, true), text)
+  keymap.invoke("<Down>", { buffer = buffer })
+  keymap.invoke("<Space>", { buffer = buffer })
+  eq(requests[2].spec, { session_id = "checks", method = "session.check.ignore.set",
+    params = { check_id = "second", expected_revision = "fixture", ignore = false } })
+  eq(requests[3].spec.method, "session.check.list")
+  eq(marker_list(), { "● first", "● second", "● third" })
+  keymap.invoke("<Space>", { buffer = buffer })
+  eq(requests[4].spec.params, { check_id = "second", expected_revision = "fixture", ignore = true })
+  eq(marker_list(), { "● first", "○ second", "● third" })
+end
+
 T["adapter and custom categories retain their details and execution order"] = function()
   local notices = notify.capture({ notifications = true })
   local current = open({

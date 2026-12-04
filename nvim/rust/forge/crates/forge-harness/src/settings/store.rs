@@ -121,9 +121,9 @@ pub struct PortableSettings {
 }
 
 impl PortableSettings {
-    /// Resolve completion-check enablement without changing inherited settings.
+    /// Keep legacy settings readable without scheduling completion checks.
     pub fn automatic_checks_enabled(&self) -> bool {
-        self.automatic_checks.unwrap_or(false)
+        false
     }
 
     fn inherit(&mut self, overriding: Self) {

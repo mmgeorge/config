@@ -14,6 +14,10 @@ impl HarnessBroker {
             self.pending_host_settlement.is_none(),
             "prior host settlement is still pending"
         );
+        let historical_check = matches!(
+            staged.input.turn().kind(),
+            forge_provider_api::forge::TurnKind::CheckResult { .. }
+        ) && self.store.has_later_current_exchange(&staged.exchange)?;
         let ForegroundProviderContext {
             mut request,
             repository_lease,
@@ -134,8 +138,6 @@ impl HarnessBroker {
             self.check_runner.clone(),
             crate::checks::CheckAuthority {
                 task_authority: task_authority.clone(),
-                data_root: self.data_root.clone(),
-                provider: self.session.provider.clone(),
                 task_id: self.task_controller.current()?.map(|task| {
                     task.entry
                         .as_ref()
@@ -218,6 +220,7 @@ impl HarnessBroker {
             live_host: None,
             state,
             request,
+            historical_check,
             mode: staged.mode,
             settlement,
             continuation_count: 0,

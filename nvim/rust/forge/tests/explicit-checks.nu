@@ -1,0 +1,131 @@
+# Exercise explicit checks against a disposable workspace and the built host.
+use std/assert
+use ../../../../.forge/checks/adapter-integration.nu [host_start host_initialize host_request host_tool host_stopped tool_snapshot]
+const repo = path self | path dirname | path dirname | path dirname | path dirname | path dirname
+
+def --env invoke [name: string, arguments: record] {
+  tool_snapshot (host_tool $name $arguments)
+}
+
+def --env invoke_ok [name: string, arguments: record] {
+  let response = invoke $name $arguments
+  assert equal $response.outcome.kind 'succeeded' $response.output
+  $response.output | from json
+}
+
+def --env run_check [name: string, operation: string, select: record] {
+  let started = invoke_ok check_run {check: $name, operation: $operation, select: $select}
+  host_request session.check.status {run_id: $started.run_id, wait_for_completion: true}
+}
+
+def main [] {
+  let scratch = mktemp -d | path expand
+  let workspace = $scratch | path join workspace
+  mkdir $workspace
+  let config = $workspace | path join '.forge.json'
+  {checks: {}, other: 'keep'} | to json | save $config
+  let executable = $repo | path join nvim rust forge target debug (if $nu.os-info.name == windows { 'forge.exe' } else { 'forge' })
+  host_start $executable $scratch
+  try {
+    host_initialize
+    let session = host_request session.initialize {workspace: $workspace, data_root: ($scratch | path join data), client_id: 'explicit-checks', provider: {kind: 'mock', command: ['mock']}}
+    $env.FORGE_ADAPTER_HOST.session = $session.session.id
+    let old_text = open --raw $config
+    for request in [
+      [tool, arguments];
+      [check_definition_list {}]
+      [check_definition_details {check: missing}]
+      [check_run {check: missing, operation: run, select: {type: all}}]
+      [check_status {run_id: missing}]
+      [check_detail {run_id: missing}]
+      [check_cancel {run_id: missing}]
+    ] {
+      let old = invoke $request.tool $request.arguments
+      assert ($old.output | str contains 'checks_format_outdated') $old.output
+    }
+    assert equal (open --raw $config) $old_text
+
+    let definitions = open ($repo | path join '.forge.json') | get checks
+    # Keep the repository's actual file formatter mapping. Its configured cwd must exist.
+    mkdir ($workspace | path join nvim rust forge)
+    {other: keep, checks: $definitions} | to json | save --force $config
+    let listed = invoke_ok check_definition_list {}
+    assert equal ($listed.definitions | get name) ($definitions | get name)
+    let formatter = invoke_ok check_definition_details {check: 'rust-format'}
+    assert ('file' in $formatter.operations.fix.type)
+    let unsupported = invoke check_run {check: 'rust-build', operation: run, select: {type: file, path: 'a.rs'}}
+    assert ($unsupported.output | str contains 'does not support') $unsupported.output
+
+    let source = "fn  main( ) { }\n"
+    $source | save ($workspace | path join 'a b.rs')
+    $source | save ($workspace | path join 'untouched.rs')
+    let file = {type: file, path: 'a b.rs'}
+    let before = run_check rust-format check $file
+    assert equal $before.state failed
+    let applied = run_check rust-format fix $file
+    assert equal $applied.state passed ($applied | to json --raw)
+    assert equal (open --raw ($workspace | path join 'untouched.rs')) $source
+    assert ((open --raw ($workspace | path join 'a b.rs')) != $source)
+    let verified = run_check rust-format check $file
+    assert equal $verified.state passed ($verified | to json --raw)
+    let detail = invoke_ok check_detail {run_id: $verified.id}
+    assert equal $detail.command.select $file
+    assert equal $detail.command.operation check
+    assert equal $detail.command.exit_code 0
+    assert equal $detail.command.outcome {type: exited, code: 0}
+    let crate = $workspace | path join nvim rust forge
+    mkdir ($crate | path join src)
+    "[package]\nname='fixture'\nversion='0.1.0'\nedition='2024'\n" | save ($crate | path join Cargo.toml)
+    '#[test] fn exact() {} #[test] fn neighbor() { panic!("should only run when selected"); }' | save ($crate | path join src lib.rs)
+    let lock = do { cd $crate; ^cargo generate-lockfile --offline } | complete
+    assert equal $lock.exit_code 0 $lock.stderr
+    let passed = run_check rust-test run {type: case, id: 'fixture exact'}
+    assert equal $passed.state passed ($passed | to json --raw)
+    let selected = $passed.commands | where selected == true | first
+    assert equal ($selected.result.cases | get id) ['fixture exact']
+    let failed = run_check rust-test run {type: case, id: 'fixture neighbor'}
+    assert equal $failed.state failed
+    let failure = $failed.commands | where selected == true | first
+    assert equal ($failure.result.cases | get id) ['fixture neighbor']
+    assert equal $failure.result.cases.0.status failed
+    let wait = {name: wait, command: {type: custom, run: {select: [
+      {type: all, argv: [$nu.current-exe '--no-config-file' '-c' "print 'started'\nsleep 30sec"]}
+    ]}}}
+    let missing = {name: unavailable, command: {type: custom, run: {select: [
+      {type: all, argv: ['forge-explicit-fixture-missing-executable']}
+    ]}}}
+    {other: keep, checks: ($definitions | append $wait | append $missing)} | to json | save --force $config
+    let unavailable = run_check unavailable run {type: all}
+    let missing_detail = invoke_ok check_detail {run_id: $unavailable.id}
+    assert equal $missing_detail.command.outcome.type launch_failed
+    let start = invoke_ok check_run {check: wait, operation: run, select: {type: all}}
+    let ready_by = (date now) + 10sec
+    loop {
+      let snapshot = host_request session.check.status {run_id: $start.run_id}
+      let check = $snapshot.commands | where selected == true | first
+      if ($check.stdout | path exists) and ((open --raw $check.stdout) | str contains started) { break }
+      if (date now) >= $ready_by { error make {msg: 'Command did not publish its readiness line'} }
+      sleep 20ms
+    }
+    invoke_ok check_cancel {run_id: $start.run_id} | ignore
+    host_request session.check.status {run_id: $start.run_id, wait_for_completion: true} | ignore
+    let cancelled = invoke_ok check_detail {run_id: $start.run_id}
+    assert equal $cancelled.command.outcome.type cancelled
+    assert ($cancelled.text | str contains started)
+    host_request session.configure {tool_timeout: {amount: 3, unit: s}} | ignore
+    let expired = run_check wait run {type: all}
+    let timed_out = invoke_ok check_detail {run_id: $expired.id}
+    assert equal $timed_out.command.outcome.type timed_out
+    assert ($timed_out.text | str contains started)
+    assert equal (open $config | get other) keep
+    host_request host.shutdown | ignore
+    touch ($env.FORGE_ADAPTER_HOST.input | path join eof)
+    host_stopped
+  } catch {|failure|
+    touch ($env.FORGE_ADAPTER_HOST.input | path join eof)
+    try { host_stopped } catch { null }
+    error make {msg: $"($failure.msg) — evidence: ($scratch)"}
+  }
+  rm -r $scratch
+  print 'Explicit check admission, recovery, scoped formatting, and result inspection passed.'
+}

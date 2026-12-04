@@ -158,6 +158,7 @@ impl BrokerObserver {
                     Ok((document, checksum, removed_test_edits(tests)))
                 }
                 PlanEditChange::UpdateChecks {
+                    invocations,
                     enabled,
                     test_scopes,
                     tests,
@@ -170,6 +171,7 @@ impl BrokerObserver {
                             plan.document_version,
                             &digest,
                             crate::plan::PlanCheckSelection {
+                                invocations: invocations.as_deref(),
                                 enabled,
                                 test_scopes,
                                 removed_tests: tests,
@@ -178,6 +180,11 @@ impl BrokerObserver {
                         )
                         .await?;
                     let mut edits = check_edits(enabled);
+                    if let Some(requests) = invocations {
+                        edits.push(PlanEdit::SetCheckInvocations {
+                            invocations: requests.clone(),
+                        });
+                    }
                     edits.extend(crate::plan::test_scope_edits(test_scopes));
                     edits.extend(removed_test_edits(tests));
                     Ok((document, checksum, edits))
@@ -1620,9 +1627,9 @@ mod tests {
         let report = finalization.capture_report().await?;
         let path = fixture._workspace.path().join(".forge.json");
         let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-        config["checks"]["late-check"] = json!({
-            "trigger": {}, "action": { "category": "custom", "command": "must-not-run" }
-        });
+        config["checks"].as_array_mut().context("expected check list")?.push(json!({
+            "name":"late-check","command":{"type":"custom","run":{"select":[{"type":"all","argv":["must-not-run"]}]}}
+        }));
         std::fs::write(path, serde_json::to_vec(&config)?)?;
         let error = fixture
             .broker
@@ -1790,9 +1797,9 @@ mod tests {
         let scanned = scan.run().await?;
         let path = fixture._workspace.path().join(".forge.json");
         let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-        config["checks"]["late-check"] = json!({
-            "trigger": {}, "action": { "category": "custom", "command": "must-not-run" }
-        });
+        config["checks"].as_array_mut().context("expected check list")?.push(json!({
+            "name":"late-check","command":{"type":"custom","run":{"select":[{"type":"all","argv":["must-not-run"]}]}}
+        }));
         std::fs::write(path, serde_json::to_vec(&config)?)?;
         let error = match broker.prepare_owned_task_check_run(&mut state, scanned) {
             Ok(_) => anyhow::bail!("changed configuration replaced admitted inputs"),

@@ -344,7 +344,8 @@ impl ExchangeDriver {
                     let snapshot = store.snapshot().map_err(InputOfferError::Queue)?;
                     if snapshot.messages.iter().any(|message| message.delivery() == crate::input::InputDelivery::Unknown) { return Ok(false); }
                     let Some(message) = snapshot.messages.iter().find(|message| message.id == input.id.as_str() && message.revision == input.revision).cloned() else { return Ok(false); };
-                    if !steering_input_eligible(&message, services)?
+                    if !steering_admission.admits(&message.purpose)
+                        || !steering_input_eligible(&message, services)?
                         || snapshot.suspended && !matches!(message.purpose, crate::input::InputPurpose::Question { .. } | crate::input::InputPurpose::Clarification { .. })
                         || *services.cancellation.subscribe().borrow() {
                         return Ok(false);

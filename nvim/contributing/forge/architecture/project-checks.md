@@ -4,6 +4,8 @@ Tool-started checks report completion through a Rust-owned internal inbox. `Chec
 
 A check-result delivery asks the agent to give a self-contained answer if it plans to finish. Earlier replies can be folded inside Thought while the agent waits for check results. [Exchange content](timeline.md#exchange-content)
 
+When a result starts a turn for an older exchange, the host checks whether a later exchange remains in the same agent's current history. If so, further results can still steer their owner, but ordinary user prompts stay in the input queue. After the resumed turn settles, the next prompt starts a new exchange instead of appearing above the conversation it follows.
+
 Check finalization retains a command's completed result even if later bookkeeping fails. The supervisor catches unexpected worker panics and includes their text in the execution error, so a passing test result cannot conceal the cause of a failed run. Synchronous Git commands used by checkpoint verification cross the runtime-safe command boundary described in [Git repositories](git-repositories.md#commands).
 
 Compact check status uses the retained run-level execution error when no failed command supplies a cause. This keeps post-command checkpoint or persistence failures visible even when every command exited successfully.
@@ -18,38 +20,7 @@ A check result that no longer matches the code, or a gate that passes because no
 
 [Extending project checks](../extending-project-checks.md) covers adding adapters and custom inputs, and [Timeline](timeline.md#check-results) covers how results appear.
 
-## Definitions
-
-Checks live in the `checks` section of `.forge.json` and are edited through `check_definition_edit` with the `forge-checks` skill. Each definition has an identity, an automatic `trigger`, a required category (`typecheck`, `test`, `format`, `lint`, `build`, or `custom`), a directory, a runner, and prerequisites. A runner is either a command with typed named inputs or a structured adapter. The former `check` category is rejected with an error naming its replacement; configuration is never rewritten on load. An absent section blocks plan submission, and an explicitly empty one is valid.
-
-The editor's confirmed `session.check.delete` request names one check and the
-configuration revision presented to the user. It takes repository write access
-and uses the same validation and publication path as configuration authoring.
-Deletion preserves the other definition values and rejects dangling prerequisites.
-
-Test adapters discover item IDs and report planned cases, progress, output, and terminal results through the common test contract. The compiled-in adapter catalog states which adapters and categories this build supports. Typecheck, test, format, lint, and build checks require an adapter; only `custom` permits a plain command. Invalid combinations name the check and direct callers to `check_definition_list`. Both saved configuration and internally assembled configuration pass this validation.
-
-The Lua adapter injects a five-second deadline through its shared runner. An outer watchdog observes bootstrap case-start records independently of Neovim's event loop and terminates an expired process tree. Crashed processes receive terminal case failures from the adapter. Completed worker jobs retire themselves: synchronous `job kill` holds Nushell's global jobs mutex while invoking process termination, so using it for routine cleanup can block every worker's watchdog. Windows timeout cleanup uses a narrow native process-termination adapter instead of `taskkill`.
-
-Check configuration approval compares parsed definitions with normalized defaults. Each changed check has a field-level diff; argument arrays retain their boundaries and order, and nested adapter options and custom inputs remain fully qualified. Added and removed checks show their complete definitions. The review retains the exact raw configuration diff and each captured helper diff in separate sections. Markdown fences exceed backtick runs in their contents so helper source cannot terminate a section. Approval still binds to the original configuration revision and helper digests, and publication revalidates those identities.
-
-The approval picker opens changed checks and initially collapses raw configuration and helper sections. Its section rows expand without selecting an approval decision. The shared picker renders styled child content through its existing wrapping and viewport projection; `check_review.lua` supplies rows from the shared `diff_component` renderer. The retained approval detail remains a string, so the disposable-state format does not change. Earlier plain-text reviews remain readable.
-
-The Lua script adapter partitions cases by the `-- requires-forge-host` marker immediately above a top-level case declaration. `lua-test` selects unmarked cases without a build prerequisite; `lua-host-test` selects marked cases and depends on `rust-build`. Static and exact discovery expose disjoint case inventories with unchanged case IDs, including mixed integration files. The unpartitioned manual runner retains the complete inventory. The `lua-adapter-test` check verifies partitioning and protocol behavior without building Forge.
-
-The built-in `rust_nextest` adapter owns Cargo metadata, Rust module discovery, filter compilation, and native nextest event translation. An optional `nextest_command` routes the version probe, exact listing, and execution through a repository launcher. Static discovery uses Cargo directly. Exact discovery and execution share Cargo and nextest profile options. Native event names that collide across target kinds require separate binary runs. Metadata and source indexes live only for one operation. Like script adapters, nextest results currently remain excluded from automatic evidence reuse until their complete toolchain and dependency identity is implemented.
-
-Nextest list and run commands forward Cargo JSON alongside their native output. The adapter consumes Cargo records before decoding inventories or test events and publishes `Built <package>` for non-cached artifacts through the test phase message. Compiler diagnostics retain Cargo's stderr rendering. Cached artifacts and build-script records do not replace the latest compiled package; artifact completion does not claim which compilation is currently active. The first test event changes the phase to Run and clears the build message. Phase messages are optional in saved progress, so existing check records remain readable without migrating disposable state.
-
-Typecheck, lint, and build adapters use the diagnostic contract. Format adapters use per-file outcomes and distinguish verification from source-changing apply operations. The supervisor retains each category's result and progress in tagged enums, so one category cannot be mistaken for another after restoration. Diagnostic severity, target or file coverage, protocol completion, and process exit independently determine success. Error counts include diagnostics omitted by retention limits. Source locations, build artifacts, and formatting diffs remain available in result pages and the timeline.
-
-The built-in `rust_format` adapter calls rustfmt without following child modules when Harness supplies changed or explicitly selected Rust files. It compares the formatter's output with the original bytes and replaces only the selected file on apply, after checking that the source has not changed. A full-context request instead uses Cargo's workspace discovery. A scoped request never falls back to Cargo, including when its toolchain lacks `--skip-children`.
-
-The repository's Cargo adapter captures stdout, stderr, and the process exit code together before translating Cargo JSON into diagnostic and artifact events. An ambient shell exit code can belong to a different pipeline, so it never determines Cargo success. This adapter publishes its events after process completion.
-
-Explicit `check_run` requests with `apply: true` dispatch format apply or lint fix. Ordinary chat permits both operations; plan Verify permits read-only checks and Resolve permits fixes. Apply preflight validates every named category and rejects implicit source-changing prerequisites. Commands run serially, and a failed selected prerequisite or fix stops the batch. Before launching a fix, the supervisor durably records its source snapshot. Partial edits survive failure and cancellation. The current reservation excludes conflicting checks across session data roots and holds same-session delegated-agent admission; coordination with arbitrary provider writers and surviving-process recovery remain work in progress. The full mutation contract in `checks-overhaul.md` is not yet satisfied.
-
-A completed preparation records the source changes in command history. Follow-up verification runs at the coverage selected for that request.
+## Configuration and process ownership
 
 Repository lock files live outside session state: `%LOCALAPPDATA%/forge/repository-reservations` on Windows and `$HOME/Library/Application Support/forge/repository-reservations` on macOS. `FORGE_REPOSITORY_RESERVATIONS_DIR` overrides that directory for isolated tests and must be absolute; all participating test hosts inherit the same value. Keys use filesystem-canonical repository paths, with Windows case normalization. Independent clones have separate locks. Lock files remain in place after release, because deleting them could let two owners lock different files for the same repository. Hosts built before this shared namespace do not participate in it.
 
@@ -69,8 +40,6 @@ Windows shell and Git launchers create their kill-on-close job before spawning a
 
 Owned Git checkpoint and revision reads disable fsmonitor for each invocation, as repository writes already do. A background monitor would otherwise remain in the owned process tree after Git exits and prevent collection. These command arguments leave saved Git configuration unchanged.
 
-Exact discovery retains shared source access. Static discovery reserves only its session's check-operation slot, so another session's source writer does not prevent it from starting. It still captures and compares configuration, helpers, preferences, and source snapshots before returning; an intervening edit invalidates the result. Both modes exclude other check operations in the same session and retain process ownership through collection.
-
 Completion captures retain shared repository access until the owning state transition commits. Plan Check finalization keeps the reservation through report generation and atomically stores its result, report reference, execution, and task retirement. Native phase settlement reacquires access for its final snapshot, and ordinary Goal completion checks required verification under the same protection. A Goal completion whose verification is pending, or whose capture finds the reservation held by another owner, is refused and the goal continues; only progress evidence is captured without protection. The [planning architecture](planning.md) describes these completion paths. External writes and nonparticipating hosts remain outside the reservation protocol.
 
 Host-owned LSP rename transactions acquire exclusive repository access after edit validation and before becoming committable. The blocking worker retains access through commit, then shares its reservation with the retained physical-change record. The broker acknowledges that reservation after saving the root exchange, managed child completion, or observed child record. Every retained copy shares the same acknowledgment; serialization preserves the change facts without serializing the live lock. A failed save leaves the reservation held by retained copies, and the root completion fallback saves a candidate before changing its in-memory record. Cancellation of the tool waiter cannot release a running worker's guard. Disk freshness is checked again at commit, since editor preparation precedes reservation acquisition. Reservation failures preserve their cause and leave source untouched. Abrupt host loss leaves a started journal record that blocks new source access; automated reconciliation of its mutations and child processes remains outstanding.
@@ -81,80 +50,33 @@ Diagnostic timeline rows preserve one-based UTF-8 byte columns in file actions. 
 
 `CheckRun::findings` combines declaration-conformance problems, unsatisfied planned-test obligations, and failed-command findings. Each diagnostic command keeps its original failure and log reference, includes unlocated errors and truncation counts there, and emits fully located error diagnostics as separate repair findings. The plan check finalizer stores that list before entering Resolve; the existing `plan:findings.md` reader renders it without parsing compiler output.
 
-Custom commands receive closed stdin and are judged by their process exit status. `checks::invocation::resolve` substitutes declared scalar values or arrays of scalars into complete argv elements, never through shell interpolation. The removed `input: true` mode fails with a named migration error; selection receipts and generic file reports have no readers. Structured adapters report selected items and outcomes through the category contract, which Harness validates. Planned tests resolve through adapter IDs; custom commands cannot consume a `planned_cases` input source.
+## Explicit selection and execution
 
-Task coverage uses `All`, `Paths`, or `Tests`. Test adapters accept `Tests`; path adapters and custom commands accept `Paths`. Removed scope spellings fail with migration instructions. An empty implicit task selection skips execution, while explicitly empty adapter selectors request whole coverage. A restored run reapplies its captured task scopes to the decoded configuration because authored definitions store no task scope.
+The agent tool and the plan checks artifact both admit `checks::explicit::Invocation`.
+The editor catalog keeps every saved definition. Agent discovery and
+`ConfigSnapshot` omit definitions with `"ignore": true`, so a request naming
+one cannot select it. Plan execution loads the current snapshot before
+admission, even when the plan selected the check earlier. The editor saves
+`ignore` through the same revision-checked configuration writer as deletion.
+Agent configuration replacements preserve ignored entries.
 
-Plan submission validates selected check IDs and explicit test targets against the configured definitions. A target must name one test check by ID or label. An unknown or ambiguous target is an artifact error at its authored line. Submission does not ask an adapter whether the planned file or case exists. Prior submitted revisions can still display their saved discovery warnings, but resubmission does not carry those warnings forward.
+The validated definition selects a fixed CLI template or the nextest builtin.
+The supervisor freezes the working directory and selection under the requesting
+exchange and retains the process owner through cancellation and log collection.
+Each admitted run has its own cancellation handle and repository reservation.
+Verification runs share read access. Preparation requires exclusive write access.
+The owner's FIFO holds a conflicting tool request until earlier tool workers are
+collected. A cancellation can pass a waiting request to stop an active run.
+Repository reservations still reject conflicts with other owners.
+The status row follows one visible run and switches to another when it finishes.
+Stopping the session interrupts all active runs before waiting for their results.
+Each step of `docs/checks.md` runs in the authored order, including repeated use
+of one definition. Tests described in prose do not schedule extra commands.
 
-The Check phase collects unscoped exact inventories under the admitted run's existing ownership. It resolves new, modified, and reused entries to case IDs across all participating checks, and proves removal only when every inventory succeeded and no candidate remains. Checking admits the named checks, requested whole suites, resolved test owners, and their declared prerequisites. Each owner receives its resolved case IDs unless the reviewer requested the whole suite. A missing or ambiguous entry prevents execution. `CheckRun.planned_tests`, retained inside `PlanExecutionRecord.check_runs`, stores the authored inventory, complete discovered inventories, snapshot-bound resolution, and each required case's observed status. Restoration recomputes every resolution from those inventories and rejects changed case identities, source locations, duplicates, or absence claims. Every required-present case must pass even when its enclosing check accepts skipped cases. Source, helper, or configuration changes invalidate the attempt. Git workspaces and ordinary folders both supply content snapshots.
-
-If an exact inventory has locationless cases, the same owner requests static discovery within the remaining deadline. Supplementation joins only matching `(check ID, item ID)` cases, preserves any exact location (including an omitted line), and never adds static-only entries. Resolved locations retain exact or static provenance; unmatched cases remain source-unverified. Unavailable supplementation retains a diagnostic without invalidating a successful exact inventory. Changes during supplementation invalidate the full attempt. The plan review's execution report displays resolved check/case ownership, provenance, per-case outcomes, verified removals, and supplementary diagnostics for each retained attempt.
-
-Planned Check runs capture one absolute tool deadline at admission. Source capture, exact discovery across participating checks, prerequisites, custom commands, adapter execution, and final validation consume that budget. Expiration stops further launches and fails the run; owned processes are collected before the reservation is released. Completed case results remain available. Cleanup and in-flight filesystem operations may finish after the deadline, so it is an execution budget rather than a fixed return-time guarantee. Ordinary runs retain their per-command budgets.
-
-Discovery captures configuration and all task preferences before admission, applies task enable/disable overrides to configured enablement, and rejects results when either changes. Planned runs retain `CheckRunContext.task_overrides` separately from the merged reviewer selections and revalidate them before commands and final validation. Planned-test discovery and execution honor reviewer exclusions. Authored check definitions accept `enabled: false`; omitted enablement defaults to true and explicit disabling survives serialization.
-
-`DesignDocument.test_scopes` stores each reviewer's Planned or Whole suite choice. Scope updates share the version/digest-checked check-edit path, survive artifact regeneration, and reject keys that no longer identify test adapters. `PlannedTestExecution` retains the chosen scopes and compares them when considering prior evidence. Enabled Whole-suite checks run even without planned entries; disabled checks stay excluded. Per-case plan obligations still apply to whole-suite results. The plan picker exposes the Tests field and its help through shared command descriptions.
-
-Each observed planned-case status references its selected test-verification command in the same attempt. Loading a complete run checks the command identity, check owner, case ID, and status; missing or inconsistent command evidence rejects the record. Reused outcomes from earlier runs cannot supply planned-case results. Unfinished entries stay unsatisfied, and invalidated attempts retain their evidence validation without satisfying the gate.
-
-Before exact discovery, `PlannedTestExecution.inputs` freezes the source identity, base discovery configuration, managed helpers, task namespace and preferences, merged reviewer exclusions, and test scopes. Discovery uses the participating checks derived from that input. Restored inventories must contain exactly those checks, and the saved run context and source identity must agree with the input. Each plan retry starts a new run and new resolution instead of resuming an interrupted run's results.
-
-Plan previews identify empty and removal-only test inventories without promising execution. Required-present tests defer ownership to Check, and whole-suite choices select their prerequisites even when triggers do not match. Full writer coordination, surviving-process recovery, atomic completion, configuration publication, and cross-platform acceptance remain tracked in `checks-overhaul.validation.md`.
-
-## Setup before planning
-
-`/plan` validates project checks before generating a plan. Missing or invalid configuration keeps the request in a `ConfiguringChecks` plan, run as a separate setup exchange that needs an explicit user answer before publishing configuration. A matching saved configuration then starts one planning exchange with the original request. An intentionally empty configuration skips setup, and submission still validates the saved configuration.
-
-The setup exchange runs in Chat mode, so its admission still captures a `PlanningContext`, marked `configures_checks` while the plan waits in `configuring_checks`. Owner finalization of a normally completed setup turn calls `advance_configured_plan_now` before observing the response. That call advances the plan only when the check runner recorded a `ConfigurationSaved` event for the current configuration digest after the plan was created. A saved configuration therefore reserves the planning continuation as soon as setup settles. The observation counts progress as exactly that advance. A turn that leaves the plan in `configuring_checks` spends one setup turn of the plan's continuation budget, even if the workspace file changed without a recorded save. A cancelled, refused, or limit-terminated setup turn neither advances nor counts.
-
-## Selection
-
-Triggers select checks independently of execution scope:
-
-| Trigger | Selects a check when |
-| --- | --- |
-| `any_change` | The task made a change. |
-| `paths` or `files_changed` | Changed files match the include and exclude globs. |
-| `manual` | A user requests it, or a dependent needs it. |
-
-Required prerequisites always join the selection. The change set compares the current checkpoint with the owning task's first checkpoint, so files that were already dirty never trigger checks. Without a baseline, applicability is unknown, and scoped coverage blocks completion instead of being guessed. `enabled` permits execution, and `auto` controls trigger selection. A plan's `checks` list adds checks, and `disabled_checks` suppresses them for that plan without changing repository defaults.
-
-## Execution
-
-An explicit conversation Stop requests cancellation of tool-started checks,
-automatic completion checks, and task verification owned by that conversation.
-Each check owner retains its run and process ownership through collection.
-The exchange owner acknowledges Stop before that collection completes. The
-open-time system prompt tells the model that an interrupt stops the check runs
-its turn started and that no `<check_result>` follows, because a model once
-treated its stopped run as still in progress and waited for it. The prompt
-alone did not change that on Claude Code, so `check_run`, `check_status`, and
-`check_list` also name the runs whose result authority a Stop retired under
-`stopped_runs` (`checks::owner::retired_runs`), with a note that no result
-follows.
-
-One Rust runner serves the automatic gate and `check_run`. Ordinary completion and successful goal completion enter the gate, while intermediate goal turns, questions, approvals, cancellation, and active children do not. The gate defaults to `after_queue`, which checks the entire queued batch, and `/config` can select `between_work`. Automatic completion checks are off until the user enables them. The broker checks that setting before capture, admission, revalidation, and result-driven retries. A check already running may finish, but disabling automatic checks prevents another run or repair from being scheduled.
-
-Checks run serially. Command checks use the shell selected in `/config`; script adapters use their fixed argv and receive a protocol request on stdin. Admission derives command purpose from the custom runner's `prepare` flag or the explicitly requested adapter operation. `CheckConfig::order_preparing` runs that request's preparation commands and their prerequisites first, then orders typecheck, test, read-only format, lint, build, and custom, breaking ties by check ID. Explicit dependencies take precedence. Dependency-only adapters remain read-only, and an apply batch rejects implicit custom preparation. Independent checks continue after a verification failure; dependents of a failed prerequisite are skipped, and an apply batch stops after a selected prerequisite or fix fails.
-
-`CheckEvidence` lets the gate reuse a command result only when context, resolved inputs, execution contract, helper content, and workspace are all unchanged. Script-adapter results do not reuse earlier runs: their fixed argv does not identify downstream tools invoked inside the script. They still satisfy the gate for the snapshot they actually checked. Cancellation suppression compares captured inputs separately, so unchanged cancelled work remains blocked instead of automatically restarting. Explicit runs always execute.
-
-## Failure and repair
-
-Ordinary completion-check failures go to a repair exchange owned by the original request. Repeated failures with unchanged inputs stop repair, and cancelled work with unchanged inputs becomes Blocked instead of retrying. Source changes during the gate invalidate it. A direct prompt uses normal steering or starts a foreground turn while the session check owner collects the run. Prompt preparation collects the prior provider invocation independently of check processes. Queued drafts and task continuations wait for checks. The session owner admits `check_cancel` from the current invocation against the active run ID, including a run requested by an earlier turn. Task verification retains its task permit and revalidates the evidence when it commits. Automatic completion hands its captured exchange and check work to the session owner so foreground settlement can finish.
-
-Accepted plan execution owns a separate Check phase. Verify instructions derive from `PlanExecutionRecord::passed_check_commands`, the selected commands of the revision's passing run, which is also the source of citable `Harness check` evidence. When the plan requests no checks or executable cases, that list is empty: the prompt says that Harness ran no automated check commands and directs the model to `check_definition_list` and `check_run`, and the completed run reads `No automatic checks ran` instead of a vacuous `0/0 passed`. A failed or blocked run that started no command names its cause instead, such as `Checks · failed · planned test resolution has not completed`, and lists its selected checks as skipped under that heading. The attempt published before the initial scan holds `ChangeInventory::Pending`, so its commands read as queued rather than as configuration errors, and an interrupt during the scan retains them unstarted. The run belongs to the exchange whose turn requested Check, so a chat exchange sent while Check waits never receives its results, and a run that completes the plan leaves one `◇ Plan complete` row in that exchange: the execution's `Completed` lifecycle event, which `ExchangeLayout` places after the exchange's response. The run record carries no completion row of its own. A plan revision accepted while the execution runs keeps the Execute task, so its acceptance commits no `Approved plan entered execution` row; the revision's lifecycle rows record it inside the exchange. The model may request read-only checks in Verify and explicit fixes in Resolve. `checks::model_check_operations` rejects both during Implement, Check, check setup, and while delegated agents run; the repository reservation supplies exclusion at launch. Actionable command, configuration, and execution errors retain their individual diagnostics and enter Resolve, and a failed formatter's finding names each unformatted or failed file from its adapter result, since an adapter's saved command output is often empty; they do not leave an otherwise runnable task suspended in Check. Its durable local reservation survives newer chat exchanges, and explicit resume in Check schedules local work without a provider prompt. Goal retains only its Work phase; this execution state machine adds no Goal check phase.
-
-## Agent tools
-
-`CheckSupervisor` owns publication. A `check_run` admitted by the session owner outlives the provider turn that requested it, so the owner replaces that turn's update sink with an owner-lifetime publication stream before launch. Progress, results, and configuration errors therefore reach Neovim after the turn ends. The check request and the turn's observation travel on separate channels, so admission accepts a request whose scope matches either the foreground transaction's dispatched invocation or the observed steering scope.
-
-Agents use `check_status` (with `wait_ms` up to 60 seconds), `check_list`, paged `check_detail`, `check_definition_list`, and `check_definition_details`. Task-level overrides from `/checks` persist per task without editing project defaults.
-
-`ProviderBridge::prepare_dispatch` binds check tools to each dispatched invocation, including successors that continue the same exchange. Each binding keeps its own immutable invocation identity and authorization event sink. The bindings share the foreground owner's revocation lease and lifecycle publication destination, so retiring the foreground revokes every binding while delayed predecessor callbacks retain their original identity and remain subject to stale-scope rejection.
-
-Check history and plan documents load only at their current versions, `CHECK_HISTORY_VERSION` in `checks/supervisor.rs` and `PLAN_SCHEMA_VERSION` in `plan/document.rs`.
+A command's exit records an outcome even when the process fails. A progress
+sink is always available, but a check is not required to publish updates.
+Only the builtin supplies observed test case outcomes. Failed case identities
+belong to the originating check. A missing report is not an empty suite.
+The check history and plan snapshots share the host's versioned state directory.
 
 A torn run record would otherwise block resume, preview, and fork of its whole session, because `CheckSupervisor::open` runs during broker initialization. `write_record` therefore syncs each replacement before renaming it into place, and `saved_history` skips a record it cannot read or decode, logs `checks.history_skipped` with its path, and leaves the file for inspection. The persistence worker in `checks/publication.rs` keeps writing after a failed progress write, because every write replaces the whole record; only a failure of the terminal snapshot turns the run into `ExecutionError`, and `run_admitted` saves that snapshot before publishing the terminal state, so the editor sees one outcome.
