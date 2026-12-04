@@ -33,8 +33,6 @@ pub struct Definition {
     name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     directory: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ignore: Option<bool>,
     #[serde(flatten)]
     backend: Backend,
 }
@@ -51,18 +49,11 @@ enum Backend {
 struct RawDefinition {
     name: String,
     directory: Option<String>,
-    /// Omit this definition from the agent catalog and execution.
-    #[serde(default, deserialize_with = "present_boolean")]
-    #[schemars(with = "bool", default)]
-    ignore: Option<bool>,
+    #[serde(rename = "ignore", default)]
+    #[schemars(skip)]
+    _legacy_ignore: Option<serde_json::Value>,
     command: Option<Command>,
     builtin: Option<Builtin>,
-}
-
-fn present_boolean<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<bool>, D::Error> {
-    bool::deserialize(deserializer).map(Some)
 }
 
 impl<'de> Deserialize<'de> for Definition {
@@ -157,7 +148,7 @@ impl TryFrom<RawDefinition> for Definition {
         let RawDefinition {
             name,
             directory,
-            ignore,
+            _legacy_ignore: _,
             command,
             builtin,
         } = raw;
@@ -182,7 +173,6 @@ impl TryFrom<RawDefinition> for Definition {
         Ok(Self {
             name,
             directory,
-            ignore,
             backend,
         })
     }
@@ -327,11 +317,6 @@ impl Definition {
     /// Get the check's configuration identity.
     pub fn name(&self) -> &str {
         &self.name
-    }
-
-    /// Check whether this definition is unavailable to agents and plan execution.
-    pub(super) fn ignored(&self) -> bool {
-        self.ignore == Some(true)
     }
 
     /// Get the configured working directory relative to the repository.

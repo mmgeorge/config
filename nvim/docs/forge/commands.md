@@ -13,6 +13,27 @@ command or a provider request.
 
 Claude, Copilot, and Codex conversations show `Instruction · <path>` rows beside skill reads. Selecting a row opens its full source path. The first exchange includes confirmed startup instructions; later rows report native loads or successful explicit instruction-file reads. Conditional Copilot rules appear when their bodies load, and repeated reports of the same path within a turn produce one row. Codex's unreported internal reloads and Antigravity instruction tracking are not displayed.
 
+In a Copilot conversation, `/instructions` lists discovered sources. A filled
+circle means the file is eligible to load. An empty circle means your saved
+preference for this worktree excludes it. The picker does not report whether
+a rule has loaded.
+Press Enter to open the selected file or Space to toggle its saved exclusion.
+The change applies on the next Copilot open or resume, without interrupting
+the current session. Other providers report that the command is unsupported.
+
+For Copilot, an optional `.forge/config.toml` adds instruction directories.
+Without the file, Copilot uses its normal discovery locations.
+
+```toml
+[providers.copilot.instructions]
+include = ["../.github/instructions/"]
+```
+
+Each `include` entry names a directory of Copilot-native instructions. Forge
+resolves relative entries from the real config file, including through a
+linked `.forge` directory. A picker toggle writes to `settings.db`, not the
+TOML. Worktrees can share discovery roots without sharing exclusions.
+
 ## Harness inspection
 
 Run `/activate` in a Harness composer to select that session across the current
@@ -1575,7 +1596,7 @@ Restart recovery suspends unfinished delivery and reconciles provider evidence;
 it does not automatically duplicate an uncertain send.
 
 `/checks` opens project checks. `Space` toggles whether agents can use the
-selected check and saves the change to `.forge/checks.json`. `●` means available and
+selected check and saves the worktree preference in `settings.db`. `●` means available and
 `○` means ignored. `Tab` expands or collapses details, and `J` asks before
 deleting the selected check. These keys appear in the quick-help footer.
 `/checks edit on` and

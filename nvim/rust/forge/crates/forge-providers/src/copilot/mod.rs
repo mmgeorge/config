@@ -30,6 +30,7 @@ mod turn;
 
 mod compaction_metrics;
 mod tool_semantics;
+mod workspace_config;
 
 #[cfg(test)]
 mod test_peer;

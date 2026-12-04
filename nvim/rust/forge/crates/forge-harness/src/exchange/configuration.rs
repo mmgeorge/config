@@ -85,9 +85,11 @@ fn commit_configuration(
                     .load_session(services.observer.session_id())
                     .map_err(ConfigurationCommitError::Session)?
                     .ok_or(ConfigurationCommitError::MissingSession)?;
-                let configuration =
-                    crate::checks::ConfigSnapshot::load(std::path::Path::new(&session.workspace))
-                        .map_err(ConfigurationCommitError::CheckPolicy)?;
+                let configuration = crate::checks::ConfigSnapshot::load_effective(
+                    std::path::Path::new(&session.workspace),
+                    &services.root,
+                )
+                .map_err(ConfigurationCommitError::CheckPolicy)?;
                 if configuration.digest != selection.configuration() {
                     return Err(ConfigurationCommitError::Rejected(
                         ConfigurationRejection::CheckDefinitionsChanged,

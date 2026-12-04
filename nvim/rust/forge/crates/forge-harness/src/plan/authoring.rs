@@ -40,6 +40,11 @@ pub(crate) struct PlanAuthoringScope {
 }
 
 impl PlanAuthoringScope {
+    /// Get the data root for check selection during plan validation.
+    pub(crate) fn settings_root(&self) -> &Path {
+        self.files.settings_root()
+    }
+
     /// Get the plan this scope authorizes.
     pub(crate) fn plan_id(&self) -> &str {
         &self.plan_id

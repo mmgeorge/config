@@ -1455,6 +1455,152 @@ mod tests {
         writer.flush().await.unwrap();
     }
 
+    /// Apply workspace-selected instruction sources before publishing a new or resumed session.
+    #[tokio::test]
+    async fn workspace_instruction_options_apply_on_create_and_resume() {
+        use serde_json::json;
+
+        for resumed in [false, true] {
+            let fixture = tempfile::tempdir().unwrap();
+            let workspace = fixture.path().join("checkout");
+            let config = workspace.join(".forge");
+            let shared = fixture.path().join("shared/.github/instructions");
+            std::fs::create_dir_all(&config).unwrap();
+            std::fs::create_dir_all(&shared).unwrap();
+            std::fs::write(
+                config.join("config.toml"),
+                r#"
+[providers.copilot.instructions]
+include = ["../../shared/.github/instructions"]
+"#,
+            )
+            .unwrap();
+            let shared = dunce::canonicalize(shared).unwrap();
+            let (client_write, mut peer_read) = tokio::io::duplex(1 << 20);
+            let (mut peer_write, client_read) = tokio::io::duplex(1 << 20);
+            let client = CopilotClient::new(
+                github_copilot_sdk::Client::from_streams(
+                    client_read,
+                    client_write,
+                    workspace.clone(),
+                )
+                .unwrap(),
+                None,
+            );
+            let peer = tokio::spawn(async move {
+                let discovery = read_frame(&mut peer_read).await;
+                assert_eq!(discovery["method"], "mcp.discover");
+                reply_frame(&mut peer_write, &discovery, json!({"servers":[]})).await;
+
+                let open = read_frame(&mut peer_read).await;
+                let method = if resumed {
+                    "session.resume"
+                } else {
+                    "session.create"
+                };
+                assert_eq!(open["method"], method);
+                assert_eq!(open["params"]["instructionDirectories"], json!([shared]));
+                assert_eq!(open["params"]["enableOnDemandInstructionDiscovery"], true);
+                let id = &open["params"]["sessionId"];
+                reply_frame(&mut peer_write, &open, json!({"sessionId":id})).await;
+
+                let discovery = loop {
+                    let request = read_frame(&mut peer_read).await;
+                    match request["method"].as_str().unwrap() {
+                        "session.skills.reload" => {
+                            reply_frame(&mut peer_write, &request, json!({})).await;
+                        }
+                        "session.instructions.getSources" => break request,
+                        method => panic!("unexpected instruction setup request: {method}"),
+                    }
+                };
+                let sources = [
+                    (
+                        "root",
+                        ".github/copilot-instructions.md".into(),
+                        json!(null),
+                    ),
+                    (
+                        "scoped",
+                        ".github/instructions/nested/code.instructions.md".into(),
+                        json!(["**/*.ts"]),
+                    ),
+                    (
+                        "top",
+                        ".github/instructions/general.instructions.md".into(),
+                        json!(null),
+                    ),
+                    (
+                        "shared",
+                        shared
+                            .join("general.instructions.md")
+                            .to_string_lossy()
+                            .into_owned(),
+                        json!(null),
+                    ),
+                    ("agents", "AGENTS.md".into(), json!(null)),
+                ]
+                .map(|(id, path, apply_to)| {
+                    json!({
+                        "id": id, "sourcePath": path, "label": id, "location": "repository",
+                        "type": "path-specific", "content": "", "applyTo": apply_to
+                    })
+                });
+                reply_frame(&mut peer_write, &discovery, json!({"sources":sources})).await;
+
+                let update = read_frame(&mut peer_read).await;
+                assert_eq!(update["method"], "session.options.update");
+                assert_eq!(
+                    update["params"]["disabledInstructionSources"],
+                    json!(["root", "top"])
+                );
+                reply_frame(&mut peer_write, &update, json!({"success":true})).await;
+                let detach = read_frame(&mut peer_read).await;
+                assert_eq!(detach["method"], "session.detach");
+                reply_frame(&mut peer_write, &detach, json!({"success":true})).await;
+            });
+            let session = super::super::session::open(
+                &client,
+                SessionOptions {
+                    isolated_text: false,
+                    session_id: resumed.then(|| "saved-session".to_owned()),
+                    model: None,
+                    reasoning_effort: None,
+                    context_tier: None,
+                    workspace: workspace.clone(),
+                    system_message: String::new(),
+                    resources: super::super::session::SessionResources {
+                        excluded_instructions: [
+                            ".github/copilot-instructions.md",
+                            ".github/instructions/general.instructions.md",
+                        ]
+                        .into_iter()
+                        .map(|path| {
+                            dunce::canonicalize(&workspace)
+                                .unwrap()
+                                .join(path)
+                                .to_string_lossy()
+                                .into_owned()
+                        })
+                        .collect(),
+                        ..Default::default()
+                    },
+                    tools: Vec::new(),
+                    native_callbacks: None,
+                },
+                Arc::new(Host),
+                Arc::new(Host),
+                Arc::new(Trace),
+                "workspace-instructions",
+            )
+            .await
+            .unwrap();
+            assert!(!session.disabled_instruction_sources.contains("scoped"));
+            session.disconnect().await.unwrap();
+            peer.await.unwrap();
+        }
+    }
+
     /// Exclude inherited servers before create/resume while retaining explicitly selected servers.
     #[tokio::test]
     async fn inherited_mcp_is_disabled_before_create_and_resume() {
@@ -1504,6 +1650,7 @@ mod tests {
                             };
                             assert_eq!(create["params"]["disabledMcpServers"], expected);
                             assert_eq!(create["params"]["enableConfigDiscovery"], false);
+                            assert!(create["params"].get("instructionDirectories").is_none());
                             let id = create["params"]["sessionId"].as_str().unwrap();
                             reply_frame(
                                 &mut peer_write,
@@ -1557,6 +1704,7 @@ mod tests {
                                 system_message: String::new(),
                                 resources: super::super::session::SessionResources {
                                     skill_directories: Vec::new(),
+                                    excluded_instructions: Default::default(),
                                     selected_mcp: if selected {
                                         vec!["selected".to_owned()]
                                     } else {

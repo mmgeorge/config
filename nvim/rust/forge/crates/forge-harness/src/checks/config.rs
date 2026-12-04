@@ -444,7 +444,11 @@ impl ConfigSnapshot {
         }
         let Self {
             digest,
-            config: CheckConfig { version, definitions },
+            config:
+                CheckConfig {
+                    version,
+                    definitions,
+                },
             helper_digest,
             explicit,
         } = self;
@@ -465,16 +469,31 @@ impl ConfigSnapshot {
         Self::from_definitions(workspace, &super::explicit::definitions(&document)?)
     }
 
-    /// Capture executable definitions, excluding those ignored in project settings.
+    /// Load executable definitions and omit checks excluded by workspace preferences.
+    pub(crate) fn load_effective(workspace: &Path, data_root: &Path) -> Result<Self> {
+        let mut snapshot = Self::load(workspace)?;
+        snapshot.exclude_checks(
+            &crate::storage::preferences::WorkspaceExclusion::Check.load(data_root, workspace)?,
+        );
+        Ok(snapshot)
+    }
+
+    /// Filter selection without changing the authored configuration identity.
+    pub(super) fn exclude_checks(&mut self, ignored: &BTreeSet<String>) {
+        self.config
+            .definitions
+            .retain(|definition| !ignored.contains(&definition.id));
+        if let Some(explicit) = &mut self.explicit {
+            explicit.retain(|definition| !ignored.contains(definition.name()));
+        }
+    }
+
+    /// Capture authored definitions and helper identities.
     pub(super) fn from_definitions(
         workspace: &Path,
         definitions: &[super::explicit::Definition],
     ) -> Result<Self> {
-        let explicit: Vec<_> = definitions
-            .iter()
-            .filter(|definition| !definition.ignored())
-            .cloned()
-            .collect();
+        let explicit = definitions.to_vec();
         let mut definitions: Vec<_> = explicit
             .iter()
             .map(super::explicit::Definition::supervisor_definition)

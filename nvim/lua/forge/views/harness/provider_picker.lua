@@ -1,4 +1,5 @@
 local notifications = require("forge.infra.notifications")
+local client = require("forge.client")
 local picker = require("forge.views.picker")
 local provider_catalog = require("forge.views.harness.provider_catalog")
 local spinner = require("forge.render.spinner")
@@ -7,6 +8,19 @@ local M = {}
 local owner = "harness-provider-catalog"
 local mcp_generation = 0
 local skills_generation = 0
+local instructions_generation = 0
+
+---@class ForgeInstructionSource
+---@field id string
+---@field path string
+---@field display_path string
+---@field excluded boolean
+
+---@class ForgeInstructionPickerOptions
+---@field host? {window_list: integer[], control_win: integer}
+---@field session_id string
+---@field is_current fun(): boolean
+---@field open_source fun(path: string)
 
 ---@alias ForgeResourceScope "global"|"workspace"
 
@@ -112,6 +126,93 @@ local function resource_actions(options, kind, toggle, details, on_saved)
     }
   end
   return action_list
+end
+
+---Show discovered sources and edit saved exclusions without changing the open binding.
+---@param options ForgeInstructionPickerOptions
+function M.open_instructions(options)
+  instructions_generation = instructions_generation + 1
+  local owner = owner .. "-instructions-" .. instructions_generation
+  ---@type ForgeInstructionSource[]
+  local sources = {}
+  local pending, saved = true, false
+
+  local function is_current()
+    return picker.is_open(owner) and options.is_current()
+  end
+
+  local refresh
+  local function spec()
+    local option_list = {}
+    for _, source in ipairs(sources) do
+      option_list[#option_list + 1] = {
+        id = source.id,
+        label = (source.excluded and "○  " or "●  ") .. source.display_path,
+        value = source,
+      }
+    end
+    return {
+      owner = owner,
+      host = options.host,
+      page_list = { {
+        id = "provider-instructions",
+        title = "Instructions",
+        subtitle = saved and "Changes apply when Copilot opens or resumes" or nil,
+        option_list = option_list,
+        empty_text = pending and "Loading instructions..." or "Copilot reported no instruction sources.",
+      } },
+      action_list = { {
+        id = "toggle-instruction",
+        command = "toggle_field",
+        label = "toggle",
+        desc = "Toggle the saved instruction exclusion",
+        show_hint = true,
+        callback = function(context)
+          local source = context.option and context.option.value
+          if not source or pending or not is_current() then return end
+          pending = true
+          client.request({
+            session_id = options.session_id,
+            method = "session.provider.instructions.set",
+            params = { id = source.id, excluded = not source.excluded },
+          }, function(result, failure)
+            if not is_current() then return end
+            pending = false
+            if failure then
+              notifications.error(failure, "Harness instructions")
+              return
+            end
+            sources, saved = result, true
+            refresh()
+          end)
+        end,
+      } },
+      on_confirm = function(result)
+        local source = result.option and result.option.value
+        if not source or not is_current() then return false end
+        vim.schedule(function()
+          if options.is_current() then options.open_source(source.path) end
+        end)
+      end,
+    }
+  end
+  refresh = function() picker.update(spec()) end
+  picker.open(spec())
+  client.request({
+    session_id = options.session_id,
+    method = "session.provider.instructions.list",
+    params = {},
+  }, function(result, failure)
+    if not is_current() then return end
+    pending = false
+    if failure then
+      picker.close()
+      notifications.error(failure, "Harness instructions")
+      return
+    end
+    sources = result
+    refresh()
+  end)
 end
 
 ---@param options table

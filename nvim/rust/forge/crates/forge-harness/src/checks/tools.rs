@@ -1,5 +1,6 @@
 use super::{CHECK_CONFIG_PATH, CheckSupervisor, ConfigSnapshot, RunRequest};
 use crate::provider::ScopeOwner;
+use crate::storage::preferences::WorkspaceExclusion;
 use crate::{
     provider::{HarnessEventSink, PromptMode},
     session::{ApprovalMode, CheckShell},
@@ -62,8 +63,6 @@ enum DefinitionEdit {
 pub(crate) enum UserDefinitionChange {
     /// Remove the selected definition.
     Delete,
-    /// Set the selected definition's availability flag.
-    SetIgnore(bool),
 }
 
 /// Restricts provider check tools to one authenticated root interaction and captured task.
@@ -166,6 +165,11 @@ impl Drop for CheckToolLease {
 }
 
 impl CheckToolScope {
+    /// Get the data root for workspace check preferences.
+    pub(crate) fn settings_root(&self) -> &std::path::Path {
+        &self.runner.data_root
+    }
+
     /// Bind immutable invocation authority while retaining the foreground owner's revocation lease.
     pub(crate) fn bind_invocation(
         &self,
@@ -257,7 +261,11 @@ impl CheckToolScope {
         (Arc::clone(&scope), CheckToolLease(scope))
     }
 
-    pub(crate) async fn invoke(&self, name: &str, arguments: impl std::borrow::Borrow<Value>) -> Result<String> {
+    pub(crate) async fn invoke(
+        &self,
+        name: &str,
+        arguments: impl std::borrow::Borrow<Value>,
+    ) -> Result<String> {
         self.invoke_inner(name, arguments.borrow(), None).await
     }
 
@@ -268,7 +276,8 @@ impl CheckToolScope {
         arguments: impl std::borrow::Borrow<Value>,
         identity: forge_provider_api::control::ToolCallId,
     ) -> Result<String> {
-        self.invoke_inner(name, arguments.borrow(), Some(identity)).await
+        self.invoke_inner(name, arguments.borrow(), Some(identity))
+            .await
     }
 
     async fn invoke_inner(
@@ -295,10 +304,11 @@ impl CheckToolScope {
         );
         let document = super::config::read_document(&self.runner.workspace)?;
         let definitions = super::explicit::definitions(&document)?;
+        let ignored = self.runner.ignored_checks()?;
         let available = || {
             definitions
                 .iter()
-                .filter(|definition| !definition.ignored())
+                .filter(|definition| !ignored.contains(definition.name()))
         };
         let result = match name {
             "check_definition_list" => {
@@ -332,10 +342,10 @@ impl CheckToolScope {
                     "check setup cannot race active agents"
                 );
                 let request = ConfigureChecks::deserialize(arguments)?;
-                let review = request.review(&self.runner.workspace)?;
+                let review = request.review(&self.runner.workspace, &ignored)?;
                 let original = super::config::read_document(&self.runner.workspace)?;
                 let proposed = serde_json::to_value(&request.config)?;
-                let visible = visible_checks(&original["checks"]);
+                let visible = visible_checks(&original["checks"], &ignored);
                 let before = definitions_by_name(&visible);
                 let after = definitions_by_name(&proposed);
                 let names: std::collections::BTreeSet<_> =
@@ -552,14 +562,18 @@ impl CheckToolScope {
 }
 
 impl ConfigureChecks {
-    fn review(&self, workspace: &std::path::Path) -> Result<String> {
+    fn review(
+        &self,
+        workspace: &std::path::Path,
+        ignored: &std::collections::BTreeSet<String>,
+    ) -> Result<String> {
         let document = super::config::read_document(workspace)?;
         ensure!(
             crate::plan::digest(&serde_json::to_vec(&document)?) == self.expected_revision,
             "{CHECK_CONFIG_PATH} configuration changed since setup began"
         );
-        self.replacement(&document["checks"])?;
-        let before = serde_json::to_string_pretty(&visible_checks(&document["checks"]))?;
+        self.replacement(&document["checks"], ignored)?;
+        let before = serde_json::to_string_pretty(&visible_checks(&document["checks"], ignored))?;
         let after = serde_json::to_string_pretty(&self.config)?;
         let mut detail = String::from(
             "Approve these project check changes and managed helper updates. No checks will run.\n\n",
@@ -621,25 +635,27 @@ impl ConfigureChecks {
     }
 
     /// Preserve user-ignored entries when a model replaces the visible definitions.
-    fn replacement(&self, original: &Value) -> Result<Value> {
+    fn replacement(
+        &self,
+        original: &Value,
+        ignored: &std::collections::BTreeSet<String>,
+    ) -> Result<Value> {
         ensure!(
-            self.config.iter().all(|definition| !definition.ignored()),
-            "Use /checks to ignore checks"
+            self.config
+                .iter()
+                .all(|definition| !ignored.contains(definition.name())),
+            "check name is reserved by an ignored definition"
         );
         let Value::Array(mut replacement) = serde_json::to_value(&self.config)? else {
             unreachable!("check definitions serialize as a list");
         };
         if let Some(entries) = original.as_array() {
             for (index, entry) in entries.iter().enumerate() {
-                if entry["ignore"] == true {
-                    if self
-                        .config
-                        .iter()
-                        .any(|definition| entry["name"] == definition.name())
-                    {
-                        anyhow::bail!("check name is reserved by an ignored definition");
-                    }
-                    replacement.insert(index.min(replacement.len()), entry.clone());
+                if entry["name"]
+                    .as_str()
+                    .is_some_and(|name| ignored.contains(name))
+                {
+                    replacement.insert(index.min(replacement.len()), without_legacy_ignore(entry));
                 }
             }
         }
@@ -649,17 +665,29 @@ impl ConfigureChecks {
     }
 }
 
-fn visible_checks(checks: &Value) -> Value {
+fn visible_checks(checks: &Value, ignored: &std::collections::BTreeSet<String>) -> Value {
     match checks {
         Value::Array(entries) => Value::Array(
             entries
                 .iter()
-                .filter(|entry| entry["ignore"] != true)
-                .cloned()
+                .filter(|entry| {
+                    !entry["name"]
+                        .as_str()
+                        .is_some_and(|name| ignored.contains(name))
+                })
+                .map(without_legacy_ignore)
                 .collect(),
         ),
         _ => checks.clone(),
     }
+}
+
+fn without_legacy_ignore(entry: &Value) -> Value {
+    let mut entry = entry.clone();
+    if let Some(fields) = entry.as_object_mut() {
+        fields.remove("ignore");
+    }
+    entry
 }
 
 fn definitions_by_name(checks: &Value) -> BTreeMap<&str, &Value> {
@@ -672,14 +700,29 @@ fn definitions_by_name(checks: &Value) -> BTreeMap<&str, &Value> {
 }
 
 impl CheckSupervisor {
+    /// Get check names hidden by this worktree's personal preferences.
+    fn ignored_checks(&self) -> Result<std::collections::BTreeSet<String>> {
+        WorkspaceExclusion::Check.load(&self.data_root, &self.workspace)
+    }
+
     /// Projects saved configuration, task controls, and history without inventing defaults.
     pub(crate) fn catalog(&self, task_id: Option<&str>) -> Result<Value> {
         let document = super::config::read_document(&self.workspace)?;
         let revision = crate::plan::digest(&serde_json::to_vec(&document)?);
         let overrides = self.overrides(task_id)?;
         let changes = self.changes.files()?;
+        let ignored = self.ignored_checks()?;
         let snapshot = super::explicit::definitions(&document).and_then(|definitions| {
-            let snapshot = ConfigSnapshot::from_definitions(&self.workspace, &definitions)?;
+            let mut snapshot = ConfigSnapshot::from_definitions(&self.workspace, &definitions)?;
+            snapshot.exclude_checks(&ignored);
+            let definitions = definitions
+                .iter()
+                .map(|definition| {
+                    let mut row = serde_json::to_value(definition)?;
+                    row["ignore"] = json!(ignored.contains(definition.name()));
+                    Ok(row)
+                })
+                .collect::<Result<Vec<_>>>()?;
             Ok((snapshot, definitions))
         });
         let configured = document.get("checks").is_some();
@@ -724,7 +767,7 @@ impl CheckSupervisor {
             self.active()?.is_none(),
             "check settings cannot change while a run is active"
         );
-        let snapshot = ConfigSnapshot::load(&self.workspace)?;
+        let snapshot = ConfigSnapshot::load_effective(&self.workspace, &self.data_root)?;
         for id in overrides
             .enabled
             .keys()
@@ -759,7 +802,7 @@ impl CheckSupervisor {
         shell: CheckShell,
         trigger: String,
     ) -> Result<super::model::PreparedCheckRun> {
-        let mut snapshot = ConfigSnapshot::load(&self.workspace)?;
+        let mut snapshot = ConfigSnapshot::load_effective(&self.workspace, &self.data_root)?;
         if snapshot.explicit.is_some() {
             return self.prepare_plan(
                 snapshot,
@@ -832,7 +875,6 @@ impl CheckSupervisor {
         sink: Option<&crate::broker::publication::SessionUpdateSink>,
     ) -> Result<Value> {
         let reservation = match change {
-            UserDefinitionChange::SetIgnore(_) => None,
             UserDefinitionChange::Delete => Some(super::CheckReservation::acquire(
                 &self.data_root,
                 &self.workspace,
@@ -859,28 +901,29 @@ impl CheckSupervisor {
     }
 
     /// Apply a check picker toggle without waiting for provider or check execution.
-    pub(crate) async fn set_definition_ignore(
-        &self,
-        params: Value,
-        sink: &crate::broker::publication::SessionUpdateSink,
-    ) -> Result<Value> {
-        let text = |name| {
-            params[name]
-                .as_str()
-                .filter(|value| !value.trim().is_empty())
-                .map(str::to_owned)
-                .with_context(|| format!("{name} must be a nonempty string"))
-        };
+    pub(crate) fn set_definition_ignore(&self, params: Value) -> Result<Value> {
+        let check_id = params["check_id"]
+            .as_str()
+            .context("check_id must be a string")?;
+        let expected = params["expected_revision"]
+            .as_str()
+            .context("expected_revision must be a string")?;
         let ignore = params["ignore"]
             .as_bool()
             .context("ignore must be a boolean")?;
-        self.edit_definition(
-            text("check_id")?,
-            text("expected_revision")?,
-            UserDefinitionChange::SetIgnore(ignore),
-            Some(sink),
-        )
-        .await
+        let document = super::config::read_document(&self.workspace)?;
+        ensure!(
+            crate::plan::digest(&serde_json::to_vec(&document)?) == expected,
+            "{CHECK_CONFIG_PATH} configuration changed since it was loaded"
+        );
+        ensure!(
+            super::explicit::definitions(&document)?
+                .iter()
+                .any(|definition| definition.name() == check_id),
+            "unknown check: {check_id}"
+        );
+        WorkspaceExclusion::Check.set(&self.data_root, &self.workspace, check_id, ignore)?;
+        self.catalog(None)
     }
 
     async fn publish_definitions(
@@ -901,18 +944,10 @@ impl CheckSupervisor {
         );
         crate::storage::writer::HistoryWriter::lease_for(&self.data_root)?
             .validate_timeline_owner(&owner)?;
-        if !matches!(
-            &edit,
-            DefinitionEdit::EditOne {
-                change: UserDefinitionChange::SetIgnore(_),
-                ..
-            }
-        ) {
-            ensure!(
-                self.active()?.is_none(),
-                "check setup cannot change an active run"
-            );
-        }
+        ensure!(
+            self.active()?.is_none(),
+            "check setup cannot change an active run"
+        );
         let config_lock = crate::repository_access::lock_check_config(&self.workspace)?;
         let destination = self.workspace.join(CHECK_CONFIG_PATH);
         super::config::reject_links(&self.workspace, &destination)
@@ -931,7 +966,7 @@ impl CheckSupervisor {
         let mut document = original.clone();
         let (definition_count, captured_helpers) = match edit {
             DefinitionEdit::Replace(request) => {
-                let checks = request.replacement(&document["checks"])?;
+                let checks = request.replacement(&document["checks"], &self.ignored_checks()?)?;
                 let definition_count = checks.as_array().map_or(0, Vec::len);
                 document["checks"] = checks;
                 (definition_count, request.helpers)
@@ -951,9 +986,6 @@ impl CheckSupervisor {
                 match change {
                     UserDefinitionChange::Delete => {
                         checks.remove(index);
-                    }
-                    UserDefinitionChange::SetIgnore(ignore) => {
-                        checks[index]["ignore"] = json!(ignore)
                     }
                 }
                 (checks.len(), Vec::new())
@@ -1069,7 +1101,7 @@ impl CheckSupervisor {
             None => publication()?,
         }
         drop(config_lock);
-        let snapshot = ConfigSnapshot::load(&self.workspace)?;
+        let snapshot = ConfigSnapshot::load_effective(&self.workspace, &self.data_root)?;
         let mut run = self.prepare(
             snapshot,
             super::CheckAdmission {
@@ -1120,11 +1152,15 @@ mod review_tests {
                 helpers: Vec::new(),
             })
         };
-        assert_eq!(visible_checks(&original), json!([original[0]]));
-        let replacement = config("new")?.replacement(&original)?;
+        let ignored = std::collections::BTreeSet::from(["hidden".into()]);
+        assert_eq!(visible_checks(&original, &ignored), json!([original[0]]));
+        let replacement = config("new")?.replacement(&original, &ignored)?;
         assert_eq!(replacement[0]["name"], "new");
-        assert_eq!(replacement[1], original[1]);
-        assert!(config("hidden")?.replacement(&original).is_err());
+        assert_eq!(
+            replacement[1],
+            json!({"name":"hidden","builtin":"rust-nextest"})
+        );
+        assert!(config("hidden")?.replacement(&original, &ignored).is_err());
         Ok(())
     }
 
@@ -1151,7 +1187,7 @@ mod review_tests {
                 expected_digest: None,
             }],
         };
-        let detail = request.review(workspace.path())?;
+        let detail = request.review(workspace.path(), &Default::default())?;
         assert!(detail.contains("Raw configuration diff"));
         assert!(detail.contains("--partition"));
         assert!(detail.contains(".forge/checks/example.nu"));
@@ -1162,7 +1198,7 @@ mod review_tests {
         assert!(!workspace.path().join(".forge/checks/example.nu").exists());
         let mut stale = request;
         stale.expected_revision = "stale".into();
-        assert!(stale.review(workspace.path()).is_err());
+        assert!(stale.review(workspace.path(), &Default::default()).is_err());
         Ok(())
     }
 }

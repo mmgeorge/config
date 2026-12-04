@@ -73,13 +73,12 @@ The live row shows the requested scope while the adapter builds or discovers tes
 
 The `checks` list preserves definition order. Each name is unique. Set
 `directory` relative to the repository root or omit it to use the root.
-Set `"ignore": true` on a check to hide it from the agent's check catalog and
-exclude it from plan selection and execution. Omit `ignore` or set it to `false`
-to make the check available. `/checks` still lists ignored definitions. Press
-`Space` on a row to write the opposite value directly to `.forge/checks.json`, without
-deleting the check or enabling `/checks edit on`. You can toggle it while the
-session or a check is active. Already-admitted runs continue unchanged. The
-new setting applies to subsequent agent catalog, lookup, and run requests.
+Press `Space` on a `/checks` row to hide or restore a check in the agent
+catalog, plan selection, and execution. Forge saves the preference for this
+worktree in `settings.db`. It does not edit `.forge/checks.json` or require
+`/checks edit on`. The picker still lists ignored checks. Already-admitted
+runs continue unchanged. Legacy `ignore` fields in check definitions have
+no effect.
 
 The status area shows the check name and its selector, including `all` for a
 full run and `case · N` for N selected cases. Elapsed time follows that label,

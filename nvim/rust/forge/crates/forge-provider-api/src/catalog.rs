@@ -1,5 +1,28 @@
 use serde::{Deserialize, Serialize};
 
+/// One discovered instruction and its saved workspace exclusion.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct InstructionSource {
+    /// Opaque provider identity for the discovered file.
+    pub id: String,
+    /// Absolute path for opening the source.
+    pub path: String,
+    /// Worktree-relative path when available, otherwise the absolute path.
+    pub display_path: String,
+    /// Whether workspace configuration excludes the source on the next open.
+    pub excluded: bool,
+}
+
+/// Set a single instruction's saved exclusion without reconfiguring the binding.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstructionSelection {
+    /// Identity from the binding's discovery catalog.
+    pub id: String,
+    /// Desired workspace exclusion.
+    pub excluded: bool,
+}
+
 /// Identifies the definition's scope independently of its enablement preference.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]

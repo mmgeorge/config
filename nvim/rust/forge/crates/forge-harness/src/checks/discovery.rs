@@ -24,7 +24,7 @@ impl DiscoveryInputs {
     /// Capture task enablement independently of trigger matching and reviewer exclusions.
     pub(crate) fn capture(runner: &CheckSupervisor, task_id: Option<&str>) -> Result<Self> {
         Ok(Self {
-            snapshot: ConfigSnapshot::load(&runner.workspace)?,
+            snapshot: ConfigSnapshot::load_effective(&runner.workspace, &runner.data_root)?,
             task_id: task_id.map(str::to_owned),
             overrides: runner.overrides(task_id)?,
         })
@@ -53,10 +53,10 @@ impl DiscoveryInputs {
         Ok(())
     }
 
-    /// Reject admission or results after any captured configuration or task setting changes.
+    /// Reject changed definitions, helpers, or task settings without resampling workspace ignores.
     pub(super) fn validate(&self, runner: &CheckSupervisor) -> Result<()> {
         ensure!(
-            self.snapshot == ConfigSnapshot::load(&runner.workspace)?
+            self.snapshot.digest == ConfigSnapshot::load(&runner.workspace)?.digest
                 && self.overrides == runner.overrides(self.task_id.as_deref())?,
             "check configuration, helpers, or task settings changed during discovery; discover again"
         );

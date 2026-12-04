@@ -61,9 +61,9 @@ Diagnostic timeline rows preserve one-based UTF-8 byte columns in file actions. 
 
 ## Explicit selection and execution
 
-The `/checks` ignore toggle routes directly to the check configuration writer
-without acquiring the session execution permit or a source-write reservation.
-Definition edits share a per-workspace configuration lock and validate the
+The `/checks` toggle writes a worktree-scoped preference to `settings.db`
+without acquiring the session execution permit or rewriting project files.
+Definition edits separately share a per-workspace configuration lock and validate the
 editor's revision before atomically replacing `.forge/checks.json` in the
 workspace. The reader consults the root `.forge.json` only if the dedicated
 file is missing and projects only its `checks` field. The first save of legacy
@@ -85,11 +85,11 @@ definitions, and task ownership.
 
 The agent tool and the plan checks artifact both admit `checks::explicit::Invocation`.
 The editor catalog keeps every saved definition. Agent discovery and
-`ConfigSnapshot` omit definitions with `"ignore": true`, so a request naming
-one cannot select it. Plan execution loads the current snapshot before
-admission, even when the plan selected the check earlier. The editor saves
-`ignore` through the same revision-checked configuration writer as deletion.
-Agent configuration replacements preserve ignored entries.
+effective snapshots omit definitions excluded by the workspace preference, so
+a request naming one cannot select it. Plan execution reads the current
+selection before admission, even when the plan selected the check earlier.
+Agent configuration replacements preserve ignored definitions. Legacy
+`ignore` fields do not affect selection.
 
 The validated definition selects a fixed CLI template or a builtin test adapter.
 Test command definitions advertise their own filter semantics. The nextest builtin

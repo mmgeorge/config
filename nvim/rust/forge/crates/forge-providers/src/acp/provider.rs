@@ -3110,6 +3110,7 @@ mod tests {
 
         let selection = ResourceSelection {
             skills: Vec::new(),
+            copilot_instruction_exclusions: Default::default(),
             mcp: vec![McpLaunch {
                 name: "selected".into(),
                 transport: McpTransport::Http {

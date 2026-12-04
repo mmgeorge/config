@@ -102,9 +102,10 @@ pub(super) async fn apply(
                 ConfigurationChange::CheckPreferences(patch)
             } else {
                 let snapshot = controller.observer.snapshot()?;
-                let configuration = crate::checks::ConfigSnapshot::load(std::path::Path::new(
-                    &snapshot.session.workspace,
-                ))?;
+                let configuration = crate::checks::ConfigSnapshot::load_effective(
+                    std::path::Path::new(&snapshot.session.workspace),
+                    &controller.data_root,
+                )?;
                 ConfigurationChange::CheckPreferences(CheckPreferencesUpdate::capture_overrides(
                     snapshot.session.active_task.as_ref(),
                     configuration.digest,

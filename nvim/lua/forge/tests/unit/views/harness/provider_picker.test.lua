@@ -8,6 +8,57 @@ local wait_until = dofile("nvim/lua/forge/tests/support/wait.lua")
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["instructions shows saved exclusions and toggles the selected source"] = function()
+  require("forge").setup()
+  local picker = require("forge.views.picker")
+  local picker_state = require("forge.views.picker.state")
+  local provider_picker = require("forge.views.harness.provider_picker")
+  local enabled = {
+    id = "shared", path = "/shared/general.instructions.md",
+    display_path = "/shared/general.instructions.md", excluded = false,
+  }
+  local excluded = {
+    id = "repo", path = "/checkout/.github/copilot-instructions.md",
+    display_path = ".github/copilot-instructions.md", excluded = true,
+  }
+  mock_client.respond({
+    ["session.provider.instructions.list"] = function(spec, callback)
+      eq(spec.session_id, "copilot-session")
+      callback({ enabled, excluded })
+    end,
+    ["session.provider.instructions.set"] = function(spec, callback)
+      eq(spec.session_id, "copilot-session")
+      eq(spec.params, { id = "repo", excluded = false })
+      callback({ enabled, vim.tbl_extend("force", excluded, { excluded = false }) })
+    end,
+  })
+
+  local opened
+  local win = vim.api.nvim_get_current_win()
+  provider_picker.open_instructions({
+    host = { window_list = { win }, control_win = win },
+    session_id = "copilot-session",
+    is_current = function() return true end,
+    open_source = function(path) opened = path end,
+  })
+  local instance = picker._state_for_test()
+  local page = picker_state.page(instance.state, instance.spec)
+  eq(vim.tbl_map(function(option) return option.label end, page.option_list), {
+    "●  /shared/general.instructions.md",
+    "○  .github/copilot-instructions.md",
+  })
+  eq(instance.spec.action_list[1].command, "toggle_field")
+  instance.spec.action_list[1].callback({ option = page.option_list[2] })
+  instance = picker._state_for_test()
+  page = picker_state.page(instance.state, instance.spec)
+  eq(page.option_list[2].label, "●  .github/copilot-instructions.md")
+  eq(page.subtitle, "Changes apply when Copilot opens or resumes")
+  instance.spec.on_confirm({ option = page.option_list[2] })
+  wait_until(function() return opened ~= nil end, "opening the instruction did not settle")
+  eq(opened, excluded.path)
+  picker.close(false)
+end
+
 T["provider_catalog"] = function()
   require("forge").setup()
 
@@ -238,7 +289,8 @@ T["provider_catalog"] = function()
     local timer = {}
     function timer:start(_, _, callback) self.callback = callback active_timer_set[self] = true end
     function timer:stop() active_timer_set[self] = nil end
-    function timer:close() active_timer_set[self] = nil end
+    function timer:close() self.closed = true active_timer_set[self] = nil end
+    function timer:is_closing() return self.closed == true end
     function timer:is_active() return active_timer_set[self] == true end
     return timer
   end

@@ -1,7 +1,87 @@
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
+use std::collections::BTreeSet;
 use std::path::Path;
+
+/// Workspace resource whose exclusions belong to the user rather than the project file.
+#[derive(Clone, Copy)]
+pub(crate) enum WorkspaceExclusion {
+    Check,
+    CopilotInstruction,
+}
+
+impl WorkspaceExclusion {
+    /// Get the settings record key without conflating linked worktrees.
+    fn key(self, workspace: &Path) -> String {
+        let scope = match self {
+            Self::Check => "checks",
+            Self::CopilotInstruction => "copilot-instructions",
+        };
+        let workspace = dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.to_owned());
+        format!("workspace-exclusions:{scope}:{}", workspace.display())
+    }
+
+    /// Read saved identities, defaulting to an empty selection for existing workspaces.
+    pub(crate) fn load(self, root: &Path, workspace: &Path) -> Result<BTreeSet<String>> {
+        Ok(host_get(root, &self.key(workspace))?.unwrap_or_default())
+    }
+
+    /// Update one identity without losing concurrent edits from another editor.
+    pub(crate) fn set(
+        self,
+        root: &Path,
+        workspace: &Path,
+        id: &str,
+        excluded: bool,
+    ) -> Result<BTreeSet<String>> {
+        let key = self.key(workspace);
+        let mut connection = open(root)?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut selection: BTreeSet<String> = host_get_on(&transaction, &key)?.unwrap_or_default();
+        if excluded {
+            selection.insert(id.to_owned());
+        } else {
+            selection.remove(id);
+        }
+        host_set_on(&transaction, &key, &selection)?;
+        transaction.commit()?;
+        Ok(selection)
+    }
+}
+
+#[cfg(test)]
+mod workspace_exclusion_tests {
+    use super::*;
+
+    /// Keep persisted choices isolated by worktree and resource kind.
+    #[test]
+    fn workspace_exclusions_are_persistent_and_scoped() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let first = tempfile::tempdir()?;
+        let second = tempfile::tempdir()?;
+        let instructions = WorkspaceExclusion::CopilotInstruction;
+        let checks = WorkspaceExclusion::Check;
+        let path = "/shared/rules.instructions.md";
+        assert!(instructions.load(data.path(), first.path())?.is_empty());
+        instructions.set(data.path(), first.path(), path, true)?;
+        checks.set(data.path(), first.path(), "tests", true)?;
+        assert_eq!(
+            instructions.load(data.path(), first.path())?,
+            BTreeSet::from([path.to_owned()])
+        );
+        assert!(instructions.load(data.path(), second.path())?.is_empty());
+        assert!(checks.load(data.path(), second.path())?.is_empty());
+        instructions.set(data.path(), first.path(), path, false)?;
+        assert!(instructions.load(data.path(), first.path())?.is_empty());
+        assert_eq!(
+            checks.load(data.path(), first.path())?,
+            BTreeSet::from(["tests".into()])
+        );
+        Ok(())
+    }
+}
 
 const VERSION: i64 = 2;
 const SCHEMA: &str = "
@@ -123,7 +203,14 @@ pub(crate) fn host_get<Value: serde::de::DeserializeOwned>(
     root: &Path,
     name: &str,
 ) -> Result<Option<Value>> {
-    let connection = open(root)?;
+    host_get_on(&open(root)?, name)
+}
+
+/// Read a preference on the caller's connection or transaction.
+fn host_get_on<Value: serde::de::DeserializeOwned>(
+    connection: &Connection,
+    name: &str,
+) -> Result<Option<Value>> {
     let payload: Option<String> = connection
         .query_row(
             "SELECT payload FROM host_preference WHERE name=?1",
@@ -145,7 +232,16 @@ pub(crate) fn host_set<Value: serde::Serialize>(
     name: &str,
     value: &Value,
 ) -> Result<()> {
-    open(root)?.execute("INSERT INTO host_preference VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET payload=excluded.payload", rusqlite::params![name, serde_json::to_string(value)?])?;
+    host_set_on(&open(root)?, name, value)
+}
+
+/// Write a preference within the caller's transaction when supplied.
+fn host_set_on<Value: serde::Serialize>(
+    connection: &Connection,
+    name: &str,
+    value: &Value,
+) -> Result<()> {
+    connection.execute("INSERT INTO host_preference VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET payload=excluded.payload", rusqlite::params![name, serde_json::to_string(value)?])?;
     Ok(())
 }
 

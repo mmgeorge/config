@@ -1,9 +1,12 @@
 use super::request::SdkRequest;
+use super::workspace_config::CopilotConfig;
 use anyhow::{Context, Result};
 use forge_provider_api::control::{ControlToolDefinition, ProviderTools};
 use forge_provider_api::permissions::ProviderPermissions;
 use forge_provider_api::trace::ProviderTrace;
-use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
+use forge_provider_api::{
+    ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation, SanitizedMessage,
+};
 use github_copilot_sdk::session_events::ReasoningSummary;
 use github_copilot_sdk::types::ToolSearchConfig;
 use github_copilot_sdk::{ResumeSessionConfig, SessionConfig, SessionId, SystemMessageConfig};
@@ -28,6 +31,8 @@ const EXCLUDED_NATIVE_TOOLS: &[&str] = &[
 pub struct SessionResources {
     pub skill_directories: Vec<PathBuf>,
     pub selected_mcp: Vec<String>,
+    /// Saved instruction paths to resolve for this native binding.
+    pub excluded_instructions: std::collections::BTreeSet<String>,
 }
 
 /// Prepared session settings without an SDK configuration or host workflow state.
@@ -80,6 +85,13 @@ pub async fn open(
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     // Install the subscription before native session startup and retain its cleanup owner.
     let result: Result<super::handle::CopilotSession> = async {
+        let workspace_config = if options.isolated_text {
+            CopilotConfig::default()
+        } else {
+            super::operation::wait(CopilotConfig::load(&options.workspace))
+                .await?
+                .map_err(workspace_config_failure)?
+        };
         let skill_directories = options.resources.skill_directories.clone();
         let reasoning_effort = options.reasoning_effort.clone();
         let callbacks: Arc<dyn super::provider::NativeCallbackRouter> = options
@@ -138,6 +150,9 @@ pub async fn open(
             config.enable_config_discovery = Some(false);
             config.memory = Some(github_copilot_sdk::types::MemoryConfiguration::disabled());
             config.enable_on_demand_instruction_discovery = Some(!options.isolated_text);
+            config.instruction_directories = workspace_config
+                .instruction_directories()
+                .map(<[_]>::to_vec);
             config.enable_skills = Some(true);
             config.mcp_servers = Some(Default::default());
             config.skill_directories = Some(skill_directories.clone());
@@ -202,6 +217,9 @@ pub async fn open(
             config.enable_config_discovery = Some(false);
             config.memory = Some(github_copilot_sdk::types::MemoryConfiguration::disabled());
             config.enable_on_demand_instruction_discovery = Some(!options.isolated_text);
+            config.instruction_directories = workspace_config
+                .instruction_directories()
+                .map(<[_]>::to_vec);
             config.enable_skills = Some(true);
             config.mcp_servers = Some(Default::default());
             config.skill_directories = Some(skill_directories);
@@ -290,13 +308,40 @@ pub async fn open(
                 return Err(cause.into());
             }
         };
-        Ok(super::handle::CopilotSession {
+        let mut session = super::handle::CopilotSession {
             inner: Arc::new(session),
             events: super::intake::SessionIntake::new(events, generation.clone()),
             generation,
             mcp_loading: Default::default(),
             instructions: Default::default(),
-        })
+            disabled_instruction_sources: Default::default(),
+        };
+        let exclusions = if options.isolated_text {
+            Ok(Default::default())
+        } else {
+            super::workspace_config::apply_exclusions(
+                &options.workspace,
+                &session.inner,
+                &options.resources.excluded_instructions,
+                options.session_id.is_some(),
+            )
+            .await
+        };
+        match exclusions {
+            Ok(ids) => session.disabled_instruction_sources = ids,
+            Err(error) => {
+                let cause = workspace_config_failure(error);
+                return match session.disconnect().await {
+                    Ok(()) => Err(cause.into()),
+                    Err(cleanup) => Err(ProviderError::PreparationCleanup {
+                        cause: Box::new(cause),
+                        cleanup: Box::new(cleanup),
+                    }
+                    .into()),
+                };
+            }
+        }
+        Ok(session)
     }
     .await;
     result.map_err(|error| {
@@ -309,6 +354,25 @@ pub async fn open(
             )
         })
     })
+}
+
+/// Report a workspace config failure without forwarding a native response body.
+pub(super) fn workspace_config_failure(error: anyhow::Error) -> ProviderError {
+    let error = match error.downcast::<ProviderError>() {
+        Ok(error) => return error,
+        Err(error) => error,
+    };
+    let cause = native_failure(
+        ProviderOperation::ThreadOpen,
+        ProviderFailureKind::Initialization,
+    );
+    match SanitizedMessage::new(error.to_string()) {
+        Ok(explanation) => ProviderError::Explained {
+            cause: Box::new(cause),
+            explanation,
+        },
+        Err(_) => cause,
+    }
 }
 
 /// Confirm the native instruction policy before publishing an isolated binding.

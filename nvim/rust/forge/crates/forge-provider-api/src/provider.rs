@@ -4,7 +4,10 @@ use async_trait::async_trait;
 
 use crate::{
     capability::{ProviderFeature, UnsupportedCapability},
-    catalog::{McpDefinition, McpQuery, QueryContext, SkillDefinition},
+    catalog::{
+        InstructionSource, McpDefinition, McpQuery, QueryContext,
+        SkillDefinition,
+    },
     terminal::{TerminalId, TerminalInventory},
     *,
 };
@@ -277,6 +280,20 @@ pub trait Provider: Send + Sync + 'static {
         context.check_admission(ProviderOperation::SkillList)?;
         let _ = query;
         Err(UnsupportedCapability(ProviderFeature::SkillCatalog).into())
+    }
+
+    /// Read discovered instruction paths for an exact binding without changing selection.
+    async fn instruction_list(
+        &self,
+        context: OperationContext,
+        binding: &BindingId,
+    ) -> Result<Vec<InstructionSource>, ProviderError> {
+        context.check_admission(ProviderOperation::Inspect)?;
+        let _ = binding;
+        Err(ProviderError::Failure(ProviderFailure::new(
+            ProviderOperation::Inspect,
+            ProviderFailureKind::Rejected,
+        )))
     }
 
     /// Read configured definitions promptly or observe readiness and tools on the explicit query target.

@@ -1,5 +1,7 @@
 use crate::provider::ScopeOwner;
+use anyhow::Context;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Weak};
 
 use crate::provider::ThreadOwner;
@@ -961,11 +963,8 @@ impl ProviderBridge {
             recovered_inputs.push(forge_provider_api::RecoveredInput {
                 covered_input,
                 input: neutralized_input(recovered.normalized()),
-                attachments: prepare_attachments(
-                    recovered.clone(),
-                    recovered_image_delivery,
-                )
-                .await?,
+                attachments: prepare_attachments(recovered.clone(), recovered_image_delivery)
+                    .await?,
             });
         }
         let binding = self.binding_under_admission(&request).await?;
@@ -1861,6 +1860,44 @@ impl ProviderBridge {
             operation = ?ProviderOperation::SkillList,
         );
         tracing::Instrument::instrument(self.native.skill_list(operation, context), span).await
+    }
+
+    /// Inspect or save a future instruction exclusion for the current Copilot binding.
+    pub(crate) async fn instruction_catalog(
+        &self,
+        request: &super::ProviderCatalogRequest,
+        selection: Option<forge_provider_api::catalog::InstructionSelection>,
+    ) -> anyhow::Result<Vec<forge_provider_api::catalog::InstructionSource>> {
+        anyhow::ensure!(
+            self.descriptor().kind.as_str() == "copilot",
+            "/instructions is not supported for {}.",
+            self.descriptor().label
+        );
+        let query = self.query_context(request).await?;
+        let forge_provider_api::QueryContext::Binding(binding) = &query else {
+            anyhow::bail!(
+                "Copilot is not connected yet. Open /instructions once the session connects."
+            );
+        };
+        let context = OperationControl::fresh(ProviderOperation::Inspect)?.context();
+        self.register_query_operation(&context, &query).await?;
+        let mut sources = self.native.instruction_list(context, binding).await?;
+        let workspace = Path::new(&request.workspace);
+        let preference = crate::storage::preferences::WorkspaceExclusion::CopilotInstruction;
+        let paths = match selection {
+            Some(selection) => {
+                let source = sources
+                    .iter()
+                    .find(|source| source.id == selection.id)
+                    .context("Instruction source is no longer available")?;
+                preference.set(&self.root, workspace, &source.path, selection.excluded)?
+            }
+            None => preference.load(&self.root, workspace)?,
+        };
+        for source in &mut sources {
+            source.excluded = paths.contains(&source.path);
+        }
+        Ok(sources)
     }
 
     /// Read configured definitions or observed readiness without hidden configuration writes.

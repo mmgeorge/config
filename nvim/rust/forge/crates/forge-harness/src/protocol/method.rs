@@ -192,6 +192,10 @@ pub enum RuntimeMethod {
     SessionApprovalResolve,
     #[serde(rename = "session.provider.skill.list")]
     SessionProviderSkillList,
+    #[serde(rename = "session.provider.instructions.list")]
+    SessionProviderInstructionsList,
+    #[serde(rename = "session.provider.instructions.set")]
+    SessionProviderInstructionsSet,
     #[serde(rename = "settings.skill.set_enabled")]
     SettingsSkillSetEnabled,
     #[serde(rename = "session.provider.mcp.list")]

@@ -110,6 +110,11 @@ M.settings = {
               target = '.forge',
               target_base = 'worktree_parent',
             },
+            {
+              path = '.rulesync',
+              target = '.rulesync',
+              target_base = 'worktree_parent',
+            },
           },
         },
         tabs = {

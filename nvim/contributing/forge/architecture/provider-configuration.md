@@ -22,6 +22,27 @@ construction moves the prior model and tuning map into the successor.
 
 The global-defaults editor removes JSON nulls for presentation while preserving dictionary markers. Saving a portable setting resends the latest global layer, so empty skill and MCP selections must remain JSON objects; encoding them as arrays rejects the whole update before persistence.
 
+## Workspace instructions
+
+The Copilot adapter reads the optional workspace `.forge/config.toml` for
+ordinary create and resume, not isolated text generation. Under
+`providers.copilot.instructions`, it resolves `include` directories
+against the canonical config location so a linked `.forge` can
+share them across worktrees. It passes those directories through the SDK
+without enabling ambient configuration discovery.
+
+Harness reads workspace exclusions from `settings.db` into the open request.
+The adapter matches saved paths against the native source inventory and waits
+for Copilot to accept `disabledInstructionSources` before publishing the
+binding. If the update fails, Forge detaches the binding. Copilot still applies
+path-scoped rules itself. The saved preference uses paths, not native source IDs.
+
+The `/instructions` picker reads the exact binding's source IDs and paths and
+projects the saved workspace preference onto them without tracking loads or
+emitting history events. A toggle resolves the selected ID again and updates
+one path in a settings transaction. It does not write the TOML or patch the
+active binding.
+
 ## Resources
 
 `ResourceCatalog` reads MCP definitions from `config_dir/rulesync-global/.rulesync/mcp.json` and the workspace `.rulesync/mcp.json`, and skills from the matching Rulesync skill directories, without prompt bodies or credentials. Each entry carries `Global`, `Workspace`, or `Provider` scope. Applying a native import requires the reviewed fingerprint and preference revision, and imported MCP values keep references into the original file, so Forge never copies literal credentials.

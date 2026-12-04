@@ -10,7 +10,7 @@ use github_copilot_sdk::types::ContextTier;
 use github_copilot_sdk::{DeliveryMode, SessionId, SetModelOptions};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -27,6 +27,7 @@ pub struct CopilotSession {
     /// Set while selected MCP servers are still starting, so accepted input must release the load.
     pub(crate) mcp_loading: std::sync::atomic::AtomicBool,
     pub(crate) instructions: Arc<std::sync::Mutex<crate::instructions::InstructionTracker>>,
+    pub(super) disabled_instruction_sources: BTreeSet<String>,
 }
 
 pub struct SkillSelection {

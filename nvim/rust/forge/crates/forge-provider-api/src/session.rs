@@ -332,6 +332,8 @@ pub struct ResourceSelection {
     pub skills: Vec<crate::catalog::SkillDefinition>,
     /// Configure MCP launches without exposing provider-specific resource objects.
     pub mcp: Vec<McpLaunch>,
+    /// Canonical source paths excluded by the user's Copilot workspace preferences.
+    pub copilot_instruction_exclusions: std::collections::BTreeSet<String>,
 }
 
 /// Keep host-owned temporary resources alive for the binding or invocation which received the lease.

@@ -1212,7 +1212,7 @@ impl CheckSupervisor {
             super::discovery::DiscoveryInputs::for_run(self, &run)?;
         } else if run.context.snapshot.explicit.is_some() {
             ensure!(
-                ConfigSnapshot::load(&self.workspace)? == run.context.snapshot,
+                ConfigSnapshot::load_effective(&self.workspace, &self.data_root)? == run.context.snapshot,
                 "check configuration changed before admission"
             );
         }

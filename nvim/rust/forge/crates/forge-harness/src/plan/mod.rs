@@ -1169,6 +1169,11 @@ impl WorkingDocumentGuard<'_> {
 }
 
 impl PlanFileStore {
+    /// Get the data root that owns the plan's workspace preferences.
+    pub(crate) fn settings_root(&self) -> &Path {
+        &self.root
+    }
+
     /// Bind a later dependent commit to this store and its captured document.
     pub(crate) fn guard_working_document<'store>(
         &'store self,
@@ -1508,7 +1513,7 @@ impl PlanFileStore {
             measure("broker.check_workspace", None, || {
                 design.check_workspace(&self.workspace)
             })?;
-            let configuration = crate::checks::ConfigSnapshot::load(&self.workspace)?;
+            let configuration = crate::checks::ConfigSnapshot::load_effective(&self.workspace, &self.root)?;
             anyhow::ensure!(
                 design.check_configuration.as_ref() == Some(&configuration),
                 "configured checks changed during planning submission; submit the current draft again"
@@ -1556,7 +1561,7 @@ impl PlanFileStore {
         }
         document.validate_for_submission()?;
         if let Some(design) = &mut document.design {
-            let configuration = crate::checks::ConfigSnapshot::load(&self.workspace)?;
+            let configuration = crate::checks::ConfigSnapshot::load_effective(&self.workspace, &self.root)?;
             anyhow::ensure!(
                 design.authoring_fingerprint.is_none()
                     || design

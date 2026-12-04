@@ -55,6 +55,7 @@ local command_list = {
   { label = "/undo", detail = "Keep an exchange and roll back what follows" },
   { label = "/provider", detail = "Switch the Harness CLI provider" },
   { label = "/skills", detail = "Browse and configure provider skills", capability = "skill_catalog" },
+  { label = "/instructions", detail = "Browse Copilot instructions and save exclusions" },
   { label = "/mcp", detail = "Browse and configure MCP servers", capability = "mcp_catalog" },
   { label = "/questions", detail = "Reopen pending planning questions" },
   { label = "/goal", detail = "Set a persistent goal" },

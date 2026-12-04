@@ -200,7 +200,9 @@ impl PlanSubmissionJob {
                 let mut document = original.clone();
                 if let Some(design) = &mut document.design {
                     *design = deadline
-                        .wait(design.validated(&workspace, &document.title))
+                        .wait(design.validated_with_preferences(
+                            &workspace, &document.title, Some(store.settings_root()),
+                        ))
                         .await?
                         .into_design();
                 }

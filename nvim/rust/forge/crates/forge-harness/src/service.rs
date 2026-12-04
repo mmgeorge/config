@@ -3210,8 +3210,7 @@ async fn route_request(
     let Some((mut broker, _admission)) = broker else {
         let result = controller
             .checks
-            .set_definition_ignore(request.params, &event_sink)
-            .await;
+            .set_definition_ignore(request.params);
         drop(event_sink);
         event_forwarder.await??;
         let response = match result {
@@ -3771,6 +3770,19 @@ async fn route_control_request(
                     .context("skill discovery exceeded 30 seconds")??,
             };
             Some(Response::success(request.id, skills)?)
+        }
+        RuntimeMethod::SessionProviderInstructionsList
+        | RuntimeMethod::SessionProviderInstructionsSet => {
+            let selection = if method == RuntimeMethod::SessionProviderInstructionsSet {
+                Some(serde_json::from_value(std::mem::take(&mut request.params))?)
+            } else {
+                None
+            };
+            let instructions = controller
+                .provider_handle()
+                .instruction_catalog(&catalog_request, selection)
+                .await?;
+            Some(Response::success(request.id, instructions)?)
         }
         RuntimeMethod::SessionProviderMcpList => {
             if let Some(error) = controller

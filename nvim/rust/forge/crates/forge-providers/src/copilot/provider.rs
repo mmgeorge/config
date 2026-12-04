@@ -1,10 +1,11 @@
+use super::error::native_failure;
 use super::handle::CopilotSession;
 use super::request::SdkRequest;
 use super::runtime::CopilotRuntime;
 use super::sessions::{CopilotSessions, PreparedSession, SessionReuse, SessionSelection};
 use super::turn::CopilotTurnEvent;
 use async_trait::async_trait;
-use forge_provider_api::catalog::{McpQuery, QueryContext};
+use forge_provider_api::catalog::{InstructionSource, McpQuery, QueryContext};
 use forge_provider_api::control::{ProviderTools, ToolCall};
 use forge_provider_api::events::{self, ProviderEventSink, ProviderEventStream};
 use forge_provider_api::generation::ReasoningSelection;
@@ -2483,6 +2484,14 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         .await
     }
 
+    async fn instruction_list(
+        &self,
+        context: OperationContext,
+        binding: &forge_provider_api::BindingId,
+    ) -> Result<Vec<InstructionSource>, ProviderError> {
+        self.instruction_catalog(context, binding).await
+    }
+
     async fn mcp_list(
         &self,
         context: OperationContext,
@@ -2888,6 +2897,32 @@ impl CopilotProvider {
         self.runtime.client(&workspace).await?.models().await
     }
 
+    /// Inspect discovered paths on the exact Copilot session.
+    async fn instruction_catalog(
+        &self,
+        context: OperationContext,
+        binding: &forge_provider_api::BindingId,
+    ) -> Result<Vec<InstructionSource>, ProviderError> {
+        let operation = ProviderOperation::Inspect;
+        context.check_admission(operation)?;
+        let state = self.binding(binding, operation).await?;
+        let workspace = PathBuf::from(&state.request.lock().await.workspace);
+        let session = state.session.read().await.clone();
+        let rpc = session.inner.rpc();
+        let instructions = rpc.instructions();
+        let sources = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            instructions
+                .get_sources()
+                .trace_request("session.instructions.getSources"),
+        )
+        .await
+        .map_err(|_| native_failure(operation, ProviderFailureKind::Timeout))?
+        .map_err(|_| native_failure(operation, ProviderFailureKind::Transport))?
+        .sources;
+        Ok(super::workspace_config::catalog(&workspace, sources))
+    }
+
     async fn skills(
         &self,
         context: QueryContext,
@@ -3168,6 +3203,11 @@ impl CopilotProvider {
             resources: super::session::SessionResources {
                 skill_directories: vec![profile_path.join("skills")],
                 selected_mcp,
+                excluded_instructions: request
+                    .configuration
+                    .resources
+                    .copilot_instruction_exclusions
+                    .clone(),
             },
             tools: tools.clone(),
             native_callbacks: Some(callbacks.clone()),
@@ -3567,6 +3607,11 @@ impl CopilotProvider {
             resources: super::session::SessionResources {
                 skill_directories: vec![profile_path.join("skills")],
                 selected_mcp,
+                excluded_instructions: next_request
+                    .configuration
+                    .resources
+                    .copilot_instruction_exclusions
+                    .clone(),
             },
             tools: tools.clone(),
             native_callbacks: Some(state.callbacks.clone()),

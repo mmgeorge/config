@@ -101,7 +101,11 @@ async fn submit(
                 .take()
                 .context("amendment requires semantic structure")?;
             let validated = deadline
-                .wait(design.validated_revision(workspace, &document.title))
+                .wait(design.validated_revision(
+                    workspace,
+                    &document.title,
+                    authoring.settings_root(),
+                ))
                 .await?;
             document.design = Some(validated.into_design());
             document.validate_for_submission()?;
@@ -150,7 +154,11 @@ async fn submit(
                     .design
                     .as_ref()
                     .context("submission requires semantic structure")?
-                    .validated(workspace, &document.title),
+                    .validated_with_preferences(
+                        workspace,
+                        &document.title,
+                        Some(authoring.settings_root()),
+                    ),
             ),
         )
         .await;
@@ -226,7 +234,17 @@ async fn submit(
             .as_deref()
             .context("design submission has no workspace root")?;
         let design = deadline
-            .wait(design.validated(workspace, &document.title))
+            .wait(
+                design.validated_with_preferences(
+                    workspace,
+                    &document.title,
+                    runtime
+                        .context
+                        .checks
+                        .as_deref()
+                        .map(crate::checks::CheckToolScope::settings_root),
+                ),
+            )
             .await?;
         let warnings = grouped_warnings(design.warnings());
         let mut submitted = document.clone();

@@ -2648,6 +2648,11 @@ function M.submit()
     M.open_skill_picker()
     return
   end
+  if text == "/instructions" then
+    set_composer_text(state.composer_buf, "")
+    M.open_instruction_picker()
+    return
+  end
   if text == "/mcp" then
     set_composer_text(state.composer_buf, "")
     M.open_mcp_picker()
@@ -3220,6 +3225,34 @@ function M.open_mcp_picker()
     is_current = owns_session,
     future_defaults = resource_defaults_only(state, "mcp_mutation"),
     workspace = state.session and state.session.workspace,
+  })
+end
+
+function M.open_instruction_picker()
+  local state = harness_state()
+  local active = state.session
+  if not active then
+    M.report_uninitialized(state, "Harness instructions")
+    return
+  end
+  local provider = active.provider
+  if provider ~= "copilot" then
+    local descriptor = provider and client.provider_map()[provider]
+    local label = descriptor and descriptor.label or provider or "the current provider"
+    notifications.error("/instructions is not supported for " .. label .. ".", "Harness instructions")
+    return
+  end
+  local session_id = active.id
+  provider_picker.open_instructions({
+    host = picker_host(state),
+    session_id = session_id,
+    is_current = function()
+      return harness_state() == state and state.session ~= nil and state.session.id == session_id
+        and state.session.provider == provider
+    end,
+    open_source = function(path)
+      require("forge.views.harness.source_actions").open_file(active.workspace, { path = path })
+    end,
   })
 end
 

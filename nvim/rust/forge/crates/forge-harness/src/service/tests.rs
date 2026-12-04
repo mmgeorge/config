@@ -148,18 +148,18 @@ async fn check_deletion_preserves_other_definitions_and_rejects_stale_requests()
     Ok(())
 }
 
-/// Publish legacy checks to the new path without changing root settings.
+/// Store ignore preferences without editing project files or acquiring execution.
 #[tokio::test]
-async fn check_ignore_updates_disk_and_execution_catalog() -> Result<()> {
+async fn check_ignore_updates_preferences_and_execution_catalog() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let legacy = fixture.path().join(".forge.json");
     let path = fixture.path().join(crate::checks::CHECK_CONFIG_PATH);
-    let mut expected = json!({
+    let expected = json!({
         "checks": [
             {"name": "build", "command": {"type": "build", "run": {
                 "select": [{"type": "all", "argv": ["unused"]}]
             }}},
-            {"name": "tests", "builtin": "rust-nextest"}
+            {"name": "tests", "builtin": "rust-nextest", "ignore": true}
         ]
     });
     let legacy_source = serde_json::to_vec(&json!({
@@ -174,7 +174,7 @@ async fn check_ignore_updates_disk_and_execution_catalog() -> Result<()> {
     let controller = service.registry().await?.resolve(session_id).await?;
     let execution = controller.coordinator.execution.clone().try_acquire_owned()?;
     let (sink, mut output) = forge_protocol::outbound::channel();
-    let mut revision = crate::plan::digest(&serde_json::to_vec(&expected)?);
+    let revision = crate::plan::digest(&serde_json::to_vec(&expected)?);
     for (request_id, ignore) in [(2, true), (3, false), (4, true)] {
         service
             .dispatch(
@@ -188,30 +188,21 @@ async fn check_ignore_updates_disk_and_execution_catalog() -> Result<()> {
             )
             .await?;
         let response = response_for(&mut output, request_id).await?;
-        if request_id == 4 {
-            let message = response["error"]["message"].as_str().unwrap_or("");
-            assert!(
-                message.contains(".forge/checks.json configuration changed"),
-                "{response}"
-            );
-        } else {
-            let catalog = &response["result"];
-            assert_eq!(catalog["definitions"][0]["ignore"], ignore, "{response}");
-            assert_eq!(catalog["snapshot"]["explicit"].as_array().unwrap().len(), if ignore { 1 } else { 2 });
-            if request_id == 2 {
-                revision = catalog["revision"].as_str().unwrap().to_owned();
-            }
-            expected["checks"][0]["ignore"] = json!(ignore);
-        }
-        let saved: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-        assert_eq!(saved, expected);
+        let catalog = &response["result"];
+        assert_eq!(catalog["definitions"][0]["ignore"], ignore, "{response}");
+        assert_eq!(catalog["definitions"][1]["ignore"], false, "{response}");
+        assert_eq!(catalog["snapshot"]["explicit"].as_array().unwrap().len(), if ignore { 1 } else { 2 });
+        assert_eq!(catalog["revision"], revision);
+        assert!(!path.exists());
         assert_eq!(std::fs::read(&legacy)?, legacy_source);
     }
     #[cfg(unix)]
     {
         let shared = tempfile::tempdir()?;
         let shared_directory = shared.path().join(".forge");
-        std::fs::rename(fixture.path().join(".forge"), &shared_directory)?;
+        std::fs::create_dir(&shared_directory)?;
+        let shared_config = serde_json::to_vec(&expected)?;
+        std::fs::write(shared_directory.join("checks.json"), &shared_config)?;
         std::os::unix::fs::symlink(&shared_directory, fixture.path().join(".forge"))?;
         service
             .dispatch(
@@ -219,19 +210,14 @@ async fn check_ignore_updates_disk_and_execution_catalog() -> Result<()> {
                 Request {
                     id: 5,
                     method: "session.check.ignore.set".into(),
-                    params: json!({"check_id":"build", "expected_revision":crate::plan::digest(&serde_json::to_vec(&expected)?), "ignore":true}),
+                    params: json!({"check_id":"build", "expected_revision":revision, "ignore":false}),
                 },
                 &sink,
             )
             .await?;
         let response = response_for(&mut output, 5).await?;
-        let message = response["error"]["message"].as_str().unwrap_or("");
-        assert!(
-            message.contains("require a local .forge directory"),
-            "{response}"
-        );
-        let saved: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-        assert_eq!(saved, expected);
+        assert_eq!(response["result"]["definitions"][0]["ignore"], false, "{response}");
+        assert_eq!(std::fs::read(&path)?, shared_config);
     }
     drop(execution);
     service.shutdown(Duration::from_secs(5)).await?;

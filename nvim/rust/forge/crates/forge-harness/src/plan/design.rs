@@ -257,8 +257,22 @@ impl ValidatedDesign {
 
 impl DeclarationDesign {
     /// Validate one submission using only captured declaration evidence.
+    #[cfg(test)]
     pub(crate) async fn validated(&self, workspace: &Path, title: &str) -> Result<ValidatedDesign> {
-        self.clone().resolve_submission(workspace, title, true).await
+        self.validated_with_preferences(workspace, title, None)
+            .await
+    }
+
+    /// Validate a submission with the workspace's effective check catalog.
+    pub(crate) async fn validated_with_preferences(
+        &self,
+        workspace: &Path,
+        title: &str,
+        settings_root: Option<&Path>,
+    ) -> Result<ValidatedDesign> {
+        self.clone()
+            .resolve_submission(workspace, title, true, settings_root)
+            .await
     }
 
     /// Collect every rule the planning model must satisfy in authored declarations: comment
@@ -292,8 +306,10 @@ impl DeclarationDesign {
         self,
         workspace: &Path,
         title: &str,
+        settings_root: &Path,
     ) -> Result<ValidatedDesign> {
-        self.resolve_submission(workspace, title, false).await
+        self.resolve_submission(workspace, title, false, Some(settings_root))
+            .await
     }
 
     /// Process one captured design, checking workspace identity for pre-execution submissions.
@@ -302,10 +318,12 @@ impl DeclarationDesign {
         workspace: &Path,
         title: &str,
         check_workspace: bool,
+        settings_root: Option<&Path>,
     ) -> Result<ValidatedDesign> {
         let deadline = super::resolution_deadline::ResolutionDeadline::current();
         let design = self;
         let root = workspace.to_owned();
+        let settings_root = settings_root.map(Path::to_owned);
         let title = title.to_owned();
         let mut validated = deadline
             .process(move || {
@@ -314,7 +332,7 @@ impl DeclarationDesign {
                         design.check_workspace(&root)
                     })?;
                 }
-                design.resolve_declarations(&root, &title)
+                design.resolve_declarations(&root, &title, settings_root.as_deref())
             })
             .await?;
         validated.design.check_preview = super::submission_trace::observe(
@@ -329,13 +347,21 @@ impl DeclarationDesign {
     }
 
     /// Resolve the captured declarations on the read-only processing worker.
-    fn resolve_declarations(self, workspace: &Path, title: &str) -> Result<ValidatedDesign> {
+    fn resolve_declarations(
+        self,
+        workspace: &Path,
+        title: &str,
+        settings_root: Option<&Path>,
+    ) -> Result<ValidatedDesign> {
         use super::submission_trace::measure;
         measure("declarations.validate_input", None, || self.validate())?;
         let mut design = self;
         let (parsed, structure) = measure("declarations.parse", None, || design.derive_parsed())?;
         design.parsed = Some(parsed);
-        let configuration = crate::checks::ConfigSnapshot::load(workspace)?;
+        let configuration = match settings_root {
+            Some(root) => crate::checks::ConfigSnapshot::load_effective(workspace, root)?,
+            None => crate::checks::ConfigSnapshot::load(workspace)?,
+        };
         let artifacts = measure("declarations.artifacts", None, || {
             super::design_artifact::parse_authored_with_checks(
                 title,

@@ -18,6 +18,8 @@ pub(crate) struct SessionResources {
     pub(crate) launch: Vec<McpLaunch>,
     /// Maps resources skipped for missing executables to their user-facing explanation.
     pub(crate) launch_notice: std::collections::HashMap<String, String>,
+    /// Saved Copilot exclusions for the workspace being opened.
+    pub(crate) copilot_instruction_exclusions: std::collections::BTreeSet<String>,
 }
 
 impl SessionResources {
@@ -26,6 +28,7 @@ impl SessionResources {
         ResourceSelection {
             skills: self.skill.clone(),
             mcp: self.launch.clone(),
+            copilot_instruction_exclusions: self.copilot_instruction_exclusions.clone(),
         }
     }
 
@@ -48,6 +51,12 @@ impl SessionResources {
         selection: Option<&super::PortableSettings>,
     ) -> Result<Self> {
         let store = SettingsStore::open(root)?;
+        let copilot_instruction_exclusions = if provider == "copilot" {
+            crate::storage::preferences::WorkspaceExclusion::CopilotInstruction
+                .load(root, Path::new(scope.workspace))?
+        } else {
+            Default::default()
+        };
         let catalog = store.catalog(scope.workspace, scope.session_id, provider)?;
         let settings = selection.unwrap_or(&catalog.settings.desired);
         let mut selected_skill = Vec::new();
@@ -164,6 +173,7 @@ impl SessionResources {
             mcp,
             launch,
             launch_notice,
+            copilot_instruction_exclusions,
         })
     }
 }

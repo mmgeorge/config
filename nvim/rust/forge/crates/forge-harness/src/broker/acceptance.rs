@@ -898,7 +898,9 @@ impl BrokerObserver {
             .context("execution requires a semantic plan")?;
         Self::check_design_baseline(&store, &session, &plan.id, design)?;
         // The reviewed snapshot describes project defaults; task preferences apply at execution admission.
-        let checks = crate::checks::ConfigSnapshot::load(Path::new(&session.workspace))?;
+        let checks = crate::checks::ConfigSnapshot::load_effective(
+            Path::new(&session.workspace), &self.data_root,
+        )?;
         anyhow::ensure!(
             design.check_configuration.as_ref() == Some(&checks),
             "Configured checks changed. Reopen /plan to review them before acceptance."
