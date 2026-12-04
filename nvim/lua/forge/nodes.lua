@@ -4,7 +4,7 @@ local window_state = {}
 local cooperative = require("forge.cooperative")
 local heading_display, full_display = { display = "heading" }, { display = "full" }
 
-function M.validate(sequence, changed, retired, state, read_row)
+function M.validate(sequence, changed, retired, state, read_row, validate_boundary)
   local seen, affected = {}, {}
   local function position(block, value)
     local node = assert(sequence.node[block], "fold endpoint block is missing")
@@ -15,6 +15,8 @@ function M.validate(sequence, changed, retired, state, read_row)
     local _, start = sequence:position(block)
     if value.row == node.entry.row_count then
       assert(value.column == 0, "invalid fold end column")
+    elseif validate_boundary then
+      assert(validate_boundary(start + value.row, value.column), "fold splits UTF-8")
     else
       local text = assert(read_row(start + value.row), "fold row is missing")
       local byte = text:byte(value.column + 1)

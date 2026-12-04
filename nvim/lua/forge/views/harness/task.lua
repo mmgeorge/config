@@ -6,14 +6,14 @@ local diagnostic = require("forge.views.harness.diagnostic")
 
 ---@class ForgeHarnessActiveTask
 ---@field id string
----@field kind 'goal'|'plan'|'execute'
+---@field kind 'goal'|'plan'|'implement'
 ---@field revision string
----@field phase 'draft'|'review'|'implement'|'check'|'resolve'|'verify'|'work'
+---@field phase 'draft'|'review'|'implement'|'work'
 ---@field status string
 ---@field auto_accept_plan boolean
 ---@field goal? {objective:string, state:string}
 ---@field plan? {paused:boolean, artifact:{title:string, state:string}}
----@field execution? {title:string, record:{phase:string, state:string}}
+---@field execution? {title:string, record:{state:string}}
 
 ---@param state table
 ---@return ForgeHarnessActiveTask?
@@ -39,13 +39,12 @@ end
 ---  a compaction holds a turn that runs after it (`activity.turn_awaited`)
 ---@return string
 function M.label(task, turn_pending)
-  local workflow = task.kind == "execute" and "exec" or task.kind
   local phase = M.phase(task)
   -- A planning turn may resubmit its plan before it ends, so a submission becomes the one to
   -- review only once the turn that made it settles and no successor, such as the execution an
   -- automatic acceptance starts, is about to replace it.
   if task.kind == "plan" and phase == "review" and turn_pending then phase = "draft" end
-  local label = workflow .. " · " .. phase
+  local label = task.kind == phase and task.kind or task.kind .. " · " .. phase
   local status = M.status(task)
   if status ~= "running" and status ~= "waiting" then label = label .. " · " .. status end
   return label
@@ -71,7 +70,7 @@ end
 ---@return string
 function M.title(task)
   if task.kind == "goal" then return task.goal.objective end
-  if task.kind == "execute" then return task.execution.title end
+  if task.kind == "implement" then return task.execution.title end
   return task.plan.artifact.title
 end
 
@@ -174,7 +173,7 @@ end
 ---@param select fun(kind: string)
 function M.new(host, select)
   choose(host, "New Task", {
-    { label = "Plan", value = "plan" }, { label = "Execute", value = "execute" }, { label = "Goal", value = "goal" },
+    { label = "Plan", value = "plan" }, { label = "Implement", value = "implement" }, { label = "Goal", value = "goal" },
   }, select)
 end
 

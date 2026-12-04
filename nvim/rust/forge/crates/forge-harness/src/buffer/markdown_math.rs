@@ -11,7 +11,8 @@ fn fence_marker(line: &str) -> Option<(char, usize)> {
     (width >= 3).then_some((marker, width))
 }
 
-fn normalize_inline(line: &str) -> String {
+/// Normalize complete LaTeX inline expressions on one physical line.
+pub(super) fn normalize_inline(line: &str) -> String {
     let mut normalized = String::with_capacity(line.len());
     let mut remaining = line;
     loop {
@@ -40,6 +41,57 @@ fn normalize_inline(line: &str) -> String {
         remaining = &remaining[content_end + closing.len()..];
     }
     normalized
+}
+
+/// Retain an inline delimiter split across provider appends on a source-preserving row.
+#[derive(Clone, Copy, Default)]
+pub(super) enum InlineTail {
+    #[default]
+    Plain,
+    OpeningSlash,
+    Expression(usize),
+    ClosingSlash(usize),
+}
+
+/// Describe the inline state after one fragment and whether it changes an earlier byte.
+pub(super) struct InlineAppend {
+    /// Delimiter state to retain after applying the fragment.
+    pub state: InlineTail,
+    /// Whether a closer completed an expression in the fragment.
+    pub completed: bool,
+}
+
+impl InlineTail {
+    /// Count the source bytes retained before the append from the unfinished opener onward.
+    pub(super) fn pending_bytes(self) -> usize {
+        match self {
+            Self::Plain => 0,
+            Self::OpeningSlash => 1,
+            Self::Expression(bytes) | Self::ClosingSlash(bytes) => bytes,
+        }
+    }
+
+    /// Accept only inline delimiters and text that cannot start another host transformation.
+    pub(super) fn advance(mut self, text: &str) -> Option<InlineAppend> {
+        let mut completed = false;
+        for character in text.chars() {
+            self = match (self, character) {
+                (_, '\n') => Self::Plain,
+                (Self::Plain, '\\') => Self::OpeningSlash,
+                (Self::Expression(bytes), '\\') => Self::ClosingSlash(bytes.checked_add(1)?),
+                (Self::OpeningSlash, '(') => Self::Expression(2),
+                (Self::ClosingSlash(_), ')') => {
+                    completed = true;
+                    Self::Plain
+                }
+                (Self::OpeningSlash | Self::ClosingSlash(_), _)
+                | (_, '[' | '<' | '&' | '$' | '`' | '~' | '\r' | '\0') => return None,
+                (Self::Expression(bytes), character) => Self::Expression(bytes.checked_add(character.len_utf8())?),
+                (state, _) => state,
+            };
+        }
+        Some(InlineAppend { state: self, completed })
+    }
 }
 
 pub(super) fn normalize(source: &str) -> String {

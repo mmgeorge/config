@@ -29,7 +29,7 @@ async fn foreground_steers_wait_for_prior_publication() -> Result<()> {
         .execution_registry()
         .owner(crate::provider::ThreadOwner::root(&broker.session.id))
         .await?;
-    let mut transaction = broker.construct_foreground_transaction(&staged, engine)?;
+    let mut transaction = broker.construct_foreground_transaction(&mut Some(staged), engine)?;
     transaction.scan_enabled = false;
     transaction.question_enabled = false;
     transaction.agent_command_active = true;
@@ -79,7 +79,7 @@ async fn native_ready_closes_foreground_steering_admission() -> Result<()> {
         .execution_registry()
         .owner(crate::provider::ThreadOwner::root(&broker.session.id))
         .await?;
-    let mut transaction = broker.construct_foreground_transaction(&staged, engine)?;
+    let mut transaction = broker.construct_foreground_transaction(&mut Some(staged), engine)?;
     transaction.scan_enabled = false;
     transaction.question_enabled = false;
     transaction.agent_command_active = true;
@@ -386,10 +386,13 @@ async fn cancelled_terminal_releases_undispatched_steering_before_retention() ->
     let (_broker, result) = running.await?;
     assert!(result.is_err());
     let rejected = pending.await.unwrap_err();
-    assert!(matches!(
-        rejected.downcast_ref::<crate::provider::ProviderError>(),
-        Some(crate::provider::ProviderError::Cancelled)
-    ));
+    assert!(
+        matches!(
+            rejected.downcast_ref::<crate::provider::ProviderError>(),
+            Some(crate::provider::ProviderError::Cancelled)
+        ),
+        "steering failed with {rejected:#}, foreground returned {result:?}",
+    );
     assert_eq!(
         submission.record()?.delivery,
         crate::provider::submission::SubmissionState::Cancelled
@@ -482,7 +485,8 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
                 .any(|message| message.id() == id && message.text() == "handled initial request")
         }).expect("the original turn answered before continuation");
         assert!(original_position < input_position, "continuation input moved before the original answer");
-        let sections: Vec<_> = exchange[0].conversation_exchanges().collect();
+        let sections: Vec<_> = exchange[0].conversation_sections()
+            .into_iter().flatten().map(|section| section.snapshot()).collect();
         if matches!(&prompt.intent, crate::exchange::InputIntent::User {
             content: crate::input::UserInputContent::UserText { .. }
         }) {
@@ -490,9 +494,9 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
             assert_eq!(sections[0].response().unwrap().1.text(), "handled initial request");
             assert_eq!(sections[1].prompt, label);
         } else {
-            assert_eq!(sections.len(), 1, "a check result opened a conversation exchange");
+            assert!(sections.is_empty(), "a check result opened a conversation exchange");
         }
-        assert_eq!(sections.last().unwrap().response().unwrap().1.text(), answer);
+        assert_eq!(sections.last().unwrap_or(&exchange[0]).response().unwrap().1.text(), answer);
         Ok::<(), anyhow::Error>(())
     }.await
 }
@@ -507,6 +511,17 @@ async fn finalization_publishes_the_stopped_clock_before_the_settled_exchange() 
     let repository = repository();
     let data = tempfile::tempdir()?;
     let mut broker = planning_question_broker(repository.path(), data.path(), false);
+    // Once the turn observation commits, native readiness must only fence that saved prefix.
+    crate::storage::test::raw_connection(data.path())?.execute_batch(
+        "CREATE TRIGGER reject_repeated_native_ready_save BEFORE UPDATE OF payload ON exchange_record
+         WHEN OLD.payload=NEW.payload
+              AND json_extract(OLD.payload,'$.state')='running'
+              AND (SELECT json_extract(payload,'$.state.kind') FROM exchange_turn_header
+                   WHERE exchange_id=OLD.id ORDER BY ordinal DESC LIMIT 1)='finished'
+              AND EXISTS(SELECT 1 FROM exchange_tool_timing WHERE exchange_id=OLD.id
+                         AND json_extract(clock,'$.clock.execution_started_at_ms') IS NOT NULL)
+         BEGIN SELECT RAISE(ABORT,'native readiness rewrote committed history'); END",
+    )?;
     let provider = Arc::new(BoundarySteeringProvider::new());
     let session =
         crate::provider::test_support::ProviderTestSession::from_native(provider.fixture())?;
@@ -515,20 +530,23 @@ async fn finalization_publishes_the_stopped_clock_before_the_settled_exchange() 
     broker.event_sink = Some(sink);
     let snapshots = tokio::spawn(async move {
         let mut snapshots = Vec::new();
+        let mut clock_pause = false;
         while let Ok(Some(update)) = stream.recv().await {
             let publication::SessionUpdate::DocumentChanged { patch } = update else {
                 continue;
             };
             for operation in patch.operation {
+                clock_pause |= matches!(&operation, crate::timeline::stream::TimelineOperation::ClockPaused { .. });
                 if let crate::timeline::stream::TimelineOperation::Insert { entry, .. }
-                | crate::timeline::stream::TimelineOperation::Replace { entry, .. } = operation
-                    && let crate::timeline::TimelineEntry::Exchange { exchange, .. } = entry
+                | crate::timeline::stream::TimelineOperation::Replace { entry, .. }
+                | crate::timeline::stream::TimelineOperation::ClockPaused { entry, .. } = operation
+                    && let crate::timeline::stream::EntryDetail::Exchange { finished, activity, .. } = entry.detail
                 {
-                    snapshots.push(*exchange);
+                    snapshots.push((finished, activity));
                 }
             }
         }
-        snapshots
+        (snapshots, clock_pause)
     });
     let running = tokio::spawn(async move {
         let result = broker
@@ -545,27 +563,28 @@ async fn finalization_publishes_the_stopped_clock_before_the_settled_exchange() 
     let (broker, result) = running.await?;
     result?;
     drop(broker);
-    let snapshots = snapshots.await?;
+    let (snapshots, clock_pause) = snapshots.await?;
+    assert!(clock_pause, "finalization did not publish a clock update");
     let settled = snapshots
         .iter()
-        .position(crate::exchange::Exchange::is_finished)
+        .position(|(finished, _)| *finished)
         .expect("the settled exchange was published");
     let before = &snapshots[..settled];
-    let last = before.last().expect("the running exchange was published");
+    let (_, last) = before.last().expect("the running exchange was published");
     assert!(
-        !last.is_finished() && last.execution_started_at_ms().is_none(),
+        last.running_since_ms.is_none(),
         "the exchange settled before any publication showed its stopped clock: {:?}",
         before
             .iter()
-            .map(|exchange| &exchange.clock)
+            .map(|(_, activity)| activity)
             .collect::<Vec<_>>()
     );
-    let settled_ms = snapshots[settled].duration_ms();
-    assert_eq!(last.duration_ms(), settled_ms);
+    let settled_ms = snapshots[settled].1.elapsed_ms;
+    assert_eq!(last.elapsed_ms, settled_ms);
     assert!(
         before
             .iter()
-            .all(|exchange| exchange.duration_ms() <= settled_ms),
+            .all(|(_, activity)| activity.elapsed_ms <= settled_ms),
         "a publication carried more time than the settled exchange kept"
     );
     Ok(())
@@ -790,8 +809,8 @@ async fn steered_publications(
     if report == ConsumptionReport::AfterAnswer {
         let reader = crate::storage::inspection::SessionReader::open(data.path())?;
         let mut history = Vec::new();
-        reader.exchanges(&broker.session, |exchange| {
-            history.push((exchange.id, exchange.prompt));
+        reader.exchanges(&broker.session, |section| {
+            history.push((section.id().into_owned(), section.prompt().to_owned()));
             Ok(())
         })?;
         assert_eq!(
@@ -903,7 +922,7 @@ async fn steering_consumed_after_an_answer_opens_a_history_exchange() -> Result<
         .filter(|block| block.id.0.ends_with(":prompt"))
         .map(|block| block.metadata.transcript_exchange.as_deref())
         .collect::<Vec<_>>();
-    let follow_up = exchange.conversation_exchanges().last().unwrap();
+    let follow_up = exchange.conversation_sections().unwrap().next_back().unwrap().snapshot();
     assert_eq!(
         prompt_owners,
         [Some(exchange.id.as_str()), Some(follow_up.id.as_str())]

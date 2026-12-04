@@ -4,7 +4,7 @@ use crate::task::{Task, TaskChange, WorkflowSnapshot};
 
 pub(crate) struct PreparedTaskChange {
     pub change: TaskChange,
-    pub effects: crate::storage::TaskEffects,
+    pub effects: crate::storage::TaskEffects<'static>,
 }
 
 pub(crate) enum PlanTaskRequest {
@@ -293,7 +293,7 @@ impl BrokerObserver {
     }
 
     fn prepare_resume(&self, task: &Task, request: &ResumeRequest) -> Result<TaskChange> {
-        if matches!(&task.workflow, WorkflowSnapshot::Execute { execution }
+        if matches!(&task.workflow, WorkflowSnapshot::Implement { execution }
             if execution.record.pending_revision_reason.is_some())
         {
             return Ok(TaskChange::Resume);
@@ -306,23 +306,6 @@ impl BrokerObserver {
             && request.continuation.is_none()
         {
             return Ok(TaskChange::Resume);
-        }
-        if matches!(&task.workflow, WorkflowSnapshot::Execute { execution }
-            if execution.record.phase == crate::plan::PlanPhase::Checking)
-        {
-            let store = crate::storage::HistoryReader::current(&self.data_root)?;
-            let source = task
-                .turn
-                .as_ref()
-                .map(|turn| &turn.id)
-                .or(task.observed_turn.as_ref())
-                .context("execution checks require a completed task turn")?;
-            // A stop at the Implement-to-Check boundary leaves a cancelled source turn, which
-            // has no finished work to check. The resume then continues the execution with an
-            // ordinary entry, and the agent ends the phase again.
-            if store.continuation_source_complete(&self.session_id, source)? {
-                return Ok(TaskChange::ResumeWithChecks(source.clone()));
-            }
         }
         if matches!(&task.workflow,WorkflowSnapshot::Plan { plan } if matches!(plan.artifact.state,PlanState::AwaitingInput | PlanState::AwaitingReview))
             && request.message.is_none()
@@ -345,7 +328,7 @@ impl BrokerObserver {
                 None
             }
             WorkflowSnapshot::Plan { .. } => Some(TaskStep::PlanResume),
-            WorkflowSnapshot::Execute { execution } => {
+            WorkflowSnapshot::Implement { execution } => {
                 let mut resumed = execution.clone();
                 crate::task::SessionTaskController::resume_execution(&mut resumed);
                 Some(TaskStep::ExecuteContinue)
@@ -410,12 +393,7 @@ impl BrokerObserver {
             return Ok(TaskChange::Preserve);
         }
         let work = match &current.workflow {
-            WorkflowSnapshot::Execute { execution }
-                if execution.record.phase == crate::plan::PlanPhase::Checking =>
-            {
-                crate::task::TaskWork::Checks
-            }
-            WorkflowSnapshot::Execute { execution } => crate::task::TaskWork::Provider {
+            WorkflowSnapshot::Implement { execution } => crate::task::TaskWork::Provider {
                 instruction: self.execution_continuation_prompt(execution)?,
             },
             WorkflowSnapshot::Goal { .. } => crate::task::TaskWork::Provider {

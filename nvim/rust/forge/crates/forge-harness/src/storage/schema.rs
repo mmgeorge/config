@@ -12,6 +12,18 @@ const REQUIRED_TABLES: &[&str] = &[
     "session_question_state",
     "task_record",
     "exchange_record",
+    "exchange_turn_address",
+    "exchange_turn_header",
+    "exchange_turn_item",
+    "exchange_source_order",
+    "exchange_source_node",
+    "exchange_tool_location",
+    "exchange_message",
+    "exchange_message_chunk",
+    "exchange_usage_report",
+    "exchange_usage_completion",
+    "exchange_usage_fingerprint",
+    "exchange_tool_timing",
     "exchange_comment",
     "plan_record",
     "plan_lifecycle_record",
@@ -26,6 +38,16 @@ const REQUIRED_TABLES: &[&str] = &[
     "agent_run_record",
     "observed_binding_unavailable",
     "observed_agent_record",
+    "observed_agent_history",
+    "observed_host_event",
+    "observed_thread_event",
+    "observed_exchange_record",
+    "observed_item_record",
+    "observed_item_chunk",
+    "observed_source_node",
+    "observed_tool_location",
+    "observed_usage_report",
+    "observed_usage_completion",
     "agent_task_record",
     "session_event_record",
     "status_question",
@@ -296,7 +318,138 @@ pub(super) fn initialize(connection: &mut Connection) -> Result<()> {
                 payload TEXT NOT NULL,
                 PRIMARY KEY(binding_id,agent_id),
                 FOREIGN KEY(session_id) REFERENCES session_record(id) ON DELETE CASCADE
-            );            CREATE TABLE IF NOT EXISTS agent_task_record (
+            );
+            CREATE INDEX observed_session_agent ON observed_agent_record(session_id);
+            CREATE TABLE observed_agent_history (
+                binding_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                pending_count INTEGER NOT NULL CHECK(pending_count >= 0),
+                payload TEXT NOT NULL,
+                PRIMARY KEY(binding_id, agent_id),
+                FOREIGN KEY(binding_id, agent_id) REFERENCES observed_agent_record(binding_id, agent_id) ON DELETE CASCADE
+            );
+            CREATE TABLE observed_thread_event (
+                binding_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                sequence BLOB NOT NULL CHECK(typeof(sequence) = 'blob' AND length(sequence) = 8),
+                payload TEXT NOT NULL,
+                PRIMARY KEY(binding_id, agent_id, sequence),
+                FOREIGN KEY(binding_id, agent_id) REFERENCES observed_agent_record(binding_id, agent_id) ON DELETE CASCADE
+            );
+            CREATE TABLE observed_host_event (
+                binding_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
+                invocation TEXT,
+                payload TEXT NOT NULL,
+                PRIMARY KEY(binding_id, agent_id, ordinal),
+                FOREIGN KEY(binding_id, agent_id) REFERENCES observed_agent_record(binding_id, agent_id) ON DELETE CASCADE
+            );
+            CREATE INDEX observed_host_invocation ON observed_host_event(binding_id, agent_id, invocation, ordinal)
+                WHERE invocation IS NOT NULL;
+            CREATE TABLE observed_exchange_record (
+                id TEXT PRIMARY KEY,
+                binding_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL CHECK(ordinal > 0),
+                turn_id TEXT NOT NULL,
+                invocation_thread TEXT NOT NULL,
+                invocation_exchange TEXT NOT NULL,
+                invocation_turn TEXT NOT NULL,
+                native_thread TEXT NOT NULL,
+                native_turn TEXT NOT NULL,
+                turn_running INTEGER NOT NULL CHECK(turn_running IN (0, 1)),
+                clock TEXT NOT NULL,
+                elapsed_ms INTEGER NOT NULL CHECK(elapsed_ms >= 0),
+                activity TEXT NOT NULL,
+                accounting_fingerprint BLOB NOT NULL CHECK(typeof(accounting_fingerprint)='blob' AND length(accounting_fingerprint)=32),
+                item_count INTEGER NOT NULL DEFAULT 0 CHECK(item_count >= 0),
+                message_count INTEGER NOT NULL DEFAULT 0 CHECK(message_count >= 0 AND message_count <= item_count),
+                source_count INTEGER NOT NULL DEFAULT 0 CHECK(source_count >= 0),
+                payload TEXT NOT NULL,
+                UNIQUE(binding_id, agent_id, ordinal),
+                UNIQUE(binding_id, agent_id, native_thread, native_turn),
+                FOREIGN KEY(binding_id, agent_id) REFERENCES observed_agent_record(binding_id, agent_id) ON DELETE CASCADE
+            );
+            CREATE TABLE observed_item_record (
+                exchange_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                local_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
+                kind TEXT NOT NULL CHECK(kind IN ('message', 'tool')),
+                projection TEXT NOT NULL,
+                execution TEXT,
+                bytes INTEGER NOT NULL CHECK(bytes >= 0),
+                characters INTEGER NOT NULL CHECK(characters >= 0),
+                sequence INTEGER NOT NULL CHECK(sequence >= 0),
+                digest TEXT,
+                hash_state BLOB,
+                timing_active INTEGER NOT NULL DEFAULT 0 CHECK(timing_active IN (0, 1) AND (kind = 'tool' OR timing_active = 0)),
+                PRIMARY KEY(exchange_id, item_id),
+                UNIQUE(exchange_id, ordinal),
+                UNIQUE(exchange_id, kind, local_id),
+                CHECK((kind = 'tool' AND execution IS NOT NULL AND digest IS NOT NULL AND hash_state IS NOT NULL)
+                    OR (kind = 'message' AND execution IS NULL AND digest IS NULL AND hash_state IS NULL)),
+                FOREIGN KEY(exchange_id) REFERENCES observed_exchange_record(id) ON DELETE CASCADE
+            );
+            CREATE INDEX observed_streaming_message ON observed_item_record(exchange_id, ordinal DESC)
+                WHERE kind = 'message' AND json_extract(projection, '$.state') = 'streaming';
+            CREATE INDEX observed_message_submission ON observed_item_record(exchange_id, json_extract(projection, '$.content.submission_id'))
+                WHERE kind = 'message' AND json_type(projection, '$.content.submission_id') = 'text';
+            CREATE INDEX observed_completed_response ON observed_item_record(exchange_id, ordinal DESC)
+                WHERE kind = 'message' AND json_extract(projection, '$.content.classification.role') = 'response'
+                    AND json_extract(projection, '$.has_visible_text') = 1 AND json_extract(projection, '$.state') = 'completed';
+            CREATE INDEX observed_unsettled_tool ON observed_item_record(exchange_id, ordinal)
+                WHERE kind = 'tool' AND (timing_active = 1 OR json_extract(projection, '$.state') = 'running');
+            CREATE TABLE observed_item_chunk (
+                exchange_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                byte_offset INTEGER NOT NULL CHECK(byte_offset >= 0),
+                text TEXT NOT NULL CHECK(length(CAST(text AS BLOB)) > 0),
+                PRIMARY KEY(exchange_id, item_id, byte_offset),
+                FOREIGN KEY(exchange_id, item_id) REFERENCES observed_item_record(exchange_id, item_id) ON DELETE CASCADE
+            );
+            CREATE TABLE observed_source_node (
+                exchange_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
+                node_id TEXT NOT NULL,
+                native_item_id TEXT,
+                payload TEXT,
+                boundary TEXT CHECK(boundary IN ('commentary', 'initial', 'barrier')),
+                PRIMARY KEY(exchange_id, ordinal),
+                UNIQUE(exchange_id, node_id),
+                UNIQUE(exchange_id, native_item_id),
+                CHECK((native_item_id IS NULL) <> (payload IS NULL)),
+                FOREIGN KEY(exchange_id, native_item_id) REFERENCES observed_item_record(exchange_id, item_id) ON DELETE CASCADE,
+                FOREIGN KEY(exchange_id) REFERENCES observed_exchange_record(id) ON DELETE CASCADE
+            );
+            CREATE INDEX observed_source_tool_boundary ON observed_source_node(exchange_id, ordinal DESC)
+                WHERE boundary IS NOT NULL;
+            CREATE TABLE observed_tool_location (
+                exchange_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                anchor_node_id TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK(kind IN ('provider', 'initial')),
+                group_ordinal INTEGER NOT NULL CHECK(group_ordinal >= 0),
+                item_ordinal INTEGER NOT NULL CHECK(item_ordinal >= 0),
+                PRIMARY KEY(exchange_id, item_id),
+                UNIQUE(exchange_id, anchor_node_id, group_ordinal, item_ordinal),
+                FOREIGN KEY(exchange_id, item_id) REFERENCES observed_item_record(exchange_id, item_id) ON DELETE CASCADE,
+                FOREIGN KEY(exchange_id, anchor_node_id) REFERENCES observed_source_node(exchange_id, node_id) ON DELETE CASCADE
+            );
+            CREATE TABLE observed_usage_report (
+                exchange_id TEXT NOT NULL REFERENCES observed_exchange_record(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL CHECK(position >= 0),
+                report_id TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                PRIMARY KEY(exchange_id, position),
+                UNIQUE(exchange_id, report_id)
+            );
+            CREATE TABLE observed_usage_completion (
+                exchange_id TEXT PRIMARY KEY NOT NULL REFERENCES observed_exchange_record(id) ON DELETE CASCADE,
+                reported_duration_ms TEXT
+            );
+            CREATE TABLE IF NOT EXISTS agent_task_record (
                 id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL,
                 agent_id TEXT NOT NULL,
@@ -351,6 +504,10 @@ pub(super) fn initialize(connection: &mut Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS event_session ON session_event_record(session_id);"
     )?;
     super::tool_output::initialize(&transaction)?;
+    super::history_message::initialize(&transaction)?;
+    super::history_order::initialize(&transaction)?;
+    super::history_compaction::initialize(&transaction)?;
+    super::history_usage::initialize(&transaction)?;
     initialize_query_indexes(&transaction)?;
     initialize_commands(&transaction)?;
     initialize_owner_commands(&transaction)?;

@@ -74,11 +74,18 @@ impl CheckActivity {
                     },
                     |context| match &context.selection {
                         super::CheckSelection::Tests { .. } => context.name.clone(),
-                        super::CheckSelection::Explicit { invocation }
-                            if matches!(
-                                invocation.select,
-                                super::explicit::Selector::Case(_)
-                            ) => context.name.clone(),
+                        super::CheckSelection::Explicit { invocation } => {
+                            use super::explicit::{CaseAddress, Selector};
+                            match &invocation.select {
+                                Selector::Case(CaseAddress::Ids { ids }) => {
+                                    format!("{} · case · {}", context.name, ids.len())
+                                }
+                                Selector::Case(CaseAddress::InFile { .. }) => {
+                                    format!("{} · case · 1", context.name)
+                                }
+                                _ => context.label(),
+                            }
+                        }
                         _ => context.label(),
                     },
                 ),
@@ -185,5 +192,32 @@ mod tests {
         assert_eq!(before.elapsed_ms(1_400), 1_400);
         let after = CheckActivity::from_run(&running_run(Some(1_200))).unwrap();
         assert_eq!(after.elapsed_ms(1_400), 1_400);
+    }
+
+    /// Keep explicit selector scope visible before the adapter discovers tests.
+    #[test]
+    fn explicit_selector_is_visible_during_build() {
+        for (selector, title) in [
+            (serde_json::json!({"type":"all"}), "rust-test · all"),
+            (
+                serde_json::json!({"type":"case","ids":["forge-harness tests::first", "forge-harness tests::second"]}),
+                "rust-test · case · 2",
+            ),
+        ] {
+            let mut run = running_run(Some(0));
+            run.commands[0].context = Some(
+                serde_json::from_value(serde_json::json!({
+                    "purpose":"verify", "definition_id":"rust-test", "name":"rust-test",
+                    "area":"test", "reason":"explicit invocation", "matched_files":[],
+                    "category":"test", "directory":".", "depends_on":[],
+                    "selection":{"kind":"explicit","invocation":{
+                        "check":"rust-test","operation":"run","select":selector
+                    }}
+                }))
+                .unwrap(),
+            );
+            let activity = CheckActivity::from_run(&run).unwrap();
+            assert_eq!(activity.command_list[0].title, title);
+        }
     }
 }

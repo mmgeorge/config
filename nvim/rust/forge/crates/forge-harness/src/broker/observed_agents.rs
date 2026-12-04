@@ -2,6 +2,7 @@
 use super::{AppliedProviderEvent, HarnessBroker, SessionUpdate};
 use crate::provider::ScopeOwner;
 use crate::provider::{EventScope, HarnessEvent, NativeEventSource, ObservedAgentAssociation};
+use crate::storage::ObservedAgentCommit;
 use anyhow::{Context, Result};
 use forge_provider_api::ProviderEvent;
 use forge_provider_api::agent::{AgentEvent, AgentId};
@@ -11,7 +12,7 @@ impl HarnessBroker {
     pub(crate) fn live_native_child_parents(&self) -> Result<std::collections::HashSet<String>> {
         Ok(self
             .store
-            .list_observed_agents(&self.session.id)?
+            .list_observed_agent_heads(&self.session.id)?
             .into_iter()
             .filter(|child| {
                 child.availability() == crate::agent::ObservedAgentAvailability::Available
@@ -64,7 +65,7 @@ impl HarnessBroker {
     /// Record the interruption of every live child of a cancelled exchange.
     fn interrupt_cancelled_children(&mut self, exchange_id: &str) -> Result<()> {
         let now_ms = self.clock.now_ms();
-        let records = self.store.list_observed_agents(&self.session.id)?;
+        let records = self.store.list_observed_agent_heads(&self.session.id)?;
         for record in records
             .iter()
             .filter(|record| record.parent_scope().exchange_id.as_str() == exchange_id)
@@ -118,7 +119,7 @@ impl HarnessBroker {
         if self.cancelled_native_parents.contains(exchange_id) {
             self.interrupt_cancelled_children(exchange_id)?;
         }
-        let records = self.store.list_observed_agents(&self.session.id)?;
+        let records = self.store.list_observed_agent_heads(&self.session.id)?;
         for record in records.iter().filter(|record| {
             record.parent_scope().exchange_id.as_str() == exchange_id
                 && record.availability() == crate::agent::ObservedAgentAvailability::Available
@@ -194,14 +195,14 @@ impl HarnessBroker {
             Some(proof.parent()) == scope.invocation(),
             "native agent lifecycle crosses original parent"
         );
-        self.store
+        let committed = self.store
             .observe_native_agent(&proof, source, event, self.clock.now_ms())?;
         self.trace.record(
             &self.session.id,
             "agent.native_observed",
             serde_json::json!({"source":source,"scope":scope,"agent_id":agent_id,"event":event}),
         );
-        Ok(AppliedProviderEvent::Timeline(self.reconcile_timeline()?))
+        self.publish_observed_commit(committed)
     }
 
     /// Encode idle observed-child publications after their independent state has committed.
@@ -251,8 +252,8 @@ impl HarnessBroker {
             scope == &change.scope,
             "observed host file effect crosses original scope"
         );
-        self.record_observed_host_file_change(Some(binding), change)?;
-        Ok(AppliedProviderEvent::Timeline(self.reconcile_timeline()?))
+        let committed = self.record_observed_host_file_change(Some(binding), change)?;
+        self.publish_observed_commit(committed)
     }
 
     /// Attribute a committed host mutation to a registry-proven native child without a native event.
@@ -260,12 +261,12 @@ impl HarnessBroker {
         &mut self,
         binding: Option<&forge_provider_api::BindingId>,
         change: &crate::tools::lsp::HostFileChange,
-    ) -> Result<()> {
+    ) -> Result<ObservedAgentCommit> {
         anyhow::ensure!(
             change.scope.owner().session_id().as_str() == self.session.id,
             "native child host file effect crosses host session ownership"
         );
-        let records = self.store.list_observed_agents(&self.session.id)?;
+        let records = self.store.list_observed_agent_heads(&self.session.id)?;
         let mut matches = records.iter().filter(|record| {
             binding.is_none_or(|binding| record.key().binding_id() == binding)
                 && (record.owner() == Some(&change.scope.owner())
@@ -288,10 +289,10 @@ impl HarnessBroker {
             record.key().agent_id(),
             Some(&change.scope.turn_id()?),
         )?;
-        self.store
+        let committed = self.store
             .observe_native_agent_file_change(&proof, change, self.clock.now_ms())?;
         change.recorded()?;
-        Ok(())
+        Ok(committed)
     }
 
     /// Persist a native child's own item, turn, thread, or host-policy state under retained proof.
@@ -360,7 +361,7 @@ impl HarnessBroker {
         }
         let marked = match agent_id {
             Some(agent_id) => {
-                let records = self.store.list_observed_agents(&self.session.id)?;
+                let records = self.store.list_observed_agent_heads(&self.session.id)?;
                 let binding = records
                     .iter()
                     .find(|record| {
@@ -418,7 +419,7 @@ impl HarnessBroker {
             "observed child crosses host session ownership"
         );
         let mut access_update = None;
-        match observation {
+        let committed = match observation {
             HarnessEvent::Native {
                 source,
                 scope,
@@ -440,7 +441,7 @@ impl HarnessBroker {
                         thread_id, turn_id, ..
                     } => provider.observed_child(&source.binding_id, thread_id, turn_id)?,
                     ProviderEvent::Thread { thread_id, .. } => {
-                        let records = self.store.list_observed_agents(&self.session.id)?;
+                        let records = self.store.list_observed_agent_heads(&self.session.id)?;
                         let record = records
                             .iter()
                             .find(|record| {
@@ -462,19 +463,38 @@ impl HarnessBroker {
                         unreachable!("native agent lifecycle routed before child content")
                     }
                 };
-                self.store.observe_native_agent_event(
+                let prepared = if let ProviderEvent::Turn {
+                    thread_id, turn_id, event: forge_provider_api::TurnEvent::Usage(report),
+                } = event.as_ref()
+                    && let Some(invocation) = scope.invocation().filter(|invocation| Some(*invocation) == proof.turn())
+                {
+                    let key = crate::agent::ObservedAgentKey::new(
+                        source.binding_id.clone(), proof.agent_id().clone(),
+                    );
+                    let address = crate::provider::TurnAddress {
+                        scope: invocation.clone(), thread_id: thread_id.clone(), turn_id: turn_id.clone(),
+                    };
+                    self.presentation
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                        .prepare_observed_usage(&key, &address, report)
+                } else {
+                    None
+                };
+                self.store.observe_addressed_native_agent_event_with_usage(
                     &proof,
                     source,
                     scope,
                     event,
                     self.clock.now_ms(),
-                )?;
+                    prepared,
+                )?
             }
             HarnessEvent::Host { scope, event } => {
                 let invocation = scope
                     .invocation()
                     .context("observed child host policy has no original invocation")?;
-                let records = self.store.list_observed_agents(&self.session.id)?;
+                let records = self.store.list_observed_agent_heads(&self.session.id)?;
                 let mut matches = records.iter().filter(|record| {
                     (record.owner() == Some(&invocation.owner())
                         || record.thread_id() == Some(&invocation.owner().thread_id()))
@@ -496,7 +516,7 @@ impl HarnessBroker {
                     record.key().agent_id(),
                     Some(&invocation.turn_id()?),
                 )?;
-                self.store.observe_native_agent_host_event(
+                let committed = self.store.observe_native_agent_host_event(
                     &proof,
                     scope,
                     event,
@@ -505,8 +525,9 @@ impl HarnessBroker {
                 if let crate::provider::HostEvent::DirectoryAccessGranted(grant) = event {
                     access_update = Some(self.apply_directory_access(vec![grant.grant.clone()])?);
                 }
+                committed
             }
-        }
+        };
         let mut effects = Vec::new();
         if let Some(update) = access_update {
             effects.push(AppliedProviderEvent::Update(update));
@@ -514,8 +535,28 @@ impl HarnessBroker {
         if let Some(update) = SessionUpdate::from_observation(observation) {
             effects.push(AppliedProviderEvent::Update(update));
         }
-        effects.push(AppliedProviderEvent::Timeline(self.reconcile_timeline()?));
+        let timeline = self.publish_observed_commit(committed)?;
+        if !matches!(timeline, AppliedProviderEvent::None) {
+            effects.push(timeline);
+        }
         Ok(AppliedProviderEvent::Effects(effects))
+    }
+
+    fn publish_observed_commit(&mut self, committed: ObservedAgentCommit) -> Result<AppliedProviderEvent> {
+        let patch = match committed {
+            ObservedAgentCommit::Replay => return Ok(AppliedProviderEvent::None),
+            ObservedAgentCommit::Reconcile => None,
+            ObservedAgentCommit::Content { previous, head, change } => {
+                self.presentation
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                    .update_observed_content(&previous, &head, change)?
+            }
+        };
+        Ok(AppliedProviderEvent::Timeline(match patch {
+            Some(patch) => patch,
+            None => self.reconcile_timeline()?,
+        }))
     }
 }
 

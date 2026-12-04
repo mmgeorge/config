@@ -424,6 +424,22 @@ pub enum PermissionApprovalEvent {
     Resolved(PermissionApprovalResolution),
     Cancelled(PermissionApprovalCancellation),
 }
+
+impl PermissionApprovalEvent {
+    /// Get the coordinator identity shared by a request and its terminal decision.
+    pub(crate) fn request_id(&self) -> &ApprovalRequestId {
+        match self {
+            Self::Requested(request) => &request.request_id,
+            Self::Resolved(resolution) => &resolution.request_id,
+            Self::Cancelled(cancellation) => &cancellation.request_id,
+        }
+    }
+
+    /// Report whether this transition still needs the user's decision.
+    pub(crate) fn is_requested(&self) -> bool {
+        matches!(self, Self::Requested(_))
+    }
+}
 /// Replace optional retry state with explicit transitions.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum RetryEvent {

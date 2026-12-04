@@ -216,6 +216,7 @@ impl<'profile> TranscriptRenderer<'profile> {
         block.metadata.fold = previous.metadata.fold.clone();
         block.metadata.node = previous.metadata.node.clone();
         block.metadata.content_node = previous.metadata.content_node.clone();
+        block.metadata.transcript_exchange = previous.metadata.transcript_exchange.clone();
         for fold in &mut block.metadata.fold {
             if fold.end.block == block.id && fold.end.position.row == previous.text.row_count() {
                 fold.end.position.row = block.text.row_count();
@@ -367,8 +368,14 @@ impl<'profile> TranscriptRenderer<'profile> {
         text: &forge_buffer::text::BufferText,
         layout: &mut ContentLayout,
     ) {
-        let heading = text.row(0).unwrap_or("").trim_start();
-        if heading.starts_with('•') || heading.starts_with("@@") {
+        let mut heading = text
+            .row_fragments(0)
+            .into_iter()
+            .flatten()
+            .flat_map(str::chars)
+            .skip_while(|character| character.is_whitespace());
+        let first = heading.next();
+        if first == Some('•') || (first == Some('@') && heading.next() == Some('@')) {
             return;
         }
         let capture = layout

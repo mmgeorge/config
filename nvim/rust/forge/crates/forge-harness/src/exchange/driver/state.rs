@@ -78,15 +78,6 @@ pub(super) struct DriverState {
     pub(super) automatic_publication: Option<AutomaticPublication>,
     /// The response of a repair turn that automatic checks started.
     pub(super) automatic_repair: Option<oneshot::Receiver<anyhow::Result<DispatchResult>>>,
-    /// The task check run and the permits it holds.
-    pub(super) task_verification: Option<crate::broker::OwnedTaskCheckRun>,
-    /// The output stream of the running task check.
-    pub(super) task_check_updates: Option<crate::broker::publication::SessionUpdateStream>,
-    /// A finished task check waiting to publish its events.
-    pub(super) task_check_completion: Option<(
-        Vec<forge_protocol::message::SessionEvent>,
-        Option<crate::checks::owner::CheckOwnerFailure>,
-    )>,
 }
 
 /// Own the background jobs whose results the driver must collect before it restarts the provider
@@ -139,9 +130,7 @@ pub(super) enum FailedWork {
 impl DriverState {
     /// Keep queued source work behind verification through discovery, execution and publication.
     pub(super) fn checks_pending(&self) -> bool {
-        self.task_verification.is_some()
-            || self.automatic_checks.is_some()
-            || !self.pending_automatic_checks.is_empty()
+        self.automatic_checks.is_some() || !self.pending_automatic_checks.is_empty()
     }
 
     /// Create empty loop state bound to the session's question and check owners.
@@ -179,9 +168,6 @@ impl DriverState {
             automatic_action: None,
             automatic_publication: None,
             automatic_repair: None,
-            task_verification: None,
-            task_check_updates: None,
-            task_check_completion: None,
         }
     }
 }

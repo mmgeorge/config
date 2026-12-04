@@ -365,7 +365,7 @@ impl HarnessBroker {
                         .iter()
                         .any(|existing| existing.id() == node.id())
                     {
-                        interaction.node_list.push(node);
+                        interaction.append_content_node(node);
                     }
                 }
                 if interaction.elicitation().is_none() && output.elicitation.is_some() {
@@ -386,7 +386,7 @@ impl HarnessBroker {
                         let plan_waiting = self.active_plan_awaits_input()?;
                         guard.begin_mutation();
                         if !plan_waiting {
-                            interaction.node_list.push(ExchangeNode::QuestionPresented {
+                            interaction.append_content_node(ExchangeNode::QuestionPresented {
                                 id: format!("{}:question:{}", interaction.id, Uuid::new_v4()),
                                 question: question.clone(),
                                 answer: None,
@@ -410,7 +410,7 @@ impl HarnessBroker {
                     }
                 }
                 guard.commit_output(HostEffectOutput {
-                    nodes: interaction.node_list[node_start..].to_vec(),
+                    nodes: interaction.node_list.range(node_start..interaction.node_list.len()).cloned().collect(),
                     events: events.clone(),
                     elicitation: interaction.elicitation().cloned(),
                     awaiting_input: interaction.awaiting_input(),
@@ -484,7 +484,10 @@ impl HarnessBroker {
             && let Some(mut previous) = self.store.latest_exchange(&self.session.id)?
             && previous.state() == ExchangeState::Complete
             && previous.disposition() == crate::exchange::HistoryDisposition::Current
-            && !self.check_runner.pending_exchange_checks(&previous)?.is_empty()
+            && !self
+                .check_runner
+                .pending_exchange_checks(&previous)?
+                .is_empty()
         {
             previous.continue_check_result(now_ms)?;
             let (intent, label) = content.exchange_input();
@@ -504,6 +507,25 @@ impl HarnessBroker {
                 selected,
             )?,
         };
+        let continuing = !new_interaction && !joined;
+        let resume = (continuing
+            && mode == PromptMode::Chat
+            && !automatic_repair
+            && admission.is_none_or(|admission| {
+                admission.plan_event_id.is_none()
+                    && admission.agent_run_id.is_none()
+                    && admission.check_owner.is_none()
+            }))
+        .then(|| {
+            crate::exchange::ExchangeResumePredecessor::capture(
+                &interaction,
+                input.turn().restarted_steering_ids(),
+                submission.receipt_id(),
+            )
+        });
+        if continuing {
+            interaction.resume(now_ms)?;
+        }
         // Internal continuations have their own journal record but no new user input identity.
         // Keep the originating input link when they resume the same retained exchange.
         if !joined {
@@ -545,7 +567,7 @@ impl HarnessBroker {
                 self.store.save_plan_lifecycle(&lifecycle)?;
             }
             if let Some(task) = self.task_controller.current()?
-                && matches!(&task.workflow, crate::task::WorkflowSnapshot::Execute { execution } if execution.record.baseline_checkpoint.is_none())
+                && matches!(&task.workflow, crate::task::WorkflowSnapshot::Implement { execution } if execution.record.baseline_checkpoint.is_none())
                 && let Some(checkpoint) = interaction.checkpoint_before.clone()
             {
                 self.task_controller.apply(
@@ -557,18 +579,16 @@ impl HarnessBroker {
             }
         }
         for input_id in input.turn().restarted_steering_ids() {
-            let prompt = interaction
-                .node_list
-                .iter_mut()
-                .find_map(|node| match node {
-                    ExchangeNode::ExchangeInput { prompt } if prompt.id == input_id => Some(prompt),
-                    _ => None,
-                })
-                .context("restarted steer missing from originating exchange")?;
-            prompt.restarted_submission = Some(submission.receipt_id().clone());
+            interaction.bind_restarted_steering(input_id, submission.receipt_id().clone())?;
         }
         interaction.resume(self.clock.now_ms())?;
-        self.store.save_exchange(&interaction)?;
+        if let Some(previous) = &resume
+            && interaction.elicitation().is_none()
+        {
+            self.store.save_resumed_exchange(&interaction, previous)?;
+        } else {
+            self.store.save_exchange(&interaction)?;
+        }
         effects.push(self.prepare_prompt_admission(true)?);
         if let Some(owner) = admission.and_then(|value| value.automatic_owner.as_deref()) {
             let mut automatic =
@@ -576,9 +596,38 @@ impl HarnessBroker {
             automatic.repair_exchange = Some(interaction.id.clone());
             automatic.save()?;
         }
-        effects.push(
-            self.prepare_live_interaction(publication::LiveUpdate::StateChanged, &interaction)?,
-        );
+        let ordinary_root = new_interaction
+            && mode == PromptMode::Chat
+            && selected.is_none()
+            && matches!(self.input_purpose, crate::input::InputPurpose::User)
+            && matches!(admission, Some(ExchangeAdmission {
+                opening: crate::exchange::ExchangeOpening::User {
+                    content: crate::input::UserInputContent::UserText { .. }
+                },
+                check_owner: None,
+                automatic_owner: None,
+                plan_event_id: None,
+                agent_run_id: None,
+                ..
+            }));
+        let retained = if ordinary_root {
+            self.prepare_root_opening(&interaction)?
+        } else if let Some(previous) = resume {
+            self.prepare_root_resume(&interaction, &previous)?
+        } else {
+            None
+        };
+        let retained_admission = retained.is_some();
+        effects.push(match retained {
+            Some(patch) => AppliedProviderEvent::Timeline(patch),
+            None if new_interaction => {
+                let admitted = self.load_committed_live_interaction(&interaction)?;
+                AppliedProviderEvent::Timeline(self.present_admitted_interaction(admitted)?)
+            }
+            None => AppliedProviderEvent::Timeline(
+                self.reconcile_committed_live_interaction(&interaction)?,
+            ),
+        });
         self.trace.record(
             &self.session.id,
             "turn.state",
@@ -592,12 +641,51 @@ impl HarnessBroker {
             effects.push(AppliedProviderEvent::Timeline(self.reconcile_timeline()?));
         }
         self.session.active_task = self.task_controller.current()?;
+        let snapshot = if retained_admission {
+            self.observer.publish_opening_state(self, &interaction)?
+        } else {
+            self.snapshot()?
+        };
         effects.push(AppliedProviderEvent::Update(
             SessionUpdate::ExecutionState {
-                snapshot: Box::new(self.snapshot()?),
+                snapshot: Box::new(snapshot),
             },
         ));
         Ok((interaction, new_interaction, events, effects))
+    }
+
+    /// Give the live timeline its own addressed record of a committed fresh opening.
+    fn prepare_root_opening(&self, source: &Exchange) -> Result<Option<TimelinePatch>> {
+        let mut exchange = self.store.load_exchange_metadata(&source.id)?
+            .context("committed root opening is missing")?;
+        exchange.output_store = Some(self.data_root.clone());
+        let status = self.live_interaction_status(Some(source))?;
+        self.presentation
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .admit_root_exchange(
+                exchange,
+                &status,
+                self.observer.status_thoughts.load(Ordering::Relaxed),
+            )
+    }
+
+    /// Project a committed ordinary resume using its retained lifecycle predecessor.
+    fn prepare_root_resume(
+        &self,
+        source: &Exchange,
+        previous: &crate::exchange::ExchangeResumePredecessor<'_>,
+    ) -> Result<Option<TimelinePatch>> {
+        let status = self.live_interaction_status(Some(source))?;
+        self.presentation
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .resume_root_exchange(
+                source,
+                previous,
+                &status,
+                self.observer.status_thoughts.load(Ordering::Relaxed),
+            )
     }
 
     pub(super) async fn run_interaction_input_inner(
@@ -626,6 +714,7 @@ impl HarnessBroker {
         change: &crate::tools::lsp::HostFileChange,
         id: crate::provider::session_execution::HostEffectId,
         cell: Option<&Arc<crate::provider::session_execution::SettlementCell>>,
+        retain_completion: bool,
     ) -> Result<()> {
         use crate::provider::session_execution::{HostEffectOutput, ResultEffectAdmission};
         let guard = match cell.map(|cell| cell.begin_result_effect(id)).transpose()? {
@@ -637,15 +726,12 @@ impl HarnessBroker {
         if change.scope.owner().agent_id().as_str() == interaction.agent_id
             && change.scope.owner().session_id().as_str() == interaction.session_id
         {
-            let mut candidate = interaction.clone();
-            let changed = candidate.record_host_file_change(change)?;
-            if changed {
+            interaction.commit_host_file_change(change, |staged, edit| {
                 if let Some(guard) = &mut guard {
                     guard.begin_mutation();
                 }
-                self.store.save_exchange(&candidate)?;
-                *interaction = candidate;
-            }
+                self.store.save_addressed_host_file_change(staged, edit, retain_completion)
+            })?;
         } else {
             if let Some(guard) = &mut guard {
                 guard.begin_mutation();
@@ -704,7 +790,6 @@ impl HarnessBroker {
             "model.completed",
             serde_json::to_value(&output)?,
         );
-        interaction.pause(self.clock.now_ms());
         if let Some(context_usage) = output
             .metrics
             .context_usage
@@ -740,16 +825,15 @@ impl HarnessBroker {
                             ordinal,
                         },
                         settlement.as_ref(),
+                        true,
                     )?;
                 }
             }
         } else {
             for change in &output.host_file_changes {
-                let mut candidate = interaction.clone();
-                if candidate.record_host_file_change(change)? {
-                    self.store.save_exchange(&candidate)?;
-                    *interaction = candidate;
-                }
+                interaction.commit_host_file_change(change, |staged, edit| {
+                    self.store.save_addressed_host_file_change(staged, edit, true)
+                })?;
                 change.recorded()?;
             }
         }
@@ -806,6 +890,7 @@ mod receipt_tests {
         let (mut exchange, _, _) = broker
             .test_stage_interaction_for_turn("Record committed rename", true, 100)
             .await?;
+        let original_prompt = exchange.prompt.as_ptr();
         let scope = crate::provider::InvocationScope::new(
             crate::provider::ThreadOwner::root(&broker.session.id),
             exchange.id.clone(),
@@ -839,6 +924,10 @@ mod receipt_tests {
              BEGIN SELECT RAISE(ABORT,'file change refused'); END;",
         )?;
         let completion = || ProviderCompletion {
+            native: forge_provider_api::completion::ProviderCompletion {
+                provider_checkpoint_id: Some("committed-checkpoint".into()),
+                ..Default::default()
+            },
             host_file_changes: vec![change.clone()],
             ..Default::default()
         };
@@ -864,17 +953,18 @@ mod receipt_tests {
             )
             .is_err()
         );
-        database.execute_batch("DROP TRIGGER refuse_file_change;")?;
+        database.execute_batch(
+            "DROP TRIGGER refuse_file_change;
+             CREATE TRIGGER protect_tool_timing BEFORE UPDATE OF payload ON exchange_tool_timing
+             BEGIN SELECT RAISE(ABORT,'host file effect resynchronized timing payload'); END;",
+        )?;
         broker.stage_host_completion(&mut exchange, completion(), PromptMode::Chat)?;
         assert_eq!(exchange.host_file_changes, vec![change.clone()]);
-        assert_eq!(
-            broker
-                .store
-                .load_exchange(&exchange.id)?
-                .context("recorded exchange disappeared")?
-                .host_file_changes,
-            vec![change]
-        );
+        assert_eq!(exchange.prompt.as_ptr(), original_prompt);
+        let retained = broker.store.load_exchange(&exchange.id)?.context("recorded exchange disappeared")?;
+        assert_eq!(retained.host_file_changes, vec![change]);
+        assert_eq!(retained.clock, exchange.clock);
+        assert_eq!(retained.provider_checkpoint_id.as_deref(), Some("committed-checkpoint"));
         let _verification = crate::checks::CheckReservation::acquire(
             &(workspace.path()).join("harness-state"),
             workspace.path(),
@@ -961,6 +1051,7 @@ mod receipt_tests {
             2,
             ProviderCompletion {
                 plan_submit: Some(crate::provider::PlanSubmitRequest {
+                    reason: None,
                     plan_id: "plan".into(),
                     expected_version: 1,
                     authoring_snapshot: None,

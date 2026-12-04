@@ -102,7 +102,6 @@ pub(crate) struct ExchangeDriver {
     observation_recovery: super::observation_recovery::ObservationRecovery,
     steering: HashMap<super::command::InputId, InputDeliveryRun>,
     steering_order: Arc<tokio::sync::Semaphore>,
-    task_check_requests: Vec<oneshot::Sender<Result<Option<InputReadiness>, InputOfferError>>>,
     reconnect_requests: VecDeque<PendingReconnect>,
 }
 
@@ -193,17 +192,13 @@ impl ExchangeDriver {
             observation_recovery: Default::default(),
             steering: HashMap::new(),
             steering_order: Arc::new(tokio::sync::Semaphore::new(1)),
-            task_check_requests: Vec::new(),
             reconnect_requests: VecDeque::new(),
         }
     }
 
     /// Commands that collect session work wait for check workers as well as foreground work.
     fn collection_status(&self, state: &DriverState) -> TurnStatus {
-        self.work_status(
-            state,
-            !state.check_runs.is_empty() || state.task_verification.is_some(),
-        )
+        self.work_status(state, !state.check_runs.is_empty())
     }
 
     /// Prompt delivery fences only the previous foreground invocation.
@@ -932,8 +927,6 @@ enum DriverWake {
     QuestionTool,
     PublicationRetry,
     ObservationRecovery(super::observation_recovery::RecoveryEvent),
-    TaskCheck(Option<Result<crate::broker::TaskCheckEvent>>),
-    TaskCheckUpdate(std::io::Result<Option<crate::broker::publication::SessionUpdate>>),
     ToolCheckUpdate(std::io::Result<Option<crate::broker::publication::SessionUpdate>>),
     ShutdownRetry,
     Shutdown(super::shutdown::ShutdownEvent),
@@ -1430,7 +1423,6 @@ struct DeferredPublications {
 }
 
 /// Preserve the original publication identity together with its deterministic encoded source.
-#[derive(Clone)]
 struct DeferredUpdate {
     id: String,
     update: crate::broker::publication::SessionUpdate,
@@ -1470,32 +1462,28 @@ async fn publish_updates(
             id,
             update,
             metadata_applied,
-        }) = deferred.updates.front().cloned()
+        }) = deferred.updates.front_mut()
         else {
             break;
         };
-        if !metadata_applied {
+        if !*metadata_applied {
             if update.wakes_input() {
                 services.input.changed.notify_one();
             }
             if let crate::broker::publication::SessionUpdate::Configuration { catalog, .. } =
-                &update
+                &*update
             {
                 services
                     .resource_revision
                     .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 *services.catalog.write().await = catalog.as_ref().clone();
             }
-            deferred
-                .updates
-                .front_mut()
-                .expect("the retained publication stays at the front until commit")
-                .metadata_applied = true;
+            *metadata_applied = true;
         }
-        let publication = async {
-            let event = crate::broker::publication::encode_session_event(session, &update)?;
+        let publication = (|| {
+            let event = crate::broker::publication::encode_session_event(session, update)?;
             let publication = services.publications.publish_once(
-                super::publication::PublicationOrigin::OwnerUpdate(id),
+                super::publication::PublicationOrigin::OwnerUpdate(id.clone()),
                 event,
                 messages,
             )?;
@@ -1507,8 +1495,7 @@ async fn publish_updates(
                 }));
             }
             Ok::<(), anyhow::Error>(())
-        }
-        .await;
+        })();
         if let Err(error) = publication {
             commands.retention_failed(trace, session, step);
             services.execution.close();

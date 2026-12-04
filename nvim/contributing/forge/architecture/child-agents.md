@@ -6,6 +6,13 @@ Delegated work must not outlive its parent's authority or replay after a crash, 
 
 `AgentCoordinator` owns child conversations per root session, including unique `/root/<name>` paths, durable `AgentTask` records, inboxes, follow-up queues, and cancellation. A child admission can reserve an execution slot immediately when capacity permits. It commits the agent, the parent `Delegation`, the queued child `Exchange`, and the task in one transaction, so a crash cannot leave a child without its parent record. Each child runs one task at a time and starts with fresh provider history in the shared workspace.
 
+The broker resolves a replay through the task's unique session operation ID.
+For a new admission, it stages one delegation on the retained parent and
+removes that row and its indexes if the admission fails. An existing durable
+parent with a matching source tail admits the delegation through the source
+chain in the same transaction as the new child. A new host-created admission
+exchange is stored with its opening.
+
 The portable `subagent_limit` setting caps managed execution slots per root session and defaults to 8. The coordinator checks the limit when reserving, committing, and launching child work. The broker loads it at session open and applies edits after settings commit. Changing the limit wakes the owner to reconsider queued work. A reduction keeps existing slots occupied until their children release them.
 
 Provider tool callbacks reach the coordinator through a 64-entry channel instead of the broker lock, and tool authority ends with the root turn. Children never receive delegation or root planning tools.
@@ -13,6 +20,35 @@ Provider tool callbacks reach the coordinator through a 64-entry channel instead
 That channel also carries every child observation and completion, in order. A user's interrupt therefore takes effect before it is queued anywhere: `AgentCommand::capture` (`exchange/agent_command.rs`), which captures the editor's command at the request boundary, calls `AgentCoordinator::signal_user_interrupt` to set the child's cancellation and record the user as its interrupter when the captured target still names the child's latest task (`signal_user_interrupt_all` for `Ctrl-A`). The command then waits in the parent's command FIFO, behind any earlier child command, and in the channel; when it runs, the broker cancels the child's queued tasks and records the interrupt. Signalling only when the request joined the channel was not enough: an informational message ahead of it in the FIFO waited 33 seconds for the broker to reach it in the channel, and the interrupt waited behind that message while the child kept working. A model's interrupt is not signalled early, because only the broker authenticates it. Once a child's interruption is recorded, `HarnessBroker::apply_managed_agent_observation` still saves each event of its backlog to the child's exchange, so its transcript keeps every tool call it made, but publishes none of them; the child's completion publishes the final state.
 
 The broker applies child observations at the rate it can rebuild the agent snapshot, and children can report several times more events than that. Publishing the snapshot for each event let the broker fall behind without bound: in one session a child's native turn ended at 12:19:40, the user interrupted it at 12:19:47 while it still read as running, and the broker published its completion only at 12:19:56. `apply_managed_agent_observation` therefore applies and saves every observation in order but defers the snapshot while `AgentCoordinator::has_queued_commands` reports another child command waiting; `defer_agent_publication` marks the deferral, `prepare_agent_state` clears it because the snapshot it builds reads current state, and both drains (`drain_next_agent_command` and `poll_foreground_agents`) publish a pending deferral when they find the lane empty, so a backlog that ends in a command publishing nothing of its own still shows its latest state. The editor's agents picker marks an interrupted row `Cancelling` until the child settles, names an interrupt the host could not carry out, from the per-target `result` of the response, and names a child that finished before the interrupt reached it. A refusal or a lost race describes the child's state at that moment, so the picker drops the note when the child's status or run count changes, as when a follow-up starts it again, or after `AgentPicker.interrupt_notice_ms`.
+
+Once a managed task is running and its earlier publications have caught up,
+the broker applies committed messages and tool-output appends to the
+child's existing timeline exchange. The agent catalog retains its task and
+tool state and clock anchors. The broker publishes a fresh snapshot when a
+queued observation still needs publication, the task changes state, or
+the current projection cannot apply the item update.
+
+A fresh foreground spawn can publish before launch by appending the committed
+delegation and queued child to the retained parent. The broker reads the
+addressed child exchange and updates its timeline route and status row in one
+revision. The agents picker still receives a complete catalog and summary from
+child records. A deferred publication, replay, or incompatible parent
+projection uses the session snapshot to catch up.
+
+Managed child cleanup checks the original durable native terminal before
+settling an existing exchange. When that receipt covers the turn and tool
+lifecycles, one transaction writes the cleanup outcome, closes remaining
+activity, persists changed file callbacks, and updates the task and agent.
+An interrupted child that still needs synthetic turn or tool settlement
+commits those structural changes with the same outcome.
+
+An established child with matching lifecycle, clock, and activity can settle
+inside its retained timeline owner. The same revision removes its running
+status row and publishes the stopped clock, while the agents picker reads a
+fresh catalog from child records. A deferred publication, cancelled
+follow-ups, or an incompatible timeline owner uses the session snapshot to
+catch up. The last background child also uses the snapshot when its departure
+can expose a different session phase.
 
 A child never receives its parent's words as user text, because a model gives a user message the user's authority and the parent is another model. `HarnessBroker::begin_managed_agent` builds each task as `TurnKind::AgentTask`, which renders an `<agent_message type="new_task" from="/root">` and fixed instructions to carry the task out within the child's permissions. Messages that `agent_send` queued while the child was idle follow the task as `type="message"` elements, and the broker marks them attached to that task. `AgentProviderFactory::request` also sets `ProviderRequest::child_agent`, the standing `<agent>` section that names the child's path and parent and carries its profile instructions, so the profile survives compaction as every standing section does. The child's final response returns to the parent as a `final_answer` `<agent_message>`, and a provider's echo of it draws no row because it opens with a `<forge>` block (`Exchange::classify_native_input`).
 
@@ -22,7 +58,7 @@ Two drains read that channel: the active root turn and the idle controller task.
 
 The idle drain settles each command independently. A child event or completion that fails is published as an error notice among the batch's events, and a completion is applied even when publishing its approval cancellations fails, because an unapplied completion leaves an execution with no runtime. `drain_next_agent_command` settles one command at a time so a caller can release the broker lock between commands. Once the lane is empty and no root turn holds the foreground claim, the drain launches every queued child that capacity now admits; the active root turn was previously the only poller, so an admitted child waited for the next root prompt. Every unfinished task that `has_active_task` and `has_unresolved_task` count can still reach a durable outcome, because no admitted task can wait behind a stopped child's authorization gate (see below). Those predicates once excluded such queued tasks so a parent would not park on them; the parent then finalized with an unsettled descendant, checkpoint settlement rejected it, and every later prompt failed on the same descendant.
 
-The transcript records each delegation as one spawn event and summarizes finished children under the parent exchange's Agents root, while running children appear only in the status area; "Exchange content" and "Status" in [timeline.md](timeline.md) describe that presentation. Every view of a child reads one clock and one tally, those of its latest task's exchange: the status row, the summary row, and the child's heading render `Exchange::elapsed` and its `ToolCounter`, and `agent_summaries` gives the agents picker that exchange's accumulated `elapsed_ms`, the `running_since_ms` instant from which a running clock keeps counting, and the status row's own `tool_label`. A follow-up runs in a new exchange whose tally covers only that run, so for a child with more than one exchange `agent_summaries` also gives `run_tool_label`, the tally over every run, which the picker appends as `… across N runs`; the row once dropped a child's earlier tally after a follow-up. The Agents summary of one exchange names each child once, by its latest delegation in that exchange (`ExchangeProjector::agent_group`), and counts children rather than delegations; a child the parent ran twice was once listed twice with both results. The picker once measured the agent record from admission to its last update, which added startup and settlement time, so one child read `Ran 10s` in its row and `Completed in 14s` in the picker. The presentation draws a running child's clock from its last snapshot and the current time on every refresh, so `apply_managed_agent_completion` measures the child's settle instant under the presentation lock and keeps that lock until `SessionPresentation::settle_owned_exchange` has replaced the running child with the settled one inside its parent's entry; the full reconcile follows after the lock is released, because building its snapshot takes the same lock. A refresh between the settle instant and the reconcile once drew the running child past its settled duration, so its heading ticked to `11s` and then settled at `Cancelled 10s`. `AgentSnapshot` carries the snapshot `revision` and `runtime_epoch` of the read that produced it, because the editor receives child lists in `agent_updated` events and in session snapshots and a list read earlier can arrive later; `agent_catalog.replace` keeps the newest list of one host run. Applying a stale list once showed a finished child as running again, and `Ctrl-X` in the picker then interrupted a child that had already completed. Managed children use the same retained native runner and `Turn.Completed` collection boundary as roots. Provider-observed children use `AgentEvent` summaries without acquiring managed execution authority. `Started` and `Updated` carry an `AgentActiveState`; `Finished` carries an `AgentOutcome`, so a finished observation cannot carry a running state. A summary alone does not certify child resource collection or invent child transcript items.
+The transcript records each delegation as one spawn event and summarizes finished children under the parent exchange's Agents root, while running children appear only in the status area; "Exchange content" and "Status" in [timeline.md](timeline.md) describe that presentation. Every view of a child reads one clock and one tally, those of its latest task's exchange: the status row, the summary row, and the child's heading render `Exchange::elapsed` and its `ToolCounter`, and `agent_summaries` gives the agents picker that exchange's accumulated `elapsed_ms`, the `running_since_ms` instant from which a running clock keeps counting, and the status row's own `tool_label`. A follow-up runs in a new exchange whose tally covers only that run, so for a child with more than one exchange `agent_summaries` also gives `run_tool_label`, the tally over every run, which the picker appends as `… across N runs`; the row once dropped a child's earlier tally after a follow-up. The Agents summary of one exchange names each child once, by its latest delegation in that exchange (`ExchangeProjector::agent_group`), and counts children rather than delegations; a child the parent ran twice was once listed twice with both results. The picker once measured the agent record from admission to its last update, which added startup and settlement time, so one child read `Ran 10s` in its row and `Completed in 14s` in the picker. The presentation draws a running child's clock from the retained timeline and the current time on every refresh. `apply_managed_agent_completion` holds the presentation lock from measuring the settle instant through publishing that settled clock inside the parent's entry. Any session reconciliation follows after release because building a snapshot also takes the lock. A refresh between the settle instant and the reconcile once drew the running child past its settled duration, so its heading ticked to `11s` and then settled at `Cancelled 10s`. `AgentSnapshot` carries the snapshot `revision` and `runtime_epoch` of the read that produced it, because the editor receives child lists in `agent_updated` events and in session snapshots and a list read earlier can arrive later; `agent_catalog.replace` keeps the newest list of one host run. Applying a stale list once showed a finished child as running again, and `Ctrl-X` in the picker then interrupted a child that had already completed. Managed children use the same retained native runner and `Turn.Completed` collection boundary as roots. Provider-observed children use `AgentEvent` summaries without acquiring managed execution authority. `Started` and `Updated` carry an `AgentActiveState`; `Finished` carries an `AgentOutcome`, so a finished observation cannot carry a running state. A summary alone does not certify child resource collection or invent child transcript items.
 
 A managed child's native outcome also controls automatic continuation. A collected stop that requires authorization ends the current task without starting permission-timeout feedback turns. The reusable `Agent` retains `AgentContinuationPolicy::RequiresAuthorization` pointing to that original task; its native result and any host observation failure remain in the original exchange. `apply_managed_agent_completion` cancels every follow-up already queued behind the stopped task in the same `complete_agent_tasks` transaction that records the stop, marks each reported with an error naming the stopped task, and only then lets `AgentCoordinator::settled` release the execution, which refuses to release one with an unfinished follow-up. Admission rejects new work against a stopped policy with the typed `ContinuationRequired` error, which the model receives as a tool error naming the child and stopped task: `AgentCoordinator::reserve_followup` rejects it before reserving anything, and `agent_policy::admit` rejects it again inside the admission transaction, so a stop that lands after reservation cannot be bypassed. Informational `agent_send` messages and unrelated user input never authorize a stopped child. Explicit user admission, or an accepted original user input that carried that stopped child report, can acknowledge the exact stopped task. Report acknowledgement atomically marks the captured task reported and clears only its still-matching policy; it preserves the original failure and rejects a newer stop. Admission compares the captured authorization with the latest persisted policy inside the same transaction that admits the next task, so a stale reservation cannot clear a newer stop. Live admission rejects a policy that names a missing task or a task owned by another session or agent. Startup instead restores through `AgentCoordinator::restore`, which loads every task before it validates any policy, because an agent's policy can name a task listed after that agent's earlier tasks. Restore resets a policy whose task is missing or foreign to `Ready`, persists the repaired agent, and continues startup; the policy is derived continuation state, and a stale one previously made the session unopenable.
 
@@ -38,7 +74,58 @@ runs independently of the Stop acknowledgement. Selected-child interruption reta
 its own target and leaves the parent and siblings running. Internal reconfiguration
 and shutdown retain their child collection and checkpoint rules.
 
-`ObservedAgent` persists each native child under the composite original `BindingId` and public `AgentId`. Its public agent identity can differ from the positively learned `ThreadOwner` identity, which Harness resolves from the child thread the adapter derived with `ThreadId::child`. The bridge supplies a registry-created `ObservedAgentAssociation`; neither storage nor the broker constructs a child owner from an ID or selects the newest turn. `observed_agent_record` stores validated native ancestry, typed host observations, and independent `Exchange::observed` histories without any managed `AgentTask` row. Those exchanges retain their own received `CompletedTurn`; a root or child lifecycle summary cannot supply one.
+`ObservedAgent` persists each native child under the original `BindingId` and
+public `AgentId`. The public agent identity can differ from the `ThreadOwner`
+identity Harness learns from the child thread the adapter derived with
+`ThreadId::child`. The bridge supplies a registry-created
+`ObservedAgentAssociation`. The broker and storage use that proof to resolve
+the native scope. Each observed exchange owns its received `CompletedTurn`, and
+child lifecycle summaries update their own state.
+
+Disposable state v103 stores ancestry and the latest native publication in a
+child head. It stores structural host and thread observations, independent
+exchange headers, item metadata, text chunks, ordered source rows, and
+historical tool placement in separate tables. The exchange row stores scalar
+activity coordinates. Each tool row records its occupancy membership, so a
+lifecycle update can close or extend the interval in the same transaction as
+the tool record and publication boundary. These tables use
+binding-qualified child ownership and cascade only with that child.
+Observed children keep their own storage and fork capture continues to omit
+their histories.
+
+On an addressed update, the SQLite transaction validates the registered scope
+and prior native publication, then commits the changed records with the new
+publication boundary. An exact replay keeps the committed sequence, timestamp,
+and ancestry. Storage checks relationships across the original binding at
+registration and when the child learns a parent or owner. Reopen and explicit
+projection recovery assemble the child from one committed snapshot.
+
+Usage updates the addressed accounting report and verifies its ledger
+fingerprint against the original turn. Model confirmations and diagnostics
+update the original turn header. Instruction and skill reads append ordered
+source records. Approval, retry, and file-change callbacks commit to their
+original child and check their predecessor before applying the retained
+receipt. Native turn settlement also reads the streaming messages and
+unsettled tools selected by the observed item indexes. It commits the terminal
+header and affected item metadata while leaving existing body chunks in place.
+Thread observations append in binding sequence order and advance the retained
+child's publication without changing the transcript revision.
+Policy observations append in callback order even when timestamps coincide.
+Before admitting a child's turn, the store reads just the callbacks for that
+invocation. Pending file effects keep their own membership record.
+
+The child indexes its admitted exchanges by stable identity. After committing
+message changes or tool-output bytes, storage returns the reducer's accepted
+update. The broker routes it to the existing exchange in the timeline and
+updates its native publication boundary. Native user messages can append or
+replace text on their original item. A previously unread message gains a
+source row when its first foreign text becomes visible. Forge echoes stay
+hidden, and submission replays keep the original consumption anchor. Turn
+admission and ancestry changes can still require reconciliation.
+
+Continuation reads the original task state and native turn headers for each
+relevant descendant. A native descendant must match its parent's invocation
+and binding.
 
 For positively observed native processing, the adapter retains a separate child driver with its original reader and callback collection. Parent-turn completion does not wait for that independent child or close its callback authority. A successor root turn can start while late child content continues into the original child history. Only that child's own native terminal evidence and collection can publish its completion.
 

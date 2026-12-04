@@ -27,12 +27,13 @@ regex = { workspace = true }
 rusqlite = { workspace = true, features = ["bundled"] }
 schemars = { workspace = true }
 semver = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
+serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }
 serde_path_to_error = { workspace = true }
 serde_stacker = { workspace = true }
 serde_yaml_ng = { workspace = true }
 sha2 = { workspace = true }
+sha2-stream = { package = "sha2", version = "0.11.2" }
 shlex = { workspace = true }
 similar = { workspace = true }
 spdx = { workspace = true }

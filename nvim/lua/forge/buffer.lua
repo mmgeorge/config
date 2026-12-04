@@ -36,7 +36,7 @@ local function before_or_equal(left, right)
   return left.row < right.row or (left.row == right.row and left.column <= right.column)
 end
 
-local function validate_metadata(entry, read_row, region_seen)
+local function validate_metadata(entry, read_row, region_seen, validate_boundary)
   local status = entry.metadata.status
   if status and status ~= vim.NIL then
     assert(type(status) == "table" and counter(status.row) < entry.row_count, "status requires a physical row")
@@ -67,6 +67,8 @@ local function validate_metadata(entry, read_row, region_seen)
       counter(position.column)
       if position.row == entry.row_count then
         assert(position.column == 0, "invalid metadata end column")
+      elseif validate_boundary then
+        assert(validate_boundary(entry.start_row + position.row, position.column), "metadata splits UTF-8")
       else
         assert(position.row < entry.row_count, "metadata outside block")
         local row = read_row(entry.start_row + position.row)
@@ -265,6 +267,32 @@ local function change_sequence(sequence, patch, entries)
   end
 end
 
+local function native_row_length(buffer, row)
+  if row + 1 == vim.api.nvim_buf_line_count(buffer) and not vim.bo[buffer].endofline then
+    return #vim.api.nvim_buf_get_lines(buffer, row, row + 1, true)[1]
+  end
+  return vim.api.nvim_buf_get_offset(buffer, row + 1) - vim.api.nvim_buf_get_offset(buffer, row) - 1
+end
+
+local function patched_row_source(patch, row)
+  local delta = 0
+  for index = #patch.text_edit, 1, -1 do
+    local edit = patch.text_edit[index]
+    local start = edit.start_row + delta
+    if row < start then break end
+    if row < start + #edit.text then return edit, row - start + 1, edit.start_row end
+    delta = delta + #edit.text - edit.removed_rows
+  end
+  return nil, nil, row - delta
+end
+
+local function read_patched_row(patch, read_base_row, row)
+  local edit, index, base_row = patched_row_source(patch, row)
+  if not edit then return read_base_row(base_row) end
+  if index == 1 and edit.append_column then return read_base_row(base_row) .. edit.text[1] end
+  return edit.text[index]
+end
+
 function M.preflight(session, patch, options)
   assert(session.status == "Applied", "document requires snapshot recovery")
   if not session.fragment then
@@ -285,6 +313,19 @@ function M.preflight(session, patch, options)
     local finish = counter(edit.start_row) + counter(edit.removed_rows)
     assert(finish <= patch.base_rows and (not previous or (finish <= previous and edit.start_row < previous)), "text edits overlap or are unordered")
     count = count + #rows(edit.text) - edit.removed_rows
+    if edit.append_column ~= nil then
+      assert(edit.removed_rows == 1 and #edit.text > 0, "row append must extend one existing row")
+      local column = counter(edit.append_column)
+      local line_length
+      if session.fragment then
+        local node = assert(session.sequence:locate(edit.start_row), "missing append row")
+        local _, start = session.sequence:position(node.id)
+        line_length = #node.entry.text[edit.start_row - start + 1]
+      else
+        line_length = native_row_length(session.buffer, edit.start_row)
+      end
+      assert(column == line_length, "row append byte column differs from base")
+    end
     local first = session.sequence:locate(math.min(edit.start_row, patch.base_rows - 1))
     local last = session.sequence:locate(math.min(math.max(edit.start_row, finish - 1), patch.base_rows - 1))
     if first and last then
@@ -342,17 +383,29 @@ function M.preflight(session, patch, options)
       end
     end
   end
+  local function read_base_row(row)
+    return assert(vim.api.nvim_buf_get_lines(session.buffer, row, row + 1, true)[1], "missing resulting row")
+  end
   local function read_row(row)
     if options and options.read_row then return options.read_row(row) end
-    local delta = 0
-    for index = #patch.text_edit, 1, -1 do
-      local edit = patch.text_edit[index]
-      local start = edit.start_row + delta
-      if row < start then break end
-      if row < start + #edit.text then return edit.text[row - start + 1] end
-      delta = delta + #edit.text - edit.removed_rows
+    return read_patched_row(patch, read_base_row, row)
+  end
+  local function validate_boundary(row, column)
+    if not session.fragment then
+      local edit, index, base_row = patched_row_source(patch, row)
+      if edit and index == 1 and edit.append_column then
+        if column < edit.append_column then
+          local byte = vim.api.nvim_buf_get_text(session.buffer, base_row, column, base_row, column + 1, {})[1]:byte()
+          return byte < 128 or byte >= 192
+        end
+        local offset = column - edit.append_column
+        local byte = edit.text[1]:byte(offset + 1)
+        return offset <= #edit.text[1] and (not byte or byte < 128 or byte >= 192)
+      end
     end
-    return assert(vim.api.nvim_buf_get_lines(session.buffer, row - delta, row - delta + 1, true)[1], "missing resulting row")
+    local text = read_row(row)
+    local byte = text:byte(column + 1)
+    return column <= #text and (not byte or byte < 128 or byte >= 192)
   end
   local released_region, region_owner, region, position = {}, {}, {}, {}
   for _, set in ipairs({ changed, retired }) do
@@ -376,14 +429,15 @@ function M.preflight(session, patch, options)
         local entry = assert(entries[id])
         local _, start_row = session.sequence:position(id)
         position[id] = start_row
-        validate_metadata({ row_count = entry.row_count, metadata = entry.metadata, start_row = start_row }, read_row, region)
+        validate_metadata({ row_count = entry.row_count, metadata = entry.metadata, start_row = start_row }, read_row, region,
+          validate_boundary)
         decorations.prepare(entry, function(row) return read_row(start_row + row) end)
         for _, editable_region in ipairs(entry.metadata.editable_region) do
           assert(not session.region_owner[editable_region.id] or released_region[editable_region.id], "duplicate editable region")
           region_owner[editable_region.id] = id
         end
       end
-      nodes.validate(session.sequence, changed, retired, session.fold, read_row)
+      nodes.validate(session.sequence, changed, retired, session.fold, read_row, validate_boundary)
       node_contract.validate(session.sequence, changed, retired, session)
     end)
     session.sequence:rollback()
@@ -531,12 +585,14 @@ end
 --- A multi-row edit is written as its differing row runs only: replacing unchanged rows makes
 --- Tree-sitter and extmark bookkeeping pay for the whole span instead of the change.
 ---@param buffer integer
----@param edits {start_row: integer, removed_rows: integer, text: string[]}[]
+---@param edits {start_row: integer, removed_rows: integer, text: string[], append_column: integer?}[]
 ---@param empty? boolean Whether the old document consists only of Neovim's placeholder line.
 function M.apply_text_edits(buffer, edits, empty)
   for _, edit in ipairs(edits) do
     local finish = empty and 1 or edit.start_row + edit.removed_rows
-    if empty or edit.removed_rows < 2 or #edit.text < 2 then
+    if edit.append_column then
+      vim.api.nvim_buf_set_text(buffer, edit.start_row, edit.append_column, edit.start_row, edit.append_column, edit.text)
+    elseif empty or edit.removed_rows < 2 or #edit.text < 2 then
       write_rows(buffer, edit.start_row, finish, edit.text)
     else
       local previous = vim.api.nvim_buf_get_lines(buffer, edit.start_row, finish, true)
@@ -1168,15 +1224,7 @@ function M.prepare_fragment_patch(fragment, patch)
     error("source row is missing")
   end
   local function read_row(row)
-    local delta = 0
-    for index = #patch.text_edit, 1, -1 do
-      local edit = patch.text_edit[index]
-      local start = edit.start_row + delta
-      if row < start then break end
-      if row < start + #edit.text then return edit.text[row - start + 1] end
-      delta = delta + #edit.text - edit.removed_rows
-    end
-    return retained_row(row - delta)
+    return read_patched_row(patch, retained_row, row)
   end
   local prepared = M.preflight(fragment, patch, { read_row = read_row })
   assert(fragment.editable_source or next(prepared.region) == nil, "status bodies cannot contain editable regions")

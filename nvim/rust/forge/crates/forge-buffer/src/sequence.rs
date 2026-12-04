@@ -40,9 +40,9 @@ pub struct BlockSequence {
 }
 
 #[derive(Debug, Clone)]
-pub struct SequenceEdit {
+pub struct SequenceEdit<Blocks = Vec<BufferBlock>> {
     pub range: Range<usize>,
-    pub block: Vec<BufferBlock>,
+    pub block: Blocks,
 }
 
 pub struct BlockIter<'sequence> {
@@ -52,6 +52,12 @@ pub struct BlockIter<'sequence> {
 }
 
 impl BlockSequence {
+    /// Validate snapshot blocks through the sequence contract without taking ownership of them.
+    pub(crate) fn validate_snapshot(block: &[BufferBlock]) -> Result<(), ContractError> {
+        Self::default().validate_edits(&[SequenceEdit { range: 0..0, block }])?;
+        Ok(())
+    }
+
     pub fn new(block: Vec<BufferBlock>) -> Result<Self, ContractError> {
         let mut sequence = Self::default();
         sequence.splice(0..0, block)?;
@@ -186,7 +192,7 @@ impl BlockSequence {
 
     pub(crate) fn validate_edits(
         &self,
-        edits: &[SequenceEdit],
+        edits: &[SequenceEdit<impl AsRef<[BufferBlock]>>],
     ) -> Result<(usize, usize), ContractError> {
         let mut removed = HashSet::new();
         let mut previous_start = None;
@@ -212,7 +218,7 @@ impl BlockSequence {
         let mut incoming_region = HashSet::new();
         let mut incoming_fold = HashSet::new();
         let mut incoming_node = HashSet::new();
-        for block in edits.iter().flat_map(|edit| &edit.block) {
+        for block in edits.iter().flat_map(|edit| edit.block.as_ref()) {
             block.validate()?;
             if !incoming.insert(&block.id)
                 || (self.locator.contains_key(&block.id) && !removed.contains(&block.id))
@@ -261,26 +267,27 @@ impl BlockSequence {
 
     fn validate_folds(
         &self,
-        edits: &[SequenceEdit],
+        edits: &[SequenceEdit<impl AsRef<[BufferBlock]>>],
         removed: &HashSet<&BlockId>,
     ) -> Result<(), ContractError> {
         let incoming: HashMap<_, _> = edits
             .iter()
-            .flat_map(|edit| &edit.block)
+            .flat_map(|edit| edit.block.as_ref())
             .map(|block| (&block.id, block))
             .collect();
         let mut incoming_position = HashMap::new();
         let mut delta: isize = 0;
         for edit in edits.iter().rev() {
+            let block = edit.block.as_ref();
             let start = edit
                 .range
                 .start
                 .checked_add_signed(delta)
                 .ok_or(ContractError("fold position overflow"))?;
-            for (offset, block) in edit.block.iter().enumerate() {
+            for (offset, block) in block.iter().enumerate() {
                 incoming_position.insert(&block.id, start + offset);
             }
-            delta += edit.block.len() as isize - edit.range.len() as isize;
+            delta += block.len() as isize - edit.range.len() as isize;
         }
         let resolve = |id: &BlockId| -> Option<&BufferBlock> {
             incoming.get(id).copied().or_else(|| {
@@ -302,7 +309,7 @@ impl BlockSequence {
             let mut delta: isize = 0;
             for edit in edits {
                 if edit.range.end <= original {
-                    delta += edit.block.len() as isize - edit.range.len() as isize;
+                    delta += edit.block.as_ref().len() as isize - edit.range.len() as isize;
                 }
             }
             original.checked_add_signed(delta)

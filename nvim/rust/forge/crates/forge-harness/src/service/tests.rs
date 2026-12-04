@@ -1660,11 +1660,9 @@ async fn waiting_question_pauses_the_exchange_clock_until_answered() -> Result<(
     assert_eq!(settled.state(), crate::exchange::ExchangeState::Complete);
     // The answered question sits where the answer was given: after the call that asked it and
     // before the response that followed, not as the exchange's last row.
-    let observed = controller
-        .observer
-        .snapshot()?
-        .exchange
-        .into_iter()
+    let snapshot = controller.observer.snapshot()?;
+    let observed = snapshot
+        .root_exchanges()
         .find(|exchange| exchange.id == settled.id)
         .context("the settled exchange is missing from the snapshot")?;
     let position = |matches: &dyn Fn(&crate::exchange::ExchangeNode) -> bool| {

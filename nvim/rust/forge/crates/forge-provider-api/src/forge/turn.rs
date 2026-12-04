@@ -242,6 +242,8 @@ pub enum PlanFeedback {
 #[serde(tag = "decision", rename_all = "snake_case")]
 pub enum PlanReview {
     Accepted {
+        /// Accepted semantic revision the implementer will use.
+        revision: u32,
         #[serde(default)]
         edits: Vec<PlanEdit>,
     },
@@ -685,9 +687,9 @@ impl TurnInput {
             ),
             TurnKind::PermissionTimeout { .. } => "An approval timed out".into(),
             TurnKind::TaskStep { step } => match step {
-                TaskStep::ExecuteStart => "Execute started",
-                TaskStep::ExecuteContinue => "Execute continued",
-                TaskStep::ExecuteResume => "Execute resumed",
+                TaskStep::ExecuteStart => "Implement started",
+                TaskStep::ExecuteContinue => "Implement continued",
+                TaskStep::ExecuteResume => "Implement resumed",
                 TaskStep::GoalStart => "Goal started",
                 TaskStep::GoalContinue => "Goal continued",
                 TaskStep::GoalResume => "Goal resumed",
@@ -879,7 +881,7 @@ impl ResolvedQuestions {
 impl PlanReview {
     fn write(&self, writer: &mut Writer) {
         match self {
-            Self::Accepted { edits } => write_plan_review(writer, "accepted", None, edits),
+            Self::Accepted { edits, .. } => write_plan_review(writer, "accepted", None, edits),
             Self::ChangesRequested { feedback, edits } => {
                 write_plan_review(writer, "changes_requested", Some(feedback), edits)
             }
@@ -889,7 +891,9 @@ impl PlanReview {
     /// Report whether the user applied review edits.
     pub fn has_edits(&self) -> bool {
         match self {
-            Self::Accepted { edits } | Self::ChangesRequested { edits, .. } => !edits.is_empty(),
+            Self::Accepted { edits, .. } | Self::ChangesRequested { edits, .. } => {
+                !edits.is_empty()
+            }
         }
     }
 }

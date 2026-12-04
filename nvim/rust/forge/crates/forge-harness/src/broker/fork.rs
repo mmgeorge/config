@@ -176,8 +176,11 @@ pub fn prepare_provider_fork(
             for agent in &agent_run_list {
                 agent_exchange_list.extend(store.list_agent_exchange(&agent.id)?);
             }
+            let retired = TimelineProjector::retired_exchange_ids(
+                interaction.iter().chain(&agent_exchange_list),
+            );
             let timeline = TimelineProjector::build(TimelineProjection {
-                interaction_list: interaction.clone(),
+                interaction_list: interaction,
                 plan_list: &plan_list,
                 lifecycle_list: store.list_plan_lifecycle(&source.id)?,
                 execution_list: store.list_plan_execution(&source.id)?,
@@ -185,7 +188,7 @@ pub fn prepare_provider_fork(
                 audit_list: store.list_plan_audit(&source.id)?,
                 resolution_list: store.list_plan_resolution(&source.id)?,
                 agent_run_list,
-                agent_exchange_list: agent_exchange_list.clone(),
+                agent_exchange_list,
                 session_event_list: store.list_session_event(&source.id)?,
                 plan_file: &plan_file,
             })?;
@@ -196,7 +199,7 @@ pub fn prepare_provider_fork(
                         .join(&source.id)
                         .join("checks"),
                 )?,
-                interaction.iter().chain(&agent_exchange_list),
+                &retired,
             )?;
             // The projector nests the events, checks, and agents an exchange owns inside its entry,
             // so removing the entry removes everything that belongs to the unfinished exchange.

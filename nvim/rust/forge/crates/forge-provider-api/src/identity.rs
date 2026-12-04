@@ -131,6 +131,11 @@ identity!(
     ItemId,
     "Identify one item retained under its original thread and turn."
 );
+impl std::borrow::Borrow<str> for ItemId {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
 
 identity!(
     UsageReportId,

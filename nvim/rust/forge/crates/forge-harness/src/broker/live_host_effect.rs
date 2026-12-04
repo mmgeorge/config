@@ -102,6 +102,7 @@ impl HarnessBroker {
                     change,
                     id,
                     Some(&transaction.settlement),
+                    false,
                 )?;
                 let patch = self.reconcile_timeline()?;
                 Ok((id, patch))
@@ -279,7 +280,7 @@ impl HarnessBroker {
             .permit
             .clone()
             .context("live plan submission has no task authority")?;
-        let events = self.commit_plan_submission(
+        let submission = self.commit_plan_submission(
             &mut transaction.state.interaction,
             live.plan
                 .as_mut()
@@ -305,12 +306,28 @@ impl HarnessBroker {
         }
         self.store.save_exchange(&transaction.state.interaction)?;
         self.trace_live_host(live, "committed", "plan_submission");
-        // The submission's lifecycle record lives beside the exchange, and only a rebuilt
-        // timeline attaches it; a live exchange update would draw the proposal without its
-        // `Plan submitted` row until the turn settles.
-        let patch = self.reconcile_timeline()?;
+        let interaction = &transaction.state.interaction;
+        let patch = if let Some(projection) = submission.projection {
+            let status = self.live_interaction_status(Some(interaction))?;
+            self.presentation
+                .lock()
+                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                .publish_plan_submission(
+                    interaction,
+                    projection.source_start,
+                    projection.lifecycle,
+                    &status,
+                    self.observer.status_thoughts.load(Ordering::Relaxed),
+                )?
+        } else {
+            None
+        };
+        let patch = match patch {
+            Some(patch) => patch,
+            None => self.reconcile_timeline()?,
+        };
         let mut delivery = self.prepare_provider_delivery(AppliedProviderEvent::Timeline(patch))?;
-        delivery.events = events;
+        delivery.events = submission.events;
         Ok(ForegroundAction::Effect(
             ForegroundJob::PlanTerminalPublication {
                 delivery,

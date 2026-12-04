@@ -113,42 +113,24 @@ pub(crate) struct CheckAuthority {
 pub(crate) fn model_check_operations(
     check_setup_active: bool,
     active_agent_count: usize,
-    execution_phase: Option<crate::plan::execution::PlanPhase>,
 ) -> CheckToolOperations {
     if check_setup_active || active_agent_count != 0 {
         return CheckToolOperations::Unavailable;
     }
-    match execution_phase {
-        None => CheckToolOperations::Both,
-        Some(crate::plan::execution::PlanPhase::Verify) => CheckToolOperations::Verify,
-        Some(crate::plan::execution::PlanPhase::Resolve) => CheckToolOperations::Apply,
-        Some(
-            crate::plan::execution::PlanPhase::Implement
-            | crate::plan::execution::PlanPhase::Checking,
-        ) => CheckToolOperations::Unavailable,
-    }
+    CheckToolOperations::Both
 }
 
 /// Restrict verification and source-changing operations independently by execution phase.
 #[derive(Clone, Copy)]
 pub(crate) enum CheckToolOperations {
     Unavailable,
-    Verify,
-    Apply,
     Both,
 }
 
 impl CheckToolOperations {
     /// Check the requested command purpose without granting another operation's authority.
-    fn allows(self, purpose: super::CheckPurpose) -> bool {
-        match (self, purpose) {
-            (Self::Both, _)
-            | (Self::Verify, super::CheckPurpose::Verify)
-            | (Self::Apply, super::CheckPurpose::Prepare) => true,
-            (Self::Unavailable, _)
-            | (Self::Verify, super::CheckPurpose::Prepare)
-            | (Self::Apply, super::CheckPurpose::Verify) => false,
-        }
+    fn allows(self, _purpose: super::CheckPurpose) -> bool {
+        matches!(self, Self::Both)
     }
 }
 
@@ -302,7 +284,11 @@ impl CheckToolScope {
         );
         let document = super::config::read_document(&self.runner.workspace)?;
         let definitions = super::explicit::definitions(&document)?;
-        let available = || definitions.iter().filter(|definition| !definition.ignored());
+        let available = || {
+            definitions
+                .iter()
+                .filter(|definition| !definition.ignored())
+        };
         let result = match name {
             "check_definition_list" => {
                 json!({
@@ -635,7 +621,11 @@ impl ConfigureChecks {
         if let Some(entries) = original.as_array() {
             for (index, entry) in entries.iter().enumerate() {
                 if entry["ignore"] == true {
-                    if self.config.iter().any(|definition| entry["name"] == definition.name()) {
+                    if self
+                        .config
+                        .iter()
+                        .any(|definition| entry["name"] == definition.name())
+                    {
                         anyhow::bail!("check name is reserved by an ignored definition");
                     }
                     replacement.insert(index.min(replacement.len()), entry.clone());
@@ -870,7 +860,9 @@ impl CheckSupervisor {
                 .map(str::to_owned)
                 .with_context(|| format!("{name} must be a nonempty string"))
         };
-        let ignore = params["ignore"].as_bool().context("ignore must be a boolean")?;
+        let ignore = params["ignore"]
+            .as_bool()
+            .context("ignore must be a boolean")?;
         self.edit_definition(
             text("check_id")?,
             text("expected_revision")?,
@@ -900,7 +892,10 @@ impl CheckSupervisor {
             .validate_timeline_owner(&owner)?;
         if !matches!(
             &edit,
-            DefinitionEdit::EditOne { change: UserDefinitionChange::SetIgnore(_), .. }
+            DefinitionEdit::EditOne {
+                change: UserDefinitionChange::SetIgnore(_),
+                ..
+            }
         ) {
             ensure!(
                 self.active()?.is_none(),
@@ -943,7 +938,9 @@ impl CheckSupervisor {
                     UserDefinitionChange::Delete => {
                         checks.remove(index);
                     }
-                    UserDefinitionChange::SetIgnore(ignore) => checks[index]["ignore"] = json!(ignore),
+                    UserDefinitionChange::SetIgnore(ignore) => {
+                        checks[index]["ignore"] = json!(ignore)
+                    }
                 }
                 (checks.len(), Vec::new())
             }

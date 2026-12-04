@@ -2,16 +2,17 @@
 #![allow(clippy::disallowed_methods)]
 //! Measure exchange serialization and timeline replacement without modifying retained state.
 
-use std::{hint::black_box, time::Instant};
+use std::{hint::black_box, path::Path, time::Instant};
 
 use anyhow::{Context, Result};
 use forge_harness::{
-    exchange::Exchange,
     session::{HarnessSession, SessionStore, state_machine::SessionPhase},
     storage::SqliteStore,
     timeline::stream::TimelineStream,
 };
 use rusqlite::{Connection, OpenFlags};
+
+const SAMPLE_COUNT: usize = 5;
 
 /// Read one exchange as diagnostic input and measure independent processing stages.
 fn main() -> Result<()> {
@@ -20,16 +21,27 @@ fn main() -> Result<()> {
         arguments.len() == 2,
         "usage: exchange_profile DATABASE EXCHANGE_ID"
     );
-    let connection = Connection::open_with_flags(&arguments[0], OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let database = Path::new(&arguments[0]).canonicalize()?;
+    let data_root = database
+        .ancestors()
+        .nth(3)
+        .context("expected a Forge history database path")?;
+    anyhow::ensure!(
+        forge_harness::storage::state::database(data_root) == database,
+        "expected the current Forge history database at state/v{}/harness.sqlite3",
+        forge_harness::storage::state::VERSION,
+    );
+    let source = SqliteStore::read_only(data_root)?;
+    let connection = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let encoded: String = connection.query_row(
         "SELECT payload FROM exchange_record WHERE id=?1",
         [&arguments[1]],
         |row| row.get(0),
     )?;
-    let mut exchange: Exchange = serde_json::from_str(&encoded)
-        .context("diagnostic exchange is not readable by this build; no conversion attempted")?;
+    let mut exchange = source
+        .load_exchange(&arguments[1])?
+        .context("diagnostic exchange is missing")?;
     println!("payload_bytes={}", encoded.len());
-    measure("clone", || Ok(black_box(exchange.clone())))?;
     measure("serialize_value", || {
         Ok(black_box(serde_json::to_value(&exchange)?))
     })?;
@@ -41,8 +53,12 @@ fn main() -> Result<()> {
             &encoded,
         )?))
     })?;
-    measure("decode_exchange", || {
-        Ok(black_box(serde_json::from_str::<Exchange>(&encoded)?))
+    measure("load_exchange", || {
+        Ok(black_box(
+            source
+                .load_exchange(&arguments[1])?
+                .context("diagnostic exchange is missing")?,
+        ))
     })?;
     // Only the sample exchange is measured in a fresh, disconnected fixture. No
     // session is resumed or converted, and no provider or editor is attached.
@@ -55,12 +71,15 @@ fn main() -> Result<()> {
     store.save_exchange(&exchange)?;
     measure("save_exchange", || store.save_exchange(&exchange))?;
     let mut timeline = TimelineStream::new(exchange.session_id.clone());
-    timeline.update_live(Some(&exchange), None, SessionPhase::Idle, false)?;
+    let mut replacement = (0..SAMPLE_COUNT).map(|index| {
+        let mut incoming = store.load_exchange(&exchange.id)?.context("fixture exchange is missing")?;
+        incoming.prompt = format!("{} · sample {index}", incoming.prompt);
+        Ok(incoming)
+    }).collect::<Result<Vec<_>>>()?.into_iter();
+    timeline.update_live(Some(exchange), SessionPhase::Idle, false)?;
     measure("replace_timeline", || {
-        exchange.prompt.push('.');
         Ok(black_box(timeline.update_live(
-            Some(&exchange),
-            None,
+            replacement.next(),
             SessionPhase::Idle,
             false,
         )?))
@@ -111,7 +130,7 @@ fn fixture_session(id: &str, workspace: &std::path::Path) -> HarnessSession {
 /// Report individual samples, including destruction, without retaining payload contents.
 fn measure<T>(name: &str, mut operation: impl FnMut() -> Result<T>) -> Result<()> {
     let mut samples = Vec::new();
-    for _ in 0..5 {
+    for _ in 0..SAMPLE_COUNT {
         let started = Instant::now();
         drop(operation()?);
         samples.push(started.elapsed().as_secs_f64() * 1000.0);

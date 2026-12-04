@@ -1,3 +1,5 @@
+use std::{collections::HashMap, sync::Arc};
+
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -28,11 +30,7 @@ impl TimelineOwner {
         Self::Exchange {
             session_id: exchange.session_id.clone(),
             exchange_id: exchange.id.clone(),
-            node_count: exchange
-                .node_list
-                .iter()
-                .filter(|node| source_node(node))
-                .count(),
+            node_count: exchange.source_node_count(),
         }
     }
 
@@ -63,12 +61,7 @@ impl TimelineOwner {
             "timeline event has a different exchange owner"
         );
         ensure!(
-            *node_count
-                <= exchange
-                    .node_list
-                    .iter()
-                    .filter(|node| source_node(node))
-                    .count(),
+            *node_count <= exchange.source_node_count(),
             "timeline event references an unavailable source position"
         );
         Ok(())
@@ -76,11 +69,12 @@ impl TimelineOwner {
 }
 
 /// Carries owned side effects in the same ordered sequence as provider content.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// Retained views share the event through `Arc`.
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TimelineEvent {
     Check {
-        run: Box<crate::checks::CheckRun>,
+        run: Arc<crate::checks::CheckRun>,
     },
     Session {
         event: Box<super::SessionEventRecord>,
@@ -116,12 +110,12 @@ pub(crate) fn source_node(node: &ExchangeNode) -> bool {
 }
 
 struct AnchoredEvent {
-    event: TimelineEvent,
+    event: Arc<TimelineEvent>,
     position: usize,
 }
 
 impl AnchoredEvent {
-    fn new(exchange: &Exchange, event: TimelineEvent) -> Result<Self> {
+    fn new(exchange: &Exchange, event: Arc<TimelineEvent>) -> Result<Self> {
         event.owner().validate_exchange(exchange)?;
         let position = match event.owner() {
             TimelineOwner::Exchange { node_count, .. } => *node_count,
@@ -136,36 +130,60 @@ impl AnchoredEvent {
 /// Rebuilds event positions from immutable source anchors without moving provider nodes.
 pub(crate) fn insert_event(exchange: &mut Exchange, event: TimelineEvent) -> Result<()> {
     if let TimelineEvent::Check { run } = event {
-        return exchange.record_check(*run);
+        return exchange.record_check(run).map(drop);
     }
-    let event = AnchoredEvent::new(exchange, event)?;
-    let mut events: Vec<_> = exchange
-        .node_list
-        .iter()
-        .filter_map(|node| {
-            if let ExchangeNode::TimelineEvent { event } = node {
-                Some(AnchoredEvent::new(exchange, (**event).clone()))
-            } else {
-                None
+    let event = AnchoredEvent::new(exchange, Arc::new(event))?;
+    let append = event.position == exchange.source_node_count()
+        && exchange.node_list.last().is_none_or(|node| match node {
+            ExchangeNode::TimelineEvent { event: previous } => {
+                (previous.created_at_ms(), previous.id()) <= (event.event.created_at_ms(), event.event.id())
             }
-        })
-        .collect::<Result<_>>()?;
-    if let Some(existing) = events
-        .iter_mut()
-        .find(|existing| existing.event.id() == event.event.id())
-    {
+            _ => source_node(node),
+        });
+    if append && exchange.append_projected_timeline_event(Arc::clone(&event.event)) {
+        return Ok(());
+    }
+    insert_session_events(exchange, [event.event])
+}
+
+/// Merges exchange-owned session records in one pass. Checks use commentary ownership.
+pub(crate) fn insert_session_events(
+    exchange: &mut Exchange,
+    incoming: impl IntoIterator<Item = Arc<TimelineEvent>>,
+) -> Result<()> {
+    let mut incoming = incoming.into_iter().peekable();
+    if incoming.peek().is_none() {
+        return Ok(());
+    }
+    let mut events = HashMap::new();
+    for node in &exchange.node_list {
+        if let ExchangeNode::TimelineEvent { event } = node {
+            events.insert(
+                event.id().to_owned(),
+                AnchoredEvent::new(exchange, Arc::clone(event))?,
+            );
+        }
+    }
+    for event in incoming {
         ensure!(
-            existing.event.owner() == event.event.owner(),
-            "timeline event ownership cannot change"
+            matches!(event.as_ref(), TimelineEvent::Session { .. }),
+            "checks must be attached to commentary"
         );
-        *existing = event;
-    } else {
-        events.push(event);
+        let event = AnchoredEvent::new(exchange, event)?;
+        let id = event.event.id();
+        if let Some(existing) = events.get(id) {
+            ensure!(
+                existing.event.owner() == event.event.owner(),
+                "timeline event ownership cannot change"
+            );
+        }
+        events.insert(id.to_owned(), event);
     }
     exchange
         .node_list
         .retain(|node| !matches!(node, ExchangeNode::TimelineEvent { .. }));
-    events.sort_by(|left, right| {
+    let mut events: Vec<_> = events.into_values().collect();
+    events.sort_unstable_by(|left, right| {
         left.position
             .cmp(&right.position)
             .then_with(|| left.event.created_at_ms().cmp(&right.event.created_at_ms()))
@@ -176,16 +194,13 @@ pub(crate) fn insert_event(exchange: &mut Exchange, event: TimelineEvent) -> Res
     let mut position = 0;
     for node in std::mem::take(&mut exchange.node_list) {
         while let Some(event) = events.next_if(|event| event.position <= position) {
-            result.push(ExchangeNode::TimelineEvent {
-                event: Box::new(event.event),
-            });
+            result.push(ExchangeNode::TimelineEvent { event: event.event });
         }
         position += usize::from(source_node(&node));
         result.push(node);
     }
-    result.extend(events.map(|event| ExchangeNode::TimelineEvent {
-        event: Box::new(event.event),
-    }));
-    exchange.node_list = result;
+    result.extend(events.map(|event| ExchangeNode::TimelineEvent { event: event.event }));
+    exchange.node_list = result.into();
+    exchange.reanchor_content();
     Ok(())
 }

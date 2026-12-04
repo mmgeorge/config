@@ -187,13 +187,6 @@ impl ExchangeDriver {
                 let _ = reply.send(result);
             }
 
-            OwnerEvent::TaskChecksReady {
-                messages: output,
-                reply,
-            } => {
-                *messages = Some(output);
-                self.task_check_requests.push(reply);
-            }
             OwnerEvent::TaskInputReady {
                 id,
                 messages: output,

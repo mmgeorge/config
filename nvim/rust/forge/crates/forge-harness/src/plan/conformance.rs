@@ -40,13 +40,25 @@ pub(crate) fn contract(
     path: &str,
     overview: &str,
 ) -> Result<DeclarationContract> {
+    contract_from(workspace, path, overview, &|path| {
+        super::workspace_source(workspace, path)
+    })
+}
+
+/// Resolve public declarations from the captured source graph.
+fn contract_from(
+    workspace: &std::path::Path,
+    path: &str,
+    overview: &str,
+    source_at: &impl Fn(&str) -> Result<Option<String>>,
+) -> Result<DeclarationContract> {
     let mut contract =
         DeclarationContract::parse(path, overview).map_err(|error| anyhow::anyhow!("{error:?}"))?;
     let design = super::DeclarationDesign::scratch(std::collections::BTreeMap::from([(
         path.to_owned(),
         overview.to_owned(),
     )]))?;
-    let exposed = crate::declaration::exposure::symbols(workspace, &design)?;
+    let exposed = crate::declaration::exposure::snapshot_symbols(workspace, &design, source_at)?;
     let positions = exposed
         .into_iter()
         .filter(|(file, _, _)| file == path)
@@ -56,11 +68,12 @@ pub(crate) fn contract(
     Ok(contract)
 }
 
-pub(crate) fn inspect_in_workspace(
+pub(crate) fn inspect_sources(
     workspace: &std::path::Path,
     path: &str,
     expected: &str,
     source: &str,
+    source_at: &impl Fn(&str) -> Result<Option<String>>,
 ) -> Result<(Vec<String>, Vec<super::execution::DeclarationMismatch>)> {
     if ConfigurationFormat::for_path(path).is_some() {
         let findings = compare(path, expected, source)?;
@@ -80,7 +93,7 @@ pub(crate) fn inspect_in_workspace(
         DeclarationOverview::extract(path, source).map_err(|error| anyhow::anyhow!("{error:?}"))?;
     let planned =
         DeclarationContract::parse(path, expected).map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    let actual = contract(workspace, path, &overview)?;
+    let actual = contract_from(workspace, path, &overview, source_at)?;
     let changes = planned.changes(&actual);
     let differences = changes
         .iter()

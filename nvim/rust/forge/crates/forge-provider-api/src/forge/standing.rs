@@ -200,12 +200,12 @@ pub struct PlanTask {
 pub struct ExecuteTask {
     pub execution_id: String,
     pub plan_id: String,
-    /// Lowercase phase name, such as `implement` or `verify`.
-    pub phase: String,
+    /// Editable amendment directory for the accepted revision.
+    pub directory: String,
     /// Accepted plan revision the execution implements.
     pub revision: u64,
     /// Instructions for the current phase.
-    pub phase_instructions: String,
+    pub instructions: String,
     /// Findings that remain unresolved.
     pub findings: Vec<String>,
     /// Reviewer approval comments, which are context rather than plan edits.
@@ -241,7 +241,7 @@ impl PausedTaskKind {
     fn name(self) -> &'static str {
         match self {
             Self::Plan => "plan",
-            Self::Execute => "execute",
+            Self::Execute => "implement",
             Self::Goal => "goal",
         }
     }
@@ -279,14 +279,14 @@ impl Task {
                 writer.open(
                     "task",
                     &[
-                        ("kind", "execute".into()),
+                        ("kind", "implement".into()),
                         ("execution_id", execute.execution_id.clone()),
                         ("plan_id", execute.plan_id.clone()),
-                        ("phase", execute.phase.clone()),
+                        ("directory", execute.directory.clone()),
                         ("revision", execute.revision.to_string()),
                     ],
                 );
-                writer.element("phase_instructions", &[], &execute.phase_instructions);
+                writer.text(&execute.instructions);
                 writer.element("findings", &[], &execute.findings.join("\n"));
                 writer.element(
                     "approval_comments",

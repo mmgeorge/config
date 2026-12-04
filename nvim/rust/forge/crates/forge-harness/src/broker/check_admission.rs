@@ -44,30 +44,6 @@ pub(crate) struct AutomaticCheckResult {
     run: CheckRun,
 }
 
-/// Own one task verification process and the authority that admitted it.
-pub(crate) struct TaskCheckRun {
-    capture: AutomaticCheckRefresh,
-    permit: crate::task::TaskPermit,
-    run: PreparedCheckRun,
-    deadline: crate::checks::CheckDeadline,
-}
-
-/// Retain task and execution authority with completed verification evidence.
-pub(crate) struct TaskCheckResult {
-    capture: AutomaticCheckRefresh,
-    permit: crate::task::TaskPermit,
-    run: CheckRun,
-}
-
-impl TaskCheckResult {
-    /// Discard completion authority while preserving the collected attempt for history.
-    pub(super) fn into_interrupted(self) -> CheckRun {
-        let mut run = self.run;
-        run.interrupt();
-        run
-    }
-}
-
 /// Distinguish invalidated work from a prepared check or an empty selection.
 pub(crate) enum AutomaticCheckAdmission {
     Stale,
@@ -125,42 +101,6 @@ impl HarnessBroker {
         tx.automatic.save()
     }
 
-    /// Transfer a prepared task verification process after checking its current authority.
-    pub(crate) fn capture_task_check(
-        &self,
-        interaction: &Exchange,
-        permit: crate::task::TaskPermit,
-        run: PreparedCheckRun,
-        deadline: crate::checks::CheckDeadline,
-    ) -> Result<TaskCheckRun> {
-        permit.validate(self.task_controller.current()?.as_ref())?;
-        let capture = self.capture_automatic_check(interaction)?;
-        ensure!(
-            self.automatic_check_current(interaction, &capture, true)?,
-            "task verification owner is not settled"
-        );
-        Ok(TaskCheckRun {
-            capture,
-            permit,
-            run,
-            deadline,
-        })
-    }
-
-    /// Reject task verification evidence if its permit or execution revision has changed.
-    pub(crate) fn commit_task_check(
-        &self,
-        interaction: &Exchange,
-        result: TaskCheckResult,
-    ) -> Result<Option<(crate::task::TaskPermit, CheckRun)>> {
-        result
-            .permit
-            .validate(self.task_controller.current()?.as_ref())?;
-        if !self.automatic_check_current(interaction, &result.capture, false)? {
-            return Ok(None);
-        }
-        Ok(Some((result.permit, result.run)))
-    }
     /// Select and capture automatic completion checks after their host prerequisites settle.
     pub(crate) fn begin_automatic_checks(
         &mut self,
@@ -642,37 +582,6 @@ impl AutomaticCheckRun {
     }
 }
 
-impl TaskCheckRun {
-    /// Capture cancellation without releasing the task verification worker.
-    pub(crate) fn cancellation(&self) -> AutomaticCheckCancellation {
-        AutomaticCheckCancellation {
-            supervisor: Arc::clone(&self.capture.supervisor),
-            run_id: self.run.id.clone(),
-            cancelled: Arc::clone(&self.capture.cancelled),
-        }
-    }
-
-    /// Run the prepared task verification without holding its admitting broker.
-    pub(crate) async fn run(self) -> Result<TaskCheckResult> {
-        let prepared = self.capture.supervisor.resolve(self.run).await?;
-        let run = self
-            .capture
-            .supervisor
-            .run(
-                prepared,
-                self.capture.sink.clone(),
-                Some(self.capture.cancelled.subscribe()),
-                Some(self.deadline),
-            )
-            .await?;
-        Ok(TaskCheckResult {
-            capture: self.capture,
-            permit: self.permit,
-            run,
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -804,13 +713,13 @@ mod tests {
             broker.admit_automatic_check(&exchange, capture)?,
             AutomaticCheckAdmission::Empty
         ));
+        let capture = broker.capture_automatic_check(&exchange)?;
         let mut transaction = AutomaticCheckTransaction {
             automatic: AutomaticChecks::open(&broker.check_runner.root, &exchange.id)?,
             change_owner: exchange.id.clone(),
-            interaction: exchange.clone(),
+            interaction: exchange,
             result: (json!({}), Vec::new()),
         };
-        let capture = broker.capture_automatic_check(&exchange)?;
         let action = broker.apply_automatic_check_refresh(
             &mut transaction,
             AutomaticCheckRefreshResult::Ready(capture),

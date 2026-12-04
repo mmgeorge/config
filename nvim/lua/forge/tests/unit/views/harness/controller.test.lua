@@ -1689,14 +1689,21 @@ T["session_name"] = function()
   assert(requests[#requests].spec.session_id == "other" and requests[#requests].spec.params.model == "default")
   state.composer_buf = buffer.scratch()
   require("forge.views.harness.prompt_history").record = function() end
-  buffer.set(state.composer_buf, { "/rename" })
-  controller.submit()
-  assert(requests[#requests].spec.params.operation == "session_name", "bare /rename bypassed generation")
-  eq(buffer.line(state.composer_buf, 1), "")
-  buffer.set(state.composer_buf, { "/rename Explicit title" })
-  controller.submit()
-  assert(requests[#requests].spec.method == "session.rename" and requests[#requests].spec.params.name == "Explicit title")
+  for _, command in ipairs({ "/rename", "/r" }) do
+    count = #requests
+    buffer.set(state.composer_buf, { command })
+    controller.submit()
+    eq(#requests, count + 1)
+    eq(requests[#requests].spec.params.operation, "session_name")
+    eq(buffer.line(state.composer_buf, 1), "")
 
+    buffer.set(state.composer_buf, { command .. " Explicit title" })
+    controller.submit()
+    eq(#requests, count + 2)
+    eq(requests[#requests].spec.method, "session.rename")
+    eq(requests[#requests].spec.params.name, "Explicit title")
+    eq(buffer.line(state.composer_buf, 1), "")
+  end
 end
 
 T["submit_steering"] = function()

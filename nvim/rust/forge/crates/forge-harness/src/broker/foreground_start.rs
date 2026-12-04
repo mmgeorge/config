@@ -7,13 +7,15 @@ impl HarnessBroker {
     /// Start one prepared native submission with owned observation, tools, and task provenance.
     pub(crate) fn construct_foreground_transaction(
         &mut self,
-        staged: &StagedInteraction,
+        staged_interaction: &mut Option<StagedInteraction>,
         engine: Arc<crate::provider::session_execution::SessionExecution>,
     ) -> Result<ForegroundTransaction> {
         anyhow::ensure!(
             self.pending_host_settlement.is_none(),
             "prior host settlement is still pending"
         );
+        let staged = staged_interaction.as_ref().context("staged interaction is missing")?;
+        let mode = staged.mode;
         let historical_check = matches!(
             staged.input.turn().kind(),
             forge_provider_api::forge::TurnKind::CheckResult { .. }
@@ -128,7 +130,6 @@ impl HarnessBroker {
                     .task_permit
                     .clone()
                     .context("execution callback has no dispatched task permit")?,
-                phase: execution.phase,
                 execution_id: execution.id.clone(),
                 generation: execution.generation,
                 sender: execution_sender,
@@ -161,7 +162,6 @@ impl HarnessBroker {
                 operations: crate::checks::model_check_operations(
                     staged.exchange.check_setup.is_some(),
                     self.agent_coordinator.active_count(),
-                    execution.as_ref().map(|execution| execution.phase),
                 ),
                 agent: self.agent_coordinator.clone(),
                 cancelled: self.turn_cancellation.subscribe(),
@@ -185,13 +185,7 @@ impl HarnessBroker {
         let active = self
             .parent_input
             .activate(Some(provider_event_sink.clone()))?;
-        let state = self.begin_owned_foreground(staged.exchange.clone(), scope)?;
-        self.resume_observed_children_of(&state.interaction.id);
         let settlement = Arc::new(crate::provider::session_execution::SettlementCell::default());
-        self.pending_host_settlement = Some(settlement.clone());
-        // Prior-turn usage remains useful for display but cannot authorize maintenance
-        // for a new submission until that submission reports fresh context usage.
-        self.context_usage_fresh = false;
         let native = ForegroundWait::start(
             stream,
             ProviderSubmission {
@@ -208,6 +202,12 @@ impl HarnessBroker {
             self.turn_cancellation.capture(),
             watchdog,
         )?;
+        let state = self.begin_owned_foreground(staged_interaction, scope)?;
+        self.resume_observed_children_of(&state.interaction.id);
+        self.pending_host_settlement = Some(settlement.clone());
+        // Prior-turn usage remains useful for display but cannot authorize maintenance
+        // for a new submission until that submission reports fresh context usage.
+        self.context_usage_fresh = false;
         let mut scan_interval = tokio::time::interval_at(
             tokio::time::Instant::now() + std::time::Duration::from_secs(5),
             std::time::Duration::from_secs(5),
@@ -221,7 +221,7 @@ impl HarnessBroker {
             state,
             request,
             historical_check,
-            mode: staged.mode,
+            mode,
             settlement,
             continuation_count: 0,
             dispatched_task_permit: task_permit,
@@ -246,9 +246,7 @@ impl HarnessBroker {
             question_changes: self.questions.changed.subscribe(),
             execution_receiver,
             pending_execution_phase: None,
-            pending_revision: None,
             task_authority,
-            revision_job_active: false,
             agent_command_active: false,
             result_delivery: tokio::task::JoinSet::new(),
             attached_results,

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     broker::ElicitationOwner,
     exchange::{ActiveWait, Exchange, ExchangeActivity, ExchangeState},
-    plan::{PlanPhase, PlanRecord, PlanState, execution::SemanticProgress},
+    plan::{PlanRecord, PlanState, execution::SemanticProgress},
 };
 
 /// Represents the user-visible work class rendered by the timeline status.
@@ -22,8 +22,6 @@ pub enum WorkflowActivity {
     Revising,
     Implementing,
     Checking,
-    Verifying,
-    Resolving,
     Goal,
 }
 
@@ -39,8 +37,6 @@ impl WorkflowActivity {
             Self::Planning => "Planning",
             Self::Revising => "Revising plan",
             Self::Implementing => "Implementing",
-            Self::Verifying => "Verifying",
-            Self::Resolving => "Resolving",
         }
     }
 
@@ -51,8 +47,6 @@ impl WorkflowActivity {
             Self::Planning | Self::Revising => "Planned",
             Self::Implementing => "Implemented",
             Self::Checking => "Checked",
-            Self::Verifying => "Verified",
-            Self::Resolving => "Resolved",
         }
     }
 
@@ -64,8 +58,6 @@ impl WorkflowActivity {
             Self::Revising => "Plan revision",
             Self::Implementing => "Plan implementation",
             Self::Checking | Self::ChecksStarting => "Checks",
-            Self::Verifying => "Plan verification",
-            Self::Resolving => "Plan resolution",
             Self::Goal => "Goal",
         }
     }
@@ -78,17 +70,6 @@ impl WorkflowActivity {
     /// Keeps historical exchanges independent of the session's active task.
     pub fn from_exchange(_exchange: &Exchange) -> Self {
         Self::Working
-    }
-}
-
-impl From<PlanPhase> for WorkflowActivity {
-    fn from(phase: PlanPhase) -> Self {
-        match phase {
-            PlanPhase::Implement => Self::Implementing,
-            PlanPhase::Checking => Self::Checking,
-            PlanPhase::Verify => Self::Verifying,
-            PlanPhase::Resolve => Self::Resolving,
-        }
     }
 }
 
@@ -268,8 +249,6 @@ pub enum SessionPhase {
 pub struct ExecutionStatus {
     /// Execution identity used to preserve detail folds across progress updates.
     pub id: String,
-    /// Current gate of the accepted plan's execution.
-    pub phase: PlanPhase,
     /// Latest comparison of the accepted design and workspace files.
     pub progress: SemanticProgress,
 }
@@ -314,9 +293,7 @@ impl From<&PlanRecord> for PlanStatus {
 pub(crate) struct ExecutionStatusSnapshot {
     pub id: String,
     pub state: crate::plan::PlanExecutionState,
-    pub phase: PlanPhase,
     pub progress: SemanticProgress,
-    pub check_run: Option<crate::checks::CheckRun>,
 }
 
 impl From<&crate::plan::PlanExecutionRecord> for ExecutionStatusSnapshot {
@@ -324,9 +301,7 @@ impl From<&crate::plan::PlanExecutionRecord> for ExecutionStatusSnapshot {
         Self {
             id: execution.id.clone(),
             state: execution.state,
-            phase: execution.phase,
             progress: execution.progress.clone(),
-            check_run: execution.check_runs.last().cloned(),
         }
     }
 }
@@ -342,27 +317,9 @@ impl ExecutionStatusSnapshot {
         if !matches!(status, SessionPhase::Working { .. } | SessionPhase::Idle) {
             return;
         }
-        if matches!(status, SessionPhase::Idle)
-            && self.phase == PlanPhase::Checking
-            && self.state == crate::plan::PlanExecutionState::Active
-            && let Some(activity) = self
-                .check_run
-                .as_ref()
-                .and_then(crate::checks::CheckActivity::from_run)
-        {
-            *status = SessionPhase::Working {
-                duration_ms: activity.duration_ms,
-                started_at_ms: activity.started_at_ms,
-                activity: WorkflowActivity::Checking,
-                reasoning_summary: None,
-                running_tool: None,
-                execution: None,
-            };
-        }
         if let SessionPhase::Working { execution, .. } = status {
             *execution = Some(Box::new(ExecutionStatus {
                 id: self.id.clone(),
-                phase: self.phase,
                 progress: self.progress.clone(),
             }));
         }

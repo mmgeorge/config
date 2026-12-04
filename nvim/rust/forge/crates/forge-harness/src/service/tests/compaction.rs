@@ -404,11 +404,12 @@ fn a_compaction_heading_advances_on_each_periodic_sync() -> Result<()> {
     let clock = std::sync::Arc::new(ManualClock(std::sync::atomic::AtomicI64::new(1_000)));
     let mut presentation =
         crate::buffer::session::SessionPresentation::with_clock("session".into(), clock.clone());
+    let heading_id = format!("{}:summary", exchange.id);
     presentation.initialize(vec![
         crate::timeline::TimelineEntry::Exchange {
             id: exchange.id.clone(),
             created_at_ms: exchange.created_at_ms,
-            exchange: exchange.clone().into(),
+            exchange: exchange.into(),
             agent_by_id: Default::default(),
         },
         crate::timeline::TimelineEntry::Status {
@@ -440,7 +441,6 @@ fn a_compaction_heading_advances_on_each_periodic_sync() -> Result<()> {
         for patch in &synced.patch {
             replica = forge_buffer::patch::apply_snapshot_reference(&replica, patch)?;
         }
-        let heading_id = format!("{}:summary", exchange.id);
         let heading = replica
             .block
             .iter()

@@ -1,4 +1,4 @@
-use super::{Exchange, ExchangeState};
+use super::{ConversationSection, Exchange, ExchangeState};
 
 /// Borrows a saved comparison with both checkpoint identities present.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,40 +37,46 @@ pub(crate) enum ExchangeChangeResult<'exchange> {
 impl Exchange {
     /// Select saved evidence, retaining earlier captures while work is unsettled or failed.
     pub(crate) fn change_result(&self) -> ExchangeChangeResult<'_> {
-        if self.opening == super::ExchangeOpening::NativeAgent {
+        ConversationSection::whole(self).change_result()
+    }
+}
+
+impl<'source> ConversationSection<'source> {
+    /// Classify the saved comparison evidence owned by this section.
+    pub(crate) fn change_result(&self) -> ExchangeChangeResult<'source> {
+        let exchange = self.exchange;
+        if self.is_first() && exchange.opening == super::ExchangeOpening::NativeAgent {
             return ExchangeChangeResult::Delegated;
         }
-        let previous = match (
-            &self.checkpoint_before,
-            &self.checkpoint_after,
-            self.checkpoint_diff_text.as_deref(),
-        ) {
+        let before = exchange.checkpoint_before.as_deref().filter(|_| self.is_first());
+        let after = exchange.checkpoint_after.as_deref().filter(|_| !self.is_split());
+        let previous = match (before, after, exchange.checkpoint_diff_text.as_deref()) {
             (Some(before), Some(after), Some(text)) => Some(CheckpointComparison {
                 text,
-                session_id: &self.session_id,
+                session_id: &exchange.session_id,
                 before,
                 after,
             }),
             _ => None,
         };
-        if let Some(reason) = self.finalization_error.as_deref() {
+        if let Some(reason) = self.finalization_error() {
             return ExchangeChangeResult::Unavailable { previous, reason };
         }
         if matches!(
             self.state(),
             ExchangeState::Queued | ExchangeState::Running | ExchangeState::Finalizing
-        ) || self.completed_at_ms().is_none()
+        ) || self.tool_clock().completed_at_ms.is_none()
         {
             return ExchangeChangeResult::Pending { previous };
         }
         if self.state() == ExchangeState::Cancelled
-            && self.checkpoint_before.is_none()
-            && self.checkpoint_after.is_none()
-            && self.turn.is_empty()
+            && before.is_none()
+            && after.is_none()
+            && self.turns().is_empty()
         {
             return ExchangeChangeResult::NotStarted;
         }
-        match (previous, &self.checkpoint_before, &self.checkpoint_after) {
+        match (previous, before, after) {
             (Some(comparison), _, _) => ExchangeChangeResult::Captured(comparison),
             // A baseline obliges a closing checkpoint, which only a live owner captures: the
             // session's next owner retries the finalization of an exchange its killed owner left,
@@ -86,8 +92,8 @@ impl Exchange {
             // A managed child shares its root's workspace, and the delegating exchange captures
             // the checkpoints that cover the child's edits.
             (None, None, _)
-                if self.agent_id
-                    != crate::session::HarnessSession::primary_agent_id(&self.session_id) =>
+                if exchange.agent_id
+                    != crate::session::HarnessSession::primary_agent_id(&exchange.session_id) =>
             {
                 ExchangeChangeResult::Delegated
             }

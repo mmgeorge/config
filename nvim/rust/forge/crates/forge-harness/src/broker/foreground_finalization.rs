@@ -17,7 +17,7 @@ pub(crate) struct ForegroundFinalization {
     goal_terminal_pending: bool,
     goal_continuing: bool,
     goal_request_rejected: bool,
-    phase_checkpoint: Option<execution::ReservedWorkspace>,
+    phase_checkpoint: Option<Result<Box<execution::ReservedWorkspace>>>,
     pub(crate) goal_waiting_questions: bool,
     checks: Option<check_admission::AutomaticCheckTransaction>,
     check_result: Option<(Value, Vec<SessionEvent>)>,
@@ -231,7 +231,6 @@ impl ForegroundFinalization {
         }
         if outcome == crate::exchange::ExchangeOutcome::Cancelled {
             broker.retire_stopped_questions(Some(&exchange.id))?;
-            exchange.set_awaiting_input(false);
         } else if outcome == crate::exchange::ExchangeOutcome::Complete
             && broker
                 .questions
@@ -243,7 +242,7 @@ impl ForegroundFinalization {
             exchange.pause(broker.clock.now_ms());
             broker.store.save_exchange(exchange)?;
         }
-        if exchange.awaiting_input() {
+        if exchange.awaiting_input() && outcome != crate::exchange::ExchangeOutcome::Cancelled {
             self.phase = FinalizationPhase::Checks;
             return Ok(ForegroundAction::Wait);
         }
@@ -251,8 +250,7 @@ impl ForegroundFinalization {
             runtime.exchange_id == exchange.id,
             "checkpoint runtime crosses exchange ownership"
         );
-        exchange.begin_finalization(outcome, broker.clock.now_ms())?;
-        broker.store.save_exchange(exchange)?;
+        broker.persist_finalization_entry(exchange, outcome, broker.clock.now_ms())?;
         if outcome == crate::exchange::ExchangeOutcome::Cancelled && runtime.tools_blocked() {
             runtime
                 .tool_gate
@@ -661,7 +659,7 @@ impl HarnessBroker {
             .context("finalization envelope is missing")?;
         match signal {
             ForegroundSignal::TerminalWorkspaceCompleted(result) => {
-                finalization.phase_checkpoint = Some(*result?);
+                finalization.phase_checkpoint = Some(result);
                 self.prepare_foreground_host_effects(transaction, admission)
             }
             ForegroundSignal::FinalizeEffectsRequested => {
@@ -765,7 +763,7 @@ impl HarnessBroker {
                     .plan_current
                     .as_mut()
                     .context("plan submission owner is missing")?;
-                let events = self.commit_plan_submission(
+                let submission = self.commit_plan_submission(
                     &mut transaction.state.interaction,
                     plan,
                     permit,
@@ -785,7 +783,7 @@ impl HarnessBroker {
                 {
                     let mut delivery =
                         self.prepare_provider_delivery(AppliedProviderEvent::None)?;
-                    delivery.events = events;
+                    delivery.events = submission.events;
                     finalization.plan_submission_publication_pending = true;
                     return Ok(ForegroundAction::Effect(
                         ForegroundJob::PlanTerminalPublication {
@@ -862,7 +860,7 @@ impl HarnessBroker {
                 transaction.dispatched_task_permit = task.as_ref().map(|task| task.permit());
                 transaction.dispatched_execution_id =
                     task.as_ref().and_then(|task| match &task.workflow {
-                        crate::task::WorkflowSnapshot::Execute { execution } => {
+                        crate::task::WorkflowSnapshot::Implement { execution } => {
                             Some(execution.record.id.clone())
                         }
                         _ => None,
@@ -997,11 +995,11 @@ impl HarnessBroker {
                         let interaction = &mut transaction.state.interaction;
                         let latest = self
                             .store
-                            .latest_exchange(&self.session.id)?
+                            .latest_exchange_frontier(&self.session.id)?
                             .context("automatic repair exchange disappeared")?;
                         anyhow::ensure!(
                             latest.id == interaction.id
-                                && latest.state() == ExchangeState::Complete
+                                && latest.state == ExchangeState::Complete
                                 && interaction.check_owner.as_deref()
                                     == Some(change_owner.as_str()),
                             "automatic repair owner changed"
@@ -1020,10 +1018,9 @@ impl HarnessBroker {
                             }),
                             PromptMode::Chat,
                         )?;
-                        let applied = self.prepare_live_interaction(
-                            publication::LiveUpdate::StateChanged,
-                            interaction,
-                        )?;
+                        let applied = AppliedProviderEvent::Timeline(
+                            self.reconcile_committed_live_interaction(interaction)?,
+                        );
                         let delivery = self.prepare_provider_delivery(applied)?;
                         finalization.repair_request = Some(request);
                         finalization.phase = FinalizationPhase::CheckRepairPublication;
@@ -1320,11 +1317,47 @@ impl HarnessBroker {
                     .as_ref()
                     .and_then(|state| state.phase_checkpoint.as_ref())
                     .context("final workspace evidence is missing")?;
-                self.settle_execution_phase(
-                    (**pending).clone(),
-                    checkpoint,
-                    &mut transaction.state.interaction,
-                )?;
+                let settled = match checkpoint {
+                    Ok(workspace) => self
+                        .settle_execution_phase(
+                            (**pending).clone(),
+                            workspace,
+                            &mut transaction.state.interaction,
+                        )
+                        .map(drop),
+                    Err(error) => Err(execution::CompletionRefused(format!(
+                        "Completion could not capture the final workspace. {error:#}"
+                    ))
+                    .into()),
+                };
+                if let Err(error) = settled {
+                    if !error.is::<execution::CompletionRefused>()
+                        && !error.is::<crate::task::StaleTask>()
+                    {
+                        return Err(error);
+                    }
+                    let reason = error.to_string();
+                    self.store.reject_terminal_request(
+                        &self.session.id,
+                        pending.request_id(),
+                        &reason,
+                    )?;
+                    if let Some(execution::ExecutionCapture { permit, mut record }) =
+                        self.capture_execution()?
+                        && permit.task_id() == pending.task_id()
+                        && record.state == crate::plan::PlanExecutionState::Active
+                    {
+                        if !record.findings.contains(&reason) {
+                            record.findings.push(reason);
+                        }
+                        self.task_controller.apply(
+                            &mut self.store,
+                            &permit,
+                            crate::task::TaskEvent::ExecutionUpdated(Box::new(record)),
+                            self.clock.now_ms(),
+                        )?;
+                    }
+                }
             } else {
                 self.store.reject_terminal_request(
                     &self.session.id,
@@ -1355,7 +1388,7 @@ impl HarnessBroker {
         if finalization.needs_host_revalidation {
             let latest = self
                 .store
-                .latest_exchange(&self.session.id)?
+                .latest_exchange_frontier(&self.session.id)?
                 .context("settlement exchange disappeared")?;
             anyhow::ensure!(
                 latest.id == transaction.state.interaction.id,
@@ -1363,9 +1396,9 @@ impl HarnessBroker {
             );
             if transaction.state.interaction.state() == ExchangeState::Complete {
                 anyhow::ensure!(
-                    latest.state() == ExchangeState::Complete
-                        && latest.turn.len() == transaction.state.interaction.turn.len()
-                        && latest.turn.last().map(|turn| turn.provider())
+                    latest.state == ExchangeState::Complete
+                        && latest.turn_count == transaction.state.interaction.turn.len()
+                        && latest.last_turn.as_ref()
                             == transaction
                                 .state
                                 .interaction
@@ -1901,7 +1934,7 @@ impl HarnessBroker {
         let document = self
             .plan_file
             .read_working_document(&self.session.id, &context.plan_id)?;
-        let (draft_changed, draft_dirty) = self
+        let (draft_changed, _) = self
             .plan_file
             .authoring_progress(&self.session.id, &document)?;
         let observed = match self.task_controller.observe_plan_response(
@@ -1909,7 +1942,6 @@ impl HarnessBroker {
             &current.permit(),
             interaction,
             progressed || draft_changed,
-            draft_dirty,
             self.clock.now_ms(),
         ) {
             Ok(observed) => observed,
@@ -2169,7 +2201,7 @@ impl HarnessBroker {
                 exchange_ordinal: interaction.ordinal,
                 turn_ordinal: interaction.turn.len(),
             };
-            if task.kind() == crate::task::TaskKind::Execute {
+            if task.kind() == crate::task::TaskKind::Implement {
                 self.reserve_execution_continuation(turn)?;
             } else {
                 self.task_controller.reserve_continuation(
@@ -2317,7 +2349,7 @@ impl HarnessBroker {
                         Box::new(job),
                     )))
                 }
-                crate::task::WorkflowSnapshot::Execute { .. } => {
+                crate::task::WorkflowSnapshot::Implement { .. } => {
                     if let Some(progress) = self.prepare_plan_progress(interaction)? {
                         let job = foreground_goal_effect::ExecutionProgressJob {
                             progress,
@@ -2632,7 +2664,7 @@ mod cancellation_tests {
             .execution_registry()
             .owner(crate::provider::ThreadOwner::root(&broker.session.id))
             .await?;
-        let transaction = broker.construct_foreground_transaction(&staged, engine)?;
+        let transaction = broker.construct_foreground_transaction(&mut Some(staged), engine)?;
         Ok((broker, transaction, admission, workspace, data))
     }
 

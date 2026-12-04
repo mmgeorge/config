@@ -83,18 +83,10 @@ pub(crate) fn requirement(name: &str) -> Option<&'static str> {
         "origin_message" => {
             "Available only in an aside session, which a standing <aside> section identifies."
         }
-        "plan_capture_file" => "Available while <task kind=\"plan\"> is active.",
-        "plan_submit" => {
-            "Available while <task kind=\"plan\"> is active, and during <task kind=\"execute\" phase=\"resolve\">."
+        "plan_capture_file" | "plan_status" | "plan_submit" => {
+            "Available during Plan and Implement."
         }
-        "plan_status" => "Available during <task kind=\"plan\"> and <task kind=\"execute\">.",
-        "plan_read" => {
-            "Available during <task kind=\"execute\">; during planning, read the planning directory with your read tools."
-        }
-        "plan_edit" => {
-            "Available during <task kind=\"execute\"> in phases resolve and verify; during planning, edit the planning directory with your file-editing tool."
-        }
-        "plan_phase_done" => "Available during <task kind=\"execute\">.",
+        "plan_complete" => "Available during Implement.",
         "goal_status" | "goal_complete" | "goal_blocked" => {
             "Available during <task kind=\"goal\">."
         }
@@ -169,9 +161,7 @@ mod tests {
             "plan_capture_file",
             "plan_submit",
             "plan_status",
-            "plan_read",
-            "plan_edit",
-            "plan_phase_done",
+            "plan_complete",
             "goal_status",
             "goal_complete",
             "goal_blocked",

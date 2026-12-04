@@ -36,7 +36,7 @@ pub struct CompactionCapability {
     pub metrics: bool,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 /// Retains reported token categories for the compaction model request.
 pub struct CompactionUsage {
@@ -57,20 +57,20 @@ pub struct CompactionUsage {
 }
 
 /// Retains labeled, explicitly denominated provider billing observations.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CompactionCost {
     pub measurements: Vec<ReportedMeasurement>,
 }
 
 /// Preserves a provider-reported measurement without converting currency or precision.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ReportedMeasurement {
     pub label: String,
     pub value: String,
     pub unit: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 /// Retains reported context composition after compaction.
 pub struct CompactionContext {
@@ -88,7 +88,7 @@ pub struct CompactionContext {
     pub tool_definitions_tokens: Option<u64>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 /// Retains provider results and observed context usage without inventing absent values.
 pub struct CompactionResult {
@@ -132,7 +132,7 @@ pub struct CompactionResult {
     pub provider_explanation: Option<crate::SanitizedMessage>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 /// Owns one compaction lifecycle at its original timeline position.
 pub struct Compaction {
     /// Provider operation identity, shared by start and completion.

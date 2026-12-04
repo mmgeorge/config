@@ -15,7 +15,7 @@ local T = MiniTest.new_set({ hooks = isolation.hooks() })
 local function start_directory_plan()
   local started = host.start({ config = true })
   local workspace = temp.directory("planning-workspace")
-  vim.fn.writefile({ '{"checks":{}}' }, workspace .. "/.forge.json")
+  vim.fn.writefile({ '{"checks":[]}' }, workspace .. "/.forge.json")
   vim.api.nvim_set_current_dir(workspace)
   require("forge").setup({ harness = { provider = "mock" }, diff_logging = false, harness_logging = false })
   local state = require("forge.session").harness
@@ -1350,6 +1350,38 @@ T["flow titles fold independently and b browses the flow under the cursor"] = fu
   on("flowchart TD", "b")
   MiniTest.expect.equality(#opened, 5)
   assert(opened[5]:find("<title>First &amp; &lt;flow&gt;</title>", 1, true))
+end
+
+-- requires-forge-host
+T["accepted_plan_completes_in_implement"] = function()
+  local fixture = start_directory_plan()
+  local request, plan, state = fixture.request, fixture.plan, fixture.state
+  local source = vim.fs.joinpath(fixture.workspace, "src", "change.rs")
+  local function complete()
+    return { kind = "tool_call", name = "plan_complete", arguments = { summary = "Implemented the requested declaration." } }
+  end
+  request("session.provider.mock_response", { operation = "script", script = { steps = {
+    complete(),
+    { kind = "barrier", id = "repair-implement" },
+    complete(),
+  }, terminal = "completed" } })
+  request("session.plan.accept", {
+    plan_id = plan.id, digest = plan.review_digest, approval_mode = "allow", plan_compact = false,
+  })
+  request("session.provider.mock_response", { operation = "wait", id = "repair-implement" })
+  wait_until(function()
+    local task = state.session.active_task
+    return task and task.kind == "implement"
+  end, "accepted task did not enter Implement", { errors = fixture.errors })
+  vim.fn.mkdir(vim.fs.dirname(source), "p")
+  vim.fn.writefile({ "pub fn requested_change() {}", "fn private_helper() {}" }, source)
+  request("session.provider.mock_response", { operation = "release", id = "repair-implement" })
+  wait_until(function()
+    return buffer.find_row(state.transcript_buf, "Plan complete")
+  end, "conforming plan did not complete", { errors = fixture.errors })
+  wait_until(function()
+    return not state.session.active_task or state.session.active_task == vim.NIL
+  end, "completed Implement task remained active", { errors = fixture.errors })
 end
 
 return T

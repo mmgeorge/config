@@ -25,7 +25,6 @@ pub(crate) enum TaskChange {
     Pause,
     Resume,
     ResumeWithEntry(forge_provider_api::forge::TurnInput),
-    ResumeWithChecks(super::TaskTurnId),
     Clear,
 }
 
@@ -114,7 +113,7 @@ impl SessionTaskController {
         store: &mut SqliteStore,
         permit: &TaskPermit,
         event: super::TaskEvent,
-        effects: crate::storage::TaskEffects,
+        effects: crate::storage::TaskEffects<'_>,
         now_ms: i64,
     ) -> Result<()> {
         self.update_with_effects(store, permit, now_ms, |task| {
@@ -130,7 +129,7 @@ impl SessionTaskController {
         permit: &TaskPermit,
         document: crate::plan::WorkingDocumentGuard<'_>,
         event: super::TaskEvent,
-        effects: crate::storage::TaskEffects,
+        effects: crate::storage::TaskEffects<'_>,
         now_ms: i64,
     ) -> Result<()> {
         store.commit_task_effects_with_document(
@@ -191,7 +190,7 @@ impl SessionTaskController {
                 }
             }
             super::TaskEvent::ExecutionUpdated(record) => {
-                let WorkflowSnapshot::Execute { execution } = &mut task.workflow else {
+                let WorkflowSnapshot::Implement { execution } = &mut task.workflow else {
                     anyhow::bail!("execution update requires an execution task");
                 };
                 ensure!(
@@ -199,11 +198,16 @@ impl SessionTaskController {
                         || execution.record.state == record.state,
                     "execution observations cannot resume suspended work"
                 );
+                ensure!(
+                    record.state != PlanExecutionState::Complete
+                        || execution.record.state == PlanExecutionState::Complete,
+                    "only a settled completion request can finish implementation"
+                );
                 validate_execution_update(&execution.record, &record)?;
                 execution.record = *record;
             }
             super::TaskEvent::ExecutionBaselineCaptured(checkpoint) => {
-                let WorkflowSnapshot::Execute { execution } = &mut task.workflow else {
+                let WorkflowSnapshot::Implement { execution } = &mut task.workflow else {
                     anyhow::bail!("baseline capture requires an execution task");
                 };
                 ensure!(
@@ -221,23 +225,6 @@ impl SessionTaskController {
                     anyhow::bail!("goal workspace observation requires Goal");
                 };
                 goal.observed_checkpoint = Some(checkpoint);
-            }
-            super::TaskEvent::CheckPreparationFailed(diagnostic) => {
-                let WorkflowSnapshot::Execute { execution } = &mut task.workflow else {
-                    anyhow::bail!("check preparation requires an execution task");
-                };
-                ensure!(
-                    execution.record.phase == crate::plan::PlanPhase::Checking
-                        && execution.record.state == PlanExecutionState::Active,
-                    "check preparation requires active Check"
-                );
-                ensure!(
-                    !diagnostic.trim().is_empty(),
-                    "check preparation requires diagnostics"
-                );
-                execution.record.phase = crate::plan::PlanPhase::Resolve;
-                execution.record.findings = vec![diagnostic];
-                execution.record.generation += 1;
             }
             super::TaskEvent::EntryPreparationFinished => {
                 task.entry
@@ -480,12 +467,7 @@ impl SessionTaskController {
                 "task cannot continue in its current state"
             );
             if task.turn.as_ref().is_some_and(|turn| {
-                turn.id > completed_turn
-                    || turn.id == completed_turn
-                        && turn.continuation.as_ref().is_some_and(|input| {
-                            !(input.work.is_checks()
-                                && input.delivery == super::TaskInputDelivery::Accepted)
-                        })
+                turn.id > completed_turn || turn.id == completed_turn && turn.continuation.is_some()
             }) {
                 return Ok(false);
             }
@@ -503,59 +485,21 @@ impl SessionTaskController {
         })
     }
 
-    /// Schedules Harness-owned verification at the same durable turn boundary as provider work.
-    pub(crate) fn reserve_checks(
-        &self,
-        store: &mut SqliteStore,
-        permit: &TaskPermit,
-        completed_turn: super::TaskTurnId,
-        now_ms: i64,
-    ) -> Result<bool> {
-        self.mutate(store, permit, now_ms, |task| {
-            ensure!(
-                task.entry_accepted(),
-                "task entry has not been acknowledged"
-            );
-            ensure!(
-                matches!(&task.workflow, WorkflowSnapshot::Execute { execution }
-                if execution.record.state == PlanExecutionState::Active
-                    && execution.record.phase == crate::plan::PlanPhase::Checking),
-                "checks require active execution in Checking"
-            );
-            if task.turn.as_ref().is_some_and(|turn| {
-                turn.id > completed_turn || turn.id == completed_turn && turn.continuation.is_some()
-            }) {
-                return Ok(false);
-            }
-            task.turn = Some(super::TaskTurn {
-                id: completed_turn,
-                continuation: Some(super::TaskContinuation {
-                    display: None,
-                    id: super::TaskInputId::fresh(),
-                    reason: "Run the accepted plan's verification checks".into(),
-                    delivery: super::TaskInputDelivery::Pending,
-                    work: super::TaskWork::Checks,
-                }),
-            });
-            Ok(true)
-        })
-    }
-
     /// Commits dependent artifacts and task mutation under one revision fence.
-    pub(super) fn update_with_effects<Output>(
+    pub(super) fn update_with_effects<'exchange, Output>(
         &self,
         store: &mut SqliteStore,
         permit: &TaskPermit,
         now_ms: i64,
         change: impl FnOnce(
             &mut super::active::TaskSnapshot,
-        ) -> Result<(Output, crate::storage::TaskEffects)>,
+        ) -> Result<(Output, crate::storage::TaskEffects<'exchange>)>,
     ) -> Result<Output> {
         self.settle_with_effects(store, permit, now_ms, false, change)
     }
 
     /// Retire a completed execution in the same transaction as its evidence and receipt.
-    pub(super) fn settle_with_effects<Output>(
+    pub(super) fn settle_with_effects<'exchange, Output>(
         &self,
         store: &mut SqliteStore,
         permit: &TaskPermit,
@@ -563,7 +507,7 @@ impl SessionTaskController {
         retire_completed: bool,
         change: impl FnOnce(
             &mut super::active::TaskSnapshot,
-        ) -> Result<(Output, crate::storage::TaskEffects)>,
+        ) -> Result<(Output, crate::storage::TaskEffects<'exchange>)>,
     ) -> Result<Output> {
         store
             .commit_task_effects(
@@ -656,12 +600,12 @@ impl SessionTaskController {
         ensure!(
             task.status() == TaskStatus::Running
                 && task.next_action() == super::TaskNextAction::Model
-                && matches!(task.kind(), TaskKind::Goal | TaskKind::Execute),
+                && matches!(task.kind(), TaskKind::Goal | TaskKind::Implement),
             "goal control requires the dispatched active goal"
         );
         ensure!(
             !completing || task.kind() == TaskKind::Goal,
-            "plan execution completes only through plan_phase_done in Verify"
+            "Implement completes only through plan_complete"
         );
         Ok(permit.clone())
     }
@@ -874,7 +818,7 @@ impl SessionTaskController {
                         }
                         crate::goal::observe(&mut goal.state, &mut goal.continuation, evidence)
                     }
-                    WorkflowSnapshot::Execute { execution } => {
+                    WorkflowSnapshot::Implement { execution } => {
                         evidence.structured_complete = false;
                         let mut state = match execution.record.state {
                             PlanExecutionState::Active => GoalState::Active,
@@ -908,7 +852,7 @@ impl SessionTaskController {
                 }
                 let continuation = match (&task.workflow, decision) {
                     (
-                        WorkflowSnapshot::Execute { .. },
+                        WorkflowSnapshot::Implement { .. },
                         crate::goal::ContinuationDecision::Continue
                         | crate::goal::ContinuationDecision::RetryNoProgress,
                     ) => task
@@ -1021,7 +965,6 @@ impl SessionTaskController {
         permit: &TaskPermit,
         exchange: &crate::exchange::Exchange,
         canonical_progress: bool,
-        draft_dirty: bool,
         now_ms: i64,
     ) -> Result<Option<(crate::plan::PlanRecord, bool)>> {
         if !latest_turn_completed_normally(exchange) {
@@ -1062,34 +1005,6 @@ impl SessionTaskController {
                         anyhow::bail!("planning progress requires an active plan");
                     };
                     ensure!(!plan.paused, "planning task is paused");
-                    if draft_dirty && plan.artifact.state == crate::plan::PlanState::AwaitingReview
-                    {
-                        crate::plan::state_machine::PlanStateMachine::apply(
-                            &mut plan.artifact,
-                            crate::plan::state_machine::PlanEvent::ChangesRequested,
-                            now_ms,
-                        )?;
-                        // The submitted revision no longer describes the planning directory,
-                        // so the timeline says why the plan left review.
-                        effects.lifecycle.push(crate::plan::PlanLifecycleRecord {
-                            title: plan.artifact.title.clone(),
-                            anchor: Some(anchor.clone()),
-                            id: uuid::Uuid::new_v4().to_string(),
-                            session_id: session_id.clone(),
-                            plan_id: plan.artifact.id.clone(),
-                            kind: crate::plan::PlanLifecycleKind::DraftWithdrawn,
-                            model_revision: plan.artifact.model_revision,
-                            user_revision: plan.artifact.user_revision,
-                            overall_comment: Some(
-                                "The planner changed the planning directory after submitting; it must submit again before review."
-                                    .into(),
-                            ),
-                            annotation: Vec::new(),
-                            question: None,
-                            answer: None,
-                            created_at_ms: now_ms,
-                        });
-                    }
                     if canonical_progress {
                         plan.artifact.generation.canonical_revision = plan
                             .artifact
@@ -1374,7 +1289,7 @@ impl SessionTaskController {
                 TaskCommand::Clear(_) => TaskChange::Clear,
                 TaskCommand::SetAutoAccept(policy) => {
                     policy.target.validate_identity(Some(current))?;
-                    if !matches!(current.kind(), TaskKind::Plan | TaskKind::Execute) {
+                    if !matches!(current.kind(), TaskKind::Plan | TaskKind::Implement) {
                         return Err(TaskCommandFailure::InvalidPolicyTask.into());
                     }
                     TaskChange::SetPlanAcceptance(policy.enabled)
@@ -1663,7 +1578,7 @@ impl SessionTaskController {
                         WorkflowSnapshot::Plan { plan } => {
                             plan.artifact.id == selection.source().id().as_str()
                         }
-                        WorkflowSnapshot::Execute { execution } => {
+                        WorkflowSnapshot::Implement { execution } => {
                             execution.record.plan_id == selection.source().id().as_str()
                         }
                         WorkflowSnapshot::Goal { .. } => false,
@@ -1798,10 +1713,7 @@ impl SessionTaskController {
                         task.turn
                             .as_ref()
                             .and_then(|turn| turn.continuation.as_ref())
-                            .filter(|input| {
-                                input.delivery == super::TaskInputDelivery::Pending
-                                    && !input.work.is_checks()
-                            })
+                            .filter(|input| input.delivery == super::TaskInputDelivery::Pending)
                             .map(|input| input.id.clone())
                     });
                 if let Some(input) = input {
@@ -1842,7 +1754,7 @@ impl SessionTaskController {
                                 WorkflowSnapshot::Plan { plan } => {
                                     plan.artifact.id == request.source().id().as_str()
                                 }
-                                WorkflowSnapshot::Execute { execution } => {
+                                WorkflowSnapshot::Implement { execution } => {
                                     execution.record.plan_id == request.source().id().as_str()
                                 }
                                 WorkflowSnapshot::Goal { .. } => false,
@@ -1933,23 +1845,6 @@ impl SessionTaskController {
                         .as_ref()
                         .filter(|input| input.delivery == super::TaskInputDelivery::Pending)
                         .ok_or(TaskCommandFailure::PreparationUnavailable)?;
-                    if continuation.work.is_checks() {
-                        let outcome =
-                            crate::exchange::command::TaskCommandOutcome::ContinuationReserved {
-                                task: TaskSelection::capture(task),
-                            };
-                        effects.owner_task_commit =
-                            Some(crate::exchange::journal::TaskCommandCommit::Complete {
-                                command: id.clone(),
-                                outcome: outcome.clone(),
-                            });
-                        return Ok((
-                            TaskCommandCheckpoint::Control {
-                                outcome: Box::new(outcome),
-                            },
-                            effects,
-                        ));
-                    }
                     (
                         InputId::new(continuation.id.as_str())
                             .map_err(|_| TaskCommandFailure::PreparationUnavailable)?,
@@ -2093,7 +1988,7 @@ impl SessionTaskController {
         store: &mut SqliteStore,
         expected: Option<&TaskRevision>,
         change: TaskChange,
-        mut effects: crate::storage::TaskEffects,
+        mut effects: crate::storage::TaskEffects<'_>,
         now_ms: i64,
     ) -> Result<Option<Task>> {
         let retire_questions = matches!(
@@ -2135,12 +2030,11 @@ impl SessionTaskController {
         let keeps_generation = matches!(&change, TaskChange::Update(next)
         if active.as_ref().is_some_and(|current| match (&current.workflow, &next.workflow) {
             (
-                WorkflowSnapshot::Execute { execution: previous },
-                WorkflowSnapshot::Execute { execution: proposed },
+                WorkflowSnapshot::Implement { execution: previous },
+                WorkflowSnapshot::Implement { execution: proposed },
             ) => {
                 previous.record.id == proposed.record.id
                     && previous.record.generation == proposed.record.generation
-                    && previous.record.phase == proposed.record.phase
             }
             _ => false,
         }));
@@ -2150,7 +2044,6 @@ impl SessionTaskController {
                 TaskChange::Pause
                     | TaskChange::Resume
                     | TaskChange::ResumeWithEntry(_)
-                    | TaskChange::ResumeWithChecks(_)
                     | TaskChange::Update(_)
                     | TaskChange::Install(_)
             );
@@ -2177,7 +2070,7 @@ impl SessionTaskController {
                 ensure!(
                     matches!(
                         task.workflow,
-                        WorkflowSnapshot::Plan { .. } | WorkflowSnapshot::Execute { .. }
+                        WorkflowSnapshot::Plan { .. } | WorkflowSnapshot::Implement { .. }
                     ),
                     "plan acceptance requires a Plan or Execute task"
                 );
@@ -2215,10 +2108,10 @@ impl SessionTaskController {
                     "task updates cannot change task kind"
                 );
                 if let (
-                    WorkflowSnapshot::Execute {
+                    WorkflowSnapshot::Implement {
                         execution: previous,
                     },
-                    WorkflowSnapshot::Execute {
+                    WorkflowSnapshot::Implement {
                         execution: proposed,
                     },
                 ) = (&current.workflow, &next.workflow)
@@ -2241,31 +2134,14 @@ impl SessionTaskController {
                     .context("session has no active task")?
                     .request_resume_entry(instruction, now_ms)?;
             }
-            TaskChange::ResumeWithChecks(completed_turn) => {
-                Self::apply_draft_change(active, TaskChange::Resume, now_ms)?;
-                let task = active.as_mut().context("session has no active task")?;
-                ensure!(
-                    matches!(&task.workflow, WorkflowSnapshot::Execute { execution }
-                        if execution.record.phase == crate::plan::PlanPhase::Checking),
-                    "local check resumption requires Check"
-                );
-                task.turn = Some(super::TaskTurn {
-                    id: completed_turn,
-                    continuation: Some(super::TaskContinuation {
-                        display: None,
-                        id: super::TaskInputId::fresh(),
-                        reason: "Resume required execution checks".into(),
-                        delivery: super::TaskInputDelivery::Pending,
-                        work: super::TaskWork::Checks,
-                    }),
-                });
-            }
             TaskChange::Install(next) => {
                 let mut next = Box::new(next.draft());
                 ensure!(!next.status().terminal(), "cannot install a terminal task");
                 if let Some(previous) = active.as_ref().filter(|previous| previous.id == next.id) {
-                    let (WorkflowSnapshot::Plan { plan }, WorkflowSnapshot::Execute { execution }) =
-                        (&previous.workflow, &next.workflow)
+                    let (
+                        WorkflowSnapshot::Plan { plan },
+                        WorkflowSnapshot::Implement { execution },
+                    ) = (&previous.workflow, &next.workflow)
                     else {
                         anyhow::bail!(
                             "retaining task identity requires the Plan to Execute handoff"
@@ -2291,7 +2167,7 @@ impl SessionTaskController {
                 match &mut task.workflow {
                     WorkflowSnapshot::Goal { goal } => goal.state = GoalState::Paused,
                     WorkflowSnapshot::Plan { plan } => plan.paused = true,
-                    WorkflowSnapshot::Execute { execution } => {
+                    WorkflowSnapshot::Implement { execution } => {
                         execution.record.state = PlanExecutionState::Paused;
                         execution.record.resume_after_review = false;
                     }
@@ -2333,7 +2209,7 @@ impl SessionTaskController {
                         plan.artifact.generation.reset();
                         plan.paused = false;
                     }
-                    WorkflowSnapshot::Execute { execution } => {
+                    WorkflowSnapshot::Implement { execution } => {
                         Self::resume_execution(execution);
                     }
                 }
@@ -2349,7 +2225,6 @@ pub(super) fn validate_execution_update(
     previous: &crate::plan::PlanExecutionRecord,
     next: &crate::plan::PlanExecutionRecord,
 ) -> Result<()> {
-    use crate::plan::PlanPhase;
     ensure!(
         previous.id == next.id
             && previous.session_id == next.session_id
@@ -2375,39 +2250,10 @@ pub(super) fn validate_execution_update(
             || previous.revision != next.revision,
         "manual actions can change only with an accepted contract revision"
     );
-    if previous.phase != next.phase {
-        let allowed = match previous.phase {
-            PlanPhase::Implement => next.phase == PlanPhase::Checking,
-            PlanPhase::Checking => matches!(next.phase, PlanPhase::Resolve | PlanPhase::Verify),
-            PlanPhase::Resolve => matches!(next.phase, PlanPhase::Checking | PlanPhase::Verify),
-            PlanPhase::Verify => matches!(next.phase, PlanPhase::Resolve | PlanPhase::Checking),
-        };
-        ensure!(
-            allowed,
-            "illegal execution transition: {:?} to {:?}",
-            previous.phase,
-            next.phase
-        );
-    }
     if next.state == PlanExecutionState::Complete {
         ensure!(
-            matches!(
-                previous.phase,
-                PlanPhase::Checking | PlanPhase::Verify | PlanPhase::Resolve
-            ),
-            "implementation cannot complete without its verification gates"
-        );
-        super::state::validate_passing_gate(next)?;
-        ensure!(
-            next.manual_verification.is_empty()
-                || previous.phase == PlanPhase::Verify
-                    && next
-                        .verification
-                        .last()
-                        .is_some_and(|evidence| evidence.revision == next.revision
-                            && evidence.report.status
-                                == crate::plan::execution::VerificationStatus::Passed),
-            "completion requires passing evidence for accepted manual actions"
+            next.progress.conforms() && next.pending_revision_reason.is_none(),
+            "completion requires a conforming workspace and decided contract"
         );
     }
     Ok(())
@@ -2450,7 +2296,7 @@ fn clear_effect(
     previous: Option<&Task>,
     active: Option<&Task>,
     now_ms: i64,
-) -> crate::storage::TaskEffects {
+) -> crate::storage::TaskEffects<'static> {
     if let Some(task) = previous.filter(|previous| {
         !previous.status().terminal() && active.is_none_or(|current| current.id != previous.id)
     }) {
@@ -2477,7 +2323,7 @@ fn outcome_effect(
     task: &super::active::TaskSnapshot,
     outcome: super::TaskOutcome,
     now_ms: i64,
-) -> crate::storage::TaskEffects {
+) -> crate::storage::TaskEffects<'static> {
     let terminal = outcome.state;
     let mut effects = crate::storage::TaskEffects {
         event: vec![crate::timeline::SessionEventRecord {
@@ -2499,7 +2345,7 @@ fn outcome_effect(
             artifact.updated_at_ms = now_ms;
             effects.plan.push(artifact);
         }
-        WorkflowSnapshot::Execute { execution } => {
+        WorkflowSnapshot::Implement { execution } => {
             let mut record = execution.record.clone();
             record.state = match terminal {
                 super::TaskOutcomeState::Complete => PlanExecutionState::Complete,
@@ -2526,7 +2372,7 @@ fn blocked_notice(
 ) -> Option<String> {
     let label = match &task.workflow {
         WorkflowSnapshot::Goal { .. } => "Goal",
-        WorkflowSnapshot::Execute { .. } => "Execution",
+        WorkflowSnapshot::Implement { .. } => "Execution",
         WorkflowSnapshot::Plan { .. } => return None,
     };
     if !matches!(
@@ -2545,7 +2391,7 @@ fn blocked_notice(
 fn goal_view(task: &super::active::TaskSnapshot) -> Result<super::GoalSnapshot> {
     Ok(match &task.workflow {
         WorkflowSnapshot::Goal { goal } => goal.clone(),
-        WorkflowSnapshot::Execute { execution } => super::GoalSnapshot {
+        WorkflowSnapshot::Implement { execution } => super::GoalSnapshot {
             objective: execution.title.clone(),
             state: match execution.record.state {
                 PlanExecutionState::Active => GoalState::Active,
@@ -2638,29 +2484,40 @@ mod tests {
         )?;
         let mut observed = artifact.clone();
         observed.model_revision = 1;
+        let mut exchange = crate::storage::test::running_exchange("document-exchange");
+        store.save_exchange(&exchange)?;
+        exchange.set_awaiting_input(true);
         let error = controller
             .apply_with_plan_document(
                 &mut store,
                 &task.permit(),
                 files.guard_working_document(&original),
                 super::super::TaskEvent::PlanArtifactUpdated(Box::new(observed.clone())),
-                Default::default(),
+                crate::storage::TaskEffects {
+                    borrowed_exchange: Some(&exchange),
+                    ..Default::default()
+                },
                 3,
             )
             .unwrap_err();
         assert!(error.is::<crate::plan::WorkingDocumentChanged>());
         assert_eq!(store.load_plan("document-plan")?.unwrap().model_revision, 0);
         assert_eq!(controller.current()?.unwrap().revision, task.revision);
+        assert!(!store.load_exchange(&exchange.id)?.unwrap().awaiting_input());
 
         controller.apply_with_plan_document(
             &mut store,
             &task.permit(),
             files.guard_working_document(&intervening),
             super::super::TaskEvent::PlanArtifactUpdated(Box::new(observed)),
-            Default::default(),
+            crate::storage::TaskEffects {
+                borrowed_exchange: Some(&exchange),
+                ..Default::default()
+            },
             4,
         )?;
         assert_eq!(store.load_plan("document-plan")?.unwrap().model_revision, 1);
+        assert!(store.load_exchange(&exchange.id)?.unwrap().awaiting_input());
         Ok(())
     }
 

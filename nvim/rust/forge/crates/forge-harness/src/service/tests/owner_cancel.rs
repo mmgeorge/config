@@ -1724,9 +1724,15 @@ async fn editor_exit_that_outlives_the_host_reopens_cancelled() -> Result<()> {
         .control()?
         .dispatch(&fixture.session, MockResponseCommand::HoldInterrupt)
         .await?;
+    let database = crate::storage::test::raw_connection(&fixture.root.path().join("data"))?;
+    database.execute_batch(
+        "CREATE TRIGGER forbid_collection_history_rewrite BEFORE UPDATE ON exchange_record
+         WHEN json_extract(NEW.payload,'$.collection') IS NOT NULL
+         BEGIN SELECT RAISE(ABORT,'collection rewrote exchange history'); END;",
+    )?;
     let controller = fixture.controller.clone();
     let shutdown = tokio::spawn(async move { controller.finish_exchange_owner().await });
-    let collecting = loop {
+    let mut recovered = loop {
         let exchange = fixture.exchanges()?.into_iter().next();
         if let Some(exchange) = exchange.filter(|exchange| exchange.collection.is_some()) {
             break exchange;
@@ -1734,7 +1740,6 @@ async fn editor_exit_that_outlives_the_host_reopens_cancelled() -> Result<()> {
         tokio::task::yield_now().await;
     };
     shutdown.abort();
-    let mut recovered = collecting.clone();
     crate::storage::interrupt_detached_exchange(
         &mut recovered,
         &crate::session::HarnessSession::primary_agent_id(&fixture.session),

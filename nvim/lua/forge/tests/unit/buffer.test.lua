@@ -61,6 +61,36 @@ T["lifecycle"] = function()
   assert(vim.v.errmsg == "", vim.v.errmsg)
 end
 
+T["streamed_row_byte_append"] = function()
+  local replica = require("forge.buffer")
+  local session = replica.open("row-append")
+  MiniTest.finally(function() pcall(replica.close, session) end)
+  vim.api.nvim_set_current_buf(session.buffer)
+  local metadata = { target = {}, decoration = {
+    { capture = "Normal", priority = 10, range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = 2 } } },
+  }, editable_region = {} }
+  eq(replica.apply_snapshot(session, { document = "row-append", revision = 0, block = {
+    { id = "message", text = { "λ" }, metadata = metadata },
+  } }).kind, "Applied")
+  local path = "nvim/lua/forge/tests/fixtures/protocol/buffer-row-append.json"
+  local edits = vim.json.decode(table.concat(vim.fn.readfile(path), "\n"))
+  local patch = {
+    document = "row-append", base = 0, next = 1, base_rows = 1, next_rows = 2,
+    base_blocks = 1, next_blocks = 1, text_edit = edits, removed_block = {}, block_edit = {},
+    metadata_edit = { { block = "message", row_count = 2, metadata = metadata } },
+  }
+  local namespace = vim.api.nvim_create_namespace("row-append")
+  local mark = vim.api.nvim_buf_set_extmark(session.buffer, namespace, 0, 0, { right_gravity = true })
+  eq(replica.apply_patch(session, patch).kind, "Applied")
+  eq(vim.api.nvim_buf_get_lines(session.buffer, 0, -1, true), { "λ🦀", "next" })
+  eq(vim.api.nvim_buf_get_extmark_by_id(session.buffer, namespace, mark, {}), { 0, 0 })
+  eq(vim.api.nvim_win_get_cursor(0), { 1, 0 })
+  patch.base, patch.next, patch.base_rows, patch.next_rows = 1, 2, 2, 3
+  patch.metadata_edit[1].row_count = 3
+  eq(replica.apply_patch(session, patch).kind, "Desynchronized")
+  eq(vim.api.nvim_buf_get_lines(session.buffer, 0, -1, true), { "λ🦀", "next" })
+end
+
 T["fold_failure_recovery"] = function()
   local buffer = require("forge.buffer")
   local notices, recovered = {}, 0

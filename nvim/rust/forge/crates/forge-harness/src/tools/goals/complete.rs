@@ -9,7 +9,7 @@ pub(super) fn definition() -> ControlToolDefinition {
     ControlToolDefinition {
         name: NAME,
         description: "Complete an active Goal task only when its objective and all required work are satisfied. Not for \
-                Execute tasks, which use plan_phase_done. This records a request; Harness evaluates it after this turn ends.",
+                Execute tasks, which use plan_complete. This records a request; Harness evaluates it after this turn ends.",
         input_schema: strict_object_input_schema(vec![("summary", string_schema())], &["summary"]),
     }
 }

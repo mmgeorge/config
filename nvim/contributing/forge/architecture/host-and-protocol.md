@@ -25,6 +25,11 @@ The client sends `protocol_version` during initialization, and the host requires
 Wire version 58 carries linked excerpt context as ordinary block rows with
 source targets and syntax captures. It retires version 57's virtual-line field.
 
+Wire version 59 lets a document text edit extend an existing row. An edit with
+`append_column` supplies the previous row's byte length and sends only the new
+text. Its first text row continues the previous row, and later rows begin on
+new lines. It replaces one row in the patch's row accounting.
+
 Wire version 54 supports base-relative moves between Status sections and lets a client request `status_delivery_timing` at initialization.
 After enqueueing an accepted or settled Status update the host can send one advisory
 `status.delivery_timing` record. It contains counters and durations, not the update.

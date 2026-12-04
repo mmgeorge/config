@@ -4,6 +4,11 @@ Neovim launches the built Forge executable; type-checking and test runs do not u
 
 ## Build
 
+Use targeted checks while implementing changes. Build Forge only after the final
+edits, immediately before manual verification, final tests that need the Forge
+executable, or handing the finished change back to the user. Reuse that build for
+all final checks.
+
 Run `rust-build` inside Harness, or build the development executable with Cargo. The output is `nvim/rust/forge/target/debug/forge` (`forge.exe` on Windows).
 
 ```nu
@@ -21,7 +26,9 @@ For an explicit release build, use `rust-build-release` or `:ForgeBuildRelease`.
 
 ## Tests
 
-Lua tests that launch Forge require a current executable. Run `rust-build` before `lua-host-test` when the executable needs updating. Forge does not start the build implicitly. `lua-test` runs without a host build.
+Lua tests that launch Forge require a current executable. Run `lua-host-test`
+after the final build. Forge does not start the build implicitly. `lua-test`
+runs without a host build and can be used during implementation.
 
 Use `rust-test` for Rust tests and [Editor tests](editor-tests.md) for Lua selection and fixtures. See [Verification by area](verification-by-area.md) for targeted coverage and [Check adapter integration](extending-project-checks.md#check-adapter-process-integration) for runner and process tests.
 

@@ -21,41 +21,16 @@ pub(super) fn attach(
         let Some(plan) = plans.iter().find(|plan| plan.id == record.plan_id) else {
             continue;
         };
-        let anchor = record.anchor.clone();
-        if let Some(anchor) = anchor {
-            pending.entry(anchor.exchange_id).or_default().push((
-                record.created_at_ms,
-                ExchangePlanEvent {
-                    id: record.id.clone(),
-                    node_count: anchor.node_count,
-                    occurred_at_ms: Some(record.created_at_ms),
-                    content: PlanEventContent::Lifecycle {
-                        title: if record.title.is_empty() {
-                            plan.title.clone()
-                        } else {
-                            record.title.clone()
-                        },
-                        lifecycle: record,
-                    },
-                },
-            ));
+        let created_at_ms = record.created_at_ms;
+        if let Some((exchange_id, event)) = lifecycle_event(record, &plan.title) {
+            pending.entry(exchange_id).or_default().push((created_at_ms, event));
         }
     }
     for execution in executions {
-        for record in execution.lifecycle.clone() {
-            let anchor = record.anchor;
-            if let Some(anchor) = anchor {
-                pending.entry(anchor.exchange_id).or_default().push((
-                    record.occurred_at_ms,
-                    ExchangePlanEvent {
-                        id: format!("{}:lifecycle:{}", execution.id, record.sequence),
-                        node_count: anchor.node_count,
-                        occurred_at_ms: Some(record.occurred_at_ms),
-                        content: PlanEventContent::Execution {
-                            event: record.event,
-                        },
-                    },
-                ));
+        for record in execution.lifecycle {
+            let time = record.occurred_at_ms;
+            if let Some((exchange_id, event)) = execution_event(&execution.id, record) {
+                pending.entry(exchange_id).or_default().push((time, event));
             }
         }
     }
@@ -89,7 +64,8 @@ pub(super) fn attach(
     for exchange in exchanges {
         if let Some(mut events) = pending.remove(&exchange.id) {
             events.sort_by_key(|(time, _)| *time);
-            crate::plan::event::insert_events(exchange, pair_questions(events));
+            let events = pair_questions(events).into_iter().map(Into::into).collect();
+            crate::plan::event::insert_events(exchange, events);
         }
         // The timeline snapshot carries current selections without changing the durable plan owner.
         if let Some(elicitation) = plans.iter()
@@ -103,6 +79,41 @@ pub(super) fn attach(
             exchange.set_elicitation(Some(elicitation.clone()));
         }
     }
+}
+
+/// Materialize an anchored execution lifecycle with its durable row identity.
+pub(super) fn execution_event(
+    execution_id: &str,
+    record: crate::plan::execution::PlanExecutionLifecycleRecord,
+) -> Option<(String, ExchangePlanEvent)> {
+    let anchor = record.anchor?;
+    Some((
+        anchor.exchange_id,
+        ExchangePlanEvent {
+            id: format!("{execution_id}:lifecycle:{}", record.sequence),
+            node_count: anchor.node_count,
+            occurred_at_ms: Some(record.occurred_at_ms),
+            content: PlanEventContent::Execution { event: record.event },
+        },
+    ))
+}
+
+/// Convert a durable lifecycle record to the exchange-owned row shared by both projections.
+pub(super) fn lifecycle_event(
+    record: PlanLifecycleRecord,
+    plan_title: &str,
+) -> Option<(String, ExchangePlanEvent)> {
+    let anchor = record.anchor.as_ref()?;
+    let title = if record.title.is_empty() { plan_title.to_owned() } else { record.title.clone() };
+    Some((
+        anchor.exchange_id.clone(),
+        ExchangePlanEvent {
+            id: record.id.clone(),
+            node_count: anchor.node_count,
+            occurred_at_ms: Some(record.created_at_ms),
+            content: PlanEventContent::Lifecycle { title, lifecycle: record },
+        },
+    ))
 }
 
 /// Retain question position and attach recorded answers without consuming the answer event.

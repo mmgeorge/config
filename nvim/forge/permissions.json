@@ -419,6 +419,7 @@
       "which *": "allow",
       "whoami": "allow",
       "whoami *": "allow",
+      "winget search *": "allow",
       "yarn config get": "allow",
       "yarn config get *": "allow",
       "yarn config list": "allow",

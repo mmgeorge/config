@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use super::active::TaskSnapshot;
 use super::{TaskStatus, WorkflowSnapshot};
-use crate::plan::{PlanExecutionState, PlanPhase, PlanState};
+use crate::plan::{PlanExecutionState, PlanState};
 
 /// Own the selected workflow independently of interruption and terminal outcomes.
 #[derive(Clone, Debug)]
@@ -17,7 +17,7 @@ pub enum TaskLifecycle {
 #[derive(Clone, Debug)]
 pub enum WorkflowState {
     Plan(PlanningState),
-    Execute(ExecutionState),
+    Implement(Implementation),
     Goal(GoalState),
 }
 
@@ -26,15 +26,6 @@ pub enum WorkflowState {
 pub enum PlanningState {
     Draft(PlanDraft),
     Review(PlanReview),
-}
-
-/// Separate implementation authority, local checks, repair, and manual evidence.
-#[derive(Clone, Debug)]
-pub enum ExecutionState {
-    Implement(Implementation),
-    Check(ExecutionCheck),
-    Resolve(Resolution),
-    Verify(Verification),
 }
 
 /// Keep goal continuation free of execution-specific gates.
@@ -50,9 +41,6 @@ pub enum TaskPhase {
     Draft,
     Review,
     Implement,
-    Check,
-    Resolve,
-    Verify,
     Work,
 }
 
@@ -60,7 +48,6 @@ pub enum TaskPhase {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TaskNextAction {
     Model,
-    Checks,
     Wait,
     Finished,
 }
@@ -161,31 +148,6 @@ pub struct Implementation {
     snapshot: TaskSnapshot,
 }
 
-/// Retain the accepted gate and its locally executed check attempts.
-#[derive(Clone, Debug)]
-pub struct ExecutionCheck {
-    contract: ExecutionContract,
-}
-
-/// Retain corrective findings and any proposed contract revision under review.
-#[derive(Clone, Debug)]
-pub struct Resolution {
-    contract: ExecutionContract,
-}
-
-/// Retain manual verification work and the automated evidence preceding it.
-#[derive(Clone, Debug)]
-pub struct Verification {
-    contract: ExecutionContract,
-}
-
-/// Prove that gated execution owns an accepted revision and an immutable workspace baseline.
-/// Its private constructor accepts only a validated snapshot; no caller can remove either field.
-#[derive(Clone, Debug)]
-pub struct ExecutionContract {
-    snapshot: TaskSnapshot,
-}
-
 /// Retain one objective throughout continuation and recovery.
 #[derive(Clone, Debug)]
 pub struct GoalWork {
@@ -204,19 +166,8 @@ impl TaskLifecycle {
                     PlanningState::Draft(PlanDraft { snapshot })
                 })
             }
-            WorkflowSnapshot::Execute { execution } => {
-                WorkflowState::Execute(match execution.record.phase {
-                    PlanPhase::Implement => ExecutionState::Implement(Implementation { snapshot }),
-                    PlanPhase::Checking => ExecutionState::Check(ExecutionCheck {
-                        contract: ExecutionContract { snapshot },
-                    }),
-                    PlanPhase::Resolve => ExecutionState::Resolve(Resolution {
-                        contract: ExecutionContract { snapshot },
-                    }),
-                    PlanPhase::Verify => ExecutionState::Verify(Verification {
-                        contract: ExecutionContract { snapshot },
-                    }),
-                })
+            WorkflowSnapshot::Implement { .. } => {
+                WorkflowState::Implement(Implementation { snapshot })
             }
             WorkflowSnapshot::Goal { .. } => {
                 WorkflowState::Goal(GoalState::Work(GoalWork { snapshot }))
@@ -277,13 +228,9 @@ impl TaskLifecycle {
                         TaskNextAction::Model
                     }
                 }
-                WorkflowState::Execute(ExecutionState::Check(_)) => TaskNextAction::Checks,
-                WorkflowState::Execute(
-                    ExecutionState::Implement(_) | ExecutionState::Verify(_),
-                ) => TaskNextAction::Model,
-                WorkflowState::Execute(ExecutionState::Resolve(resolution)) => {
-                    let WorkflowSnapshot::Execute { execution } =
-                        &resolution.contract.snapshot.workflow
+                WorkflowState::Implement(implementation) => {
+                    let WorkflowSnapshot::Implement { execution } =
+                        &implementation.snapshot.workflow
                     else {
                         unreachable!()
                     };
@@ -305,10 +252,7 @@ impl WorkflowState {
         match self {
             Self::Plan(PlanningState::Draft(_)) => TaskPhase::Draft,
             Self::Plan(PlanningState::Review(_)) => TaskPhase::Review,
-            Self::Execute(ExecutionState::Implement(_)) => TaskPhase::Implement,
-            Self::Execute(ExecutionState::Check(_)) => TaskPhase::Check,
-            Self::Execute(ExecutionState::Resolve(_)) => TaskPhase::Resolve,
-            Self::Execute(ExecutionState::Verify(_)) => TaskPhase::Verify,
+            Self::Implement(_) => TaskPhase::Implement,
             Self::Goal(GoalState::Work(_)) => TaskPhase::Work,
         }
     }
@@ -318,46 +262,9 @@ impl WorkflowState {
         match self {
             Self::Plan(PlanningState::Draft(phase)) => &phase.snapshot,
             Self::Plan(PlanningState::Review(phase)) => &phase.snapshot,
-            Self::Execute(ExecutionState::Implement(phase)) => &phase.snapshot,
-            Self::Execute(ExecutionState::Check(phase)) => &phase.contract.snapshot,
-            Self::Execute(ExecutionState::Resolve(phase)) => &phase.contract.snapshot,
-            Self::Execute(ExecutionState::Verify(phase)) => &phase.contract.snapshot,
+            Self::Implement(task) => &task.snapshot,
             Self::Goal(GoalState::Work(phase)) => &phase.snapshot,
         }
-    }
-}
-
-impl ExecutionState {
-    /// Expose a required accepted contract only after execution admission has captured its baseline.
-    pub fn contract(&self) -> Option<&ExecutionContract> {
-        match self {
-            Self::Implement(_) => None,
-            Self::Check(phase) => Some(&phase.contract),
-            Self::Resolve(phase) => Some(&phase.contract),
-            Self::Verify(phase) => Some(&phase.contract),
-        }
-    }
-}
-
-impl ExecutionContract {
-    /// Get the immutable baseline required by every gate-bearing phase.
-    pub fn baseline_checkpoint(&self) -> &str {
-        self.record()
-            .baseline_checkpoint
-            .as_deref()
-            .expect("validated execution baseline")
-    }
-
-    /// Get the accepted revision whose checks and manual actions this phase must satisfy.
-    pub fn revision(&self) -> u32 {
-        self.record().revision
-    }
-
-    fn record(&self) -> &crate::plan::PlanExecutionRecord {
-        let WorkflowSnapshot::Execute { execution } = &self.snapshot.workflow else {
-            unreachable!()
-        };
-        &execution.record
     }
 }
 
@@ -375,7 +282,7 @@ pub(super) fn validate_snapshot(snapshot: &TaskSnapshot) -> Result<()> {
                 "Review requires an exact artifact revision and frozen review digest"
             );
         }
-        WorkflowSnapshot::Execute { execution } => {
+        WorkflowSnapshot::Implement { execution } => {
             let record = &execution.record;
             ensure!(
                 record
@@ -392,42 +299,9 @@ pub(super) fn validate_snapshot(snapshot: &TaskSnapshot) -> Result<()> {
                     && record.revision >= record.original_revision,
                 "execution requires a valid accepted contract identity"
             );
-            ensure!(
-                record.phase == PlanPhase::Implement
-                    || record
-                        .baseline_checkpoint
-                        .as_ref()
-                        .is_some_and(|checkpoint| !checkpoint.is_empty()),
-                "execution gates require the admitted workspace baseline"
-            );
-            ensure!(
-                record.pending_revision_reason.is_none() || record.phase == PlanPhase::Resolve,
-                "contract revision review requires Resolve"
-            );
-            if record.phase == PlanPhase::Verify {
-                ensure!(
-                    !record.manual_verification.is_empty(),
-                    "Verify requires accepted manual actions"
-                );
-                validate_passing_gate(record)?;
-            }
         }
         WorkflowSnapshot::Goal { .. } | WorkflowSnapshot::Plan { .. } => {}
     }
-    Ok(())
-}
-
-/// Require passing local evidence for this contract before manual work or completion.
-pub(super) fn validate_passing_gate(record: &crate::plan::PlanExecutionRecord) -> Result<()> {
-    ensure!(
-        record
-            .check_runs
-            .last()
-            .is_some_and(|run| run.revision == record.revision
-                && run.state == crate::checks::CheckState::Passed
-                && run.status() == crate::plan::execution::VerificationStatus::Passed),
-        "execution requires passing automated evidence for the accepted revision"
-    );
     Ok(())
 }
 
@@ -472,12 +346,12 @@ pub(super) fn suspension_reason(
             stalled(&plan.artifact.generation.budget)
         }
         WorkflowSnapshot::Plan { .. } => SuspensionReason::PlanningFailed,
-        WorkflowSnapshot::Execute { execution }
+        WorkflowSnapshot::Implement { execution }
             if execution.record.state == PlanExecutionState::Stalled =>
         {
             stalled(&execution.continuation)
         }
-        WorkflowSnapshot::Execute { execution } => SuspensionReason::ExecutionBlocked {
+        WorkflowSnapshot::Implement { execution } => SuspensionReason::ExecutionBlocked {
             findings: execution.record.findings.clone(),
         },
     }
@@ -523,7 +397,7 @@ pub(super) fn snapshot_status(snapshot: &WorkflowSnapshot) -> TaskStatus {
                 TaskStatus::Running
             }
         },
-        WorkflowSnapshot::Execute { execution } => match execution.record.state {
+        WorkflowSnapshot::Implement { execution } => match execution.record.state {
             PlanExecutionState::Active if execution.record.pending_revision_reason.is_some() => {
                 TaskStatus::Waiting
             }

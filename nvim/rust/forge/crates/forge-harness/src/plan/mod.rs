@@ -19,7 +19,6 @@ pub(crate) mod implementation_report;
 pub(crate) use design::{patch_single_file, workspace_source};
 mod design;
 mod design_artifact;
-pub(crate) mod verification_artifact;
 pub(crate) use design_artifact::{
     PlanArtifact, artifact_diagnostic, authored_text as design_artifact_text, changed_artifacts,
     preview_authored,
@@ -71,7 +70,6 @@ mod review_cache;
 pub(crate) use review_cache::PlanReviewRevision;
 mod review_feedback;
 pub(crate) mod revision;
-pub(crate) mod revision_review;
 pub(crate) use review_annotation::resolve_annotations;
 pub use review_annotation::{
     ReviewAnnotation, ReviewAnnotationAnchor, ReviewAnnotationKind, ReviewQuestionReply,
@@ -86,7 +84,7 @@ mod review_symbols;
 mod scheduler;
 pub use execution::{
     PlanExecutionLifecycleEvent, PlanExecutionLifecycleRecord, PlanExecutionRecord,
-    PlanExecutionState, PlanPhase,
+    PlanExecutionState,
 };
 pub mod state_machine;
 mod validation;
@@ -245,9 +243,6 @@ pub enum PlanLifecycleKind {
     Cancelled,
     /// A revision ended without a submission, so the plan returned to review.
     RevisionStopped,
-    /// The planner changed its planning directory after submitting, so the submitted revision
-    /// was withdrawn from review and the plan returned to draft.
-    DraftWithdrawn,
 }
 
 /// Represents one immutable plan lifecycle event in the session timeline.
@@ -1621,7 +1616,7 @@ impl PlanFileStore {
         document: PlanDocument,
     ) -> Result<(PlanDocument, RenderedPlan, String)> {
         anyhow::ensure!(
-            current.version == document.version && document.plan_id == plan_id,
+            document.plan_id == plan_id && current.plan_id == plan_id,
             "execution revision changed before submission"
         );
         let design = document

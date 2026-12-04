@@ -647,8 +647,8 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
                         steps: vec![
                             TestPromptStep::Barrier { id: TestHoldId::new("implement-ready")? },
                             TestPromptStep::ToolCall {
-                                name: "plan_phase_done".into(),
-                                arguments: json!({"phase":"implement","revision":1,"summary":"Added the owner"}),
+                                name: "plan_complete".into(),
+                                arguments: json!({"summary":"Added the owner"}),
                             },
                             TestPromptStep::CollectionBarrier { id: TestHoldId::new("implement-collected")? },
                             TestPromptStep::Barrier { id: TestHoldId::new("implement-requested")? },
@@ -767,7 +767,7 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
             // Outside Verify a scan reports empty progress, so progress an earlier Verify scan
             // left behind is what the next scan changes.
             let task = controller.task_controller.current()?.unwrap();
-            let crate::task::WorkflowSnapshot::Execute { execution } = &task.workflow else {
+            let crate::task::WorkflowSnapshot::Implement { execution } = &task.workflow else {
                 anyhow::bail!("the Implement turn has no execution");
             };
             let mut stale = execution.record.clone();
@@ -802,7 +802,7 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
             .await??;
             if scan {
                 let task = controller.task_controller.current()?.unwrap();
-                let crate::task::WorkflowSnapshot::Execute { execution } = &task.workflow else {
+                let crate::task::WorkflowSnapshot::Implement { execution } = &task.workflow else {
                     anyhow::bail!("phase request lost its execution");
                 };
                 let progress = &execution.record.progress;
@@ -1810,7 +1810,7 @@ async fn task_creation_completes_at_dispatch_and_replay_preserves_replacement_ca
                     crate::task::TaskKind::Plan => {
                         TaskCommand::StartPlan(NewPlan::new(format!("Plan {index}"))?)
                     }
-                    crate::task::TaskKind::Execute => {
+                    crate::task::TaskKind::Implement => {
                         unreachable!("execution requires reviewed plan evidence")
                     }
                 }),

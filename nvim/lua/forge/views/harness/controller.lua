@@ -391,7 +391,7 @@ local function status_text()
   local policy_label = abbreviation .. (({ deny = "dx", allow = "ax" })[approval] or "")
     .. (state.check_editing and "ce" or "")
     .. (state.tui_test and "t" or "")
-    .. (current_task and (current_task.kind == "plan" or current_task.kind == "execute")
+    .. (current_task and (current_task.kind == "plan" or current_task.kind == "implement")
       and current_task.auto_accept_plan and "pa" or "")
   local yolo = abbreviation == "rxwx" and approval == "allow"
     and (active_session.access or {}).sandbox == false
@@ -2527,7 +2527,7 @@ function M.submit()
   if text == "/task new" then
     set_composer_text(state.composer_buf, "")
     task_control.new(picker_host(state), function(kind)
-      if kind == "execute" then task_control.plans(state, picker_host(state), true, M.task_transition)
+      if kind == "implement" then task_control.plans(state, picker_host(state), true, M.task_transition)
       else restore_composer_prompt("/" .. kind .. " ") end
     end)
     return
@@ -2653,11 +2653,6 @@ function M.submit()
     M.open_mcp_picker()
     return
   end
-  if text == "/rename" then
-    set_composer_text(state.composer_buf, "")
-    M.rename_session("")
-    return
-  end
   if text == "/fork" then
     M.fork_session(nil, { restore_draft = take_fork_command(state) })
     return
@@ -2761,8 +2756,8 @@ function M.submit()
     M.compact()
     return
   end
-  local session_name = text:match("^/rename%s+(.+)$")
-  if session_name then
+  local rename_command, session_name = text:match("^(/%S+)%s*(.*)$")
+  if rename_command == "/rename" or rename_command == "/r" then
     set_composer_text(state.composer_buf, "")
     M.rename_session(vim.trim(session_name))
     return

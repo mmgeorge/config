@@ -12,12 +12,16 @@ targets:
 
 Author the plan inside the supplied planning directory using normal read tools and your file-editing tool (such as `apply_patch`) with absolute paths. Never write planning files with shell commands such as `Set-Content`, `Out-File`, or output redirection.
 
+## Amendments during Implement
+
+When the accepted contract needs to change, edit the separate amendment directory in the standing task block. Capture existing files there with `plan_capture_file` and include a nonblank reason in `plan_submit`. End the turn after successful submission. Harness keeps the accepted revision binding until the reviewer accepts the amendment.
+
 ## Workflow
 
 1. **Investigate and decide.** Inspect the repository first and keep any existing draft on continuation. Resolve consequential design choices that the code cannot settle with `question_ask`. After a baseline refresh, compare the reported changes against existing proposals and revise before resubmitting.
 2. **Author proposals in `files/`.** Capture every existing repository file with `plan_capture_file` before editing its proposal, create new proposals directly, and keep declarations consistent with the overview.
 3. **Write artifacts in `docs/`.** After the proposals settle, write `docs/overview.md`, `docs/flows.md`, `docs/tests.md`, `docs/checks.md`, and `docs/walkthrough.json`. Follow the overview examples below and read [references/walkthrough.md](references/walkthrough.md) before authoring `docs/walkthrough.json`.
-4. **Verify and submit.** Call `plan_status` to check the proposal inventory and dirty state, then call `plan_submit` with the active `plan_id` and no `expected_version`. Repair reported file and line diagnostics in place and submit again. Failed submissions preserve the draft.
+4. **Verify and submit.** Call `plan_status` to check the proposal inventory and dirty state, then call `plan_submit` with the active `plan_id`. Include a reason when it helps explain the proposal, and end the turn once it is submitted. Repair reported file and line diagnostics in place and submit again. Failed submissions preserve the draft.
 5. **Wait for execution.** Further edits require resubmission before acceptance. Submission does not authorize editing repository files. Wait for Harness execution instructions.
 
 ## Directory layout
@@ -107,7 +111,7 @@ Submission requires only non-whitespace text, and PlanReview renders the submitt
 - **`## Usage`:** Include whenever user- or caller-facing behavior changes. Describe UI or workflow interactions and their observable results in prose (see Example 1). For APIs, commands, config entries, or shortcuts, include a short fenced snippet with expected results (see Examples 2–4). Omit this section for purely internal changes (see Example 5).
 - **`## Decisions`:** Include whenever the plan chooses between real alternatives. Frame each bullet as `- **<Choice> instead of <alternative>.** <Why the alternative fails or costs more.>`, and place external protocol or documentation links here where they justify a constraint rather than appending citations to every paragraph.
 - **`## Design`:** Open with a one-sentence architectural lead-in explaining how the central objects cooperate. Break multi-part designs into `###` subheadings by component, ownership boundary, or capability boundary, keeping each paragraph focused on one concern. Write declaratively in active voice rather than as an imperative checklist, describe important failure cases and compatibility boundaries, and leave file-by-file module layouts, per-callable mechanics, and incidental wire keys to `files/`.
-- **`## Manual checks`:** Include only for observations automated checks cannot establish. Every dash-list item under this heading becomes a Verify action, so omit the section rather than writing `"None"`. Indent list continuation lines by two spaces.
+- **`## Manual checks`:** Include only for observations automated checks cannot establish. Every dash-list item under this heading becomes a manual action for the implementer, so omit the section rather than writing `"None"`. Indent list continuation lines by two spaces.
 
 ```markdown
 # <Short plan title>

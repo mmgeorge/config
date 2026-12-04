@@ -261,7 +261,7 @@ impl ExchangeDriver {
                         "prepared_task_id":event.prepared_task().map(|task| task.id.as_str()),
                         "prepared_plan_id":event.prepared_task().and_then(|task| match &task.workflow {
                             crate::task::WorkflowSnapshot::Plan { plan } => Some(plan.artifact.id.as_str()),
-                            crate::task::WorkflowSnapshot::Goal { .. } | crate::task::WorkflowSnapshot::Execute { .. } => None,
+                            crate::task::WorkflowSnapshot::Goal { .. } | crate::task::WorkflowSnapshot::Implement { .. } => None,
                         }),
                         "event":event.name(),"update_step":step,
                     }));

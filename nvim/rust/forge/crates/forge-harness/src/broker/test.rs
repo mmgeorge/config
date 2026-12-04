@@ -14,6 +14,105 @@ use test_support::{
 pub(crate) use test_support::{git_repository, save_host_interrupted_exchange};
 pub(super) use test_support::{planning_question_broker, repository};
 
+#[test]
+fn a_rejected_clock_stop_preserves_the_live_clock_and_resume_intent() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(root.path(), data.path(), false);
+    broker.clock = Arc::new(FixedClock(80));
+    let (mut exchange, _, _, _) =
+        broker.stage_interaction_for_turn("working", "working", true, 30, None)?;
+    exchange.resume(30)?;
+    exchange.metrics.user_wait_resume = true;
+    broker.store.save_exchange(&exchange)?;
+    broker.reconcile_timeline()?;
+    let database = crate::storage::test::raw_connection(data.path())?;
+    database.execute_batch(
+        "CREATE TRIGGER reject_paused_clock BEFORE UPDATE ON exchange_tool_timing
+         BEGIN SELECT RAISE(ABORT,'clock stop rejected'); END;",
+    )?;
+    let previous = exchange.clock;
+    let error = broker.present_clock_stop(&mut exchange).err()
+        .context("the rejected pause should fail")?;
+    assert!(format!("{error:#}").contains("clock stop rejected"));
+    assert_eq!(exchange.clock, previous);
+    assert!(exchange.metrics.user_wait_resume);
+    assert_eq!(broker.store.load_exchange(&exchange.id)?.unwrap().clock, previous);
+
+    database.execute_batch("DROP TRIGGER reject_paused_clock")?;
+    assert!(!broker.present_clock_stop(&mut exchange)?.is_empty());
+    assert_eq!(exchange.execution_started_at_ms(), None);
+    assert!(!exchange.metrics.user_wait_resume);
+    assert_eq!(broker.store.load_exchange(&exchange.id)?.unwrap().clock, exchange.clock);
+    Ok(())
+}
+
+#[test]
+fn provider_retry_commits_only_its_original_schedule_and_status() -> Result<()> {
+    use crate::provider::RetryEvent;
+    use crate::provider::retry::ProviderRetry;
+    use crate::timeline::stream::TimelineOperation;
+
+    let root = tempfile::tempdir()?;
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(root.path(), data.path(), false);
+    broker.clock = Arc::new(FixedClock(80));
+    let mut exchange = crate::storage::test::running_exchange("retry");
+    exchange.session_id.clone_from(&broker.session.id);
+    exchange.agent_id.clone_from(&broker.session.primary_agent_id);
+    let address = crate::turn::test_support::address(&exchange, "attempt");
+    exchange.start_turn(address.clone(), 30)?;
+    broker.store.save_exchange(&exchange)?;
+    broker.reconcile_timeline()?;
+    let database = crate::storage::test::raw_connection(data.path())?;
+    database.execute_batch(
+        "CREATE TRIGGER reject_retry_timing BEFORE UPDATE ON exchange_tool_timing
+         BEGIN SELECT RAISE(ABORT,'retry clock rejected'); END;
+         CREATE TRIGGER forbid_retry_turn_rewrite BEFORE UPDATE ON exchange_turn_header
+         BEGIN SELECT RAISE(ABORT,'retry rewrote a turn'); END;",
+    )?;
+    let observation = |event| HarnessEvent::Host {
+        scope: address.scope.clone().into(),
+        event: HostEvent::RetryUpdated {
+            thread_id: address.thread_id.clone(),
+            turn_id: address.turn_id.clone(),
+            event,
+        },
+    };
+    let schedule = ProviderRetry { attempt: 1, max_attempts: 5, retry_at_ms: Some(1_080) };
+    let scheduled = observation(RetryEvent::Scheduled(schedule.clone()));
+    let elapsed = exchange.metrics.observed_elapsed_ms;
+    let error = broker.apply_provider_retry(&mut exchange, &scheduled).err()
+        .context("timing failure should reject retry")?;
+    assert!(format!("{error:#}").contains("retry clock rejected"));
+    assert!(exchange.provider_retry.is_none());
+    assert_eq!(exchange.metrics.observed_elapsed_ms, elapsed);
+    assert!(broker.store.load_exchange(&exchange.id)?.unwrap().provider_retry.is_none());
+
+    database.execute_batch("DROP TRIGGER reject_retry_timing")?;
+    let AppliedProviderEvent::Timeline(patch) = broker.apply_provider_retry(&mut exchange, &scheduled)?
+    else {
+        anyhow::bail!("expected retry status");
+    };
+    assert!(matches!(
+        patch.operation.as_slice(),
+        [TimelineOperation::Replace { entry, .. }] if entry.id == format!("{}:status", broker.session.id)
+    ));
+    assert_eq!(broker.store.load_exchange(&exchange.id)?.unwrap().provider_retry, Some(schedule));
+    assert!(matches!(
+        broker.apply_provider_retry(&mut exchange, &scheduled)?,
+        AppliedProviderEvent::None
+    ));
+    let AppliedProviderEvent::Timeline(patch) =
+        broker.apply_provider_retry(&mut exchange, &observation(RetryEvent::Cleared))?
+    else {
+        anyhow::bail!("expected cleared retry status");
+    };
+    assert_eq!(patch.operation.len(), 1);
+    assert!(broker.store.load_exchange(&exchange.id)?.unwrap().provider_retry.is_none());
+    Ok(())
+}
+
 /// Keep full refreshes on the active exchange when a newer exchange is queued.
 #[test]
 fn queued_exchange_does_not_hide_active_status() -> Result<()> {
@@ -23,9 +122,12 @@ fn queued_exchange_does_not_hide_active_status() -> Result<()> {
     let (mut active, _, _, _) =
         broker.stage_interaction_for_turn("active", "active", true, 100, None)?;
     broker.store.save_exchange(&active)?;
-    let mut queued = active.clone();
-    queued.id = "newer-queued".into();
-    queued.ordinal += 1;
+    let mut queued = crate::storage::test::running_exchange("newer-queued");
+    queued.session_id.clone_from(&active.session_id);
+    queued.agent_id.clone_from(&active.agent_id);
+    queued.ordinal = active.ordinal + 1;
+    queued.created_at_ms = active.created_at_ms;
+    queued.clock = active.clock;
     queued.phase = crate::exchange::ExchangePhase::Queued;
     broker.store.save_exchange(&queued)?;
     assert!(matches!(
@@ -943,7 +1045,7 @@ pub(super) fn completed_interaction(
     session_id: &str,
     node_list: Vec<ExchangeNode>,
 ) -> Exchange {
-    Exchange {
+    let mut exchange = Exchange {
         approval_mode: None,
         finalization_error: None,
         collection: None,
@@ -973,10 +1075,12 @@ pub(super) fn completed_interaction(
         host_file_changes: Vec::new(),
         check_setup: None,
         turn: Vec::new(),
+        turn_by_invocation: Default::default(),
         created_at_ms: 1,
-        entry: Vec::new(),
+        entry: Default::default(),
         tool_counter: Default::default(),
-        node_list,
+        content_index: Default::default(),
+        node_list: node_list.into(),
         metrics: crate::exchange::ExchangeMetrics::default(),
         comment: Vec::new(),
         checklist: None,
@@ -985,7 +1089,9 @@ pub(super) fn completed_interaction(
 
         question: crate::exchange::ExchangeQuestion::None,
         clock: crate::exchange::ExchangeClock::Paused { elapsed_ms: 1 },
-    }
+    };
+    exchange.index_content();
+    exchange
 }
 
 fn saturating_provider(
@@ -1245,11 +1351,11 @@ async fn failed_write_behind_save_fails_the_turn_instead_of_healing() {
     let data = tempfile::tempdir().unwrap();
     let mut broker = burst_broker(&repository, &data, Arc::new(AtomicBool::new(false)));
     let database = crate::storage::test::raw_connection(data.path()).unwrap();
-    // Refuse the exchange once its streamed text reaches the sixteenth digit of the burst.
+    // Refuse a streamed append while leaving the message's initial record valid.
     database
         .execute_batch(
-            "CREATE TRIGGER refuse_streamed_text BEFORE UPDATE ON exchange_record
-             WHEN instr(NEW.payload,'0123456789101112')>0
+            "CREATE TRIGGER refuse_streamed_text BEFORE INSERT ON exchange_message_chunk
+             WHEN NEW.sequence>0
              BEGIN SELECT RAISE(ABORT,'streamed text refused'); END;",
         )
         .unwrap();
@@ -2365,16 +2471,535 @@ async fn session_mutations_enforce_target_ownership() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn historical_read_rows_patch_only_the_original_turn_without_hydration() -> Result<()> {
+    use crate::provider::HostEvent;
+    use forge_provider_api::{InstructionRead, ItemId, TurnEvent};
+
+    let repository = repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(repository.path(), data.path(), false);
+    broker.clock = Arc::new(FixedClock(10));
+    let mut prior = completed_interaction("late-reads", &broker.session.id, Vec::new());
+    let address = crate::turn::test_support::address(&prior, "original");
+    let mut turn = crate::turn::test_support::TestTurn::new("read-turn".into(), address.clone(), 1);
+    turn.finish(crate::turn::TurnOutcome::Interrupted, 3)?;
+    prior.turn = turn.into_exchange().turn;
+    prior.index_turns();
+    broker.store.save_exchange(&prior)?;
+    let mut current = completed_interaction("newer-exchange", &broker.session.id, Vec::new());
+    current.ordinal = 2;
+    broker.store.save_exchange(&current)?;
+    broker.reconcile_timeline()?;
+
+    let database = crate::storage::test::raw_connection(data.path())?;
+    let saved: String = database.query_row(
+        "SELECT payload FROM exchange_record WHERE id=?1",
+        [&prior.id],
+        |row| row.get(0),
+    )?;
+    database.execute("UPDATE exchange_record SET payload='{}' WHERE id=?1", [&prior.id])?;
+    assert!(broker.store.load_exchange(&prior.id).is_err());
+
+    let instruction = |turn_id| crate::provider::test_support::native_event(
+        address.scope.clone(),
+        ProviderEvent::Turn {
+            thread_id: address.thread_id.clone(),
+            turn_id,
+            event: TurnEvent::InstructionRead(InstructionRead {
+                path: "/workspace/team/AGENTS.md".into(),
+                file_name: "AGENTS.md".into(),
+            }),
+        },
+    );
+    assert!(broker.observe_session_event(super::OwnerObservation::Event(
+        instruction(forge_provider_api::TurnId::new("foreign-native-turn")?),
+    ))?.is_empty());
+    let event = instruction(address.turn_id.clone());
+    let mut updates = Vec::new();
+    assert!(broker.test_apply_settled_parent_event(&current, &event, &mut updates).await?);
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].event, "document_changed");
+    assert!(updates[0].payload.get("status").is_none());
+    assert!(broker.observe_session_event(super::OwnerObservation::Event(event))?.is_empty());
+
+    let skill = crate::provider::HarnessEvent::Host {
+        scope: address.scope.clone().into(),
+        event: HostEvent::SkillRead {
+            thread_id: address.thread_id.clone(),
+            turn_id: address.turn_id.clone(),
+            item_id: ItemId::new("read-skill")?,
+            read: vec![crate::skill::SkillRead {
+                resource_id: "recipe".into(), name: "Recipe".into(),
+                path: "/workspace/recipe/SKILL.md".into(), tool_id: "read-skill".into(),
+            }],
+        },
+    };
+    let updates = broker.observe_session_event(super::OwnerObservation::Event(skill.clone()))?;
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].event, "document_changed");
+    assert!(updates[0].payload.get("status").is_none());
+    assert!(broker.observe_session_event(super::OwnerObservation::Event(skill))?.is_empty());
+    assert_eq!(database.query_row(
+        "SELECT payload FROM exchange_record WHERE id=?1", [&prior.id],
+        |row| row.get::<_, String>(0),
+    )?, "{}");
+    database.execute(
+        "UPDATE exchange_record SET payload=?2 WHERE id=?1",
+        rusqlite::params![prior.id, saved],
+    )?;
+    let loaded = broker.store.load_exchange(&prior.id)?.context("original read owner")?;
+    assert_eq!(loaded.source_node_count(), 2);
+    assert!(matches!(loaded.source_node(0), Some(crate::exchange::ExchangeNode::InstructionRead { id, turn_id, read })
+        if id == "read-turn:instruction:/workspace/team/AGENTS.md" && turn_id == "read-turn"
+            && read.file_name == "AGENTS.md"));
+    assert!(matches!(loaded.source_node(1), Some(crate::exchange::ExchangeNode::SkillRead { id, turn_id, read })
+        if id == "read-turn:skill:recipe" && turn_id == "read-turn"
+            && read.name == "Recipe" && read.tool_id == "read-skill"));
+    assert_eq!(broker.store.load_exchange(&current.id)?.context("newer exchange")?.source_node_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn failed_checklist_tool_mutations_preserve_the_live_exchange() -> Result<()> {
+    use forge_provider_api::{
+        ChecklistStatus, InspectableArguments, ItemEvent, ItemId, ItemStart, ProviderChecklistEntry,
+        ProviderChecklistUpdate, TextUpdate, ToolDescriptor, ToolItemEvent,
+    };
+
+    let workspace = tempfile::tempdir()?;
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(workspace.path(), data.path(), false);
+    broker.clock = Arc::new(FixedClock(80));
+    let mut exchange = crate::storage::test::running_exchange("checklist-tool-rejection");
+    exchange.session_id.clone_from(&broker.session.id);
+    exchange.agent_id.clone_from(&broker.session.primary_agent_id);
+    exchange.resume(30)?;
+    let address = crate::turn::test_support::address(&exchange, "tool-turn");
+    exchange.start_turn(address.clone(), 30)?;
+    let mut checklist = ChecklistTracker::default();
+    checklist.replace(&ProviderChecklistUpdate {
+        scope_id: "work".into(),
+        name: None,
+        complete: false,
+        replace_entries: true,
+        entry_list: vec![ProviderChecklistEntry {
+            provider_id: Some("work".into()),
+            content: "Run the tool".into(),
+            priority: None,
+            status: ChecklistStatus::InProgress,
+            provider_ordinal: 0,
+        }],
+    });
+    exchange.checklist = Some(checklist.snapshot().clone());
+    let mut runtime = ExchangeRuntime {
+        task_permit: None,
+        checkpoint: None,
+        tool_gate: None,
+        exchange_id: exchange.id.clone(),
+        checklist,
+        retraction_eligibility: RetractionEligibility::output_free(),
+        active_wait: None,
+    };
+    let item = ItemId::new("checklist-tool")?;
+    let call = crate::turn::ToolAddress { turn: address.clone(), item_id: item.clone() };
+    let provider = |event| ProviderEvent::Item {
+        thread_id: address.thread_id.clone(),
+        turn_id: address.turn_id.clone(),
+        item_id: item.clone(),
+        event,
+    };
+    let native = |event| crate::provider::test_support::native_event(
+        address.scope.clone(), provider(event),
+    );
+    let start = || ItemEvent::Started(ItemStart::CommandExecution(ToolDescriptor {
+        name: "question_ask".into(),
+        title: "question_ask".into(),
+        semantics: Default::default(),
+        arguments: InspectableArguments::new(serde_json::Value::Null),
+    }));
+    let append = |text: &str| ItemEvent::Tool {
+        event: ToolItemEvent::Output(TextUpdate::Append(text.into())),
+    };
+    let database = crate::storage::test::raw_connection(data.path())?;
+    let reject = "CREATE TRIGGER reject_tool_checklist BEFORE UPDATE ON exchange_record
+                  BEGIN SELECT RAISE(ABORT,'tool checklist rejected'); END;";
+    let assert_rejected = |broker: &mut HarnessBroker, runtime: &mut ExchangeRuntime,
+                           exchange: &mut Exchange, event| -> Result<()> {
+        let prior = crate::codec::to_value(&*exchange)?;
+        let tool_count = exchange.tool_counter.total;
+        let source_count = exchange.source_node_count();
+        let question_anchors: Vec<_> = exchange.question_call_boundaries().collect();
+        let visible_revision = broker.presentation.lock().unwrap().revision();
+        let error = broker.apply_exchange_content(runtime, exchange, native(event)).err()
+            .context("checklist rejection did not reach the live reducer")?;
+        assert!(format!("{error:#}").contains("tool checklist rejected"));
+        assert_eq!(crate::codec::to_value(&*exchange)?, prior);
+        assert_eq!(exchange.tool_counter.total, tool_count);
+        assert_eq!(exchange.source_node_count(), source_count);
+        assert_eq!(exchange.question_call_boundaries().collect::<Vec<_>>(), question_anchors);
+        assert_eq!(exchange.checklist.as_ref(), Some(runtime.checklist.snapshot()));
+        assert!(runtime.retraction_eligibility.is_output_free());
+        assert_eq!(broker.presentation.lock().unwrap().revision(), visible_revision);
+        assert_eq!(crate::codec::to_value(broker.store.load_exchange(&exchange.id)?.unwrap())?, prior);
+        Ok(())
+    };
+
+    broker.store.save_exchange(&exchange)?;
+    broker.reconcile_timeline()?;
+    database.execute_batch(reject)?;
+    assert_rejected(&mut broker, &mut runtime, &mut exchange, start())?;
+    assert!(exchange.tool_history_record(&call).is_none());
+    database.execute_batch("DROP TRIGGER reject_tool_checklist")?;
+
+    // Seed a tool admitted before the provider identified its checklist step.
+    exchange.observe_provider_event(&address.scope.clone().into(), &provider(start()), 40)?;
+    exchange.observe_provider_event(&address.scope.clone().into(), &provider(append("prefix λ")), 41)?;
+    broker.store.save_exchange(&exchange)?;
+    broker.reconcile_timeline()?;
+    database.execute_batch(reject)?;
+    for event in [
+        ItemEvent::Tool { event: ToolItemEvent::ExecutionStarted },
+        append(" rejected suffix"),
+        ItemEvent::Tool { event: ToolItemEvent::Output(TextUpdate::Replace("replacement".into())) },
+    ] {
+        assert_rejected(&mut broker, &mut runtime, &mut exchange, event)?;
+    }
+    database.execute_batch("DROP TRIGGER reject_tool_checklist")?;
+    broker.apply_exchange_content(&mut runtime, &mut exchange, native(append(" committed")))?;
+    let (_, tool, _) = exchange.tool_history_record(&call).context("retained attributed tool")?;
+    assert_eq!(tool.output, "prefix λ committed");
+    assert!(tool.checklist_item_id.is_some());
+    assert!(!runtime.retraction_eligibility.is_output_free());
+    Ok(())
+}
+
+#[test]
+fn historical_checklist_keeps_the_original_running_turn_without_hydration() -> Result<()> {
+    use crate::timeline::stream::TimelineOperation;
+    use forge_provider_api::{
+        ChecklistStatus, ProviderChecklistEntry, ProviderChecklistUpdate, TurnEvent,
+    };
+
+    let workspace = repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(workspace.path(), data.path(), false);
+    broker.clock = Arc::new(FixedClock(10));
+    let mut prior = completed_interaction("original-checklist", &broker.session.id, Vec::new());
+    prior.phase = crate::exchange::ExchangePhase::Running;
+    prior.resume(1)?;
+    let address = crate::turn::test_support::address(&prior, "original");
+    prior.start_turn(address.clone(), 1)?;
+    broker.store.save_exchange(&prior)?;
+    let mut current = completed_interaction("newer-checklist", &broker.session.id, Vec::new());
+    current.ordinal = 2;
+    current.phase = crate::exchange::ExchangePhase::Running;
+    current.resume(2)?;
+    broker.store.save_exchange(&current)?;
+    broker.reconcile_timeline()?;
+
+    let database = crate::storage::test::raw_connection(data.path())?;
+    database.execute("DELETE FROM exchange_source_order WHERE exchange_id=?1", [&prior.id])?;
+    assert!(broker.store.load_exchange(&prior.id).is_err());
+    let update = |content: &str, turn_id| crate::provider::test_support::native_event(
+        address.scope.clone(),
+        ProviderEvent::Turn {
+            thread_id: address.thread_id.clone(),
+            turn_id,
+            event: TurnEvent::ChecklistUpdated(ProviderChecklistUpdate {
+                scope_id: "work".into(),
+                name: None,
+                complete: false,
+                replace_entries: true,
+                entry_list: vec![ProviderChecklistEntry {
+                    provider_id: Some("first".into()),
+                    content: content.into(),
+                    priority: None,
+                    status: ChecklistStatus::InProgress,
+                    provider_ordinal: 0,
+                }],
+            }),
+        },
+    );
+    assert!(broker.observe_session_event(super::OwnerObservation::Event(
+        update("foreign", forge_provider_api::TurnId::new("foreign-turn")?),
+    ))?.is_empty());
+    let Some(AppliedProviderEvent::Timeline(patch)) = broker.apply_settled_parent_event(
+        &current, &update("original", address.turn_id.clone()),
+    )? else {
+        anyhow::bail!("checklist did not publish its historical exchange");
+    };
+    let [TimelineOperation::Replace { entry, .. }] = patch.operation.as_slice() else {
+        anyhow::bail!("historical checklist changed unrelated presentation");
+    };
+    assert_eq!(entry.changed_exchange.as_deref(), Some(prior.id.as_str()));
+    assert!(entry.checklist_only);
+    let events = broker.observe_session_event(super::OwnerObservation::Event(
+        update("revised", address.turn_id.clone()),
+    ))?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event, "document_changed");
+    assert!(broker.store.load_exchange(&current.id)?.context("current exchange")?.checklist.is_none());
+
+    database.execute(
+        "INSERT INTO exchange_source_order(exchange_id,first_node,last_node,revision) VALUES(?1,NULL,NULL,0)",
+        [&prior.id],
+    )?;
+    let mut retained = broker.store.load_exchange(&prior.id)?.context("original running exchange")?;
+    let checklist = retained.checklist.as_ref().context("retained checklist")?;
+    assert_eq!(checklist.revision, 2);
+    assert_eq!(checklist.current[0].title, "revised");
+    assert_eq!(retained.metrics.observed_elapsed_ms, prior.elapsed(10));
+    let completed = crate::turn::test_support::completed_event(
+        &address,
+        crate::turn::TurnOutcome::Completed {
+            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+        },
+        11,
+    );
+    assert!(retained.observe_event(&completed, 11)?);
+    broker.store.save_exchange(&retained)?;
+    let rejection = broker.observe_session_event(super::OwnerObservation::Event(
+        update("rejected", address.turn_id.clone()),
+    )).err().context("completed native turn accepted a checklist update")?;
+    assert!(format!("{rejection:#}").contains("completed turn rejects checklist updates"));
+    let saved = broker.store.load_exchange(&prior.id)?.context("completed checklist owner")?;
+    assert_eq!(saved.checklist, retained.checklist);
+    Ok(())
+}
+
+#[test]
+fn historical_native_start_replay_checks_the_original_header_without_hydration() -> Result<()> {
+    let workspace = repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(workspace.path(), data.path(), false);
+    let mut prior = completed_interaction("original-start", &broker.session.id, Vec::new());
+    let address = crate::turn::test_support::address(&prior, "original-turn");
+    let mut turn =
+        crate::turn::test_support::TestTurn::new("original-turn".into(), address.clone(), 1);
+    turn.finish(
+        crate::turn::TurnOutcome::Completed {
+            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+        },
+        3,
+    )?;
+    prior.turn = turn.into_exchange().turn;
+    prior.index_turns();
+    broker.store.save_exchange(&prior)?;
+    let mut current = completed_interaction("newer-start", &broker.session.id, Vec::new());
+    current.ordinal = 2;
+    broker.store.save_exchange(&current)?;
+
+    let database = crate::storage::test::raw_connection(data.path())?;
+    database.execute("DELETE FROM exchange_source_order WHERE exchange_id=?1", [&prior.id])?;
+    assert!(broker.store.load_exchange(&prior.id).is_err());
+    let started = |started_at_ms| {
+        crate::provider::test_support::native_event(
+            address.scope.clone(),
+            ProviderEvent::Turn {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+                event: forge_provider_api::TurnEvent::Started(
+                    forge_provider_api::turn::TurnStarted { started_at_ms },
+                ),
+            },
+        )
+    };
+    assert!(matches!(
+        broker.apply_settled_parent_event(&current, &started(1))?,
+        Some(AppliedProviderEvent::None)
+    ));
+    assert!(broker.observe_session_event(super::OwnerObservation::Event(started(1)))?.is_empty());
+
+    let conflict = broker
+        .apply_settled_parent_event(&current, &started(2))
+        .err()
+        .context("historical start accepted a changed timestamp")?;
+    assert_eq!(conflict.to_string(), "native start timestamp cannot change");
+    let conflict = broker
+        .observe_session_event(super::OwnerObservation::Event(started(2)))
+        .err()
+        .context("idle historical start accepted a changed timestamp")?;
+    assert_eq!(conflict.to_string(), "native start timestamp cannot change");
+    Ok(())
+}
+
+/// Publish idle provider diagnostics without reading the invocation's exchange.
+#[test]
+fn idle_provider_warning_does_not_hydrate_its_invocation() -> Result<()> {
+    let workspace = repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(workspace.path(), data.path(), false);
+    let prior = completed_interaction("warning-owner", &broker.session.id, Vec::new());
+    let address = crate::turn::test_support::address(&prior, "warning-turn");
+    broker.store.save_exchange(&prior)?;
+    let database = crate::storage::test::raw_connection(data.path())?;
+    database.execute("DELETE FROM exchange_source_order WHERE exchange_id=?1", [&prior.id])?;
+    assert!(broker.store.load_exchange(&prior.id).is_err());
+
+    let warning = crate::provider::test_support::native_event(
+        address.scope,
+        ProviderEvent::Provider {
+            event: forge_provider_api::ProviderConnectionEvent::Warning(forge_provider_api::ProviderWarning {
+                scope: forge_provider_api::WarningScope::Provider,
+                kind: forge_provider_api::ProviderWarningKind::UnsupportedNativeEvent,
+                message: forge_provider_api::SanitizedMessage::new("Native notice")?,
+            }),
+        },
+    );
+    let events = broker.observe_session_event(super::OwnerObservation::Event(warning))?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event, "provider_event");
+    assert_eq!(events[0].payload["kind"], "error");
+    assert_eq!(events[0].payload["text"], "Native notice");
+    Ok(())
+}
+
 /// Persist late background output and completion only on the admitted historical owner.
+#[tokio::test]
+async fn late_usage_diagnostics_and_completion_update_the_original_exchange() -> Result<()> {
+    use forge_provider_api::{TurnEvent, TurnUsageReport, UsageReportId, usage::TokenUsage};
+
+    let repository = repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(repository.path(), data.path(), false);
+    broker.clock = Arc::new(FixedClock(10));
+    let mut settled = completed_interaction("usage-owner", &broker.session.id, Vec::new());
+    let address = crate::turn::test_support::address(&settled, "usage-turn");
+    let mut turn = crate::turn::test_support::TestTurn::new(
+        "usage-turn".into(), address.clone(), 1,
+    );
+    turn.finish(
+        crate::turn::TurnOutcome::Completed {
+            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+        },
+        3,
+    )?;
+    settled.turn = turn.into_exchange().turn;
+    settled.index_turns();
+    broker.store.save_exchange(&settled)?;
+
+    let mut current = completed_interaction("current-usage", &broker.session.id, Vec::new());
+    current.ordinal = 2;
+    broker.store.save_exchange(&current)?;
+    broker.reconcile_timeline()?;
+    let database = crate::storage::test::raw_connection(data.path())?;
+    database.execute("DELETE FROM exchange_source_order WHERE exchange_id=?1", [&settled.id])?;
+    assert!(broker.store.load_exchange(&settled.id).is_err());
+
+    let observation = crate::provider::test_support::native_event(
+        address.scope.clone(),
+        ProviderEvent::Turn {
+            thread_id: address.thread_id.clone(),
+            turn_id: address.turn_id.clone(),
+            event: TurnEvent::Usage(TurnUsageReport::tokens(
+                UsageReportId::new("late")?,
+                None,
+                5,
+                Some(TokenUsage { output: Some(37), ..Default::default() }),
+                None,
+                None,
+            )?),
+        },
+    );
+    let mut events = Vec::new();
+    assert!(broker.test_apply_settled_parent_event(&current, &observation, &mut events).await?);
+    assert_eq!(events.len(), 1);
+    let count: i64 = database.query_row(
+        "SELECT count(*) FROM exchange_usage_report WHERE exchange_id=?1", [&settled.id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(count, 1);
+    assert_eq!(
+        broker.store.load_exchange(&current.id)?.context("foreground exchange")?.usage(),
+        current.usage(),
+    );
+    assert!(broker.observe_session_event(super::OwnerObservation::Event(observation))?.is_empty());
+
+    let diagnostic = crate::provider::test_support::native_event(
+        address.scope.clone(),
+        ProviderEvent::Turn {
+            thread_id: address.thread_id.clone(),
+            turn_id: address.turn_id.clone(),
+            event: TurnEvent::Error {
+                error: forge_provider_api::ProviderFailure::new(
+                    forge_provider_api::ProviderOperation::TurnStart,
+                    forge_provider_api::ProviderFailureKind::Rejected,
+                ),
+            },
+        },
+    );
+    events.clear();
+    assert!(broker.test_apply_settled_parent_event(&current, &diagnostic, &mut events).await?);
+    assert_eq!(events.len(), 2);
+    events.clear();
+    assert!(broker.test_apply_settled_parent_event(&current, &diagnostic, &mut events).await?);
+    assert!(events.is_empty());
+    let terminal = crate::turn::test_support::completed_event(
+        &address,
+        crate::turn::TurnOutcome::Completed {
+            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+        },
+        8,
+    );
+    assert!(broker.test_apply_settled_parent_event(&current, &terminal, &mut events).await?);
+    let completed_at_ms: i64 = database.query_row(
+        "SELECT json_extract(payload,'$.completed_at_ms') FROM exchange_turn_header
+         WHERE exchange_id=?1", [&settled.id], |row| row.get(0),
+    )?;
+    assert_eq!(completed_at_ms, 8);
+    assert!(broker.observe_session_event(super::OwnerObservation::Event(terminal))?.is_empty());
+    assert!(broker.store.load_exchange(&settled.id).is_err());
+    Ok(())
+}
+
+#[test]
+fn committed_question_wait_recovers_from_normalized_owner() -> Result<()> {
+    let repository = repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(repository.path(), data.path(), false);
+    let mut source = completed_interaction("question-owner", &broker.session.id, Vec::new());
+    broker.store.save_exchange(&source)?;
+    broker.reconcile_timeline()?;
+
+    // The retained owner is still terminal, so the typed question wait cannot address it.
+    source.phase = crate::exchange::ExchangePhase::fixture(ExchangeState::Running, None, None);
+    source.resume(10)?;
+    broker.store.save_exchange(&source)?;
+    assert!(source.commit_question_waits(
+        &std::collections::BTreeSet::from(["question".to_owned()]),
+        20,
+        |exchange, clock, questions, blockers| {
+            broker.store.save_question_waits(exchange, clock, questions, blockers)
+        },
+    )?);
+    let durable_prompt = std::mem::replace(&mut source.prompt, "uncommitted prompt".into());
+
+    broker.prepare_live_interaction(
+        publication::LiveUpdate::QuestionWaitChanged(None),
+        &source,
+    )?;
+    let presentation = broker.presentation.lock().unwrap();
+    let projected = presentation.unfinished_exchange().context("recovered question owner")?;
+    assert_eq!(projected.prompt, durable_prompt);
+    assert_eq!(projected.clock, source.clock);
+    assert!(projected.metrics.user_wait_resume);
+    assert!(projected.metrics.awaited_questions().eq(["question"]));
+    assert_eq!(projected.output_store.as_ref(), Some(&broker.data_root));
+    Ok(())
+}
+
 #[tokio::test]
 async fn background_tool_completes_on_settled_owner_without_touching_current_turn() -> Result<()> {
     use forge_provider_api::{
         InspectableArguments, ItemCompletion, ItemEvent, ItemStart, TextUpdate, ToolCompletion,
-        ToolDescriptor, ToolItemEvent, ToolOutcome,
+        ToolDescriptor, ToolInputUpdate, ToolItemEvent, ToolOutcome,
+        change::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange},
     };
     let repository = repository();
     let data = tempfile::tempdir()?;
     let mut broker = planning_question_broker(repository.path(), data.path(), false);
+    broker.clock = Arc::new(FixedClock(10));
     let mut settled = completed_interaction("background-owner", &broker.session.id, Vec::new());
     let provider = crate::turn::test_support::address(&settled, "background-provider-turn");
     let mut turn =
@@ -2406,14 +3031,23 @@ async fn background_tool_completes_on_settled_owner_without_touching_current_tur
     )?;
     let recorded = turn.into_exchange();
     settled.turn = recorded.turn;
+    settled.index_turns();
     settled.node_list = recorded.node_list;
     settled.entry = recorded.entry;
+    settled.index_content();
     settled.rebuild_tool_counter();
+    settled.metrics.block("approval:pending".into(), true, 0);
+    settled.metrics.block(
+        crate::exchange::ExchangeMetrics::tool_blocker_id("background-turn", "background"),
+        true,
+        0,
+    );
     broker.store.save_exchange(&settled)?;
 
     let mut current = completed_interaction("foreground-owner", &broker.session.id, Vec::new());
     current.ordinal = 2;
     broker.store.save_exchange(&current)?;
+    broker.reconcile_timeline()?;
     let current_before = serde_json::to_value(&current)?;
     let item_id = forge_provider_api::ItemId::new("background")?;
     let completion = |outcome| {
@@ -2424,27 +3058,182 @@ async fn background_tool_completes_on_settled_owner_without_touching_current_tur
             changes: Default::default(),
         }))
     };
+    let append = |text: &str| {
+        crate::turn::test_support::item_event(
+            &provider,
+            item_id.as_str(),
+            ItemEvent::Tool {
+                event: ToolItemEvent::Output(TextUpdate::Append(text.into())),
+            },
+        )
+    };
+    let replace = |text: &str| {
+        crate::turn::test_support::item_event(
+            &provider,
+            item_id.as_str(),
+            ItemEvent::Tool {
+                event: ToolItemEvent::Output(TextUpdate::Replace(text.into())),
+            },
+        )
+    };
     let mut event = Vec::new();
-    for update in [
-        ItemEvent::Tool {
-            event: ToolItemEvent::Output(TextUpdate::Append("END\n".into())),
-        },
-        completion(ToolOutcome::Succeeded),
+    let stale_projection = completed_interaction(&settled.id, &broker.session.id, Vec::new());
+    assert!(broker.presentation.lock().unwrap().replace_owned_exchange(
+        stale_projection,
+        crate::session::state_machine::SessionPhase::Idle,
+        false,
+        None,
+    )?.is_some());
+    let database = crate::storage::test::raw_connection(data.path())?;
+    let missing_order = database.execute(
+        "DELETE FROM exchange_source_order WHERE exchange_id=?1 AND first_node IS NULL AND last_node IS NULL",
+        [&current.id],
+    )?;
+    assert_eq!(missing_order, 1, "fixture's unrelated source chain must be empty");
+    let idle = broker.observe_session_event(super::OwnerObservation::Event(append("λ ")))?;
+    assert!(!idle.is_empty(), "committed output repaired its stale projection");
+    database.execute(
+        "INSERT INTO exchange_source_order(exchange_id,first_node,last_node,revision) VALUES(?1,NULL,NULL,0)",
+        [&current.id],
+    )?;
+    let saved_header: String = database.query_row(
+        "SELECT payload FROM exchange_record WHERE id=?1",
+        [&settled.id],
+        |row| row.get(0),
+    )?;
+    // Late evidence must reach the original tool without decoding its exchange header.
+    database.execute(
+        "UPDATE exchange_record SET payload='{}' WHERE id=?1",
+        [&settled.id],
+    )?;
+    let stale_message = crate::turn::test_support::item_event(
+        &provider,
+        "settled-prose",
+        ItemEvent::Message { event: forge_provider_api::MessageItemEvent::Delta("late".into()) },
+    );
+    assert!(broker.test_apply_settled_parent_event(&current, &stale_message, &mut event).await?);
+    assert!(event.is_empty());
+    assert!(broker.observe_session_event(super::OwnerObservation::Event(stale_message))?.is_empty());
+    assert!(
+        !broker
+            .observe_session_event(super::OwnerObservation::Event(append("END\n")))?
+            .is_empty()
+    );
+    let stored =
+        broker
+            .store
+            .tool_output_page(&settled.id, "background-turn", "background", 0, 64)?;
+    assert_eq!(stored.output, "START\nλ END\n");
+    broker.test_apply_settled_parent_event(&current, &append("queued"), &mut event).await?;
+    let update = |event| crate::turn::test_support::item_event(
+        &provider,
+        item_id.as_str(),
+        ItemEvent::Tool { event },
+    );
+    let changes = ProviderChangeSet { file: vec![ProviderFileChange {
+        path: "out.txt".into(),
+        move_path: None,
+        kind: ProviderChangeKind::Update,
+        diff: "recorded native patch".into(),
+    }] };
+    let arguments = InspectableArguments::new(serde_json::json!({ "command": "record" }));
+    let mut descriptor = ToolDescriptor {
+        name: "refined".into(),
+        title: "Intermediate title".into(),
+        semantics: Default::default(),
+        arguments: InspectableArguments::new(Value::Null),
+    };
+    let latest = event.len();
+    assert!(broker.test_apply_settled_parent_event(
+        &current, &update(ToolItemEvent::DescriptorUpdated(descriptor.clone())), &mut event,
+    ).await?);
+    assert!(event.len() > latest);
+    for metadata in [
+        ToolItemEvent::TitleChanged("Final command title".into()),
+        ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Replace("existing".into()))),
+        ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append(" input".into()))),
+        ToolItemEvent::Input(ToolInputUpdate::Arguments(arguments.clone())),
+        ToolItemEvent::Changes(changes.clone()),
     ] {
-        assert!(
-            broker
-                .test_apply_settled_parent_event(
-                    &current,
-                    &crate::turn::test_support::item_event(&provider, item_id.as_str(), update),
-                    &mut event
-                )
-                .await?
-        );
+        assert!(!broker.observe_session_event(super::OwnerObservation::Event(update(metadata)))?.is_empty());
     }
+    descriptor.title = "Final command title".into();
+    descriptor.arguments = arguments;
+    for replay in [ToolItemEvent::ExecutionStarted, ToolItemEvent::Backgrounded] {
+        assert!(broker.observe_session_event(super::OwnerObservation::Event(update(replay)))?.is_empty());
+    }
+    let queued = broker.store.tool_output_page(&settled.id, "background-turn", "background", 0, 64)?;
+    assert_eq!(queued.output, "START\nλ END\nqueued");
+    let previous = event.len();
+    assert!(broker.test_apply_settled_parent_event(&current, &replace(""), &mut event).await?);
+    assert!(event.len() > previous);
+    assert!(broker.observe_session_event(super::OwnerObservation::Event(replace("")))?.is_empty());
+    assert!(!broker.observe_session_event(super::OwnerObservation::Event(append("ν\n")))?.is_empty());
+    let reset = broker.store.tool_output_page(&settled.id, "background-turn", "background", 0, 64)?;
+    assert_eq!(reset.output, "ν\n");
+    assert_eq!(reset.total_chars, 2);
+    let finish = crate::turn::test_support::item_event(
+        &provider,
+        item_id.as_str(),
+        completion(ToolOutcome::Succeeded),
+    );
+    let before_completion = event.len();
+    assert!(
+        broker
+            .test_apply_settled_parent_event(&current, &finish, &mut event)
+            .await?
+    );
+    assert!(event.len() > before_completion, "completion must reach the original timeline owner");
+    assert!(
+        broker
+            .observe_session_event(super::OwnerObservation::Event(finish))?
+            .is_empty(),
+        "an identical idle-session replay must not revise the timeline"
+    );
+    let contradictory = crate::turn::test_support::item_event(
+        &provider,
+        item_id.as_str(),
+        completion(ToolOutcome::Interrupted),
+    );
+    assert!(
+        broker
+            .test_apply_settled_parent_event(&current, &contradictory, &mut event)
+            .await
+            .is_err()
+    );
+    assert!(broker.observe_session_event(super::OwnerObservation::Event(
+        update(ToolItemEvent::TitleChanged("After completion".into())),
+    )).is_err());
+    let header_after_completion: String = database.query_row(
+        "SELECT payload FROM exchange_record WHERE id=?1",
+        [&settled.id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(header_after_completion, "{}");
+    database.execute(
+        "UPDATE exchange_record SET payload=?2 WHERE id=?1",
+        rusqlite::params![settled.id, saved_header],
+    )?;
     let saved = broker.store.load_exchange(&settled.id)?.unwrap();
-    let tool = saved.tools().next().unwrap().1;
+    let call = crate::turn::ToolAddress { turn: provider.clone(), item_id: item_id.clone() };
+    let (_, tool, execution) = saved.tool_history_record(&call).expect("original background tool");
     assert_eq!(tool.state(), crate::turn::ToolState::Completed);
-    assert_eq!(tool.output, "START\nEND\n");
+    assert_eq!(tool.title, "Final command title");
+    assert_eq!(tool.change, changes);
+    assert_eq!(execution.descriptor, descriptor);
+    assert_eq!(execution.input, "existing input");
+    assert_eq!(tool.output, "ν\n");
+    assert_eq!(tool.completed_active_ms, Some(9));
+    assert_eq!(saved.metrics.tool_duration_ms, 1);
+    assert_eq!(saved.metrics.tool_started_ms, None);
+    assert_eq!(saved.metrics.blocked_started_ms, Some(0));
+    assert!(
+        broker
+            .test_apply_settled_parent_event(&current, &append("late"), &mut event)
+            .await
+            .is_err()
+    );
+    assert!(broker.test_apply_settled_parent_event(&current, &replace("late"), &mut event).await.is_err());
     assert_eq!(saved.state(), ExchangeState::Complete);
     assert_eq!(
         serde_json::to_value(broker.store.load_exchange(&current.id)?.unwrap())?,
@@ -3541,8 +4330,9 @@ async fn resumes_latest_repository_session_after_broker_restart() {
     assert_eq!(restarted.session.model, "mock-model");
     assert_eq!(restarted.session.effort, "low");
     let snapshot = restarted.snapshot().unwrap();
-    assert_eq!(snapshot.exchange.len(), 1);
-    let recovered = &snapshot.exchange[0];
+    let mut exchanges = snapshot.root_exchanges();
+    let recovered = exchanges.next().expect("recovered exchange");
+    assert!(exchanges.next().is_none());
     assert_eq!(recovered.id, exchange.id);
     assert_eq!(recovered.state(), ExchangeState::Interrupted);
     assert_eq!(recovered.elapsed(90_000), 0);

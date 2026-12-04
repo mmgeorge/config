@@ -93,17 +93,25 @@ end
 T["check_tree_spinners_share_clock_and_retire_completed_marks"] = function()
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   local current_time, tick = 0, nil
+  local status
   stub(vim.uv, "now", function() return current_time end)
-  stub(vim.uv, "new_timer", function()
+  local new_timer
+  new_timer = stub(vim.uv, "new_timer", function()
+    local timer = assert(new_timer())
     return {
-      start = function(_, _, _, callback) tick = callback end,
-      stop = function() end,
-      close = function() end,
+      start = function(handle, timeout, interval, callback)
+        if not status or status.timer ~= handle then return timer:start(timeout, interval, callback) end
+        tick = callback
+        return 0
+      end,
+      stop = function() return timer:stop() end,
+      close = function() return timer:close() end,
+      is_closing = function() return timer:is_closing() end,
     }
   end)
   local layout = require("forge.views.harness.layout")
   local transcript_buffer, transcript_window, _, composer_window = layout.open("check-spinners")
-  local status = require("forge.views.harness.status_view").new({
+  status = require("forge.views.harness.status_view").new({
     transcript = { document = "check-spinners", buffer = transcript_buffer },
     transcript_window = transcript_window, composer_window = composer_window,
     alive = function() return true end, notice = error, recover = function() end,

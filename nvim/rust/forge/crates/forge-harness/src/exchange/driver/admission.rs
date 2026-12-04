@@ -94,8 +94,6 @@ pub(super) struct AdmissionFacts {
     pub(super) turn_queued: bool,
     /// A failed turn is still being collected.
     pub(super) failed_turn_collecting: bool,
-    /// A task check run is active.
-    pub(super) task_verification: bool,
     /// An automatic check run is active.
     pub(super) automatic_checks_active: bool,
     /// A tool check run is active.
@@ -106,8 +104,6 @@ pub(super) struct AdmissionFacts {
     pub(super) automatic_repair_active: bool,
     /// An automatic check run's publication stream is still open.
     pub(super) automatic_publication_active: bool,
-    /// A finished task check has not published its result yet.
-    pub(super) task_check_finishing: bool,
     /// Tool check requests wait for admission.
     pub(super) check_tools_queued: bool,
     /// Shutdown collection reported completion.
@@ -136,10 +132,6 @@ pub(super) struct Admission {
     pub(super) run_automatic_checks: bool,
     /// A deferred approval timeout may start its turn.
     pub(super) start_approval_timeout: bool,
-    /// A running task check must stop.
-    pub(super) cancel_task_checks: bool,
-    /// A requested task check run may start.
-    pub(super) start_task_verification: bool,
     /// A queued check tool call may run.
     pub(super) open_check_tools: bool,
     /// A deferred configuration change may be retried.
@@ -217,9 +209,7 @@ impl Admission {
         let background_idle = !facts.tasks_running
             && !facts.check_runs_active
             && !facts.automatic_checks_active
-            && !facts.automatic_repair_active
-            && !facts.task_verification
-            && !facts.task_check_finishing;
+            && !facts.automatic_repair_active;
         let restart_idle = !facts.command_active
             && facts.turn.is_none()
             && !facts.turn_queued
@@ -233,7 +223,6 @@ impl Admission {
             && !facts.turn_queued
             && !facts.input_delivery_active
             && !facts.steering_active
-            && !facts.task_verification
             && !facts.storage_failed
             && ready;
         Self {
@@ -262,11 +251,6 @@ impl Admission {
                 && background_idle
                 && !facts.automatic_publication_active
                 && !facts.check_tools_queued,
-            cancel_task_checks: facts.command_closes_tools,
-            start_task_verification: !facts.task_verification
-                && !facts.automatic_checks_active
-                && !facts.check_runs_active
-                && automatic_idle,
             open_check_tools: !facts.owner_closed
                 && !facts.storage_failed
                 && ready
@@ -361,20 +345,17 @@ impl ExchangeDriver {
             turn,
             turn_queued: !state.pending.is_empty(),
             failed_turn_collecting: !state.tasks.failed_turns.is_empty(),
-            task_verification: state.task_verification.is_some(),
             automatic_checks_active: state.automatic_checks.is_some(),
             check_runs_active: !state.check_runs.is_empty(),
             tasks_running: !state.tasks.is_idle(),
             automatic_repair_active: state.automatic_repair.is_some(),
             automatic_publication_active: state.automatic_publication.is_some(),
-            task_check_finishing: state.task_check_completion.is_some(),
             check_tools_queued: !state.pending_check_tools.is_empty(),
             shutdown_complete: state
                 .shutdown
                 .as_ref()
                 .is_some_and(crate::exchange::shutdown::OwnerShutdown::complete),
-            shutdown_blocked: state.task_check_updates.is_some()
-                || !state.retained_rollbacks.is_empty()
+            shutdown_blocked: !state.retained_rollbacks.is_empty()
                 || !self.question_waits.is_idle()
                 || !self.question_tools.is_empty(),
         };
@@ -385,7 +366,6 @@ impl ExchangeDriver {
         if self.pending_plan_acceptance.is_some() {
             admission.start_turn = false;
             admission.run_automatic_checks = false;
-            admission.start_task_verification = false;
             admission.start_approval_timeout = false;
             admission.task_delivery = TaskDeliveryGate::Waiting;
         }
@@ -418,13 +398,11 @@ mod tests {
             turn: None,
             turn_queued: false,
             failed_turn_collecting: false,
-            task_verification: false,
             automatic_checks_active: false,
             check_runs_active: false,
             tasks_running: false,
             automatic_repair_active: false,
             automatic_publication_active: false,
-            task_check_finishing: false,
             check_tools_queued: false,
             shutdown_complete: false,
             shutdown_blocked: false,

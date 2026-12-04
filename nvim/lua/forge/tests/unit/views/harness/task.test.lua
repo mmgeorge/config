@@ -12,7 +12,7 @@ T["review_phase_shows_only_after_the_submitting_turn_settles"] = function()
   eq(task.label(reviewed, true), "plan · draft")
   eq(task.label(reviewed, false), "plan · review")
   eq(task.label({ kind = "plan", phase = "draft", status = "running" }, true), "plan · draft")
-  eq(task.label({ kind = "execute", phase = "implement", status = "paused" }, true), "exec · implement · paused")
+  eq(task.label({ kind = "implement", phase = "implement", status = "paused" }, true), "implement · paused")
 end
 
 return T

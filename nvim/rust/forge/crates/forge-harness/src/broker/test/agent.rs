@@ -89,6 +89,7 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
     let mut approval_streams = Vec::new();
     let mut waiters = Vec::new();
     let mut event = Vec::new();
+    let database = crate::storage::test::raw_connection(data.path())?;
     for admission in [&first, &sibling] {
         let owner = crate::provider::ThreadOwner::new(
             (broker.session.id.clone()).into(),
@@ -146,9 +147,16 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
             forge_provider_api::agent::AgentId::new(admission.agent.id.clone()).unwrap(),
         )
         .expect("registered session and agent identities are nonempty");
+        database.execute_batch(
+            "CREATE TRIGGER freeze_child_approval_turn BEFORE UPDATE ON exchange_turn_header
+             BEGIN SELECT RAISE(ABORT,'managed approval rewrote child turn history'); END;",
+        )?;
+        let before_approval = event.len();
         broker
             .observe_child_fixture(owner.clone(), &admission.task.id, requested, &mut event)
             .await?;
+        database.execute_batch("DROP TRIGGER freeze_child_approval_turn")?;
+        assert!(event[before_approval..].iter().all(|event| event.payload["kind"] != "agent_updated"));
         let activity = query_child(
             &mut broker,
             crate::agent::AgentOperation::Activity {
@@ -1513,6 +1521,129 @@ async fn idle_drain_launches_children_queued_for_capacity() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn managed_child_cleanup_commits_addressed_settlement_and_file_effects() -> Result<()> {
+    use forge_provider_api::{InspectableArguments, ItemEvent, ItemId, ItemStart, ToolDescriptor};
+
+    let workspace = repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(workspace.path(), data.path(), false);
+    let work = admit_child_fixture(&mut broker, "settled-child")?;
+    let owner = crate::provider::ThreadOwner::new(
+        broker.session.id.clone().into(),
+        forge_provider_api::agent::AgentId::new(work.agent.id.clone())?,
+    )?;
+    let address = child_address(&owner, &work.task.id);
+    let item_id = ItemId::new("native-edit")?;
+    let mut events = Vec::new();
+    broker
+        .observe_child_fixture(
+            owner.clone(),
+            &work.task.id,
+            vec![
+                child_event(
+                    &address,
+                    crate::provider::TurnEvent::Started(forge_provider_api::turn::TurnStarted {
+                        started_at_ms: 100,
+                    }),
+                ),
+                ProviderEvent::Item {
+                    thread_id: address.thread_id.clone(),
+                    turn_id: address.turn_id.clone(),
+                    item_id: item_id.clone(),
+                    event: ItemEvent::Started(ItemStart::FileChange(ToolDescriptor {
+                        name: "edit".into(),
+                        title: "Native edit".into(),
+                        semantics: Default::default(),
+                        arguments: InspectableArguments::new(Value::Null),
+                    })),
+                },
+            ],
+            &mut events,
+        )
+        .await?;
+    let file_change = |id: &str| -> Result<crate::tools::lsp::HostFileChange> {
+        Ok(crate::tools::lsp::HostFileChange {
+            reservation: None,
+            scope: address.scope.clone(),
+            call_id: forge_provider_api::control::ToolCallId::new(id)?,
+            native_item_id: None,
+            changes: Default::default(),
+        })
+    };
+    let previous = file_change("prepared-edit")?;
+    let runtime = broker
+        .child_exchange_runtime_by_agent
+        .get_mut(owner.agent_id().as_str())
+        .context("child runtime is missing")?;
+    let store = &mut broker.store;
+    runtime.exchange.commit_host_file_change(&previous, |staged, edit| {
+        store.save_addressed_host_file_change(staged, edit, false)
+    })?;
+    broker
+        .observe_child_fixture(
+            owner.clone(),
+            &work.task.id,
+            child_completed(
+                &address,
+                crate::turn::TurnOutcome::Completed {
+                    stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+                },
+                110,
+            ),
+            &mut events,
+        )
+        .await?;
+    let original = broker.store.load_exchange(&work.task.id)?.context("native terminal owner")?;
+    assert!(original.turn[0].completed().is_some());
+    assert_eq!(original.state(), ExchangeState::Running);
+    assert!(original.tool_history_record(&crate::turn::ToolAddress {
+        turn: address.clone(),
+        item_id: item_id.clone(),
+    }).is_some());
+
+    let mut correlated = previous.clone();
+    correlated.native_item_id = Some(item_id);
+    let appended = file_change("new-edit")?;
+    let database = crate::storage::test::raw_connection(data.path())?;
+    database.execute_batch(
+        "CREATE TRIGGER freeze_settled_child_turn BEFORE INSERT ON exchange_turn_header
+         BEGIN SELECT RAISE(ABORT,'managed cleanup rewrote a native turn'); END;
+         CREATE TRIGGER freeze_settled_child_source BEFORE UPDATE ON exchange_source_order
+         BEGIN SELECT RAISE(ABORT,'managed cleanup rewrote source order'); END;
+         CREATE TRIGGER reject_managed_agent_finish BEFORE UPDATE ON agent_run_record
+         BEGIN SELECT RAISE(ABORT,'managed agent completion rejected'); END;",
+    )?;
+    let cleanup = |broker: &mut HarnessBroker| {
+        broker.apply_managed_agent_completion(
+            owner.clone(),
+            work.task.id.clone(),
+            Ok(crate::provider::ProviderCompletion::default()),
+            vec![appended.clone(), correlated.clone()],
+            None,
+        )
+    };
+    let rejection = cleanup(&mut broker).err().context("managed outcome must roll back")?;
+    assert!(format!("{rejection:#}").contains("managed agent completion rejected"));
+    let reloaded = broker.store.load_exchange(&work.task.id)?.context("rolled back child")?;
+    assert_eq!(reloaded.state(), ExchangeState::Running);
+    assert_eq!(reloaded.host_file_changes, vec![previous]);
+    assert!(broker.store.list_agent_task(&broker.session.id)?[0].completed_at_ms.is_none());
+
+    database.execute_batch("DROP TRIGGER reject_managed_agent_finish")?;
+    cleanup(&mut broker).context("commit and publish the correlated managed cleanup")?;
+    let finished = broker.store.load_exchange(&work.task.id)?.context("finished child")?;
+    assert_eq!(finished.state(), ExchangeState::Complete);
+    assert_eq!(finished.host_file_changes, vec![correlated, appended]);
+    assert_eq!(finished.turn[0].completed(), original.turn[0].completed());
+    assert_eq!(finished.source_node_count(), original.source_node_count());
+    let tasks = broker.store.list_agent_task(&broker.session.id)?;
+    let task = &tasks[0];
+    assert_eq!(task.state, ExchangeState::Complete);
+    assert_eq!(task.completed_at_ms, finished.completed_at_ms());
+    Ok(())
+}
+
 /// A failed child outcome still records committed edits before releasing writer exclusion.
 #[tokio::test]
 async fn child_file_change_reservation_requires_durable_completion() -> Result<()> {
@@ -1727,7 +1858,7 @@ async fn continuation_authorization_cannot_clear_newer_stop() -> Result<()> {
     };
     broker.store.save_agent_run(&newer)?;
     let tasks_before = broker.store.list_agent_task(&broker.session.id)?.len();
-    let delegation_before = parent.clone();
+    let delegation_before = parent.node_list.len();
 
     let request = crate::agent::AgentRequest {
         operation_id: "stale-grant".into(),
@@ -1751,7 +1882,8 @@ async fn continuation_authorization_cannot_clear_newer_stop() -> Result<()> {
         Some(first.task.id.as_str()),
         "the coordinator granted the stop it observed"
     );
-    let mut staged = parent.clone();
+    let parent_id = parent.id.clone();
+    let mut staged = parent;
     staged.append_agent_task(&admission.task)?;
     let rejected = broker
         .store
@@ -1772,11 +1904,11 @@ async fn continuation_authorization_cannot_clear_newer_stop() -> Result<()> {
     );
     let stored_parent = broker
         .store
-        .load_exchange(&parent.id)?
+        .load_exchange(&parent_id)?
         .context("parent retained")?;
     assert_eq!(
         stored_parent.node_list.len(),
-        delegation_before.node_list.len(),
+        delegation_before,
         "the rejected grant left a delegation reference"
     );
     let durable = broker
@@ -2632,6 +2764,11 @@ async fn cancelled_child_keeps_committed_output_and_drops_late_publications() ->
             &mut event,
         )
         .await?;
+    let database = crate::storage::test::raw_connection(data.path())?;
+    database.execute_batch(
+        "CREATE TRIGGER forbid_stop_history_rewrite BEFORE UPDATE ON exchange_record
+         BEGIN SELECT RAISE(ABORT,'Stop rewrote exchange history'); END;",
+    )?;
     broker
         .interrupt_managed_agent(
             &admission.agent.id,
@@ -2639,6 +2776,7 @@ async fn cancelled_child_keeps_committed_output_and_drops_late_publications() ->
             &mut event,
         )
         .await?;
+    database.execute_batch("DROP TRIGGER forbid_stop_history_rewrite")?;
     event.clear();
     broker
         .observe_child_fixture(
@@ -2658,6 +2796,8 @@ async fn cancelled_child_keeps_committed_output_and_drops_late_publications() ->
         "a cancelled child's backlog was published: {event:?}"
     );
     let retained = broker.store.load_exchange(&admission.task.id)?.unwrap();
+    assert!(retained.cancellation_requested);
+    assert_eq!(retained.execution_started_at_ms(), None);
     assert_eq!(
         retained
             .turn
@@ -2688,6 +2828,164 @@ async fn cancelled_child_keeps_committed_output_and_drops_late_publications() ->
             .context("settled task is retained")?
             .state,
         ExchangeState::Cancelled
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_child_content_publishes_item_patches() -> Result<()> {
+    use super::super::AppliedProviderEvent;
+    use crate::provider::session_execution::OwnerObservation;
+    use crate::timeline::stream::TimelineOperation;
+    use forge_provider_api::usage::TokenUsage;
+    use forge_provider_api::{
+        AgentMessageRole, AgentMessageStart, InspectableArguments, ItemCompletion, ItemEvent, ItemId, ItemStart,
+        MessageClassification, MessageItemEvent, TextUpdate, ToolCompletion, ToolDescriptor, ToolItemEvent,
+        ToolOutcome, TurnUsageReport, UsageReportId,
+    };
+    let repository = repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(repository.path(), data.path(), false);
+    let admission = admit_child_fixture(&mut broker, "streaming")?;
+    let owner = crate::provider::ThreadOwner::new(
+        broker.session.id.clone().into(),
+        forge_provider_api::AgentId::new(admission.agent.id.clone())?,
+    )?;
+    let task_id = &admission.task.id;
+    let address = child_address(&owner, task_id);
+    let item = |id: &str, event| -> Result<ProviderEvent> {
+        Ok(ProviderEvent::Item {
+            thread_id: address.thread_id.clone(),
+            turn_id: address.turn_id.clone(),
+            item_id: ItemId::new(id)?,
+            event,
+        })
+    };
+    broker
+        .observe_child_fixture(
+            owner.clone(),
+            task_id,
+            vec![
+                child_event(
+                    &address,
+                    crate::provider::TurnEvent::Started(forge_provider_api::turn::TurnStarted {
+                        started_at_ms: 0,
+                    }),
+                ),
+                item(
+                    "prose",
+                    ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
+                        text: "prefix".into(),
+                        classification: MessageClassification::Known(AgentMessageRole::Commentary),
+                    })),
+                )?,
+                item(
+                    "tool",
+                    ItemEvent::Started(ItemStart::ToolCall(ToolDescriptor {
+                        semantics: Default::default(),
+                        name: "view".into(),
+                        title: "Read".into(),
+                        arguments: InspectableArguments::new(json!({})),
+                    })),
+                )?,
+                item(
+                    "tool",
+                    ItemEvent::Tool {
+                        event: ToolItemEvent::ExecutionStarted,
+                    },
+                )?,
+            ],
+            &mut Vec::new(),
+        )
+        .await?;
+    let prose = |text: &str| {
+        item(
+            "prose",
+            ItemEvent::Message {
+                event: MessageItemEvent::Delta(text.into()),
+            },
+        )
+    };
+    let apply = |broker: &mut HarnessBroker, event| {
+        broker.apply_managed_agent_observation(
+            owner.clone(),
+            task_id,
+            OwnerObservation::Event(crate::provider::test_support::native_event(
+                address.scope.clone(),
+                event,
+            )),
+            &mut Vec::new(),
+        )
+    };
+    let message = apply(&mut broker, prose(" suffix")?)?;
+    assert!(matches!(message, AppliedProviderEvent::Effects(ref effects)
+        if matches!(effects.as_slice(), [AppliedProviderEvent::Timeline(patch)]
+            if matches!(patch.operation.as_slice(), [
+                TimelineOperation::Message { exchange_id, layout_changed: false, .. }
+            ] if exchange_id == task_id))));
+    let tool = apply(
+        &mut broker,
+        item(
+            "tool",
+            ItemEvent::Tool {
+                event: ToolItemEvent::Output(TextUpdate::Append("bytes λ".into())),
+            },
+        )?,
+    )?;
+    assert!(matches!(tool, AppliedProviderEvent::Effects(ref effects)
+        if matches!(effects.as_slice(), [AppliedProviderEvent::Timeline(patch)]
+            if matches!(patch.operation.as_slice(), [
+                TimelineOperation::ToolOutput { exchange_id, offset: 0, delta, .. }
+            ] if exchange_id == task_id && delta == "bytes λ"))));
+
+    let completed = apply(&mut broker, item("tool", ItemEvent::Completed(ItemCompletion::ToolCall(
+        ToolCompletion { outcome: ToolOutcome::Succeeded, descriptor: None, output: None, changes: Default::default() },
+    )))?)?;
+    assert!(matches!(completed, AppliedProviderEvent::Effects(ref effects)
+        if effects.iter().any(|effect| matches!(effect, AppliedProviderEvent::Timeline(patch)
+            if patch.operation.iter().any(|operation| matches!(operation,
+                TimelineOperation::ToolLifecycle { exchange_id, .. } if exchange_id == task_id))))));
+
+    let usage = apply(&mut broker, child_event(&address, crate::provider::TurnEvent::Usage(
+        TurnUsageReport::tokens(UsageReportId::new("child-usage")?, None, 0,
+            Some(TokenUsage { output: Some(37), ..Default::default() }), None, None)?,
+    )))?;
+    assert!(matches!(usage, AppliedProviderEvent::Effects(ref effects)
+        if matches!(effects.as_slice(), [AppliedProviderEvent::Timeline(patch)]
+            if matches!(patch.operation.as_slice(), [TimelineOperation::ExchangeUsage { exchange_id, .. }]
+                if exchange_id == task_id))));
+
+    broker.agent_coordinator.defer_agent_publication();
+    let mut published = Vec::new();
+    broker
+        .observe_child_fixture(owner, task_id, prose(" after backlog")?, &mut published)
+        .await?;
+    assert!(
+        published
+            .iter()
+            .any(|event| event.payload["kind"] == "agent_updated")
+    );
+    let retained = broker
+        .store
+        .load_exchange(task_id)?
+        .context("child exchange missing")?;
+    let turn = retained
+        .turn_by_address(&address)
+        .context("child turn missing")?;
+    assert_eq!(turn.usage().and_then(|usage| usage.output), Some(37));
+    assert_eq!(
+        turn.provider_message(&ItemId::new("prose")?)
+            .context("child message missing")?
+            .text(),
+        "prefix suffix after backlog"
+    );
+    assert_eq!(
+        retained
+            .tool(turn.id(), &ItemId::new("tool")?)
+            .context("child tool missing")?
+            .output
+            .as_ref(),
+        "bytes λ"
     );
     Ok(())
 }

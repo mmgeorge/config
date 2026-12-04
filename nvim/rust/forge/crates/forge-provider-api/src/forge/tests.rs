@@ -319,12 +319,16 @@ fn plan_review_renders_decision_comments_and_edits() {
     assert!(text.contains("The plan already includes the user's edits"));
     assert!(text.contains("<plan_review decision=\"changes_requested\">\n<overall>\nTests are too thin.\n</overall>\n<comments>\nfiles/a.rs:4 why?\n</comments>\n<plan_edits>\n<rename from=\"RetryPolicy\" to=\"BackoffPolicy\"/>\n</plan_edits>\n</plan_review>"));
     let accepted = input_block(&TurnInput::new(TurnKind::PlanReview {
-        review: PlanReview::Accepted { edits: Vec::new() },
+        review: PlanReview::Accepted {
+            revision: 1,
+            edits: Vec::new(),
+        },
     }));
-    assert!(accepted.contains("The user accepted the plan"));
+    assert!(accepted.contains("Implement accepted revision 1."));
     assert!(!accepted.contains("user's edits"));
     let scoped = input_block(&TurnInput::new(TurnKind::PlanReview {
         review: PlanReview::Accepted {
+            revision: 1,
             edits: vec![PlanEdit::SetTestScope {
                 id: "tests".into(),
                 scope: PlanTestScope::WholeSuite,
@@ -662,9 +666,9 @@ fn tasks_render_their_typed_fields() {
     Task::Execute(ExecuteTask {
         execution_id: "ex".into(),
         plan_id: "p-1".into(),
-        phase: "verify".into(),
+        directory: "draft".into(),
         revision: 3,
-        phase_instructions: "Verify.".into(),
+        instructions: "Implement.".into(),
         findings: Vec::new(),
         approval_comments: Vec::new(),
         design: "{}".into(),
@@ -672,7 +676,7 @@ fn tasks_render_their_typed_fields() {
     .write(&mut writer);
     assert_eq!(
         writer.finish(),
-        "<task kind=\"execute\" execution_id=\"ex\" plan_id=\"p-1\" phase=\"verify\" revision=\"3\">\n<phase_instructions>\nVerify.\n</phase_instructions>\n<design>\n{}\n</design>\n</task>"
+        "<task kind=\"implement\" execution_id=\"ex\" plan_id=\"p-1\" directory=\"draft\" revision=\"3\">\nImplement.\n<design>\n{}\n</design>\n</task>"
     );
 }
 

@@ -52,7 +52,17 @@ async fn prepared_foreground_collection_prevents_native_submission() -> Result<(
         .execution_registry()
         .owner(crate::provider::ThreadOwner::root(&broker.session.id))
         .await?;
-    let mut transaction = broker.construct_foreground_transaction(&staged, engine)?;
+    let exchange_id_storage = staged.exchange.id.as_ptr();
+    let mut staged = Some(staged);
+    let wrong_scope = crate::provider::InvocationScope::new(
+        crate::provider::ThreadOwner::root(&broker.session.id),
+        "unrelated-exchange".to_owned(),
+    );
+    assert!(broker.begin_owned_foreground(&mut staged, wrong_scope).is_err());
+    assert!(staged.is_some());
+    let mut transaction = broker.construct_foreground_transaction(&mut staged, engine)?;
+    assert!(staged.is_none());
+    assert_eq!(transaction.state.interaction.id.as_ptr(), exchange_id_storage);
     assert!(
         transaction.native.task.is_empty(),
         "prepared admission started native work before owner authorization"
@@ -156,7 +166,7 @@ async fn late_collection_signal_leaves_a_settled_exchange_unlabelled() -> Result
         .execution_registry()
         .owner(crate::provider::ThreadOwner::root(&broker.session.id))
         .await?;
-    let mut transaction = broker.construct_foreground_transaction(&staged, engine)?;
+    let mut transaction = broker.construct_foreground_transaction(&mut Some(staged), engine)?;
     transaction.state.interaction.finish(
         crate::exchange::ExchangeOutcome::Cancelled,
         broker.clock.now_ms(),

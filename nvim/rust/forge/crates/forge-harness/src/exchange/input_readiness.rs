@@ -280,8 +280,6 @@ pub(crate) fn successor_turn_pending(
 pub(crate) enum TaskSuccessor {
     /// A task entry or continuation turn for the provider.
     Turn,
-    /// The accepted plan's verification checks.
-    Checks,
 }
 
 /// Report the task work the owner will start next from committed task authority.
@@ -324,7 +322,7 @@ pub(crate) fn task_successor_pending(
                 .then_some(TaskSuccessor::Turn),
         );
     }
-    let Some((turn, continuation)) = task
+    let Some((turn, _)) = task
         .turn
         .as_ref()
         .and_then(|turn| turn.continuation.as_ref().map(|work| (turn, work)))
@@ -332,11 +330,10 @@ pub(crate) fn task_successor_pending(
     else {
         return Ok(None);
     };
-    let successor = match (continuation.work.is_checks(), task.next_action()) {
-        (false, TaskNextAction::Model) => TaskSuccessor::Turn,
-        (true, TaskNextAction::Checks) => TaskSuccessor::Checks,
-        _ => return Ok(None),
-    };
+    if task.next_action() != TaskNextAction::Model {
+        return Ok(None);
+    }
+    let successor = TaskSuccessor::Turn;
     if gates.checks_running || !source_complete(&turn.id).map_err(InputOfferError::Queue)? {
         return Ok(None);
     }
@@ -427,7 +424,7 @@ mod tests {
     /// also clear for every fact that holds the work back, or the status would never settle.
     #[test]
     fn task_successor_is_pending_only_for_work_the_owner_would_start() -> anyhow::Result<()> {
-        use crate::plan::{PlanExecutionRecord, PlanPhase};
+        use crate::plan::PlanExecutionRecord;
         use crate::task::{
             Task, TaskContinuation, TaskInputDelivery, TaskInputId, TaskTurn, TaskTurnId, TaskWork,
         };
@@ -435,7 +432,7 @@ mod tests {
         let questions = QuestionController::open(root.path(), "session")?;
         let mut record: PlanExecutionRecord = serde_json::from_value(serde_json::json!({
             "id":"execution", "session_id":"session", "plan_id":"accepted-plan",
-            "state":"active", "phase":"checking", "original_revision":1,"revision":1,
+            "state":"active", "phase":"implement", "original_revision":1,"revision":1,
             "generation":0, "lifecycle":[],"findings":[],
             "progress":crate::plan::execution::SemanticProgress::default(),
             "verification":[],"revision_history":[],"resume_after_review":false,
@@ -443,7 +440,6 @@ mod tests {
             "created_at_ms":1
         }))?;
         record.baseline_checkpoint = Some("captured-before-provider".into());
-        assert_eq!(record.phase, PlanPhase::Checking);
         let mut task = Task::execute("Check the plan".into(), record, Default::default(), 1)?;
         let completed = TaskTurnId {
             exchange_ordinal: 1,
@@ -460,7 +456,11 @@ mod tests {
                     reason: "Run the accepted plan's verification checks".into(),
                     display: None,
                     delivery: TaskInputDelivery::Pending,
-                    work: TaskWork::Checks,
+                    work: TaskWork::Provider {
+                        instruction: crate::plan::PlanPrompt::execution(
+                            crate::plan::PlanExecutionPromptKind::Continue,
+                        ),
+                    },
                 }),
             });
             Ok(())
@@ -485,7 +485,7 @@ mod tests {
         };
         assert_eq!(
             successor(&task, &idle, open, true)?,
-            Some(TaskSuccessor::Checks)
+            Some(TaskSuccessor::Turn)
         );
         // The finished exchange has not completed, so the continuation cannot start yet.
         assert_eq!(successor(&task, &idle, open, false)?, None);
@@ -506,7 +506,7 @@ mod tests {
         };
         assert_eq!(
             successor(&task, &suspended, open, true)?,
-            Some(TaskSuccessor::Checks)
+            Some(TaskSuccessor::Turn)
         );
         // A queued user message runs first, so the checks are not what starts next.
         let user_waiting = InputSnapshot {
@@ -531,7 +531,7 @@ mod tests {
                 open,
                 true
             )?,
-            Some(TaskSuccessor::Checks)
+            Some(TaskSuccessor::Turn)
         );
         // Accepted work already started; nothing remains to predict.
         task.edit(|snapshot| {

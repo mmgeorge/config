@@ -244,6 +244,7 @@ impl TestTurn {
         // Production exchanges start their active clock at admission; tool timers read it.
         exchange.clock.resume(now_ms);
         exchange.turn.push(Turn::new(id, address, now_ms));
+        exchange.index_turns();
         Self { exchange }
     }
 
@@ -271,6 +272,28 @@ impl TestTurn {
         Ok(())
     }
 
+    pub(crate) fn record_usage(
+        &mut self,
+        report: forge_provider_api::TurnUsageReport,
+        now_ms: i64,
+    ) -> Result<()> {
+        let address = self.exchange.turn[0].provider().clone();
+        self.exchange.observe_event(
+            &crate::provider::test_support::native_event(
+                crate::provider::EventScope::Invocation {
+                    invocation: address.scope,
+                },
+                ProviderEvent::Turn {
+                    thread_id: address.thread_id,
+                    turn_id: address.turn_id,
+                    event: forge_provider_api::TurnEvent::Usage(report),
+                },
+            ),
+            now_ms,
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn finish(&mut self, outcome: TurnOutcome, now_ms: i64) -> Result<()> {
         self.exchange.turn[0].finish(outcome, now_ms)?;
         self.exchange.settle_tools(now_ms);
@@ -279,7 +302,8 @@ impl TestTurn {
 
     pub(crate) fn attribute_tool(&mut self, id: &str, task: &str) -> Result<bool> {
         let turn = self.exchange.turn[0].id().to_owned();
-        self.exchange.attribute_tool(&turn, id, task)
+        self.exchange
+            .attribute_tool(&turn, &forge_provider_api::ItemId::new(id)?, task)
     }
 
     pub(crate) fn into_exchange(self) -> Exchange {

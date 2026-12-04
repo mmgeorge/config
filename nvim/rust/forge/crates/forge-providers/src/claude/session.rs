@@ -2333,9 +2333,9 @@ mod tests {
         use forge_provider_api::control::ToolReply;
         assert_eq!(
             host_tool_result(Ok(ToolReply::failed(
-                "plan_phase_done failed with 1 error: task changed"
+                "plan_complete failed with 1 error: task changed"
             ))),
-            Err("plan_phase_done failed with 1 error: task changed".to_owned())
+            Err("plan_complete failed with 1 error: task changed".to_owned())
         );
         assert!(host_tool_result(Err(forge_provider_api::ProviderError::Cancelled)).is_err());
         assert_eq!(

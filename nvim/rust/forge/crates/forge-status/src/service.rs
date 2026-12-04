@@ -53,7 +53,7 @@ pub enum BodyState {
     Failed(String),
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Debug, Serialize)]
 pub struct BodyDelivery {
     /// Header derived from this body, scoped to the same file generation.
     #[serde(skip_serializing_if = "Option::is_none")]

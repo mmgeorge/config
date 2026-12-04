@@ -515,7 +515,7 @@ pub(crate) fn commit_task_command(
             Command::ContinueWorkflow(request) => request.execution().is_some_and(|selection| {
                 matches!(
                     kind,
-                    crate::task::TaskKind::Plan | crate::task::TaskKind::Execute
+                    crate::task::TaskKind::Plan | crate::task::TaskKind::Implement
                 ) && source.as_ref()
                     == Some(&super::command::PlanSourceGuard::Working(
                         selection.source().clone(),

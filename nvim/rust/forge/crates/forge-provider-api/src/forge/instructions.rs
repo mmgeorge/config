@@ -42,7 +42,8 @@ const WORKFLOW_ANSWERS: &str = "Harness resolved the pending questions and recor
 
 const REVISION: &str = "Revise the saved plan in the Harness Plan task. Address every review comment and the overall comment by editing the existing planning directory with your file-editing tool. When a comment needs no change or conflicts with another requirement, explain why instead of making an edit just to close it. Then call plan_submit with the plan ID and no expected version, even when no comment required an edit: resubmitting the unchanged plan is the correct way to finish the revision, and ending the turn without plan_submit leaves the review unanswered.";
 
-const ACCEPTED: &str = "The user accepted the plan. Start the Execute task for it, and check the current workspace before implementing.";
+const ACCEPTED: &str =
+    "Implement the accepted revision. Inspect the current workspace before editing.";
 
 const PLAN_EDITS: &str = "The plan already includes the user's edits listed below. Keep them, and mention them when you acknowledge the decision.";
 
@@ -70,11 +71,12 @@ const TURN_RESTARTED: &str = "Harness stopped this turn before it finished and r
 
 const PLAN_ABANDONED: &str = "The user cancelled the earlier plan \"{title}\" in this conversation. This is a new, unrelated plan: do not continue the cancelled plan or reuse its names, decisions, or review comments unless the user's request asks for them.";
 
-const EXECUTE_CONTINUE: &str = "Continue the same Execute task at its saved phase. Reuse confirmed work, and check whether existing evidence still applies.";
+const EXECUTE_CONTINUE: &str =
+    "Continue implementing the accepted revision and address outstanding findings.";
 
-const EXECUTE_RESUME: &str = "Resume the same Execute task after an interruption, keeping its plan, accepted revision, and phase. Check current files, completed tool results, and any background commands before retrying unfinished work. An interruption does not undo changes or stop a running command.";
+const EXECUTE_RESUME: &str = "Resume the same Implement task. Inspect current files and recorded tool outcomes before repeating work.";
 
-const EXECUTE_START: &str = "Start the Execute task for the accepted plan. Check the current workspace before implementing.";
+const EXECUTE_START: &str = ACCEPTED;
 
 const GOAL_START: &str = "Start working toward the goal in the task section.";
 
@@ -84,7 +86,8 @@ const GOAL_RESUME: &str = "Resume working toward the goal in the task section.";
 
 const PLAN_RESUME: &str = "Resume the Harness Plan task for the request in the task section, keeping existing draft work in the planning directory.";
 
-const PLAN_CONTINUE: &str = "Continue the active planning task in its existing directory. The previous turn ended without submitting the plan or asking a question. Use ordinary file tools for docs/ and files/, then call plan_submit with the plan ID and no expected version. Prose alone does not submit a plan. When the draft already answers every review comment, call plan_submit anyway; resubmitting an unchanged plan is a correct completion. Use question_ask only for a new open decision, and only when the user's question preferences allow it. Do not repeat answered questions. If a tool keeps failing, report the failure instead of repeating the same rejected request.";
+const PLAN_CONTINUE: &str =
+    "Continue the existing draft. Prose does not submit it. When ready, call plan_submit.";
 
 const CHECKS_SAVED: &str = "Project checks have been saved and validated at revision {revision}. Check setup is complete. Now begin the planning request in the task section.";
 
@@ -164,13 +167,13 @@ pub(crate) fn for_kind(kind: &TurnKind) -> Option<String> {
         TurnKind::WorkflowAnswers { .. } => WORKFLOW_ANSWERS.into(),
         TurnKind::PlanReview { review } => {
             let decision = match review {
-                PlanReview::Accepted { .. } => ACCEPTED,
-                PlanReview::ChangesRequested { .. } => REVISION,
+                PlanReview::Accepted { revision, .. } => format!("Implement accepted revision {revision}. Inspect the current workspace before editing."),
+                PlanReview::ChangesRequested { .. } => REVISION.into(),
             };
             if review.has_edits() {
                 format!("{decision}\n\n{PLAN_EDITS}")
             } else {
-                decision.into()
+                decision
             }
         }
         TurnKind::CheckRepair { .. } => CHECK_REPAIR.into(),

@@ -14,7 +14,7 @@ This chapter covers the session lifecycle, from process ownership through input 
 
 ## Terms
 
-A **session** is one durable conversation with its settings and history. An **exchange** covers one admitted request from admission to resolution. A **turn** is one host-admitted provider response cycle inside an exchange, identified before native acknowledgement, so an exchange can contain several turns. A **task** is the durable owner of a Plan, Execute, or Goal workflow in the session's `active_task` slot. Its `TaskId` survives Plan becoming Execute, while `TaskRevision` changes whenever control admission changes.
+A **session** is one durable conversation with its settings and history. An **exchange** covers one admitted request from admission to resolution. A **turn** is one host-admitted provider response cycle inside an exchange, identified before native acknowledgement, so an exchange can contain several turns. A **task** is the durable owner of a Plan, Implement, or Goal workflow in the session's `active_task` slot. Its `TaskId` survives Plan becoming Implement, while `TaskRevision` changes whenever control admission changes.
 
 The exchange owner (`ExchangeDriver`) uses the following terms, each with one meaning. Code names and trace event names follow them, while stable failure codes such as `execution_collection_timeout` keep their original spellings, because the editor matches on them.
 
@@ -42,11 +42,15 @@ The exchange owner (`ExchangeDriver`) uses the following terms, each with one me
 - **Direct offers.** A direct send commits the row, hands it to the transport, and queues the `admitted` update as a write-behind command, so the send waits on one commit instead of three and writes no intermediate `offering` state. A crash before the queued update commits leaves the row `pending`, which the next owner start reclassifies as `uncertain` and the reconnect page then reconciles. An update that fails fences the session scope: `SessionPublications` refuses every later publication with `Unavailable` rather than send behind a row whose state it could not record.
 - **Pruning.** Owner start and each confirmed reconnect page delete admitted history that no reader still needs. They keep every unadmitted row and everything after the first one, the highest sequence (sequence allocation and cursor validation read the maximum), rows after the confirmed page, and rows whose origin is a durable producer identity, which a retried producer finds instead of publishing again. A cursorless reconnect page starts after the admitted prefix, because a newly attached view adopts current state without replaying history; the response still echoes the caller's absent cursor as `after`.
 
+The exchange driver owns each deferred update until the outbox accepts it.
+It borrows the queued update for encoding and retries under the same
+publication identity, so a retry does not copy its timeline patch.
+
 ## Terminal task requests
 
-`goal_complete`, `goal_blocked`, and `plan_phase_done` acknowledge intent during the current invocation. They leave the workflow unchanged while the provider delivers its final response. A host-owned terminal receipt binds intent to the dispatched task revision and invocation. The shared mutation seal closes new task mutations, native permission requests, check starts, and child work; read-only inspection, exact retries, final output, collection, and explicit cancellation remain available.
+`goal_complete`, `goal_blocked`, and `plan_complete` acknowledge intent during the current invocation. They leave the workflow unchanged while the provider delivers its final response. A host-owned terminal receipt binds intent to the dispatched task revision and invocation. The shared mutation seal closes new task mutations, native permission requests, check starts, and child work; read-only inspection, exact retries, final output, collection, and explicit cancellation remain available.
 
-The finalizer requires normal native completion, successful collection, reconciled callbacks, current task authority, and current workflow evidence. It records Goal workspace evidence, progress accounting, and terminal disposition in one task transaction. A Goal completion that Harness cannot certify is refused, not failed: when another owner (typically a check run the model started and left collecting) holds the workspace reservation when the turn ends, the finalizer settles the request with an ordinary continuation decision. The goal stays active, the terminal receipt records that decision, and the continuation input carries a `GoalCompletionRefused` notice with the reason, so the model learns why on its next turn. The next goal continuation waits for a running check. A direct user prompt can steer or start another turn while the check owner collects its result. A Goal or Execute task that becomes blocked or stalls records a `TaskAdvancement` row naming the cause and the `/task resume` and `/task clear` commands. While it stays blocked, `SessionPhase::blocked_by` replaces the idle phase with `SessionPhase::Blocked`, whose reason comes from `Task::blocked_cause`; both texts use `SuspensionReason::blocked_cause`, so the status split and the row name the same cause. Only an idle phase yields, so a stopping turn or queued input handing off to its turn keeps its own status. `SessionPhase::paused` follows the same rule for a paused task: only a phase in which nothing runs becomes `Paused`, so a turn that runs while its task is paused, such as an ordinary prompt in a session whose plan a restart paused, keeps `Working` with its clock and interrupt hint, and running children keep `WaitingForAgent`. Both status projections, `HarnessBroker::live_interaction_status` and the observation snapshot, name running children before they apply the pause, so they agree. A busy workspace still yields unprotected progress evidence, so the check result that is about to arrive starts the next turn instead of being retired with a failed exchange. Execute settlement also commits its artifact and retires completed tasks in that transaction. A phase transition retains its decision before reserving dependent work; replay reconciles a missing reservation through the existing task-turn journal without creating another reservation. Goal receipts retain the committed projection so a lost publication acknowledgement can restore the effect ledger without replaying the task mutation.
+The finalizer requires normal native completion, successful collection, reconciled callbacks, current task authority, and current workflow evidence. It records Goal workspace evidence, progress accounting, and terminal disposition in one task transaction. A Goal completion that Harness cannot certify is refused, not failed: when another owner (typically a check run the model started and left collecting) holds the workspace reservation when the turn ends, the finalizer settles the request with an ordinary continuation decision. The goal stays active, the terminal receipt records that decision, and the continuation input carries a `GoalCompletionRefused` notice with the reason, so the model learns why on its next turn. The next goal continuation waits for a running check. A direct user prompt can steer or start another turn while the check owner collects its result. A Goal or Implement task that becomes blocked or stalls records a `TaskAdvancement` row naming the cause and the `/task resume` and `/task clear` commands. While it stays blocked, `SessionPhase::blocked_by` replaces the idle phase with `SessionPhase::Blocked`, whose reason comes from `Task::blocked_cause`; both texts use `SuspensionReason::blocked_cause`, so the status split and the row name the same cause. Only an idle phase yields, so a stopping turn or queued input handing off to its turn keeps its own status. `SessionPhase::paused` follows the same rule for a paused task: only a phase in which nothing runs becomes `Paused`, so a turn that runs while its task is paused, such as an ordinary prompt in a session whose plan a restart paused, keeps `Working` with its clock and interrupt hint, and running children keep `WaitingForAgent`. Both status projections, `HarnessBroker::live_interaction_status` and the observation snapshot, name running children before they apply the pause, so they agree. A busy workspace still yields unprotected progress evidence, so the check result that is about to arrive starts the next turn instead of being retired with a failed exchange. Implement settlement commits conformance, the implementation report, and task retirement together. A stale completion receipt leaves the task available to continue under its current accepted revision. Goal receipts retain the committed projection so a lost publication acknowledgement can restore the effect ledger without replaying the task mutation.
 
 Manual and automatic approval use the same Plan-to-Execute path. A ready approval records one reviewed revision and its execution choices, then waits outside the command lane for any planning response to settle. The timeline shows this wait. Cancellation, pause, replacement, and shutdown can supersede it. Idle approval uses the same commit path immediately. Approval never requests a provider stop. Source and review guards are checked again before installation; later edits require fresh approval.
 
@@ -298,6 +302,72 @@ Harness separates persistent settings from disposable execution state beneath `s
 
 Disposable state version 63 separates grouped check results and partial-failure identities into a host-owned inbox. Its admission receipt commits with the pending delivery; no check result enters the user input journal or its editor publication. The exchange loop schedules those deliveries independently of user-queue controls, while reusing the provider submission journal to preserve acceptance and uncertain-send evidence across restart. Steering admission compares a result's originating exchange with the exchange that installed the captured provider receiver. A result for another exchange stays queued. The captured receiver keeps the delivery bound to the same turn through asynchronous preparation. Persistent settings remain outside this version boundary. See [Project checks](project-checks.md) for collection, routing, and diagnostic events.
 
+Disposable state version 99 stores the cancellation request and collection
+state with the exchange clock in the addressed timing record. Normalized
+history reads and recovery restore these fields from that record. The intent
+to resume the clock after a user wait belongs to the live owner.
+Root collection, Child Stop with a live exchange, and the pause before
+finalization update that record directly. Messages, tool output, and exchange
+structure stay in their existing records.
+
+Usage reports have their own rows keyed by exchange and accounting position.
+Streaming updates validate the exact provider turn and the prior report before
+appending or amending one row. History reads restore the report order and
+derive turn totals from the same ledger. Structural commits synchronize these
+rows in the transaction that commits the owning turns.
+Late reports resolve the original settled turn. A retained timeline prepares
+the accounting edit from that turn's ledger. The writer matches the durable
+ledger fingerprint, turn frontier, and original report before committing the
+receipt. If the retained inputs differ, the writer restores the accounting
+from the normalized records. The next root opening seeds its baseline from
+the preceding exchange's accounting directly.
+Native completion checks the ordered writer prefix and the durable owner
+before continuing. Provider observations commit their own changes before
+that point.
+
+The history schema stores ordered turn headers separately from the exchange
+header and keeps a per-exchange accounting fingerprint in the normalized
+ledger. Addressed and structural writes commit that fingerprint with its
+reports and native completion durations. An ordinary native start appends its address and header
+against the retained turn predecessor. That transaction clears the prior
+turn's cancellation and unrecorded-work flags when they are set. The broker
+checks a historical start replay against the original turn header without
+loading the exchange. A matching start timestamp has no effect and a changed
+timestamp fails. An unknown address continues through turn admission. Starts
+that also change the exchange phase or carry adopted history use the
+structural save. The native address resolves a single turn for a model
+confirmation or diagnostic. That edit and its elapsed coordinate commit
+together after the writer prefix. History reads validate the header's order
+and owner before attaching its items, messages, and accounting.
+Native completion retains its accounting position separately from the turn
+header. A prepared completion identifies the admitted message and tool
+lifecycles, amended reports, and released tool occupancy. For an ordinary
+root or retained managed turn, the writer commits those records together
+before the live exchange and timeline apply the receipt.
+A first native completion received after provisional settlement resolves the
+original turn even if its timeline owner is unavailable. The transaction
+prepares completion from the normalized header, accounting ledger, and
+affected tool owners, then commits the same addressed lifecycle records.
+If the retained projection cannot apply the receipt, presentation reloads
+metadata for the original exchange and retains deferred tool output. Missing
+topology triggers session reconciliation.
+
+Checkpoint entry and settlement use addressed writes when the durable native
+terminal receipt and active tool owners match. They retain running background
+work and close its foreground occupancy at the recorded boundary. The
+initial checkpoint commits its baseline with the check owner. Collection
+acknowledgements change only the retained collection value in the stored
+clock. Finalization revalidation reads the latest root turn boundary and
+delegated attribution opens only the child named by its source reference.
+
+Foreground answer waits commit their question membership and occupied clock
+interval together. A rejected write restores the exchange's live wait state
+before any timeline publication.
+
+An ordinary resume updates the open exchange clock, admission fields, and
+named steering receipts in one transaction. The writer checks their durable
+predecessors and leaves turn and source order records in place.
+
 `settings.db` owns global and workspace choices, provider tuning and selection, model pins, resource selections, logging preferences, and receipts that prevent replay of persistent mutations. Session overrides and settings-application snapshots live in the versioned history database. The settings store validates its exact schema. An unsupported record or corrupt canonical schema reports its cause.
 
 Startup validates `layout.json` before opening providers or storage owners. A positively recognized retired layout stops startup with an error requiring `:ForgeHistoryClear`. Under the layout gate, the command checks old leases, database owners, and repository process evidence before moving or deleting files. It keeps a compatible `settings.db`, permission rules, and subagent profiles at their existing paths. It moves incompatible settings databases and their SQLite sidecars, old provider selection, and logging files to `retired-settings/` for manual recovery. Archive conflicts stop cleanup before any setting file moves. The interrupted-reset record lives outside the root and persists until cleanup publishes the canonical layout. Missing markers alone do not authorize deletion. Root aliases remain invalid, and cleanup removes generated junctions without entering their targets.
@@ -308,7 +378,126 @@ The reset leaves `reset-notice.txt` at the root because the editor that ran the 
 
 History and the independent provider-submission journal retain SQLite WAL mode with FULL synchronization. A configuration transaction captures its preference update with the session's recovery intent; completion applies that preference in the persistent store before acknowledging the intent. A persistent receipt makes replay idempotent if the process exits between those commits. Mutating transactions take write admission before reading baselines, while history readers can retain snapshots without blocking commits. If the five-second busy timeout expires, the operation fails visibly without replaying provider work.
 
-`HistoryWriter` (`storage/writer.rs`) owns one named thread per state root and commits on behalf of its callers, because a `FULL` commit waits on the disk and a caller that commits inline paces every task behind it by that disk. The thread drains its queue, runs each queued command in its own savepoint inside one transaction, and commits once, so a burst of writes shares one sync. An awaited command returns after its batch commits and receives its own error. A write-behind command returns a ticket at once. Streamed message, reasoning, and tool-output text is write-behind: the broker shows the text first and queues the save, and a newer whole-exchange save replaces one still waiting at the tail of the queue. A crash or a shutdown that outruns its deadline therefore loses the queued tail of streamed text; the saved text stays a prefix of what was shown. A write-behind command that fails fences its session scope: the writer skips that scope's later commands, the next exchange save on the broker's handle returns `WriteBehindFailure`, and the driver's per-step check (`history_failure_apply`) marks owner storage unavailable. A lock timeout at `BEGIN` fails the awaited commands of that batch and leaves the write-behind commands queued for the next attempt; at 256 queued write-behind commands `enqueue` waits for the writer, so nothing is dropped. The broker's own connection (`OrderedConnection`) waits for the work it queued before its next direct statement, which keeps its reads and writes ordered after the queued saves. The broker keeps that connection by design. A WAL reader on its own connection never waits for another session's commit, and the broker's wait covers only the saves its own session queued. A broker that borrowed the writer's store for each read would queue every session's reads behind every other session's disk sync, and would move the per-session lock and exchange cache that its store holds onto a store shared by the whole root.
+Restart steering fences unsent submission receipts before moving their input.
+The history transaction checks the queue revision, its control operation, and
+each selected row at its original position. It removes those rows and appends
+new steering to the parked exchange's verified source tail together. A failed
+append restores the queue transaction, while the retired receipt continues to
+fence the old dispatch attempt.
+The broker uses the retained parked exchange when its durable predecessor
+matches. Its timeline patch names the adopted inputs so staging can retire
+only their queue rows. A stale predecessor reloads the durable owner before
+attempting the same transaction.
+
+Task-start acceptance releases the original exchange's child wait in the same
+transaction that records the task-start event. Review-only acceptance releases
+the wait without adding a timeline row. A repeated receipt keeps the first
+event's owner, source boundary, and timestamp.
+
+Message records own their native item IDs, metadata, and ordered UTF-8 chunks.
+The exchange commits message admission and its turn address together with the
+history metadata. A live prose append writes one chunk and its stream summary.
+Classification and completion of an existing prose or reasoning
+item commit against its durable state, byte count, and append sequence. They
+wait for queued appends and preserve the chunks unless the provider supplies
+different final text. History reads reconstruct the display entries from the
+stored item role and visibility. The turn addresses streamed messages by
+provider item identity and keeps no current-message cursor.
+Native echoes commit their message, changed steering rows, and source splice
+in one transaction. A replacement submission can consume several retained
+rows without moving them. An early echo after a final response commits its
+exact follow-up marker in the same transaction. Acknowledgement commits the
+input and advances elapsed time before applying the change to the live record.
+It can append to the tail, insert before dispatched output, or replace an early
+echo's source link while preserving the native item and retiring its marker
+in the same transaction. An active child wait releases its exact header
+membership and occupancy in the input transaction, preserving other blockers.
+Readers reconstruct message bodies within the same SQLite snapshot as their
+exchange metadata. The indexed provider address
+includes the session, agent, invocation, and turn, so resolving an earlier
+event does not search embedded turn JSON.
+
+The history store keeps native item order separately from the
+exchange header and links each durable source node by identity. Tool
+admission records the commentary owner and group position chosen at that
+time. An ordinary message or tool start commits its turn item, source
+predecessor, and stream in one transaction. History reads reconstruct the
+source order before joining message bodies and tool metadata. Derived
+timeline rows use the resulting source order. An addressed source edit
+advances a revision that prepared rollback checks alongside the header.
+Child admission appends the parent delegation to that source chain and
+creates the child exchange and task in the same transaction.
+Instruction and skill reads validate the original durable turn and resume the
+committed source chain at the recorded predecessor. Once earlier stream writes
+settle, one transaction appends the read rows and advances the exchange's
+elapsed coordinate.
+
+A host file effect updates its callback record at the verified position in
+the exchange header. Appending checks the retained predecessor. A later
+native tool correlation fills the same callback's vacant item identity. The
+broker acknowledges the effect and releases its mutation reservation after the
+transaction commits. Completion-time effects also retain the staged provider
+checkpoint and paused clock without refreshing native history.
+
+Native checklist evidence commits against the original running turn and
+the prior checklist revision. A tool's first attribution commits the
+checklist and tool owner with the corresponding admission, metadata,
+or output write. The live owner publishes the checklist after persistence.
+Historical checklist evidence resolves the same turn address and updates
+its original entry while preserving the current session status.
+Tool descriptor, title, argument, and file-change evidence writes the
+original tool and its elapsed coordinate. Streamed arguments append at the
+committed byte offset. Argument-only changes update the retained native
+record without publishing a transcript revision.
+
+An admitted exchange compaction keeps its evidence in its original source
+row. Native updates resolve the row by thread and compaction identity
+within the session, preferring the named exchange when the event carries
+an invocation. Coalescing evidence updates the payload and source revision
+in one transaction. The first late observation that names an admitted
+turn appends at that exchange's durable source tail. The transaction
+links the new row and advances the tail without hydrating exchange
+history. Session compactions have an index over provider identity that
+preserves their admitted timeline row IDs. Detached recovery marks running
+exchange compactions unconfirmed at or after their observed start, preserving
+their source positions.
+
+While the foreground root runs, a compaction update owned by a finished
+exchange publishes its committed row through the retained timeline owner.
+The publication preserves the current session status. First admissions and
+incompatible projections use timeline reconciliation to establish their
+source position or status.
+
+The history header holds the order of commentary tools. The tool table owns
+their projections, native execution evidence, and background lifetime
+certificates. The history encoder borrows the header and these references.
+After admission, a tool lifecycle transition can commit its tool row and the
+exchange's occupancy clock in one transaction without encoding the header.
+Tool rows record their occupancy membership. The clock row holds the exchange
+clock, interval totals, and active counts. Readers join these records with
+non-tool blockers and keep the newest elapsed coordinate from the tool clock
+and message streams.
+For a late append on the primary session, the indexed owner supplies the
+committed byte count, character count, and SHA-256 checkpoint. The writer
+revalidates the certificate and offset before committing new chunks and the
+summary. A late completion uses the same address and the native completion
+reducer. It waits for queued output before committing the final tool record
+and closing its occupancy interval. An identical completion replay leaves
+the original result in place. A contradictory completion returns an error.
+Late descriptor, title, input, and change observations use the same addressed
+tool record. They preserve its output and update its occupancy only while the
+original background execution is still running.
+An authoritative output replacement waits for queued appends, replaces only
+the addressed tool's chunks and digest, and resets that tool's append cursor.
+For a live root or managed child, the writer checks the accepted byte count and
+digest of the previous output and commits the exchange's elapsed time with the
+replacement. The original turn and tool still determine whether output is accepted.
+The retained transcript clears the parsed output prefix and redraws the tool's
+expanded body. File changes retain their structural projection so replacement can
+refresh the rendered diff.
+These records belong to disposable state version 95.
+
+`HistoryWriter` (`storage/writer.rs`) owns one named thread per state root and commits on behalf of its callers, because a `FULL` commit waits on the disk and a caller that commits inline paces every task behind it by that disk. The thread drains its queue, runs each queued command in its own savepoint inside one transaction, and commits once, so a burst of writes shares one sync. An awaited command returns after its batch commits and receives its own error. A write-behind command returns a ticket at once. Streamed message, reasoning, and tool-output text is write-behind: the broker queues an addressed append for publication. A message append names its original provider item and local turn, byte offset, and append sequence. The writer rejects a gap or a conflicting replay and accepts an identical committed chunk. A crash or a shutdown that outruns its deadline therefore loses the queued tail of streamed text; the saved text stays a prefix of what was shown. A write-behind command that fails fences its session scope: the writer skips that scope's later commands, the next exchange save on the broker's handle returns `WriteBehindFailure`, and the driver's per-step check (`history_failure_apply`) marks owner storage unavailable. A lock timeout at `BEGIN` fails the awaited commands of that batch and leaves the write-behind commands queued for the next attempt; at 256 queued write-behind commands `enqueue` waits for the writer, so nothing is dropped. The broker's own connection (`OrderedConnection`) waits for the work it queued before its next direct statement, which keeps its reads and writes ordered after the queued saves. The broker keeps that connection by design. A WAL reader on its own connection never waits for another session's commit, and the broker's wait covers only the saves its own session queued. A broker that borrowed the writer's store for each read would queue every session's reads behind every other session's disk sync, and would move the per-session lock and exchange cache that its store holds onto a store shared by the whole root.
 
 Every other history owner borrows the writer's store instead of opening a handle. `HistoryWriter::lease` hands the store to the calling thread in queue order and the writer thread waits until the lease returns, so the holder's statements are ordered after everything queued before it; the command journal, the input journal, the question controller, and the publication outbox each take a lease per operation, and `HistoryWriter::lease_for` serves one-off writes. A lease stays on its thread and cannot cross an `await`, and a thread holds at most one, so code that runs another owner inside its own transaction (session deletion) keeps a connection of its own. `CommandJournal::append_core` uses `HistoryWriter::commit`, which joins the next batch and returns after that batch commits. `HistoryReader::current` (`storage/reader.rs`) waits for the write-behind queue and then lends a standing read-only handle from the root's pool, which closes with the last writer handle. Four direct opens remain, each marked with the reason at its `#[expect(clippy::disallowed_methods)]`: the broker's session-long store, Background preparation, session deletion, and history clearing.
 
@@ -395,6 +584,36 @@ A native user item confirms steering only when its submission identity belongs t
 
 ## Exchanges and cancellation
 
+Admission owns the staged exchange until foreground setup succeeds. The
+foreground driver then takes the exchange and its runtime together. Setup
+errors leave both with admission so failure handling can settle the same
+exchange.
+
+An exchange indexes turns by their original invocation. Each turn indexes native
+items and local message IDs. The exchange indexes source nodes, visible entry
+anchors, and admitted tools by their original turn and commentary owner. A
+message delta updates its text in place. A visibility or role change updates
+the entry at its anchor, preserving any activity the entry owns. A new tool
+validates its first event before the exchange admits its item and installs its
+commentary link. Later tool events update that execution and adjust the counters
+from its old and new state. Output alone changes neither the counters nor the
+commentary owner.
+
+The exchange indexes response candidates by source order. The newest
+candidate is available as an answer once every required complete check
+result precedes its source node. Check attachment resolves the original
+admission boundary against the stored nodes and finds the commentary
+owner at that position.
+
+Accounting indexes reports by turn and report ID, and groups correlated
+observations by model call. It stages the affected calls and validates the
+cumulative intervals whose predecessor changed before committing any
+measurements. Per-turn counters preserve unavailable categories and overflow.
+An ordered index maintains the answer totals after the latest unmeasured
+output, and the turn keeps its explicit duration total as reports arrive.
+Loading the exchange rebuilds these indexes from its durable reports and
+completions.
+
 Ctrl-I targets the observed root invocation, not the next available exchange.
 After collecting it, the native command continues the parked exchange named by
 its scope. The history transaction adopts selected unsent steers and removes
@@ -402,7 +621,15 @@ their queue entries together. Already recorded, unread steers keep their rows.
 One replacement request carries both groups in order. Uncertain delivery blocks
 the handoff. Active child work prevents the interrupt, and Ctrl-C can supersede it.
 
+The transfer validates the selected queue entries and prepares their new
+exchange rows before retiring unused send attempts. It stages those rows and
+queue removals in place. If the history transaction fails, it restores the
+removed queue entries at their prior positions and removes only the staged
+exchange rows and their index entries.
+
 `ExchangeNode` preserves the order of turn content, delegations, clarifications, steering, plan resolution, and artifact changes. The shared session execution engine owns each admitted invocation and retains native submission and collection independently of foreground result waiters. The shared native runner retains terminal evidence and completes provider collection before the authoritative `Turn.Completed` event. Harness then applies its host commit ticket. An RPC acceptance, a message completion, or an interruption acknowledgement cannot replace that event. A native command can have a longer lifetime than the foreground invocation that started it.
+
+The first provider compaction observation for a live exchange appends one source node against that exchange's current durable tail. Later observations edit the same node. The broker updates the live owner and publishes the row after the transaction commits. A validated terminal receipt includes running compactions on the same native thread in the completing exchange. When the provider cannot compact in the background, the terminal transaction records those compactions as unconfirmed alongside the turn, accounting, messages, and tools. A rejected receipt leaves every row intact. Providers that support background compaction continue to report the operation independently. Compactions owned by other exchanges or other threads keep their own lifecycle.
 
 The adapter marks a known running command with `ToolItemEvent::Backgrounded` before reporting normal foreground completion. `ToolStore` persists that lifetime on the original invocation and keeps the command running until its native completion arrives. Unmarked unfinished tools still settle as interrupted when the foreground turn ends. A turn ending in cancellation, interruption, or failure settles its running tools even when they were marked as background work, and a later completion cannot reopen a terminal result.
 
@@ -623,7 +850,7 @@ the restart.
 
 Collecting an exchange's native work installs an exchange fence in its `SessionExecution` (`collect_exchange`): the host stops scheduling attempts for that exchange, and a configuration replacement removes the fence only through `resume_exchange`, which proves the collection it names. A cancel can collect an exchange whose turn already completed natively, as `Ctrl-C` does when it reaches a turn that is still finalizing; natural completion then wins, the exchange stays complete, and a check result its turn started later continues it as a new foreground admission. The fence once outlived that collection, so the continuation's start retired its prepared submission and the turn failed as `provider_cancelled` with no cancellation in flight, which the editor reported as "provider execution cancelled". A prepared foreground reservation (`Driver::reserve_input` with `ReservationOrigin::PreparedForeground`) is the owner's admission of new work after the collected work settled, so it removes the fence once no attempt, reservation, or unfinished invocation of the exchange remains; while one does, the collection is still in progress and the fence refuses the new admission as well.
 
-An execution control fingerprints the execution record it decided on without the scan-owned `progress` (`control_fence_digest` in `broker/execution.rs`), because the foreground rescans progress every five seconds: a `plan_phase_done` request that waited for its turn to end was otherwise refused as "execution control changed before commit", which failed the turn and paused the task. The commit keeps the stored progress unless the control computed progress of its own. Collection also stops plan-execution progress scans. A scan is ordinary foreground work, and a collecting command keeps the effect gate closed until it ends, so a scan requested after collection began stayed staged while finalization waited for its result; Ctrl-C with a pending approval then waited for the 30-second collection deadline. `ForegroundTransaction::next` therefore yields no `PlanScan` while `collection` is set, and the step ignores a tick that was already selected. A plan question staged by a finalizing planning turn is settlement work, like a plan submission, so `ForegroundJob::disposition` classifies it as `Settlement` so it runs behind a closed effect gate instead of waiting out the command's deadline. When the reducer settles a turn while an observation or scan read during the settlement commit has started work, the driver drops effects that never started and joins the running ones, publishing any output they forward, before it reports the turn finished.
+An execution control fingerprints the execution record it decided on without the scan-owned `progress` (`control_fence_digest` in `broker/execution.rs`), because the foreground rescans progress every five seconds: a `plan_complete` request that waited for its turn to end was otherwise refused as "execution control changed before commit", which failed the turn and paused the task. The commit keeps the stored progress unless the control computed progress of its own. Collection also stops plan-execution progress scans. A scan is ordinary foreground work, and a collecting command keeps the effect gate closed until it ends, so a scan requested after collection began stayed staged while finalization waited for its result; Ctrl-C with a pending approval then waited for the 30-second collection deadline. `ForegroundTransaction::next` therefore yields no `PlanScan` while `collection` is set, and the step ignores a tick that was already selected. A plan question staged by a finalizing planning turn is settlement work, like a plan submission, so `ForegroundJob::disposition` classifies it as `Settlement` so it runs behind a closed effect gate instead of waiting out the command's deadline. When the reducer settles a turn while an observation or scan read during the settlement commit has started work, the driver drops effects that never started and joins the running ones, publishing any output they forward, before it reports the turn finished.
 
 Failure finalization settles every turn still `Running` as the exchange outcome after native cleanup joins (`Exchange::settle_running_turns`), because a terminal event that cleanup dropped will not arrive later; without that step the failure checkpoint rejected the exchange and left it finalizing. A Codex interrupt registered before `turn/start` is acknowledged waits for the acknowledgment, then interrupts the acknowledged turn.
 

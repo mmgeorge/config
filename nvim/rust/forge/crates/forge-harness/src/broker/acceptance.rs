@@ -90,9 +90,6 @@ impl BrokerObserver {
         if document.version != plan.document_version || current_digest != digest {
             return Err(TaskCommandFailure::PlanChanged);
         }
-        self.plan_file
-            .authoring_require_current(&self.session_id, &document)
-            .map_err(|_| TaskCommandFailure::PlanChanged)?;
         let changed: Result<_> = async {
             match &edit.request().change {
                 PlanEditChange::RenameEntity {
@@ -254,7 +251,7 @@ impl BrokerObserver {
             .or_else(|| {
                 current.and_then(|task| match &task.workflow {
                     WorkflowSnapshot::Plan { plan } => Some(plan.artifact.id.as_str()),
-                    WorkflowSnapshot::Execute { execution } => {
+                    WorkflowSnapshot::Implement { execution } => {
                         Some(execution.record.plan_id.as_str())
                     }
                     _ => None,
@@ -286,11 +283,11 @@ impl BrokerObserver {
             .as_ref()
             .map(crate::plan::ExchangeAnchor::capture);
         let mut task = current.map(Task::draft);
-        let executing=task.as_ref().is_some_and(|task| matches!(&task.workflow,WorkflowSnapshot::Execute { execution } if execution.record.plan_id==plan.id && execution.record.pending_revision_reason.is_some()));
+        let executing=task.as_ref().is_some_and(|task| matches!(&task.workflow,WorkflowSnapshot::Implement { execution } if execution.record.plan_id==plan.id && execution.record.pending_revision_reason.is_some()));
         if matches!(action, SessionAction::CancelPlan { .. }) {
             if executing {
                 let task = task.as_mut().unwrap();
-                let WorkflowSnapshot::Execute { execution } = &mut task.workflow else {
+                let WorkflowSnapshot::Implement { execution } = &mut task.workflow else {
                     unreachable!()
                 };
                 let prior = plan.clone();
@@ -336,7 +333,7 @@ impl BrokerObserver {
                 );
                 self.finish_review_execution(
                     task,
-                    &plan,
+                    PlanPrompt::execution(PlanExecutionPromptKind::Continue),
                     anchor.clone(),
                     "Plan revision rejected",
                     now_ms,
@@ -423,7 +420,7 @@ impl BrokerObserver {
                     plan.review = None;
                     if executing {
                         let task = task.as_mut().unwrap();
-                        let WorkflowSnapshot::Execute { execution } = &mut task.workflow else {
+                        let WorkflowSnapshot::Implement { execution } = &mut task.workflow else {
                             unreachable!()
                         };
                         execution.record.findings.push(format!(
@@ -434,7 +431,7 @@ impl BrokerObserver {
                         plan.state = PlanState::Revising;
                         self.finish_review_execution(
                             task,
-                            &plan,
+                            instruction,
                             anchor.clone(),
                             "Plan revision changes requested",
                             now_ms,
@@ -619,12 +616,12 @@ impl BrokerObserver {
     fn finish_review_execution(
         &self,
         task: &mut crate::task::TaskSnapshot,
-        plan: &PlanRecord,
+        instruction: forge_provider_api::forge::TurnInput,
         anchor: Option<crate::plan::ExchangeAnchor>,
         title: &str,
         now_ms: i64,
     ) -> Result<()> {
-        let crate::task::WorkflowSnapshot::Execute { execution } = &mut task.workflow else {
+        let crate::task::WorkflowSnapshot::Implement { execution } = &mut task.workflow else {
             anyhow::bail!("review no longer owns an execution task")
         };
         let resume = execution.record.resume_after_review;
@@ -632,64 +629,27 @@ impl BrokerObserver {
         if resume {
             execution.record.state = PlanExecutionState::Active;
         }
-        // The turn that submitted this revision is still running and carries on from the
-        // decision itself, so the decision keeps its execution generation, and with it the
-        // turn's observation authority, and queues no turn of its own.
-        if self.submitted_by_running_turn(plan)? {
-            if let Some(anchor) = anchor {
-                execution.record.append_lifecycle(
-                    anchor,
-                    now_ms,
-                    PlanExecutionLifecycleEvent::Phase {
-                        title: title.into(),
-                        phase: execution.record.phase,
-                        revision: execution.record.revision,
-                        state: execution.record.state,
-                    },
-                );
-            }
-            return Ok(());
-        }
         execution.record.generation += 1;
         let review_exchange = anchor.as_ref().map(|anchor| anchor.exchange_id.clone());
         if let Some(anchor) = anchor {
             execution.record.append_lifecycle(
                 anchor,
                 now_ms,
-                PlanExecutionLifecycleEvent::Phase {
+                PlanExecutionLifecycleEvent::Review {
                     title: title.into(),
-                    phase: execution.record.phase,
                     revision: execution.record.revision,
                     state: execution.record.state,
                 },
             );
         }
         if resume {
-            // The user's review edits were reported on the review decision itself.
-            let instruction = PlanPrompt::execution(PlanExecutionPromptKind::Continue);
-            task.request_entry(instruction, now_ms)?;
+            task.request_resume_entry(instruction, now_ms)?;
             task.entry
                 .as_mut()
                 .context("review entry is missing")?
                 .review_exchange = review_exchange;
         }
         Ok(())
-    }
-
-    /// Report whether the running turn submitted the plan's current revision.
-    fn submitted_by_running_turn(&self, plan: &PlanRecord) -> Result<bool> {
-        let store = crate::storage::HistoryReader::current(&self.data_root)?;
-        let Some(exchange) = store.latest_exchange(&self.session_id)? else {
-            return Ok(false);
-        };
-        if exchange.is_finished() {
-            return Ok(false);
-        }
-        let submission = format!("{}:artifact:{}", exchange.id, plan.model_revision);
-        Ok(exchange.node_list.iter().any(|node| {
-            matches!(node, crate::exchange::ExchangeNode::ArtifactChange { change }
-                if change.id == submission && change.revision_request)
-        }))
     }
 
     /// Require the reviewed design's baselines to describe the sources the plan applies to.
@@ -707,7 +667,7 @@ impl BrokerObserver {
             .active_task
             .as_ref()
             .and_then(|task| match &task.workflow {
-                crate::task::WorkflowSnapshot::Execute { execution }
+                crate::task::WorkflowSnapshot::Implement { execution }
                     if execution.record.plan_id == plan_id
                         && execution.record.pending_revision_reason.is_some() =>
                 {
@@ -811,7 +771,7 @@ impl BrokerObserver {
         // task holds them for the whole execution, across pauses and resumed entries.
         if validated.request.approval_mode.is_none()
             && let Some(recorded) = current.as_ref().and_then(|task| match &task.workflow {
-                crate::task::WorkflowSnapshot::Execute { execution }
+                crate::task::WorkflowSnapshot::Implement { execution }
                     if execution.record.plan_id == plan.id
                         && execution.record.pending_revision_reason.is_some() =>
                 {
@@ -925,8 +885,6 @@ impl BrokerObserver {
             );
         }
         let reviewed = self.capture_plan_review(&plan.id, &digest)?;
-        self.plan_file
-            .authoring_require_current(&self.session_id, &reviewed.document)?;
         if let Some(expected) = selection.saved_source_digest.as_deref() {
             anyhow::ensure!(
                 expected == reviewed.saved_digest,
@@ -1016,7 +974,7 @@ impl BrokerObserver {
         selection: &crate::task::command::ExecuteSelection,
         goal_max_turns: u32,
         now_ms: i64,
-    ) -> Result<(crate::task::Task, crate::storage::TaskEffects)> {
+    ) -> Result<(crate::task::Task, crate::storage::TaskEffects<'static>)> {
         let ExecutionCapture {
             session,
             mut plan,
@@ -1046,7 +1004,7 @@ impl BrokerObserver {
         // Preserve the accepted execution identity and its explicit pause policy when approving a revision.
         if feedback.is_none()
             && let Some(current) = session.active_task.as_ref()
-            && matches!(&current.workflow, crate::task::WorkflowSnapshot::Execute { execution }
+            && matches!(&current.workflow, crate::task::WorkflowSnapshot::Implement { execution }
                 if execution.record.plan_id == plan.id && execution.record.pending_revision_reason.is_some())
         {
             let mut effects = crate::storage::TaskEffects::default();
@@ -1067,7 +1025,7 @@ impl BrokerObserver {
                 now_ms,
             )?;
             let mut task = current.draft();
-            let crate::task::WorkflowSnapshot::Execute { execution } = &mut task.workflow else {
+            let crate::task::WorkflowSnapshot::Implement { execution } = &mut task.workflow else {
                 unreachable!()
             };
             plan.user_revision += 1;
@@ -1101,9 +1059,10 @@ impl BrokerObserver {
                 execution.record.approval_comments.push(comment.clone());
             }
             execution.record.progress = Default::default();
+            execution.record.findings.clear();
             self.finish_review_execution(
                 &mut task,
-                &plan,
+                PlanPrompt::accepted(plan.model_revision, plan.manual_changes.clone()),
                 anchor.clone(),
                 "Plan revision accepted",
                 now_ms,
@@ -1231,7 +1190,6 @@ impl BrokerObserver {
             baseline_checkpoint: None,
             state: PlanExecutionState::Active,
             implementation_report: None,
-            phase: crate::plan::PlanPhase::Implement,
             original_revision: plan.model_revision,
             revision: plan.model_revision,
             generation: 0,
@@ -1248,9 +1206,6 @@ impl BrokerObserver {
             lifecycle: Vec::new(),
             findings: Vec::new(),
             progress: Default::default(),
-            verification: Vec::new(),
-            verification_draft: None,
-            check_runs: Vec::new(),
             revision_history: Vec::new(),
             approval_comments: comment.into_iter().collect(),
             pending_revision_reason: None,
@@ -1258,12 +1213,11 @@ impl BrokerObserver {
             observed_source: Default::default(),
             observed_checkpoint: None,
             observed_document_version: reviewed.document.version,
-            observed_check: Default::default(),
             created_at_ms: now_ms,
             completed_at_ms: None,
         };
         // Accepting the plan is the review decision that reports the user's edits.
-        let instruction = PlanPrompt::accepted(plan.manual_changes.clone());
+        let instruction = PlanPrompt::accepted(plan.model_revision, plan.manual_changes.clone());
         let mut task = crate::task::TaskSnapshot::execute(
             plan.title.clone(),
             execution,
@@ -1279,7 +1233,7 @@ impl BrokerObserver {
             task.created_at_ms = planning_task.created_at_ms;
             task.observed_turn = planning_task.observed_turn.clone();
             if let crate::task::WorkflowSnapshot::Plan { plan: active } = &planning_task.workflow
-                && let crate::task::WorkflowSnapshot::Execute { execution } = &mut task.workflow
+                && let crate::task::WorkflowSnapshot::Implement { execution } = &mut task.workflow
             {
                 execution.continuation = active.artifact.generation.budget.clone();
                 if execution.continuation.turn_count >= execution.continuation.max_turn_count
@@ -1491,11 +1445,6 @@ mod tests {
         broker
             .task_controller
             .update(&mut broker.store, &task.permit(), 2, |task| {
-                let crate::task::WorkflowSnapshot::Execute { execution } = &mut task.workflow
-                else {
-                    anyhow::bail!("expected execution");
-                };
-                execution.record.phase = crate::plan::PlanPhase::Resolve;
                 task.entry.as_mut().unwrap().delivery = crate::task::TaskInputDelivery::Accepted;
                 Ok(())
             })?;
@@ -1514,139 +1463,6 @@ mod tests {
             plan,
             exchange,
         })
-    }
-
-    /// Enter Checking with a settled source turn, without starting a scan or a process.
-    async fn checking_execution() -> Result<ResolvingExecution> {
-        let mut fixture = resolving_execution(&[]).await?;
-        let broker = &mut fixture.broker;
-        let task = broker.task_controller.current()?.unwrap();
-        broker
-            .task_controller
-            .update(&mut broker.store, &task.permit(), 3, |task| {
-                let crate::task::WorkflowSnapshot::Execute { execution } = &mut task.workflow
-                else {
-                    anyhow::bail!("expected execution");
-                };
-                execution.record.phase = crate::plan::PlanPhase::Checking;
-                Ok(())
-            })?;
-        let task = broker.task_controller.current()?.unwrap();
-        assert!(broker.task_controller.reserve_checks(
-            &mut broker.store,
-            &task.permit(),
-            crate::task::TaskTurnId {
-                exchange_ordinal: 1,
-                turn_ordinal: 0
-            },
-            4,
-        )?);
-        broker.reconcile_timeline()?;
-        Ok(fixture)
-    }
-
-    /// Collect an empty configured gate after implementing the fixture's accepted declaration.
-    async fn prepared_check_finalization() -> Result<(
-        ResolvingExecution,
-        crate::broker::checks::TaskCheckFinalization,
-    )> {
-        let mut fixture = checking_execution().await?;
-        std::fs::create_dir_all(fixture._workspace.path().join("src"))?;
-        std::fs::write(
-            fixture._workspace.path().join("src/owner.rs"),
-            "/// Own application state.\npub struct Owner;\n",
-        )?;
-        let broker = &mut fixture.broker;
-        let (mut state, scan) = broker.begin_owned_task_checks()?;
-        let scan = scan.run().await?;
-        let run = broker.prepare_owned_task_check_run(&mut state, scan)?;
-        // The fixture has no configured commands or test adapters; this launches no processes.
-        let result = run.run().await?;
-        let scan = broker.prepare_task_check_postscan(&state)?.run().await?;
-        let finalization = broker.prepare_task_check_finalization(state, result, scan)?;
-        Ok((fixture, finalization))
-    }
-
-    /// Keep other writers excluded through report capture and the durable completion transition.
-    #[tokio::test]
-    async fn check_finalization_retains_repository_access_through_commit() -> Result<()> {
-        let (mut fixture, mut finalization) = prepared_check_finalization().await?;
-        let report = finalization.capture_report().await?;
-        assert!(
-            crate::checks::CheckReservation::acquire(
-                &(fixture._workspace.path()).join("harness-state"),
-                fixture._workspace.path(),
-                crate::checks::CheckPurpose::Prepare,
-            )
-            .is_err()
-        );
-        fixture
-            .broker
-            .commit_task_check_finalization(finalization, report)?;
-        let _writer = crate::checks::CheckReservation::acquire(
-            &(fixture._workspace.path()).join("harness-state"),
-            fixture._workspace.path(),
-            crate::checks::CheckPurpose::Prepare,
-        )?;
-        assert!(fixture.broker.task_controller.current()?.is_none());
-        Ok(())
-    }
-
-    /// A failed completion write releases read access without marking the execution complete.
-    #[tokio::test]
-    async fn check_finalization_write_failure_releases_repository_access() -> Result<()> {
-        let (mut fixture, mut finalization) = prepared_check_finalization().await?;
-        let report = finalization.capture_report().await?;
-        let database = crate::storage::test::raw_connection(fixture._data.path())?;
-        database.execute_batch(
-            "CREATE TRIGGER reject_check_completion BEFORE UPDATE ON session_record
-             BEGIN SELECT RAISE(ABORT,'completion fixture write failure'); END;",
-        )?;
-        let error = fixture
-            .broker
-            .commit_task_check_finalization(finalization, report)
-            .err()
-            .context("completion ignored its failed write")?;
-        assert!(format!("{error:#}").contains("completion fixture write failure"));
-        assert_eq!(
-            fixture.broker.current_execution()?.unwrap().phase,
-            crate::plan::PlanPhase::Checking
-        );
-        let _writer = crate::checks::CheckReservation::acquire(
-            &(fixture._workspace.path()).join("harness-state"),
-            fixture._workspace.path(),
-            crate::checks::CheckPurpose::Prepare,
-        )?;
-        Ok(())
-    }
-
-    /// Recheck configuration after report capture instead of publishing stale passing evidence.
-    #[tokio::test]
-    async fn check_finalization_rejects_configuration_changed_during_report() -> Result<()> {
-        let (mut fixture, mut finalization) = prepared_check_finalization().await?;
-        let report = finalization.capture_report().await?;
-        let path = fixture._workspace.path().join(".forge.json");
-        let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-        config["checks"].as_array_mut().context("expected check list")?.push(json!({
-            "name":"late-check","command":{"type":"custom","run":{"select":[{"type":"all","argv":["must-not-run"]}]}}
-        }));
-        std::fs::write(path, serde_json::to_vec(&config)?)?;
-        let error = fixture
-            .broker
-            .commit_task_check_finalization(finalization, report)
-            .err()
-            .context("completion accepted changed configuration")?;
-        assert!(error.to_string().contains("check configuration changed"));
-        assert_eq!(
-            fixture.broker.current_execution()?.unwrap().phase,
-            crate::plan::PlanPhase::Checking
-        );
-        let _writer = crate::checks::CheckReservation::acquire(
-            &(fixture._workspace.path()).join("harness-state"),
-            fixture._workspace.path(),
-            crate::checks::CheckPurpose::Prepare,
-        )?;
-        Ok(())
     }
 
     /// Require protected source evidence for ordinary goals and retain it through settlement.
@@ -1720,424 +1536,6 @@ mod tests {
         Ok(())
     }
 
-    /// Cancellation before the initial scan retains the admitted attempt in both histories.
-    #[tokio::test]
-    async fn check_admission_survives_cancellation_before_initial_scan() -> Result<()> {
-        use super::super::owned_task_checks::{
-            OwnedTaskCheckRun, TaskCheckEvent, TaskCheckProgress,
-        };
-
-        let mut fixture = checking_execution().await?;
-        let broker = &mut fixture.broker;
-        let (sink, mut stream) = super::super::publication::channel();
-        let publication = tokio::spawn(async move {
-            while stream.recv().await?.is_some() {}
-            Ok::<_, anyhow::Error>(())
-        });
-        let mut owner = OwnedTaskCheckRun::prepare(broker, sink)?.context("check owner missing")?;
-        let admitted = broker
-            .current_execution()?
-            .unwrap()
-            .check_runs
-            .pop()
-            .unwrap();
-        assert_eq!(admitted.state, crate::checks::CheckState::Running);
-        assert!(admitted.completed_at_ms.is_none());
-        assert!(
-            admitted
-                .commands
-                .iter()
-                .all(|command| command.started_at_ms.is_none())
-        );
-        let event = owner.next().await.context("admission event missing")??;
-        assert!(matches!(event, TaskCheckEvent::Admitted(_)));
-        owner.cancel()?;
-        assert!(matches!(
-            owner.update(broker, event)?,
-            TaskCheckProgress::Pending
-        ));
-        let event = owner.next().await.context("interruption event missing")??;
-        assert!(matches!(
-            owner.update(broker, event)?,
-            TaskCheckProgress::Finished { failure: None, .. }
-        ));
-        let retained = broker
-            .current_execution()?
-            .unwrap()
-            .check_runs
-            .pop()
-            .unwrap();
-        assert_eq!(retained.id, admitted.id);
-        assert_eq!(retained.state, crate::checks::CheckState::Interrupted);
-        assert!(retained.completed_at_ms.is_some());
-        assert!(
-            retained
-                .commands
-                .iter()
-                .all(|command| command.started_at_ms.is_none())
-        );
-        let history = broker.check_runner.history()?;
-        let published = history.iter().find(|run| run.id == admitted.id).unwrap();
-        assert_eq!(
-            serde_json::to_value(published)?,
-            serde_json::to_value(&retained)?
-        );
-        drop(owner);
-        publication.await??;
-        Ok(())
-    }
-
-    /// A changed definition cannot replace the inputs of an already admitted attempt.
-    #[tokio::test]
-    async fn check_admission_rejects_configuration_changed_during_initial_scan() -> Result<()> {
-        let mut fixture = checking_execution().await?;
-        let broker = &mut fixture.broker;
-        let (mut state, scan) = broker.begin_owned_task_checks()?;
-        let admitted = state.attempt().clone();
-        let scanned = scan.run().await?;
-        let path = fixture._workspace.path().join(".forge.json");
-        let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-        config["checks"].as_array_mut().context("expected check list")?.push(json!({
-            "name":"late-check","command":{"type":"custom","run":{"select":[{"type":"all","argv":["must-not-run"]}]}}
-        }));
-        std::fs::write(path, serde_json::to_vec(&config)?)?;
-        let error = match broker.prepare_owned_task_check_run(&mut state, scanned) {
-            Ok(_) => anyhow::bail!("changed configuration replaced admitted inputs"),
-            Err(error) => error,
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("cannot replace an admitted check attempt")
-        );
-        let retained = broker
-            .current_execution()?
-            .unwrap()
-            .check_runs
-            .pop()
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(&retained)?,
-            serde_json::to_value(&admitted)?
-        );
-        Ok(())
-    }
-
-    /// Recovery terminates a pre-scan attempt and pauses execution without losing its identity.
-    #[tokio::test]
-    async fn check_admission_survives_restart_before_initial_scan() -> Result<()> {
-        let mut fixture = checking_execution().await?;
-        let broker = &mut fixture.broker;
-        let (state, _scan) = broker.begin_owned_task_checks()?;
-        let admitted = state.attempt().clone();
-        broker
-            .store
-            .interrupt_detached_execution(&broker.session.id)?;
-        let execution = broker
-            .store
-            .load_plan_execution(&broker.current_execution()?.unwrap().id)?
-            .context("recovered execution missing")?;
-        assert_eq!(execution.state, crate::plan::PlanExecutionState::Paused);
-        let retained = execution.check_runs.last().unwrap();
-        assert_eq!(retained.id, admitted.id);
-        assert_eq!(retained.state, crate::checks::CheckState::Interrupted);
-        assert!(retained.completed_at_ms.is_some());
-        assert!(
-            retained
-                .commands
-                .iter()
-                .all(|command| command.started_at_ms.is_none())
-        );
-        assert!(!retained.lifecycle.is_empty());
-        let root = crate::storage::state::directory(fixture._data.path())
-            .join(&broker.session.id)
-            .join("checks");
-        let history = crate::checks::CheckSupervisor::saved_history(&root)?;
-        assert_eq!(
-            serde_json::to_value(&history[0])?,
-            serde_json::to_value(retained)?
-        );
-        Ok(())
-    }
-
-    /// A failed terminal history write cannot commit a successfully paused execution.
-    #[tokio::test]
-    async fn check_recovery_write_failure_rejects_restart_until_retry() -> Result<()> {
-        let mut fixture = checking_execution().await?;
-        let broker = &mut fixture.broker;
-        let (state, _scan) = broker.begin_owned_task_checks()?;
-        let root = crate::storage::state::directory(fixture._data.path())
-            .join(&broker.session.id)
-            .join("checks");
-        let directory = root.join(&state.attempt().id);
-        let obstruction = directory.join("record.tmp");
-        std::fs::create_dir_all(&obstruction)?;
-        let error = broker
-            .store
-            .interrupt_detached_execution(&broker.session.id)
-            .unwrap_err();
-        assert!(format!("{error:#}").contains("persist recovered check"));
-        assert!(error.chain().any(|cause| cause.is::<std::io::Error>()));
-        let execution = broker.current_execution()?.unwrap();
-        assert_eq!(execution.state, crate::plan::PlanExecutionState::Active);
-        assert_eq!(
-            execution.check_runs[0].state,
-            crate::checks::CheckState::Running
-        );
-        std::fs::remove_dir(&obstruction)?;
-        broker
-            .store
-            .interrupt_detached_execution(&broker.session.id)?;
-        let recovered = broker.current_execution()?.unwrap();
-        assert_eq!(recovered.state, crate::plan::PlanExecutionState::Paused);
-        assert_eq!(
-            recovered.check_runs[0].state,
-            crate::checks::CheckState::Interrupted
-        );
-        assert_eq!(
-            crate::checks::CheckSupervisor::saved_history(&root)?.len(),
-            1
-        );
-        Ok(())
-    }
-
-    /// A rollback after file publication can safely repeat recovery from the old admission.
-    #[tokio::test]
-    async fn check_recovery_retries_after_sql_commit_failure() -> Result<()> {
-        let mut fixture = checking_execution().await?;
-        let broker = &mut fixture.broker;
-        broker.begin_owned_task_checks()?;
-        let database = crate::storage::state::database(fixture._data.path());
-        let connection = rusqlite::Connection::open(&database)?;
-        connection.execute_batch("CREATE TRIGGER reject_recovery BEFORE UPDATE ON session_record BEGIN SELECT RAISE(FAIL, 'recovery fixture SQL failure'); END;")?;
-        drop(connection);
-        let error = broker
-            .store
-            .interrupt_detached_execution(&broker.session.id)
-            .unwrap_err();
-        assert!(format!("{error:#}").contains("recovery fixture SQL failure"));
-        assert_eq!(
-            broker.current_execution()?.unwrap().check_runs[0].state,
-            crate::checks::CheckState::Running
-        );
-        let root = crate::storage::state::directory(fixture._data.path())
-            .join(&broker.session.id)
-            .join("checks");
-        let history = crate::checks::CheckSupervisor::saved_history(&root)?;
-        assert_eq!(history[0].state, crate::checks::CheckState::Interrupted);
-        let connection = rusqlite::Connection::open(database)?;
-        connection.execute_batch("DROP TRIGGER reject_recovery;")?;
-        drop(connection);
-        broker
-            .store
-            .interrupt_detached_execution(&broker.session.id)?;
-        let execution = broker.current_execution()?.unwrap();
-        assert_eq!(execution.state, crate::plan::PlanExecutionState::Paused);
-        assert_eq!(
-            serde_json::to_value(&history[0])?,
-            serde_json::to_value(&execution.check_runs[0])?
-        );
-        Ok(())
-    }
-
-    /// Invalid referenced history blocks recovery without resetting the record or the task.
-    #[tokio::test]
-    async fn check_recovery_rejects_corrupt_and_mismatched_history() -> Result<()> {
-        let mut fixture = checking_execution().await?;
-        let broker = &mut fixture.broker;
-        let (state, _scan) = broker.begin_owned_task_checks()?;
-        broker.check_runner.publish(state.attempt(), None).await?;
-        let path = crate::storage::state::directory(fixture._data.path())
-            .join(&broker.session.id)
-            .join("checks")
-            .join(&state.attempt().id)
-            .join("record.json");
-        let original = std::fs::read(&path)?;
-        let document: serde_json::Value = serde_json::from_slice(&original)?;
-        let mut wrong_version = document.clone();
-        wrong_version["version"] = (document["version"].as_u64().unwrap() + 1).into();
-        let mut wrong_revision = document;
-        wrong_revision["run"]["revision"] = (state.attempt().revision + 1).into();
-        for (bytes, reason) in [
-            (b"malformed history".to_vec(), "decode check history"),
-            (serde_json::to_vec(&wrong_version)?, "incompatible version"),
-            (serde_json::to_vec(&wrong_revision)?, "does not match"),
-        ] {
-            std::fs::write(&path, &bytes)?;
-            let error = broker
-                .store
-                .interrupt_detached_execution(&broker.session.id)
-                .unwrap_err();
-            assert!(format!("{error:#}").contains(reason), "{error:#}");
-            assert_eq!(std::fs::read(&path)?, bytes);
-            assert_eq!(
-                broker.current_execution()?.unwrap().state,
-                crate::plan::PlanExecutionState::Active
-            );
-        }
-        std::fs::write(&path, original)?;
-        broker
-            .store
-            .interrupt_detached_execution(&broker.session.id)?;
-        assert_eq!(
-            broker.current_execution()?.unwrap().state,
-            crate::plan::PlanExecutionState::Paused
-        );
-        Ok(())
-    }
-
-    /// Expiring the admission budget before scanning leaves a failed attempt and its cause.
-    #[tokio::test(start_paused = true)]
-    async fn check_admission_timeout_before_initial_scan_retains_failure() -> Result<()> {
-        let mut fixture = checking_execution().await?;
-        let broker = &mut fixture.broker;
-        let (state, scan) = broker.begin_owned_task_checks()?;
-        let admitted = state.attempt().clone();
-        tokio::time::advance(crate::session::InputTimeout::default().duration()).await;
-        let error = match scan.run().await {
-            Ok(_) => anyhow::bail!("expired initial scan was admitted"),
-            Err(error) => error,
-        };
-        broker.prepare_task_check_postscan(&state)?.run().await?;
-        broker.prepare_owned_task_check_failure(&state, &error)?;
-        let execution = broker.current_execution()?.unwrap();
-        assert_eq!(execution.state, crate::plan::PlanExecutionState::Blocked);
-        let retained = execution.check_runs.last().unwrap();
-        assert_eq!(retained.id, admitted.id);
-        assert_eq!(retained.state, crate::checks::CheckState::Failed);
-        assert!(retained.completed_at_ms.is_some());
-        assert!(
-            retained
-                .commands
-                .iter()
-                .all(|command| command.started_at_ms.is_none())
-        );
-        assert!(
-            retained
-                .lifecycle
-                .iter()
-                .any(|event| event.text.contains(&error.to_string()))
-        );
-        Ok(())
-    }
-
-    /// The Verify report that `plan_edit` saves is the one reads and phase completion see.
-    ///
-    /// The draft was written only to the execution table, which the active task's copy of the
-    /// execution shadows, so every save reported success while reads and `plan_phase_done` kept
-    /// the template, and Verify could never complete.
-    #[tokio::test]
-    async fn verification_report_is_read_back_and_completes_verify() -> Result<()> {
-        verification_report_case(false).await
-    }
-
-    /// The same holds after a Resolve revision was submitted and accepted mid-execution.
-    #[tokio::test]
-    async fn verification_report_survives_an_accepted_resolve_revision() -> Result<()> {
-        verification_report_case(true).await
-    }
-
-    async fn verification_report_case(after_revision: bool) -> Result<()> {
-        let mut fixture = resolving_execution_with(&[], &["Run the game once."]).await?;
-        if after_revision {
-            let submitted = submit_execution_revision(&mut fixture, 2).await?;
-            fixture.broker.dispatch_session_command(
-                "session.plan.accept",
-                json!({"plan_id":fixture.plan.id,"digest":submitted.review_digest,"approval_mode":"ask"}),
-            )?;
-            assert_eq!(
-                fixture
-                    .broker
-                    .store
-                    .load_plan(&fixture.plan.id)?
-                    .unwrap()
-                    .state,
-                PlanState::Accepted
-            );
-        }
-        let broker = &mut fixture.broker;
-        let task = broker.task_controller.current()?.unwrap();
-        broker
-            .task_controller
-            .update(&mut broker.store, &task.permit(), 10, |task| {
-                let crate::task::WorkflowSnapshot::Execute { execution } = &mut task.workflow
-                else {
-                    anyhow::bail!("expected execution");
-                };
-                // Verify follows a passing gate for the accepted revision.
-                let passing: crate::checks::CheckRun = serde_json::from_value(json!({
-                    "id":"passing-gate","owner":{"kind":"session","session_id":"session"},
-                    "revision":execution.record.revision,"shell":"system","executable":null,
-                    "workspace":".","environment_digest":"test","started_at_ms":0,
-                    "completed_at_ms":1,"state":"passed",
-                    "progress":crate::plan::execution::SemanticProgress::default(),
-                    "workspace_identity":null,"workspace_digest":{},"commands":[]
-                }))?;
-                execution.record.check_runs.push(passing);
-                execution.record.phase = crate::plan::PlanPhase::Verify;
-                execution.record.generation += 1;
-                Ok(())
-            })?;
-        let report = crate::plan::verification_artifact::template(&["Run the game once.".into()])
-            .replace(
-                "1. pending []",
-                "1. blocked [] No display is available to run the game.",
-            );
-        let control = |broker: &HarnessBroker| -> Result<_> {
-            let task = broker.task_controller.current()?.unwrap();
-            let execution = broker.current_execution()?.unwrap();
-            Ok((execution, task.permit()))
-        };
-        let (execution, permit) = control(broker)?;
-        broker
-            .handle_execution_control(
-                &execution.id,
-                execution.generation,
-                &permit,
-                ExecutionOperation::VerificationDraft(report.clone()),
-                &mut fixture.exchange,
-            )
-            .await?;
-        let (execution, permit) = control(broker)?;
-        assert_eq!(
-            execution.verification_draft.as_deref(),
-            Some(report.as_str()),
-            "the execution the task owns holds the saved report"
-        );
-        let inspected = broker
-            .handle_execution_control(
-                &execution.id,
-                execution.generation,
-                &permit,
-                ExecutionOperation::Inspect,
-                &mut fixture.exchange,
-            )
-            .await?;
-        assert_eq!(inspected["verification_draft"], json!(report));
-        let evidence = broker
-            .prepare_execution_control(
-                &execution.id,
-                execution.generation,
-                &permit,
-                ExecutionOperation::Phase(crate::plan::execution::PlanPhaseDone {
-                    phase: crate::plan::PlanPhase::Verify,
-                    revision: execution.revision,
-                    summary: "Verified".into(),
-                    verification: None,
-                }),
-                &fixture.exchange,
-            )?
-            .run()
-            .await?;
-        let crate::broker::execution::ExecutionControlStage::Pending(pending) =
-            broker.apply_execution_control(evidence, &mut fixture.exchange)?
-        else {
-            anyhow::bail!("Verify completion with a saved report must be requested");
-        };
-        assert_eq!(pending.acknowledgement()["result"], "requested");
-        Ok(())
-    }
-
     /// A phase tool acknowledges a proposal without changing the live execution.
     #[tokio::test]
     async fn phase_completion_remains_pending_without_normal_native_completion() -> Result<()> {
@@ -2150,106 +1548,15 @@ mod tests {
         phase_completion_case(true).await
     }
 
-    /// A scan captured in Resolve can arrive after the phase request commits.
-    #[tokio::test]
-    async fn late_resolve_scan_preserves_checking_handoff() -> Result<()> {
-        let mut fixture = resolving_execution(&[]).await?;
-        let broker = &mut fixture.broker;
-        broker.trace.configure(crate::trace::LogLevel::Info)?;
-        let task = broker.task_controller.current()?.unwrap();
-        let execution = broker.current_execution()?.unwrap();
-        let address = crate::turn::test_support::address(&fixture.exchange, "resolve-turn");
-        let scope = address.scope.clone();
-        fixture
-            .exchange
-            .turn
-            .push(crate::turn::Turn::new("resolve".into(), address, 1));
-        let evidence = broker
-            .prepare_execution_control(
-                &execution.id,
-                execution.generation,
-                &task.permit(),
-                ExecutionOperation::Phase(crate::plan::execution::PlanPhaseDone {
-                    phase: crate::plan::PlanPhase::Resolve,
-                    revision: execution.revision,
-                    summary: "Ready for Checking".into(),
-                    verification: None,
-                }),
-                &fixture.exchange,
-            )?
-            .run()
-            .await?;
-        let crate::broker::execution::ExecutionControlStage::Pending(pending) =
-            broker.apply_execution_control(evidence, &mut fixture.exchange)?
-        else {
-            anyhow::bail!("phase completion did not request settlement");
-        };
-        broker
-            .store
-            .record_terminal_request(&broker.session.id, pending.request_id(), &pending)?;
-        let scan = broker.prepare_execution_scan(&execution.id)?.run().await;
-        fixture.exchange.turn.last_mut().unwrap().finish(
-            crate::turn::TurnOutcome::Completed {
-                stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-            },
-            5,
-        )?;
-        let checkpoint = broker.prepare_workspace_capture().run_reserved().await?;
-        broker.settle_execution_phase(*pending, &checkpoint, &mut fixture.exchange)?;
-        let before = broker.task_controller.current()?.unwrap();
-        assert_eq!(before.phase(), crate::task::TaskPhase::Check);
-        assert!(broker.commit_execution_scan(&scope, scan, None)?.is_none());
-        let after = broker.task_controller.current()?.unwrap();
-        assert_eq!(before.revision, after.revision);
-        assert_eq!(before.status(), after.status());
-        assert_eq!(after.phase(), crate::task::TaskPhase::Check);
-        broker.trace.flush()?;
-        let log = std::fs::read_to_string(broker.trace.session_status(&broker.session.id).path)?;
-        let records = log
-            .lines()
-            .map(serde_json::from_str::<Value>)
-            .collect::<serde_json::Result<Vec<_>>>()?;
-        let event = |name| -> Result<Value> {
-            let record = records
-                .iter()
-                .find(|r| r["event"] == name)
-                .context("missing execution diagnostic")?;
-            Ok(crate::trace::inspection_record(record)["payload"].clone())
-        };
-        let committed = event("execution.phase_committed")?;
-        let discarded = event("execution.scan.discarded")?;
-        assert_eq!(committed["operation"], "plan_phase_done");
-        assert_eq!(discarded["disposition"], "task_changed");
-        assert_eq!(discarded["turn_id"], scope.turn_id.as_str());
-        for payload in [&committed, &discarded] {
-            assert_eq!(payload["exchange_id"], fixture.exchange.id);
-            assert_eq!(payload["previous_phase"], "resolve");
-            assert_eq!(payload["current_phase"], "checking");
-            assert_eq!(payload["previous_revision"], task.revision.as_str());
-            assert_eq!(payload["current_revision"], after.revision.as_str());
-        }
-        Ok(())
-    }
-
     async fn phase_completion_case(changed: bool) -> Result<()> {
         let mut fixture = resolving_execution(&[]).await?;
+        std::fs::create_dir_all(fixture._workspace.path().join("src"))?;
+        std::fs::write(
+            fixture._workspace.path().join("src/owner.rs"),
+            "pub struct Owner;\nfn helper() {}\n",
+        )?;
         let address = crate::turn::test_support::address(&fixture.exchange, "phase-native-turn");
-        fixture
-            .exchange
-            .turn
-            .push(crate::turn::Turn::new("phase-turn".into(), address, 1));
         let broker = &mut fixture.broker;
-        let task = broker.task_controller.current()?.unwrap();
-        broker
-            .task_controller
-            .update(&mut broker.store, &task.permit(), 3, |task| {
-                let crate::task::WorkflowSnapshot::Execute { execution } = &mut task.workflow
-                else {
-                    anyhow::bail!("expected execution");
-                };
-                execution.record.phase = crate::plan::PlanPhase::Implement;
-                Ok(())
-            })?;
         let task = broker.task_controller.current()?.unwrap();
         let execution = broker.current_execution()?.unwrap();
         let evidence = broker
@@ -2257,24 +1564,23 @@ mod tests {
                 &execution.id,
                 execution.generation,
                 &task.permit(),
-                ExecutionOperation::Phase(crate::plan::execution::PlanPhaseDone {
-                    phase: crate::plan::PlanPhase::Implement,
-                    revision: execution.revision,
+                ExecutionOperation::Complete {
                     summary: "Implementation is ready".into(),
-                    verification: None,
-                }),
+                },
                 &fixture.exchange,
+                &address.scope,
             )?
             .run()
             .await?;
-        let crate::broker::execution::ExecutionControlStage::Pending(pending) =
+        let crate::broker::execution::ExecutionControlStage::Report(job) =
             broker.apply_execution_control(evidence, &mut fixture.exchange)?
         else {
-            anyhow::bail!("phase completion must remain pending");
+            anyhow::bail!("matched completion must capture a report");
         };
+        let pending = Box::new(broker.defer_execution_control_report(job.run().await?));
         assert_eq!(pending.acknowledgement()["result"], "requested");
         let current = broker.current_execution()?.unwrap();
-        assert_eq!(current.phase, crate::plan::PlanPhase::Implement);
+        assert_eq!(current.state, PlanExecutionState::Active);
         assert_eq!(current.generation, execution.generation);
         assert!(
             broker
@@ -2286,12 +1592,16 @@ mod tests {
                 .is_err()
         );
         assert_eq!(
-            broker.current_execution()?.unwrap().phase,
-            crate::plan::PlanPhase::Implement
+            broker.current_execution()?.unwrap().state,
+            PlanExecutionState::Active
         );
         broker
             .store
             .record_terminal_request(&broker.session.id, pending.request_id(), &pending)?;
+        fixture
+            .exchange
+            .turn
+            .push(crate::turn::Turn::new("phase-turn".into(), address, 1));
         fixture.exchange.turn.last_mut().unwrap().finish(
             crate::turn::TurnOutcome::Completed {
                 stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
@@ -2320,42 +1630,18 @@ mod tests {
                 result
                     .unwrap_err()
                     .to_string()
-                    .contains("workspace changed")
+                    .contains("Workspace changed")
             );
             assert_eq!(
-                broker.current_execution()?.unwrap().phase,
-                crate::plan::PlanPhase::Implement
+                broker.current_execution()?.unwrap().state,
+                PlanExecutionState::Active
             );
         } else {
-            result?;
-            assert_eq!(
-                broker.current_execution()?.unwrap().phase,
-                crate::plan::PlanPhase::Checking
-            );
-            let before = broker.task_controller.current()?.unwrap();
-            let reservation = before
-                .turn
-                .as_ref()
-                .unwrap()
-                .continuation
-                .as_ref()
-                .unwrap()
-                .id
-                .clone();
-            broker.settle_execution_phase(*pending, &checkpoint, &mut fixture.exchange)?;
-            let after = broker.task_controller.current()?.unwrap();
-            assert_eq!(
-                after
-                    .turn
-                    .as_ref()
-                    .unwrap()
-                    .continuation
-                    .as_ref()
-                    .unwrap()
-                    .id,
-                reservation
-            );
-            assert_eq!(after.revision, before.revision);
+            let committed = result?;
+            assert_eq!(committed["status"], "complete");
+            let replay =
+                broker.settle_execution_phase(*pending, &checkpoint, &mut fixture.exchange)?;
+            assert_eq!(replay["status"], "complete");
         }
         drop(checkpoint);
         let _writer = crate::checks::CheckReservation::acquire(
@@ -2385,20 +1671,10 @@ mod tests {
         document.version += 1;
         document.design.as_mut().unwrap().document.design =
             format!("Keep state in its owner, revision {revision}.");
-        broker
-            .handle_execution_control(
-                &execution.id,
-                execution.generation,
-                &task.permit(),
-                ExecutionOperation::Draft(Box::new(document.clone())),
-                exchange,
-            )
-            .await?;
-        let task = broker.task_controller.current()?.unwrap();
-        let execution = broker.current_execution()?.unwrap();
         let baseline = broker
             .plan_file
             .read_working_document(&broker.session.id, &plan.id)?;
+        let address = crate::turn::test_support::address(exchange, "amendment-native-turn");
         broker
             .handle_execution_control(
                 &execution.id,
@@ -2411,6 +1687,7 @@ mod tests {
                     resolution_remaining: crate::plan::resolution_deadline::LIMIT,
                 },
                 exchange,
+                &address.scope,
             )
             .await?;
         Ok(broker.store.load_plan(&plan.id)?.unwrap())
@@ -2427,7 +1704,6 @@ mod tests {
         let ResolvingExecution {
             broker,
             plan,
-            exchange,
             _workspace: workspace,
             ..
         } = &mut { execution_fixture };
@@ -2435,47 +1711,16 @@ mod tests {
             workspace.path().join("src/extra.rs"),
             "/// Help once.\nfn helper() {}\n/// Run the helper twice.\nfn run() {\n    helper();\n    helper();\n}\n",
         )?;
-        let mut document = broker
-            .plan_file
-            .read_working_document(&broker.session.id, &plan.id)?;
-        document.version += 1;
-        let design = document.design.as_mut().unwrap();
-        // A plan edit that captures a file removes the submitted structure, as this draft does.
-        design.parsed = None;
-        let (edited, edited_calls) = design.source(workspace.path(), "src/extra.rs")?;
-        design
-            .proposed_source
-            .insert("src/extra.rs".into(), edited.editable_text.clone());
-        design.baseline.insert("src/extra.rs".into(), edited);
-        design
-            .baseline_calls
-            .insert("src/extra.rs".into(), edited_calls);
-        let task = broker.task_controller.current()?.unwrap();
         let execution = broker.current_execution()?.unwrap();
-        broker
-            .handle_execution_control(
-                &execution.id,
-                execution.generation,
-                &task.permit(),
-                ExecutionOperation::Draft(Box::new(document)),
-                exchange,
-            )
-            .await?;
-
-        let saved = broker
-            .plan_file
-            .read_working_document(&broker.session.id, &plan.id)?;
-        let saved = saved.design.as_ref().unwrap();
-        let (expected, expected_calls) = saved.capture_baseline("src/extra.rs", checkpointed)?;
+        let scope = broker.amendment_scope(&execution)?;
+        scope.capture("src/extra.rs")?;
+        let (_, saved) = scope.snapshot()?;
+        let design = saved.design.unwrap();
+        let (expected, _) = design.capture_baseline("src/extra.rs", checkpointed)?;
+        assert_eq!(design.baseline["src/extra.rs"], expected);
         assert_eq!(
-            saved.baseline["src/extra.rs"], expected,
-            "the recaptured baseline describes the checkpointed source"
-        );
-        assert!(expected_calls.is_empty());
-        assert!(!saved.baseline_calls.contains_key("src/extra.rs"));
-        assert_ne!(
-            saved.proposed_source["src/extra.rs"], expected.editable_text,
-            "the proposal keeps the text the draft carried"
+            design.proposed_source["src/extra.rs"],
+            expected.editable_text
         );
         Ok(())
     }
@@ -2506,11 +1751,9 @@ pub fn owner() {}
         Ok(())
     }
 
-    /// Accepting the revision that the still-running Resolve turn submitted lets that turn carry
-    /// on: the execution keeps its generation and the turn its observation authority, and no
-    /// Continue turn is queued behind it, so the turn's own `plan_phase_done` can still settle.
+    /// Acceptance gives the revised contract to a fresh Implement turn and fences the submitter.
     #[tokio::test]
-    async fn accepting_the_running_turns_revision_keeps_its_authority() -> Result<()> {
+    async fn accepting_a_submitted_amendment_fences_the_old_turn() -> Result<()> {
         let mut execution_fixture = resolving_execution(&[]).await?;
         execution_fixture.exchange = serde_json::from_value(json!({
             "id":"resolve-exchange","session_id":execution_fixture.broker.session.id,
@@ -2541,16 +1784,24 @@ pub fn owner() {}
             PlanState::Accepted
         );
         let after = broker.task_controller.current()?.unwrap();
-        assert_eq!(after.observation_revision, before.observation_revision);
+        assert_ne!(after.revision, before.revision);
         let generation = |task: &crate::task::Task| match &task.workflow {
-            crate::task::WorkflowSnapshot::Execute { execution } => execution.record.generation,
+            crate::task::WorkflowSnapshot::Implement { execution } => execution.record.generation,
             _ => unreachable!(),
         };
-        assert_eq!(generation(&after), generation(&before));
-        assert_eq!(
-            after.entry.as_ref().map(|entry| entry.id.clone()),
-            before.entry.as_ref().map(|entry| entry.id.clone()),
-            "the decision queued a Continue turn"
+        assert!(generation(&after) > generation(&before));
+        assert_ne!(
+            after.entry.as_ref().map(|entry| &entry.id),
+            before.entry.as_ref().map(|entry| &entry.id)
+        );
+        assert!(
+            after
+                .entry
+                .as_ref()
+                .unwrap()
+                .instruction
+                .label()
+                .contains("accepted")
         );
         Ok(())
     }
@@ -2626,7 +1877,7 @@ pub fn owner() {}
         assert_eq!(submitted.state, PlanState::AwaitingReview);
         let waiting = broker.task_controller.current()?.unwrap();
         assert_eq!(waiting.status(), crate::task::TaskStatus::Waiting);
-        assert_eq!(waiting.phase(), crate::task::TaskPhase::Resolve);
+        assert_eq!(waiting.phase(), crate::task::TaskPhase::Implement);
         assert_eq!(waiting.next_action(), crate::task::TaskNextAction::Wait);
         assert!(!waiting.auto_accept_plan);
         let source = broker

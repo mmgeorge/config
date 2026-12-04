@@ -17,8 +17,8 @@ pub(crate) enum ReviewAnswerModel {
 /// Active execution clock and tool counts displayed by inline answer cards.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub(crate) struct CommentAnswerActivity {
-    elapsed_ms: u64,
-    running_since_ms: Option<i64>,
+    pub(super) elapsed_ms: u64,
+    pub(super) running_since_ms: Option<i64>,
     successful_tools: usize,
     total_tools: usize,
 }

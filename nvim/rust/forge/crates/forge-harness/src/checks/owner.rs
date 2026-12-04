@@ -5,7 +5,7 @@ use crate::{broker::publication::SessionUpdateSink, provider::InvocationScope};
 use forge_provider_api::control::ToolCallId;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::Arc,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -301,7 +301,12 @@ pub(crate) struct CheckOwnerCompletion {
 
 /// Share the current generation of tool admissions between delivery and response presentation.
 #[derive(Default)]
-pub(super) struct CheckResultSources(std::sync::Mutex<Option<Vec<(String, String)>>>);
+pub(super) struct CheckResultSources(std::sync::Mutex<Option<CheckResultSourceIndex>>);
+
+struct CheckResultSourceIndex {
+    generation: u64,
+    runs_by_exchange: BTreeMap<String, BTreeSet<String>>,
+}
 
 impl CheckSupervisor {
     /// Capture result dependencies before admitting an assistant message or its final role.
@@ -336,20 +341,22 @@ impl CheckSupervisor {
         &self,
         exchange: &crate::exchange::Exchange,
     ) -> anyhow::Result<Vec<String>> {
-        Ok(self
-            .result_sources(Some(&exchange.id))?
-            .into_iter()
-            .map(|(run, _)| run)
-            .filter(|run| {
-                !exchange
-                    .node_list
-                    .iter()
-                    .any(|node| node.reports_complete_check(run))
-            })
-            .collect())
+        self.read_result_sources(|source| {
+            source
+                .runs_by_exchange
+                .get(&exchange.id)
+                .into_iter()
+                .flatten()
+                .filter(|run| !exchange.has_complete_check_result(run))
+                .cloned()
+                .collect()
+        })
     }
 
-    fn result_sources(&self, exchange: Option<&str>) -> anyhow::Result<Vec<(String, String)>> {
+    fn read_result_sources<T>(
+        &self,
+        read: impl FnOnce(&CheckResultSourceIndex) -> T,
+    ) -> anyhow::Result<T> {
         let mut sources = self
             .result_sources
             .0
@@ -357,28 +364,40 @@ impl CheckSupervisor {
             .map_err(|_| anyhow::anyhow!("check result sources lock poisoned"))?;
         if sources.is_none() {
             let generation = result_generation(&self.root)?;
-            *sources = Some(
-                receipts(&self.root)?
-                    .into_iter()
-                    .filter_map(|receipt| {
-                        (matches!(receipt.state, CheckToolReceiptState::Admitted)
-                            && receipt.result_generation == generation)
-                            .then(|| {
-                                (
-                                    receipt.run_id,
-                                    receipt.scope.exchange_id.as_str().to_owned(),
-                                )
-                            })
-                    })
-                    .collect(),
-            );
+            let mut runs_by_exchange = BTreeMap::<String, BTreeSet<String>>::new();
+            for receipt in receipts(&self.root)? {
+                if matches!(receipt.state, CheckToolReceiptState::Admitted)
+                    && receipt.result_generation == generation
+                {
+                    runs_by_exchange
+                        .entry(receipt.scope.exchange_id.as_str().to_owned())
+                        .or_default()
+                        .insert(receipt.run_id);
+                }
+            }
+            *sources = Some(CheckResultSourceIndex { generation, runs_by_exchange });
         }
-        Ok(sources
-            .iter()
-            .flatten()
-            .filter(|(_, owner)| exchange.is_none_or(|id| id == owner))
-            .cloned()
-            .collect())
+        Ok(read(sources.as_ref().expect("loaded check result sources")))
+    }
+
+    /// Index a newly admitted receipt without rereading previous admissions.
+    fn retain_result_source(&self, receipt: &CheckToolReceipt) {
+        let mut sources = self
+            .result_sources
+            .0
+            .lock()
+            .expect("check result sources lock poisoned");
+        let Some(index) = sources.as_mut() else {
+            return;
+        };
+        if index.generation != receipt.result_generation {
+            *sources = None;
+            return;
+        }
+        index.runs_by_exchange
+            .entry(receipt.scope.exchange_id.as_str().to_owned())
+            .or_default()
+            .insert(receipt.run_id.clone());
     }
 
     fn invalidate_result_sources(&self) {
@@ -392,7 +411,13 @@ impl CheckSupervisor {
 
 impl CheckOwnerRuns {
     pub(crate) fn result_sources(&self) -> anyhow::Result<Vec<(String, String)>> {
-        self.runner.result_sources(None)
+        self.runner.read_result_sources(|source| {
+            source
+                .runs_by_exchange
+                .iter()
+                .flat_map(|(exchange, runs)| runs.iter().map(move |run| (run.clone(), exchange.clone())))
+                .collect()
+        })
     }
 
     /// Clear an inbox restored after Stop advanced its result generation.
@@ -561,7 +586,9 @@ impl CheckOwnerRuns {
         };
         receipt.state = CheckToolReceiptState::Admitted;
         let receipt_commit = write_receipt(&receipt_path, &receipt);
-        self.runner.invalidate_result_sources();
+        if receipt_commit.is_ok() {
+            self.runner.retain_result_source(&receipt);
+        }
         self.admitted.insert(key, (fingerprint, run_id.clone()));
         self.scopes.insert(run_id.clone(), (scope.clone(), purpose));
         let owned_id = run_id.clone();
@@ -736,11 +763,36 @@ mod tests {
             owner.result_sources()?,
             vec![("run".into(), "exchange".into())]
         );
+        let other = InvocationScope::new(crate::provider::ThreadOwner::root("session"), "other");
+        let other_call = ToolCallId::new("other-call")?;
+        let receipt = CheckToolReceipt {
+            scope: other.clone(),
+            call_id: other_call.clone(),
+            request: RunRequest::default(),
+            run_id: "other-run".into(),
+            state: CheckToolReceiptState::Admitted,
+            result_generation: 0,
+        };
+        write_receipt(&owner.receipt_path(&other, &other_call)?, &receipt)?;
+        owner.runner.retain_result_source(&receipt);
+        owner.runner.retain_result_source(&receipt);
+
+        let unreadable = owner.runner.root.join("owner-receipts").join("unrelated.json");
+        std::fs::write(&unreadable, b"invalid receipt")?;
+        for (exchange, expected) in [("exchange", "run"), ("other", "other-run")] {
+            let exchange = crate::storage::test::running_exchange(exchange);
+            assert_eq!(owner.runner.pending_exchange_checks(&exchange)?, [expected.to_owned()]);
+        }
+        assert_eq!(owner.result_sources()?, [
+            ("run".to_owned(), "exchange".to_owned()),
+            ("other-run".to_owned(), "other".to_owned()),
+        ]);
+        std::fs::remove_file(unreadable)?;
         assert!(retired_runs(&owner.runner.root)?.is_empty());
         owner.retire_results()?;
         assert!(owner.result_sources()?.is_empty());
         // The Stop retired the run, so the check tools can tell the model not to wait for it.
-        assert_eq!(retired_runs(&owner.runner.root)?, vec!["run".to_owned()]);
+        assert_eq!(retired_runs(&owner.runner.root)?, ["other-run", "run"]);
         Ok(())
     }
 

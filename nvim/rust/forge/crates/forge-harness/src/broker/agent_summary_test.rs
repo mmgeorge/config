@@ -21,7 +21,7 @@ fn agent_summary_reads_the_child_exchange_clock_and_tool_tally() -> Result<()> {
     assert_eq!(entry["running_since_ms"], json!(30));
     assert_eq!(entry["tool_label"], json!("2/3 tools · (1 denied)"));
 
-    let mut settled = running.clone();
+    let mut settled = running;
     settled.finish(crate::exchange::ExchangeOutcome::Cancelled, 10_017)?;
     let summary = agent_summaries(std::slice::from_ref(&agent), std::slice::from_ref(&settled));
     let entry = summary

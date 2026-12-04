@@ -363,25 +363,17 @@ impl HarnessService {
             } => {
                 let capture_started = Instant::now();
                 let admission = controller.plan_review.admit(document.clone())?;
-                let mut source = if let Some(source) = controller
-                    .revision_review
-                    .capture(plan_id, digest, *revision)
-                    .await?
-                {
+                let mut source = if let Some(revision) = revision {
+                    let source = controller
+                        .observer
+                        .capture_plan_revision(plan_id, *revision)?;
+                    ensure!(
+                        crate::plan::digest(&serde_json::to_vec(&source.document)?) == *digest,
+                        "plan revision changed before opening"
+                    );
                     source
                 } else {
-                    if let Some(revision) = revision {
-                        let source = controller
-                            .observer
-                            .capture_plan_revision(plan_id, *revision)?;
-                        ensure!(
-                            crate::plan::digest(&serde_json::to_vec(&source.document)?) == *digest,
-                            "plan revision changed before opening"
-                        );
-                        source
-                    } else {
-                        controller.observer.capture_plan_review(plan_id, digest)?
-                    }
+                    controller.observer.capture_plan_review(plan_id, digest)?
                 };
                 if source.document.design.is_some() {
                     let trace = registry.runtime.trace();
@@ -1511,7 +1503,6 @@ struct SessionController {
     plan_review: Arc<crate::plan::review_document::PlanReviewStore>,
     /// Serialize lookup, fork creation, and answer turns within each saved annotation chain.
     review_answer_lane: Mutex<HashMap<uuid::Uuid, Arc<Mutex<()>>>>,
-    revision_review: Arc<crate::plan::revision_review::RevisionReview>,
     broker: Arc<Mutex<HarnessBroker>>,
     exchange_owner: crate::exchange::ExchangeOwner,
     exchange_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -1670,7 +1661,6 @@ impl SessionController {
             session_event_task: Mutex::new(None),
             plan_review: Arc::clone(&broker.plan_review),
             review_answer_lane: Mutex::default(),
-            revision_review: Arc::clone(&broker.revision_review),
             presentation: broker.presentation(),
             cancellation: broker.turn_cancellation(),
             provider: Arc::new(std::sync::RwLock::new(broker.provider_handle())),

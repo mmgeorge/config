@@ -1248,7 +1248,7 @@ impl TaskCommandRun {
             TaskCommand::SetAutoAccept(_) => {
                 if !matches!(
                     current.kind(),
-                    crate::task::TaskKind::Plan | crate::task::TaskKind::Execute
+                    crate::task::TaskKind::Plan | crate::task::TaskKind::Implement
                 ) {
                     return Err(rejected(TaskCommandFailure::InvalidPolicyTask));
                 }
@@ -1489,7 +1489,6 @@ impl TaskCommandRun {
                             | crate::task::TaskChange::Pause
                             | crate::task::TaskChange::Resume
                             | crate::task::TaskChange::ResumeWithEntry(_)
-                            | crate::task::TaskChange::ResumeWithChecks(_)
                             | crate::task::TaskChange::Clear => {
                                 return Err(TaskCommandFailure::PreparationUnavailable);
                             }
@@ -1965,7 +1964,7 @@ pub(super) struct TaskInputStart {
 fn task_owns_plan(current: Option<&crate::task::Task>, source: &PlanSelection) -> bool {
     current.is_some_and(|task| match &task.workflow {
         crate::task::WorkflowSnapshot::Plan { plan } => plan.artifact.id == source.id().as_str(),
-        crate::task::WorkflowSnapshot::Execute { execution } => {
+        crate::task::WorkflowSnapshot::Implement { execution } => {
             execution.record.plan_id == source.id().as_str()
         }
         crate::task::WorkflowSnapshot::Goal { .. } => false,
@@ -2187,7 +2186,7 @@ fn prepare_workflow_continuation(
                     exchange.check_setup = Some(crate::checks::CheckSetupState::Reviewed);
                 }
                 exchange.set_awaiting_input(false);
-                for node in &mut exchange.node_list {
+                exchange.node_list.visit_mut(|node| {
                     if let crate::exchange::ExchangeNode::QuestionPresented {
                         question, answer, ..
                     } = node
@@ -2195,7 +2194,7 @@ fn prepare_workflow_continuation(
                     {
                         *answer = Some(feedback.clone());
                     }
-                }
+                });
                 exchange
                     .append_question_input(
                         crate::exchange::InputIntent::Answer,

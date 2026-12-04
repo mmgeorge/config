@@ -70,14 +70,24 @@ impl ControlToolInvocation {
             {
                 crate::task::TaskKind::Plan
             }
-            crate::provider::PromptMode::ExecutePlan if scoped => crate::task::TaskKind::Execute,
+            crate::provider::PromptMode::ExecutePlan if scoped => crate::task::TaskKind::Implement,
             _ => return Ok(()),
         };
         let captured =
             anyhow::Context::context(turn_permit, "task control has no admitted turn permit")?;
+        if kind == crate::task::TaskKind::Implement
+            && self.name == "plan_complete"
+            && controller.current()?.is_some_and(|task| {
+                &task.id == captured.task_id()
+                    && matches!(&task.workflow, crate::task::WorkflowSnapshot::Implement { execution }
+                        if execution.record.pending_revision_reason.is_some())
+            })
+        {
+            anyhow::bail!("review_pending: the submitted amendment awaits a decision");
+        }
         // Reads change nothing, so an execution discussion reads its plan while the execution
         // is paused or blocked; only the task identity and revision must still match.
-        let current = if kind == crate::task::TaskKind::Execute
+        let current = if kind == crate::task::TaskKind::Implement
             && matches!(self.name.as_str(), "plan_read" | "plan_status")
         {
             captured.validate(controller.current()?.as_ref())?;

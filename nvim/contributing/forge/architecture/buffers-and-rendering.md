@@ -14,9 +14,53 @@ An external buffer wipe revokes the replica, while an ordinary close removes its
 
 ## Atomic publication
 
+Snapshot validation borrows the incoming block sequence and checks the same
+identity, range, and fold invariants as a sequence edit. Streamed prose and tool
+output use the current steering and unfolded-response state until a timeline
+operation changes the exchanges that own it.
+
+Timeline insert and replace operations identify the entry in the current
+revision. Transcript projection borrows that entry from the presentation owner
+before publishing buffer edits. Message revisions use the existing block
+identity for text changes. A visibility or role transition reprojects the
+containing transcript entry, using the selected child exchange as its source
+when a child transcript is open.
+
+For a tool lifecycle update in an existing conversation section, the transcript
+finds the tool's source node between the indexed follow-up boundaries. When
+the retained group and its fold still belong to that section, it updates the
+tool row, the group heading, and the section heading. The section's tool tally
+and occupied intervals change with the call. A change that adds outcome rows or
+moves a fold uses entry projection.
+
+An adjacent call at the active section's source tail can extend its existing
+Tools group. The transcript inserts the call after the preceding tool's fold,
+updates the group and section headings, and extends the enclosing folds that
+end at that position.
+
+A vacant response slot can accept the active section's first visible answer.
+The host records the slot during projection and checks the source tail,
+section identity, and owning turn before appending the response block.
+Question and result dependencies, a prior answer, or a fold that changes when
+an answer appears require entry projection.
+
+A buffer text snapshot shares immutable packed row pages. Replacing a tail
+retains the prefix pages and builds only the changed rows. For a stable block
+identity, the patch generator skips shared pages while finding the changed
+span. The wire format still carries ordered rows, independent of the host's
+page boundaries.
+
+The transcript uses the timeline's root and managed-agent indexes to resolve
+the exchange behind its speed label. A child transcript reads only the
+exchanges indexed for its selected run.
+
 Updates validate source identities, ranges, and revisions before publication. `forge.cooperative` prepares large updates in slices of about four milliseconds or 1024 work units, keeping the committed frame visible and cursor movement available. Each resume checks the document owner, host generation, buffer validity, and changedtick. A completed update then publishes text, metadata, node ranges, and view restoration in one non-yielding callback.
 
-Three rules keep a publication's cost proportional to what changed. The host emits one text edit per changed block when a replacement keeps its block identities, so two distant changes never replace the rows between them. `apply_text_edits` diffs a multi-row edit against the buffer and writes only the differing row runs, because Neovim charges Tree-sitter and extmark bookkeeping for every replaced row. A sync that carries several patches commits each patch atomically and yields between them, so a backlog costs frames and a withdrawn backlog rests at the last complete revision.
+The host emits one text edit per changed block when a replacement keeps its block identities, so two distant changes never replace the rows between them. A growing message row keeps immutable fragments in the document. When the displayed block shares the append's exact base, the patch carries the new bytes and the previous row's byte length. The replica validates that length before appending with `nvim_buf_set_text`. Readers that need a complete row materialize it on demand, and a collapsed preview reads only its visible prefix. `apply_text_edits` diffs a multi-row replacement against the buffer and writes only the differing row runs, because Neovim charges Tree-sitter and extmark bookkeeping for every replaced row. A sync that carries several patches commits each patch atomically and yields between them, so a backlog costs frames and a withdrawn backlog rests at the last complete revision.
+
+When a text edit keeps a block's row count and presentation metadata, the host
+sends only the text edit. The replica reuses that block's metadata and
+revalidates its boundaries against the updated rows.
 
 The transcript's Tree-sitter highlighter uses the installed Markdown highlight query with its `conceal_lines` directives removed (`render/harness/markdown.lua`). A highlighter whose query hides whole lines answers each visible row's concealment by parsing synchronously inside the buffer edit, which made every transcript edit wait on Tree-sitter. render-markdown hides fence rows itself.
 
@@ -35,6 +79,55 @@ prompt at the top otherwise. Both decisions use current focus and geometry, neve
 a saved cursor or viewport. See [Timeline](timeline.md#transcript-window-and-pickers).
 
 A displayed transcript synchronizes on every `document_changed` wake, with one request in flight and one trailing refresh for wakes that arrive mid-update. The host's 16 ms output window ([Timeline](timeline.md)) is the only pacer of streamed text; an editor timer only added latency, and on Windows `vim.defer_fn` rounds a sub-tick delay up to the 15.6 ms system tick, so a nominal 17 ms wait measured about 31 ms. A transcript that no window of the current tab page shows synchronizes once a second instead, which keeps it inside the host's retained patch history without spending the displayed session's main-loop time. `TabEnter` or `BufWinEnter` synchronizes it at once, and so does any wake that arrives once it is displayed. A composer text edit notifies the composer geometry observer only when it changes the composer height, and the winbar and tabline are rewritten only when their text differs. Closing the view cancels its timer, and host replacement cancels preparation before publication.
+
+The live transcript retains completed rows when Markdown preserves the source
+text. Appends to headings, emphasis, tables, and ordinary code fences update
+the trailing rows while the editor highlights the Markdown. A source-preserving
+inline math tail keeps a split LaTeX delimiter across appends. Completing an
+expression on that physical row normalizes from its retained opener and
+shares the authored prefix. Expressions contained entirely in the new
+fragment use a byte-offset append. A flat response with unresolved references records their earliest
+paragraph and first definitions during the Markdown parse. When a certified
+new definition arrives, the host reparses from the first affected paragraph
+and keeps the earlier rows and link actions. The suffix renderer supplies
+definitions from the retained prefix, checks for conflicting aliases and
+proves that both parses have sufficient reference expansion budget. It uses
+the original source offsets for target identities. After publication, the
+dependency index replaces candidates from the parsed suffix and keeps older
+candidates and definitions for later appends. Other reference environments,
+source excerpts, and math whose dependencies can cross rows use full
+message projection.
+A plain final paragraph after a sealed blank line also streams past
+completed inline links. The host verifies that the paragraph preserves its
+source and that every target and capture ends before it. Safe appends keep
+the earlier actions and text pages in place.
+The parser can also certify a single final paragraph with ordinary text
+after a link, bracket, or entity. Delimiter-free appends extend the same
+physical row, keep earlier link actions, and advance any retained reference
+candidates. A new delimiter or line returns to Markdown parsing.
+Structured appends can reparse from a top-level block that follows a sealed
+paragraph or heading and a blank line. The host advances that boundary as
+later blocks seal and uses absolute source offsets for new link targets.
+Earlier rows and actions stay in place. This path requires source-preserving
+normalization and a parse without global reference or footnote definitions.
+A plain table keeps the same host rows when its delimiter arrives. If a
+top-level header contains link syntax, table cell boundaries can change the
+links the host recognizes. The host retains the header's source boundary
+and reparses it with the delimiter, preserving the earlier paragraphs and
+their actions.
+The renderer can also retain an open, top-level literal fence with a stable
+source prefix. Its tail tracks indentation and delimiter runs across
+appends so code containing link or math punctuation stays literal. A
+possible closing fence hands the message back to full projection.
+Stable-block patches share complete changed row pages with their source and
+copy only selections that cut through a page. A loaded message preview
+refreshes from its own fold when the fold remains present, leaving sibling
+blocks in the same exchange in place.
+The three-display-row fold preview reuses a proven boundary across appends.
+Unicode measurements read progressively larger UTF-8 prefixes of a
+fragmented row until a completed word or grapheme establishes the cutoff.
+An unfinished word whose width decides prewrap still needs an exact
+measurement. A proved cutoff survives later bytes on that row.
 
 ## Editable regions
 

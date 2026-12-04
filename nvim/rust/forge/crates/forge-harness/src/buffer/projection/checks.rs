@@ -2238,7 +2238,7 @@ mod tests {
             "progress":crate::plan::execution::SemanticProgress::default(),
             "workspace_identity":null,"workspace_digest":{},"commands":[]
         }))?;
-        exchange.record_check(run)
+        exchange.record_check(run).map(drop)
     }
 
     fn rows_of(exchange: crate::exchange::Exchange) -> Result<Vec<String>> {

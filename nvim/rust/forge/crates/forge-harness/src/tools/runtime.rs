@@ -359,7 +359,6 @@ impl ControlToolRuntime {
                 "Native child context does not authorize parent workflow controls.".into(),
             ));
         }
-        self.adopt_execution_review()?;
         self.context.task_permit = self.context.current_task_permit()?;
         if let Some(authority) = super::TaskAuthority::capture(&self.context) {
             authority.validate_scope()?;
@@ -428,7 +427,6 @@ impl ControlToolRuntime {
             );
         }
         self.ensure_submission_active()?;
-        self.adopt_execution_review()?;
         self.context.task_permit = self.context.current_task_permit()?;
         if let Some(authority) = super::TaskAuthority::capture(&self.context) {
             authority.validate_scope()?;
@@ -468,13 +466,6 @@ impl ControlToolRuntime {
         {
             authority.admit_mutation()?;
         }
-        if let Some(execution) = &self.context.execution {
-            match invocation.name.as_str() {
-                "plan_edit" => execution.require_edit_phase()?,
-                "plan_submit" => execution.require_revision_phase()?,
-                _ => {}
-            }
-        }
         match invocation.name.as_str() {
             name if super::agents::is_tool(name) => {
                 super::agents::execute(self, invocation, output).await
@@ -508,29 +499,6 @@ impl ControlToolRuntime {
         }
     }
 
-    /// Continue under this invocation's own revision submission and its review decision.
-    ///
-    /// Both renew the task; the invocation adopts the renewal and the execution generation, so
-    /// its plan reads keep working while the revision awaits review and its later plan tools,
-    /// including phase completion, stay admitted after the decision.
-    fn adopt_execution_review(&mut self) -> Result<()> {
-        let Some(progress) = self.context.task_authority_progress.clone() else {
-            return Ok(());
-        };
-        if let Some(controller) = &self.context.task_controller {
-            progress.adopt_execution_review(controller)?;
-        }
-        if let Some(execution) = self.context.execution.as_mut()
-            && let Some(generation) =
-                progress.adopted_execution_generation(&execution.execution_id)?
-        {
-            execution.task_permit = progress.permit()?;
-            execution.generation = generation;
-        }
-        Ok(())
-    }
-
-    /// Reject callbacks whose submission was cancelled before host execution.
     fn ensure_submission_active(&self) -> Result<()> {
         if self
             .context
@@ -553,14 +521,19 @@ impl ControlToolRuntime {
         crate::tools::error::ensure!(
             matches!(
                 self.context.plan_state,
-                Some(PlanState::Generating | PlanState::Revising | PlanState::AwaitingReview)
+                Some(
+                    PlanState::Accepted
+                        | PlanState::Generating
+                        | PlanState::Revising
+                        | PlanState::AwaitingReview
+                )
             ),
             "plan submission requires a draft or reviewable plan"
         );
         Ok(())
     }
 
-    /// Admit a plan change: any Plan task, or an Execute task whose execution is running.
+    /// Admit an editable Plan draft or a running Implement task.
     pub(super) fn require_plan_mutation(&self) -> Result<()> {
         if self.context.mode == PromptMode::ExecutePlan {
             return self.require_running_execution();
@@ -570,23 +543,23 @@ impl ControlToolRuntime {
 
     /// Admit execution controls only while the dispatched execution runs.
     ///
-    /// An execution discussion carries the Execute task even while its execution is paused,
+    /// An implementation discussion carries the Implement task even while it is paused,
     /// blocked, or waiting for its first turn; reads stay available, and this refusal names
     /// the state and the user's way out instead of a mode the model cannot see.
     pub(super) fn require_running_execution(&self) -> Result<()> {
         crate::tools::error::ensure!(
             self.context.mode == PromptMode::ExecutePlan,
-            "execution controls require an Execute task; no accepted plan is executing"
+            "plan controls require an active Implement task"
         );
         crate::tools::error::ensure!(
             self.context.execution.is_some(),
-            "the Execute task is not running (paused, blocked, or not yet started), so plan edits, revision submissions, and phase completion are refused. Plan reads still work. Tell the user; /task resume continues the execution"
+            "the Implement task is not running. Use /task resume to continue a paused or blocked task"
         );
         let awaiting_review = match &self.context.task_controller {
             Some(controller) => controller.current()?.is_some_and(|task| {
                 matches!(
                     &task.workflow,
-                    crate::task::WorkflowSnapshot::Execute { execution }
+                    crate::task::WorkflowSnapshot::Implement { execution }
                         if execution.record.pending_revision_reason.is_some()
                 )
             }),
@@ -594,7 +567,7 @@ impl ControlToolRuntime {
         };
         crate::tools::error::ensure!(
             !awaiting_review,
-            "the submitted plan revision awaits the user's review, so plan edits, another submission, and phase completion wait for the decision. Plan reads still work"
+            "review_pending: the submitted amendment awaits a decision"
         );
         Ok(())
     }
@@ -603,7 +576,7 @@ impl ControlToolRuntime {
         if self.context.mode == PromptMode::ExecutePlan {
             crate::tools::error::ensure!(
                 self.plan_document.is_some(),
-                "the Execute task has no plan document to read"
+                "the Implement task has no plan document to read"
             );
             return Ok(());
         }
@@ -612,7 +585,7 @@ impl ControlToolRuntime {
                 self.context.mode,
                 PromptMode::Plan | PromptMode::PlanDiscussion
             ),
-            "plan controls require a Plan or Execute task; no plan is active in this turn"
+            "plan controls require a Plan or Implement task; no plan is active in this turn"
         );
         crate::tools::error::ensure!(
             matches!(
@@ -728,7 +701,7 @@ mod test {
                 .get("authoring_snapshot")
                 .is_none()
         );
-        assert!(submit.input_schema["properties"].get("reason").is_none());
+        assert!(submit.input_schema["properties"].get("reason").is_some());
         let failed_submit = ControlToolInvocation {
             call_id: None,
             name: "plan_submit".into(),
@@ -970,384 +943,6 @@ mod test {
         );
     }
 
-    #[tokio::test]
-    async fn uncaptured_reads_guard_first_edits_and_preserve_broker_replay_identity() {
-        let mut context = planning_context();
-        let workspace = context.workspace_root.clone().unwrap();
-        std::fs::write(workspace.join("Foo.rs"), "pub struct Foo;\n").unwrap();
-        context.plan_document.as_mut().unwrap().design =
-            Some(crate::plan::DeclarationDesign::open(&workspace).unwrap());
-        let initial = context.plan_document.clone().unwrap();
-        let mut runtime = ControlToolRuntime::new(context);
-        let read = ControlToolInvocation {
-            call_id: None,
-            task_permit: None,
-            name: "plan_read".into(),
-            arguments: json!({"plan_id":"plan","path":"Foo.rs"}),
-        };
-        let inspected = runtime.invoke(read.clone()).await.unwrap();
-        assert!(inspected.message.contains("Source digest:"));
-        assert_eq!(runtime.plan_document(), Some(&initial));
-        let edit = ControlToolInvocation {
-            call_id: None,
-            task_permit: None,
-            name: "plan_edit".into(),
-            arguments: json!({"plan_id":"plan","expected_version":1,"patch":"*** Begin Patch\n*** Update File: Foo.rs\n@@\n-pub struct Foo;\n+pub struct Revised;\n*** End Patch"}),
-        };
-        std::fs::write(
-            workspace.join("Foo.rs"),
-            "pub struct Foo;\n// Concurrent implementation edit\n",
-        )
-        .unwrap();
-        assert!(
-            runtime
-                .invoke(edit.clone())
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("changed since inspection")
-        );
-        assert_eq!(runtime.plan_document(), Some(&initial));
-        runtime.invoke(read).await.unwrap();
-        let accepted = runtime.invoke(edit).await.unwrap().invocation.unwrap();
-        let mut output = ProviderCompletion::default();
-        apply_invocation(&accepted, &mut output).unwrap();
-        let request = output.design_patch.pop().unwrap();
-        assert!(request.source_digests.contains_key("Foo.rs"));
-        let replayed = initial.patch_design(&workspace, request.clone()).unwrap();
-        assert_eq!(runtime.plan_document(), Some(&replayed));
-        std::fs::write(
-            workspace.join("Foo.rs"),
-            "pub struct Foo;\n// Changed after acknowledgement\n",
-        )
-        .unwrap();
-        assert!(initial.patch_design(&workspace, request).is_err());
-    }
-
-    /// The plan is authored as files: artifact edits store text as written, plan_submit reports
-    /// every artifact problem by line in one rejection, and Revert File withdraws proposals.
-    #[tokio::test]
-    async fn plan_artifacts_patch_status_and_revert_like_files() {
-        let mut context = planning_context();
-        let workspace = context.workspace_root.clone().unwrap();
-        std::fs::write(
-            workspace.join(".forge.json"),
-            json!({"checks":[{"name":"unit","builtin":"rust-nextest"}]}).to_string(),
-        )
-        .unwrap();
-        std::fs::write(workspace.join("Foo.rs"), "pub struct Foo;\n").unwrap();
-        context.plan_document.as_mut().unwrap().design =
-            Some(crate::plan::DeclarationDesign::open(&workspace).unwrap());
-        let mut runtime = ControlToolRuntime::new(context);
-        let call = |name: &str, arguments: serde_json::Value| ControlToolInvocation {
-            call_id: None,
-            task_permit: None,
-            name: name.into(),
-            arguments,
-        };
-        let edit = |version: u64, patch: &str| {
-            call(
-                "plan_edit",
-                json!({"plan_id":"plan","expected_version":version,"patch":patch}),
-            )
-        };
-
-        let overview = runtime
-            .invoke(call(
-                "plan_read",
-                json!({"plan_id":"plan","path":"plan:overview.md"}),
-            ))
-            .await
-            .unwrap();
-        assert!(
-            overview.message.contains("1: # Structured plan"),
-            "{}",
-            overview.message
-        );
-        assert!(overview.message.contains("## Manual checks"));
-
-        let accepted = runtime
-            .invoke(edit(
-                1,
-                "*** Begin Patch\n*** Update File: plan:overview.md\n@@\n-# Structured plan\n+# Shipped game\n@@\n ## Objective\n+Ship the game.\n+## Goals\n*** End Patch",
-            ))
-            .await
-            .unwrap();
-        assert!(
-            accepted.message.contains("version is 2"),
-            "{}",
-            accepted.message
-        );
-        assert!(accepted.message.contains("Changed: plan:overview.md"));
-        let document = runtime.plan_document().unwrap();
-        let design = document.design.as_ref().unwrap();
-        assert!(design.artifact_text["plan:overview.md"].contains("Ship the game.\n## Goals"));
-        assert!(design.document.objective.is_empty());
-        assert_eq!(document.title, "Shipped game");
-
-        let checks = runtime
-            .invoke(call(
-                "plan_read",
-                json!({"plan_id":"plan","path":"plan:checks.md"}),
-            ))
-            .await
-            .unwrap();
-        assert!(
-            !checks.message.contains("unit"),
-            "an unselected plan lists no checks: {}",
-            checks.message
-        );
-        runtime
-            .invoke(edit(
-                2,
-                "*** Begin Patch\n*** Add File: plan:checks.md\n+{\"check\":\"unit\",\"operation\":\"run\",\"select\":{\"type\":\"all\"}}\n*** End Patch",
-            ))
-            .await
-            .unwrap();
-        runtime
-            .invoke(edit(
-                3,
-                "*** Begin Patch\n*** Update File: Foo.rs\n@@\n-pub struct Foo;\n+pub struct Revised;\n*** End Patch",
-            ))
-            .await
-            .unwrap();
-
-        let status = runtime
-            .invoke(call("plan_status", json!({"plan_id":"plan"})))
-            .await
-            .unwrap();
-        assert!(
-            status.message.contains("planning · version 4"),
-            "{}",
-            status.message
-        );
-        assert!(status.message.contains("plan:overview.md  written"));
-        assert!(status.message.contains("unit selected"));
-        assert!(status.message.contains("M Foo.rs"));
-        let rejection = runtime
-            .invoke(call("plan_submit", json!({"plan_id":"plan"})))
-            .await
-            .unwrap_err();
-        assert!(
-            rejection
-                .to_string()
-                .contains("New declaration has no documentation comment")
-        );
-        assert!(!rejection.to_string().contains("plan:overview.md"));
-
-        runtime
-            .invoke(edit(
-                4,
-                "*** Begin Patch\n*** Revert File: Foo.rs\n*** Revert File: plan:overview.md\n*** End Patch",
-            ))
-            .await
-            .unwrap();
-        let document = runtime.plan_document().unwrap();
-        let design = document.design.as_ref().unwrap();
-        assert!(design.proposed_source.is_empty() && design.baseline.is_empty());
-        assert!(!design.artifact_text.contains_key("plan:overview.md"));
-        let status = runtime
-            .invoke(call("plan_status", json!({"plan_id":"plan"})))
-            .await
-            .unwrap();
-        assert!(
-            status.message.contains("Files\n  (none)"),
-            "{}",
-            status.message
-        );
-        assert!(status.message.contains("plan:overview.md  empty"));
-    }
-
-    /// Source edits keep the agent's text exactly: every effective edit reports the file as
-    /// changed even while its structure does not parse, a rejected submission changes nothing,
-    /// a chunk copied at the wrong base indentation still applies with its nesting, an accepted
-    /// submission parses the text without rewriting it, and a mismatch names its line without
-    /// changing the plan.
-    #[tokio::test]
-    async fn source_edits_store_authored_text_and_submit_parses_it_without_changes() {
-        let mut context = planning_context();
-        let workspace = context.workspace_root.clone().unwrap();
-        context.plan_document.as_mut().unwrap().design =
-            Some(crate::plan::DeclarationDesign::open(&workspace).unwrap());
-        let mut runtime = ControlToolRuntime::new(context);
-        let call = |name: &str, arguments: serde_json::Value| ControlToolInvocation {
-            call_id: None,
-            task_permit: None,
-            name: name.into(),
-            arguments,
-        };
-        let edit = |version: u64, patch: &str| {
-            call(
-                "plan_edit",
-                json!({"plan_id":"plan","expected_version":version,"patch":patch}),
-            )
-        };
-        let read = |runtime: &ControlToolRuntime| {
-            runtime
-                .plan_document()
-                .unwrap()
-                .design
-                .as_ref()
-                .unwrap()
-                .clone()
-        };
-        let authored = "/// Play every round.\npub fn play(rounds: u32);\nAlgorithm\nfor each round in rounds\n    score(round)\n";
-
-        let overview = runtime
-            .invoke(edit(
-                1,
-                "*** Begin Patch\n*** Add File: plan:overview.md\n+# Rounds\n+\n+## Objective\n+Play every round.\n+\n+## Background\n+Rounds are scored one at a time.\n+\n+## Design\n+One function plays each round.\n*** End Patch",
-            ))
-            .await
-            .unwrap();
-        assert!(
-            overview.message.contains("version is 2"),
-            "{}",
-            overview.message
-        );
-        runtime
-            .invoke(edit(
-                2,
-                "*** Begin Patch\n*** Add File: Game.rs\n+/// Play every round.\n+pub fn play(rounds: u32);\n+Algorithm\n+for each round in rounds\n+    score(round)\n*** End Patch",
-            ))
-            .await
-            .unwrap();
-        let design = read(&runtime);
-        assert_eq!(design.proposed_source["Game.rs"], authored);
-        assert!(design.parsed.is_none());
-
-        let second_block = runtime
-            .invoke(edit(
-                3,
-                "*** Begin Patch\n*** Update File: Game.rs\n@@\n     score(round)\n+Change\n+  + record(round)\n*** End Patch",
-            ))
-            .await
-            .unwrap();
-        assert!(
-            second_block.message.contains("version is 4")
-                && second_block.message.contains("Changed: Game.rs"),
-            "{}",
-            second_block.message
-        );
-        let shown = runtime
-            .invoke(call(
-                "plan_read",
-                json!({"plan_id":"plan","path":"Game.rs"}),
-            ))
-            .await
-            .unwrap();
-        assert!(shown.message.contains("6: Change"), "{}", shown.message);
-
-        let another_block = runtime
-            .invoke(edit(
-                4,
-                "*** Begin Patch\n*** Update File: Game.rs\n@@\n   + record(round)\n+Change\n+  + repeat_record(round)\n*** End Patch",
-            ))
-            .await
-            .unwrap();
-        assert!(
-            another_block.message.contains("version is 5")
-                && another_block.message.contains("Changed: Game.rs"),
-            "an edit of text that does not parse still reports its file: {}",
-            another_block.message
-        );
-
-        let before_rejection = crate::codec::to_vec(runtime.plan_document().unwrap()).unwrap();
-        let submit = call("plan_submit", json!({"plan_id":"plan"}));
-        let error = runtime.invoke(submit.clone()).await.unwrap_err();
-        let failure =
-            crate::tools::control_tool_failure_text(&submit, &error, runtime.plan_document(), None);
-        for expected in [
-            "Game.rs:6:1: error[invalid_declaration_structure]:",
-            "already has a behavior block",
-            "Fix them and call plan_submit again.",
-        ] {
-            assert!(
-                failure.contains(expected),
-                "missing {expected:?} in {failure}"
-            );
-        }
-        assert_eq!(
-            crate::codec::to_vec(runtime.plan_document().unwrap()).unwrap(),
-            before_rejection,
-            "a rejected submission leaves the plan byte-identical"
-        );
-
-        runtime
-            .invoke(edit(
-                5,
-                "*** Begin Patch\n*** Update File: Game.rs\n@@\n-Change\n-  + record(round)\n-Change\n-  + repeat_record(round)\n*** End Patch",
-            ))
-            .await
-            .unwrap();
-        assert_eq!(read(&runtime).proposed_source["Game.rs"], authored);
-
-        runtime
-            .invoke(edit(
-                6,
-                "*** Begin Patch\n*** Update File: Game.rs\n@@\n   for each round in rounds\n       score(round)\n+      finish(round)\n*** End Patch",
-            ))
-            .await
-            .unwrap();
-        let draft = read(&runtime);
-        assert!(
-            draft.proposed_source["Game.rs"]
-                .ends_with("for each round in rounds\n    score(round)\n    finish(round)\n"),
-            "{}",
-            draft.proposed_source["Game.rs"]
-        );
-
-        let accepted = runtime
-            .invoke(call("plan_submit", json!({"plan_id":"plan"})))
-            .await
-            .unwrap();
-        assert!(
-            accepted.message.contains("submitted for review"),
-            "{}",
-            accepted.message
-        );
-        let submitted = read(&runtime);
-        assert_eq!(
-            submitted.proposed_source, draft.proposed_source,
-            "an accepted submission leaves the proposed source byte-identical"
-        );
-        assert_eq!(submitted.artifact_text, draft.artifact_text);
-        assert_eq!(
-            submitted.parsed().unwrap().proposed_calls["Game.rs"][0]
-                .behavior
-                .as_ref()
-                .unwrap()
-                .text(),
-            "for each round in rounds\n    score(round)\n    finish(round)"
-        );
-
-        let mismatch = edit(
-            7,
-            "*** Begin Patch\n*** Update File: Game.rs\n@@\n-  for each turn in turns\n+  for each turn in rounds\n*** End Patch",
-        );
-        let error = runtime.invoke(mismatch.clone()).await.unwrap_err();
-        let failure = crate::tools::control_tool_failure_text(
-            &mismatch,
-            &error,
-            runtime.plan_document(),
-            None,
-        );
-        for expected in [
-            "Game.rs: chunk 1 does not match: its first line `  for each turn in turns` is not in the file",
-            "No changes were applied. Fix them and retry with expected_version 7.",
-        ] {
-            assert!(
-                failure.contains(expected),
-                "missing {expected:?} in {failure}"
-            );
-        }
-        assert_eq!(runtime.plan_document().unwrap().version, 7);
-        assert!(
-            read(&runtime).parsed.is_some(),
-            "a failed edit keeps the submitted structure"
-        );
-    }
-
     /// Submit named checks without needing a test inventory or a running check owner.
     #[tokio::test]
     async fn plan_submission_defers_test_selection_to_check() {
@@ -1407,74 +1002,6 @@ mod test {
         );
     }
 
-    /// A source file holds only behavior blocks: `plan_read` shows no reference sections, and a
-    /// written reference section is rejected at submission while an Algorithm-only file submits.
-    #[tokio::test]
-    async fn source_files_hold_only_behavior_blocks() {
-        let mut context = planning_context();
-        let workspace = context.workspace_root.clone().unwrap();
-        context.plan_document.as_mut().unwrap().design =
-            Some(crate::plan::DeclarationDesign::open(&workspace).unwrap());
-        let mut runtime = ControlToolRuntime::new(context);
-        let call = |name: &str, arguments: serde_json::Value| ControlToolInvocation {
-            call_id: None,
-            task_permit: None,
-            name: name.into(),
-            arguments,
-        };
-        let edit = |version: u64, patch: &str| {
-            call(
-                "plan_edit",
-                json!({"plan_id":"plan","expected_version":version,"patch":patch}),
-            )
-        };
-        runtime
-            .invoke(edit(
-                1,
-                "*** Begin Patch\n*** Add File: plan:overview.md\n+# Rounds\n+\n+## Objective\n+Score every round.\n+\n+## Background\n+Rounds are scored by a scorer.\n+\n+## Design\n+Play passes the scorer to each round.\n*** End Patch",
-            ))
-            .await
-            .unwrap();
-        runtime
-            .invoke(edit(
-                2,
-                "*** Begin Patch\n*** Add File: Rounds.rs\n+/// Score one round.\n+pub fn score(round: u32) -> u32;\n+Algorithm\n+  return round\n+\n+/// Play every round with the scorer.\n+pub fn play(rounds: u32);\n+Algorithm\n+  for each round in rounds\n+    apply(score, round)\n+Accesses\n+  score\n*** End Patch",
-            ))
-            .await
-            .unwrap();
-        let rejected = runtime
-            .invoke(call("plan_submit", json!({"plan_id":"plan"})))
-            .await
-            .unwrap_err();
-        assert!(
-            format!("{rejected:#}").contains("Accesses sections are not written in plans"),
-            "{rejected:#}"
-        );
-
-        runtime
-            .invoke(edit(
-                3,
-                "*** Begin Patch\n*** Update File: Rounds.rs\n@@\n     apply(score, round)\n-Accesses\n-  score\n*** End Patch",
-            ))
-            .await
-            .unwrap();
-        let accepted = runtime
-            .invoke(call("plan_submit", json!({"plan_id":"plan"})))
-            .await
-            .unwrap();
-        assert!(
-            accepted.message.contains("submitted for review"),
-            "{}",
-            accepted.message
-        );
-        let design = runtime.plan_document().unwrap().design.clone().unwrap();
-        assert!(
-            design.parsed().unwrap().proposed_calls["Rounds.rs"]
-                .iter()
-                .all(|body| body.behavior.is_some())
-        );
-    }
-
     /// An execution discussion on a stopped execution reads its plan and refuses changes with
     /// the execution's state and the user's way out, never with a mode the model cannot see.
     #[tokio::test]
@@ -1493,23 +1020,9 @@ mod test {
             name: name.into(),
             arguments,
         };
-        runtime
-            .invoke(invoke(
-                "plan_read",
-                json!({"plan_id":"plan","path":"Foo.rs"}),
-            ))
-            .await
-            .unwrap();
         for refused in [
-            invoke(
-                "plan_edit",
-                json!({"plan_id":"plan","expected_version":1,"patch":"*** Begin Patch\n*** Update File: Foo.rs\n@@\n-pub struct Foo;\n+pub struct Revised;\n*** End Patch"}),
-            ),
             invoke("plan_submit", json!({"plan_id":"plan","reason":"Revise"})),
-            invoke(
-                "plan_phase_done",
-                json!({"phase":"resolve","revision":1,"summary":"Done"}),
-            ),
+            invoke("plan_complete", json!({"summary":"Done"})),
         ] {
             let name = refused.name.clone();
             let error = runtime.invoke(refused).await.unwrap_err().to_string();
@@ -1519,110 +1032,16 @@ mod test {
         }
     }
 
-    /// The review decision on a revision this invocation submitted renews the task, and the
-    /// invocation keeps working under that renewal; an unrelated change leaves it stale.
+    /// Submitting an amendment renews the task while the submitting turn still runs.
+    /// Completion reports the pending decision as the cause of refusal.
     #[tokio::test]
-    async fn review_decision_on_own_revision_keeps_later_plan_tools_admitted() {
-        use crate::task::{Task, TaskChange};
-        for decided_by_review in [true, false] {
-            let (_root, mut store, controller) = crate::task::SessionTaskController::test_goal();
-            let previous = controller.current().unwrap().unwrap();
-            let record: crate::plan::PlanExecutionRecord = serde_json::from_value(json!({
-                "id":"execution", "session_id":"session", "plan_id":"plan",
-                "state":"active", "phase":"resolve", "original_revision":1,"revision":1,
-                "generation":3, "baseline_checkpoint":"captured-before-provider",
-                "pending_revision_reason":"Clarify ownership",
-                "lifecycle":[],"findings":[],
-                "progress":crate::plan::execution::SemanticProgress::default(),
-                "verification":[],"revision_history":[],"resume_after_review":true,
-                "observed_source":{},"observed_document_version":0,"observed_check":[],
-                "created_at_ms":1
-            }))
-            .unwrap();
-            let installed = controller
-                .change(
-                    &mut store,
-                    Some(&previous.revision),
-                    TaskChange::Install(Box::new(
-                        Task::execute("Execute".into(), record, Default::default(), 1).unwrap(),
-                    )),
-                    2,
-                )
-                .unwrap()
-                .unwrap();
-            let mut context = planning_context();
-            context.mode = PromptMode::ExecutePlan;
-            context.plan_state = Some(PlanState::AwaitingReview);
-            let workspace = context.workspace_root.clone().unwrap();
-            std::fs::write(workspace.join("Foo.rs"), "pub struct Foo;\n").unwrap();
-            context.plan_document.as_mut().unwrap().design =
-                Some(crate::plan::DeclarationDesign::open(&workspace).unwrap());
-            context.bind_test_task_controller(controller.clone());
-            context
-                .task_authority_progress
-                .as_ref()
-                .unwrap()
-                .await_execution_review("execution", 3)
-                .unwrap();
-            let mut runtime = ControlToolRuntime::new(context);
-            let mut changed = installed.draft();
-            let crate::task::WorkflowSnapshot::Execute { execution } = &mut changed.workflow else {
-                unreachable!()
-            };
-            if decided_by_review {
-                execution.record.generation = 4;
-                execution.record.pending_revision_reason = None;
-            } else {
-                // A generation change with the revision still pending is not a review decision.
-                execution.record.generation = 4;
-            }
-            controller
-                .change(
-                    &mut store,
-                    Some(&installed.revision),
-                    TaskChange::Update(Box::new(Task::try_from(changed).unwrap())),
-                    3,
-                )
-                .unwrap();
-            let read = runtime
-                .invoke(ControlToolInvocation {
-                    call_id: None,
-                    task_permit: None,
-                    name: "plan_read".into(),
-                    arguments: json!({"plan_id":"plan","path":"Foo.rs"}),
-                })
-                .await;
-            if decided_by_review {
-                read.unwrap();
-                assert_eq!(
-                    runtime
-                        .context
-                        .task_permit
-                        .as_ref()
-                        .map(|permit| permit.revision()),
-                    controller
-                        .current()
-                        .unwrap()
-                        .as_ref()
-                        .map(|task| &task.revision)
-                );
-            } else {
-                assert!(read.is_err(), "an unrelated task change stays stale");
-            }
-        }
-    }
-
-    /// Submitting a Resolve revision renews the task while the submitting turn still runs.
-    /// That turn keeps reading its plan while the revision awaits review, and a change it
-    /// attempts is refused because of the pending review, not as a changed task.
-    #[tokio::test]
-    async fn revision_awaiting_review_keeps_reads_and_names_the_review() {
+    async fn completion_names_the_pending_amendment_review() {
         use crate::task::{Task, TaskChange};
         let (_root, mut store, controller) = crate::task::SessionTaskController::test_goal();
         let previous = controller.current().unwrap().unwrap();
         let record: crate::plan::PlanExecutionRecord = serde_json::from_value(json!({
             "id":"execution", "session_id":"session", "plan_id":"plan",
-            "state":"active", "phase":"resolve", "original_revision":1,"revision":1,
+            "state":"active", "phase":"implement", "original_revision":1,"revision":1,
             "generation":2, "baseline_checkpoint":"captured-before-provider",
             "lifecycle":[],"findings":[],
             "progress":crate::plan::execution::SemanticProgress::default(),
@@ -1654,32 +1073,29 @@ mod test {
         context.execution = Some(crate::plan::execution::ExecutionControlSender {
             task_controller: controller.clone(),
             task_permit: installed.permit(),
-            phase: crate::plan::PlanPhase::Resolve,
             execution_id: "execution".into(),
             generation: 2,
             sender,
         });
         // The broker's submission: the revision is pending and the generation advances.
         let mut submitted = installed.draft();
-        let crate::task::WorkflowSnapshot::Execute { execution } = &mut submitted.workflow else {
+        let crate::task::WorkflowSnapshot::Implement { execution } = &mut submitted.workflow else {
             unreachable!()
         };
         execution.record.generation = 3;
         execution.record.pending_revision_reason = Some("Clarify ownership".into());
         execution.record.resume_after_review = true;
         controller
-            .change(
+            .apply(
                 &mut store,
-                Some(&installed.revision),
-                TaskChange::Update(Box::new(Task::try_from(submitted).unwrap())),
+                &installed.permit(),
+                crate::task::TaskEvent::ExecutionUpdated(Box::new(execution.record.clone())),
                 3,
             )
             .unwrap();
-        context
-            .task_authority_progress
-            .as_ref()
-            .unwrap()
-            .await_execution_review("execution", 3)
+        let authority = super::super::TaskAuthority::capture(&context).unwrap();
+        authority
+            .advance(controller.current().unwrap().unwrap().permit())
             .unwrap();
         let mut runtime = ControlToolRuntime::new(context);
         let invoke = |name: &str, arguments: serde_json::Value| ControlToolInvocation {
@@ -1688,22 +1104,12 @@ mod test {
             name: name.into(),
             arguments,
         };
-        runtime
-            .invoke(invoke(
-                "plan_read",
-                json!({"plan_id":"plan","path":"Foo.rs"}),
-            ))
-            .await
-            .unwrap();
         let refused = runtime
-            .invoke(invoke(
-                "plan_edit",
-                json!({"plan_id":"plan","expected_version":1,"patch":"*** Begin Patch\n*** Update File: Foo.rs\n@@\n-pub struct Foo;\n+pub struct Revised;\n*** End Patch"}),
-            ))
+            .invoke(invoke("plan_complete", json!({"summary":"Done"})))
             .await
             .unwrap_err()
             .to_string();
-        assert!(refused.contains("awaits the user's review"), "{refused}");
+        assert!(refused.contains("review_pending"), "{refused}");
         assert!(!refused.contains("task changed"), "{refused}");
     }
 

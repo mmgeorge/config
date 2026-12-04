@@ -347,11 +347,14 @@ async fn approval_expiring_inside_a_completed_turn_starts_no_continuation() -> R
 /// model read that as permission to run the refused command through a terminal MCP tool.
 #[tokio::test(start_paused = true)]
 async fn interrupted_turn_continues_with_guidance_that_forbids_other_routes() -> Result<()> {
-    let (_, kinds, _) =
+    let (exchanges, kinds, rows) =
         run_expiring_approval(forge_provider_api::turn::TurnOutcome::Interrupted).await?;
     let [forge_provider_api::forge::TurnKind::PermissionTimeout { feedback }] = kinds.as_slice()
     else {
-        anyhow::bail!("the interrupted turn's expiry dispatched {kinds:?}");
+        anyhow::bail!(
+            "the interrupted turn's expiry dispatched {kinds:?} with history {:?} and rows {rows:?}",
+            settlement_diagnostics(&exchanges),
+        );
     };
     for statement in [
         "fixture-approval",
@@ -397,6 +400,20 @@ impl Delivery {
 /// Text of the follow-up the user submits while the approval is pending.
 const FOLLOW_UP: &str = "Follow-up written while the approval was pending";
 
+fn settlement_diagnostics(
+    exchanges: &[crate::exchange::Exchange],
+) -> Vec<impl std::fmt::Debug + '_> {
+    exchanges.iter().map(|exchange| {
+        (
+            exchange.ordinal,
+            exchange.state(),
+            exchange.finalization_error.as_deref(),
+            &exchange.tool_timeout,
+            exchange.turn.iter().map(|turn| (turn.state(), turn.errors())).collect::<Vec<_>>(),
+        )
+    }).collect()
+}
+
 /// Wait until no exchange is running or finalizing, then require the first exchange to have
 /// ended as `first_state` and every later exchange to be complete.
 async fn require_settled_history(
@@ -406,9 +423,10 @@ async fn require_settled_history(
 ) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(3600), async {
         loop {
-            let states = SqliteStore::open(&controller.data_root)?
-                .list_exchange(controller.observer.session_id())?
-                .into_iter()
+            let exchanges = SqliteStore::open(&controller.data_root)?
+                .list_exchange(controller.observer.session_id())?;
+            let states = exchanges
+                .iter()
                 .map(|exchange| (exchange.ordinal, exchange.state()))
                 .collect::<Vec<_>>();
             if !states.is_empty()
@@ -427,7 +445,8 @@ async fn require_settled_history(
                         } else {
                             crate::exchange::ExchangeState::Complete
                         }),
-                    "an exchange did not settle as expected: {states:?} after {observed:?}"
+                    "an exchange did not settle as expected: {:?} after {observed:?}",
+                    settlement_diagnostics(&exchanges),
                 );
                 return Ok(());
             }

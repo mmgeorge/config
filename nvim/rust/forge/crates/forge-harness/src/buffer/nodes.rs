@@ -201,6 +201,10 @@ impl NodeMap {
         self.state.get(id).map(|state| state.kind)
     }
 
+    pub(super) fn lifecycle(&self, id: &str) -> Option<forge_buffer::node::NodeLifecycle> {
+        self.state.get(id).map(|state| state.lifecycle)
+    }
+
     /// Returns the current incarnation for stale-action validation.
     pub fn generation(&self, id: &str) -> Option<u64> {
         self.state.get(id).map(|state| state.generation)

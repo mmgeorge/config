@@ -1041,12 +1041,19 @@ impl PlanDocument {
         Ok(super::codec::to_string_pretty(&self.model_value()?)?)
     }
 
-    /// Omit deferred verification instructions from code-writing handoffs.
-    pub(crate) fn execution_json(&self, phase: super::PlanPhase) -> Result<String> {
-        let value = self.model_value_with(!matches!(
-            phase,
-            super::PlanPhase::Implement | super::PlanPhase::Resolve
-        ))?;
+    /// Include effective reviewer choices alongside the submitted artifacts.
+    pub(crate) fn execution_json(&self) -> Result<String> {
+        let mut value = self.model_value()?;
+        if let Some(design) = &self.design {
+            value["accepted_checks"] = serde_json::json!({
+                "enabled": design.document.checks,
+                "disabled": design.document.disabled_checks,
+                "invocations": design.document.check_invocations,
+                "test_scopes": design.document.test_scopes,
+                "planned_cases": design.document.tests,
+                "manual_actions": design.document.manual_checks,
+            });
+        }
         Ok(super::codec::to_string_pretty(&value)?)
     }
 

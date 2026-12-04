@@ -193,20 +193,6 @@ impl QuestionEvents {
 }
 
 impl ExchangeOwner {
-    /// Ask the owner to consider pending task verification without launching work in the caller.
-    pub(crate) async fn task_checks_ready(
-        &self,
-        messages: MessageSender,
-    ) -> Result<Option<InputReadiness>, InputOfferError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(OwnerEvent::TaskChecksReady { messages, reply })
-            .await
-            .map_err(|_| InputOfferError::OwnerClosed)?;
-        response
-            .await
-            .map_err(|_| InputOfferError::ObservationLost)?
-    }
     /// Settle initialization through the owner and attach output for either outcome.
     pub(crate) async fn initialize_provider(
         &self,
@@ -622,10 +608,6 @@ pub(super) enum OwnerEvent {
     },
     ApprovalTimeout {
         schedule_revision: u64,
-    },
-    TaskChecksReady {
-        messages: MessageSender,
-        reply: oneshot::Sender<Result<Option<InputReadiness>, InputOfferError>>,
     },
     ProviderInitialized {
         initialized: Result<

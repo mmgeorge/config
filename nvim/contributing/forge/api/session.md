@@ -830,7 +830,7 @@ Accepts `change` ([PermissionChange](native-schemas.md#permissionchange)), optio
 
 ## `session.plan.accept`
 
-Install Execute from the reviewed Plan artifact.
+Install Implement from the reviewed Plan artifact.
 
 - **Context:** Explicit existing session.
 - **Input:** plan_id, reviewed digest, saved_source_digest, approval_mode, plan_executor/executor, plan_compact/compact, comment, annotations, and operation_id as accepted by ExecuteSelection.

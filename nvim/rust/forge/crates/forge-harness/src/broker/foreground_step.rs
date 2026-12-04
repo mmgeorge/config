@@ -369,9 +369,6 @@ impl HarnessBroker {
                 submission,
                 result,
             } => self.apply_foreground_control_report(transaction, response, submission, *result),
-            ForegroundSignal::RevisionReview(request) => {
-                self.apply_foreground_revision(transaction, request)
-            }
             // A scan is ordinary work that collection's closed effect gate keeps staged. Finalization
             // would then wait on a result that only arrives once the collecting command times out.
             ForegroundSignal::PlanScan if transaction.plan_scan_hold().is_some() => {
@@ -630,17 +627,24 @@ impl HarnessBroker {
             })
             .map(|question| question.id.as_str().to_owned())
             .collect::<std::collections::BTreeSet<_>>();
-        let waits_changed = exchange.observe_question_waits(&awaited, self.clock.now_ms());
-        if waits_changed {
-            self.store.save_exchange(exchange)?;
-        }
+        let waits_changed = exchange.commit_question_waits(
+            &awaited,
+            self.clock.now_ms(),
+            |exchange, previous_clock, previous_questions, previous_blockers| {
+                self.store.save_question_waits(
+                    exchange, previous_clock, previous_questions, previous_blockers,
+                )
+            },
+        )?;
         if !snapshot.required_in_exchange(&transaction.state.interaction.id) {
             if !waits_changed {
                 return Ok(ForegroundAction::Wait);
             }
+            let exchange = &transaction.state.interaction;
+            let questions = crate::question::QuestionRows::for_exchange(exchange, &snapshot)?;
             let applied = self.prepare_live_interaction(
-                publication::LiveUpdate::StateChanged,
-                &transaction.state.interaction,
+                publication::LiveUpdate::QuestionWaitChanged(questions),
+                exchange,
             )?;
             let delivery = self.prepare_provider_delivery(applied)?;
             transaction.observation_publication_in_flight = true;
@@ -799,9 +803,7 @@ impl HarnessBroker {
             return Ok(ForegroundAction::Wait);
         }
         exchange.collection = Some(collection);
-        exchange.pause(self.clock.now_ms());
-        self.store.save_exchange(exchange)?;
-        self.reconcile_live_interaction(Some(exchange), None)?;
+        self.present_clock_stop(exchange)?;
         Ok(ForegroundAction::Wait)
     }
 
@@ -818,9 +820,7 @@ impl HarnessBroker {
             return Ok(());
         }
         exchange.collection = Some(crate::exchange::ExchangeCollection::TimedOut);
-        exchange.pause(self.clock.now_ms());
-        self.store.save_exchange(&exchange)?;
-        self.reconcile_live_interaction(Some(&exchange), None)?;
+        self.present_clock_stop(&mut exchange)?;
         Ok(())
     }
 }

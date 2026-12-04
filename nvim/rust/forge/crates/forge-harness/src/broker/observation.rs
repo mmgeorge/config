@@ -208,14 +208,6 @@ impl BrokerObserver {
             |turn| store.continuation_source_complete(&self.session_id, turn),
         )?;
         let activity = match task_successor {
-            // Once the run is recorded the execution already reads `Checking` with the run's
-            // clock; only the idle gap before it needs the clockless substitute.
-            Some(crate::exchange::TaskSuccessor::Checks) if status != SessionPhase::Idle => {
-                return Ok(status);
-            }
-            // No run record exists yet, so the rows it will show are unknown; the timeline
-            // turns this into `Checking` when the run's first record attaches its rows.
-            Some(crate::exchange::TaskSuccessor::Checks) => WorkflowActivity::ChecksStarting,
             Some(crate::exchange::TaskSuccessor::Turn) => WorkflowActivity::HandingOff,
             None if crate::exchange::successor_turn_pending(input, &self.questions, gates)? => {
                 WorkflowActivity::HandingOff
@@ -418,7 +410,7 @@ impl BrokerObserver {
                 .map_err(|_| anyhow::anyhow!("observation metadata lock poisoned"))?
                 .clone();
             let agents = load_agent_registry(&store, &session.id)?.list();
-            self.build(&store, &session, &metadata, agents, revision)
+            self.build(&store, &session, &metadata, agents, revision, None)
         })
     }
 
@@ -426,7 +418,37 @@ impl BrokerObserver {
         &self.runtime_epoch
     }
 
+    /// Read the complete agent catalog without reconstructing the root session timeline.
+    pub(super) fn agent_snapshot(&self, broker: &HarnessBroker) -> Result<AgentSnapshot> {
+        let revision = self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let run = broker.agent_registry.list();
+        let exchanges = broker.store.list_session_agent_exchange_metadata(&broker.session.id, &run)?;
+        Ok(AgentSnapshot {
+            revision,
+            runtime_epoch: self.runtime_epoch.clone(),
+            summary: agent_summaries(&run, &exchanges),
+            run,
+        })
+    }
+
     pub(super) fn publish(&self, broker: &HarnessBroker) -> Result<BrokerSnapshot> {
+        self.publish_with_opening(broker, None)
+    }
+
+    /// Publish the execution state after a fresh root opening is already in the timeline.
+    pub(super) fn publish_opening_state(
+        &self,
+        broker: &HarnessBroker,
+        opening: &Exchange,
+    ) -> Result<BrokerSnapshot> {
+        self.publish_with_opening(broker, Some(opening))
+    }
+
+    fn publish_with_opening(
+        &self,
+        broker: &HarnessBroker,
+        opening: Option<&Exchange>,
+    ) -> Result<BrokerSnapshot> {
         let revision = self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
         let metadata = ObservationMetadata {
             revision,
@@ -442,6 +464,7 @@ impl BrokerObserver {
             &metadata,
             broker.agent_registry.list(),
             revision,
+            opening,
         )?;
         if broker.session.id == self.session_id {
             let mut published = self
@@ -461,6 +484,7 @@ impl BrokerObserver {
         metadata: &ObservationMetadata,
         agent_run_list: Vec<Agent>,
         revision: u64,
+        opening: Option<&Exchange>,
     ) -> Result<BrokerSnapshot> {
         let status_thoughts = self.status_thoughts.load(Ordering::Relaxed);
         let mut session = source_session.clone();
@@ -484,7 +508,7 @@ impl BrokerObserver {
         let task = source_session.active_task.as_ref();
         let active_plan = match task.map(|task| &task.workflow) {
             Some(crate::task::WorkflowSnapshot::Plan { plan }) => Some(plan.artifact.clone()),
-            Some(crate::task::WorkflowSnapshot::Execute { execution }) => {
+            Some(crate::task::WorkflowSnapshot::Implement { execution }) => {
                 store.load_plan(&execution.record.plan_id)?
             }
             _ => None,
@@ -496,15 +520,18 @@ impl BrokerObserver {
                 plan_trace_fields(plan),
             );
         }
-        let mut interaction = store.list_exchange_metadata(&source_session.id)?;
         let questions = self.questions.snapshot()?;
-        crate::question::project(&mut interaction, &questions)?;
+        let mut interaction = Vec::new();
+        if opening.is_none() {
+            interaction = store.list_exchange_metadata(&source_session.id)?;
+            crate::question::project(&mut interaction, &questions)?;
+        }
         let plan_input = active_plan.as_ref().filter(|_| {
             !task
                 .as_ref()
                 .is_some_and(|task| task.status() == crate::task::TaskStatus::Paused)
         });
-        let active_elicitation = plan_input
+        let mut active_elicitation = plan_input
             .and_then(|plan| {
                 plan.review_questions().map(|questions| ActiveElicitation {
                     owner: ElicitationOwner::PlanReview,
@@ -542,20 +569,31 @@ impl BrokerObserver {
                             })
                     })
             });
+        if opening.is_some() && active_elicitation.is_none() {
+            active_elicitation = store.latest_exchange_elicitation(&source_session.id)?
+                .map(|(exchange_id, elicitation)| ActiveElicitation {
+                    owner: ElicitationOwner::Interaction,
+                    plan_id: active_plan.as_ref().map(|plan| plan.id.clone()),
+                    exchange_id: Some(exchange_id),
+                    elicitation,
+                });
+        }
         let plan_list = store.list_plan(&source_session.id)?;
-        let lifecycle_list = store.list_plan_lifecycle(&source_session.id)?;
-        let execution_list = store.list_plan_execution(&source_session.id)?;
         let goal_execution = match task.map(|task| &task.workflow) {
-            Some(crate::task::WorkflowSnapshot::Execute { execution }) => {
+            Some(crate::task::WorkflowSnapshot::Implement { execution }) => {
                 Some(execution.record.clone())
             }
             _ => None,
         };
         let active_wait = metadata.active_wait.clone();
-        let session_event_list = store.list_session_event(&source_session.id)?;
+        let session_event_list = if opening.is_none() {
+            store.list_session_event(&source_session.id)?
+        } else {
+            Vec::new()
+        };
         // Queued exchanges can be newer than the exchange that owns execution. Match the
         // live-update path so a full refresh cannot briefly replace Working with Idle.
-        let status_exchange = interaction
+        let status_exchange = opening.or_else(|| interaction
             .iter()
             .rev()
             .find(|exchange| exchange.state() == crate::exchange::ExchangeState::Running)
@@ -565,7 +603,7 @@ impl BrokerObserver {
                     .rev()
                     .find(|exchange| exchange.state() == crate::exchange::ExchangeState::Finalizing)
             })
-            .or_else(|| interaction.last());
+            .or_else(|| interaction.last()));
         let mut status = crate::session::state_machine::SessionPhase::resolve(
             active_plan.as_ref(),
             active_wait.as_ref(),
@@ -588,7 +626,10 @@ impl BrokerObserver {
         if let Some(execution) = goal_execution.as_ref() {
             HarnessBroker::execution_status(&mut status, execution);
         }
-        if let Some(started_at_ms) = session_event_list
+        let compaction_started_at = if opening.is_some() {
+            store.latest_session_compaction_start(&source_session.id)?
+        } else {
+            session_event_list
             .iter()
             .rev()
             .find_map(|event| match &event.detail {
@@ -599,7 +640,8 @@ impl BrokerObserver {
                 }
                 _ => None,
             })
-        {
+        };
+        if let Some(started_at_ms) = compaction_started_at {
             status = crate::session::state_machine::SessionPhase::Compacting {
                 started_at_ms,
                 turn_waiting: status_exchange.is_some_and(|exchange| !exchange.is_finished()),
@@ -639,19 +681,40 @@ impl BrokerObserver {
 
         let agent_exchange_list =
             store.list_session_agent_exchange_metadata(&source_session.id, &agent_run_list)?;
-        let timeline = TimelineProjector::build(TimelineProjection {
-            interaction_list: interaction.clone(),
-            plan_list: &plan_list,
-            lifecycle_list,
-            execution_list,
-            deviation_list: store.list_plan_deviation(&source_session.id)?,
-            audit_list: store.list_plan_audit(&source_session.id)?,
-            resolution_list: store.list_plan_resolution(&source_session.id)?,
-            agent_run_list: agent_run_list.clone(),
-            agent_exchange_list: agent_exchange_list.clone(),
-            session_event_list,
-            plan_file: &self.plan_file,
-        })?;
+        let continuation_source = interaction
+            .iter()
+            .map(|exchange| {
+                use crate::exchange::command::{
+                    ExchangeContinuationSelection, PlanQuestionSetSelection,
+                };
+                Ok(ExchangeContinuationSource {
+                    selection: ExchangeContinuationSelection::capture(
+                        exchange,
+                        session.active_task.as_ref(),
+                    )?,
+                    questions: exchange
+                        .elicitation()
+                        .map(PlanQuestionSetSelection::capture),
+                    settled: exchange.is_finished() || exchange.awaiting_input(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let agent_summary = agent_summaries(&agent_run_list, &agent_exchange_list);
+        let exchange_id: std::collections::HashSet<_> = interaction
+            .iter()
+            .chain(&agent_exchange_list)
+            .map(|exchange| exchange.id.as_str())
+            .collect();
+        let pending_approval = self.permission_coordinator.pending_presentations()?;
+        let mut approval = Vec::new();
+        for candidate in pending_approval {
+            let Some(id) = candidate.exchange_id.as_deref() else { continue };
+            if exchange_id.contains(id)
+                || (opening.is_some() && store.is_root_exchange(&source_session.id, id)?)
+            {
+                approval.push(candidate);
+            }
+        }
         let check_snapshot = self.check_runner.snapshot()?;
         let check_history = check_snapshot.history;
         let active_check_run = check_snapshot.active_run;
@@ -660,40 +723,46 @@ impl BrokerObserver {
             .and_then(|id| check_history.iter().find(|run| &run.id == id))
             .and_then(crate::checks::CheckActivity::from_run);
         let checks_running = checks.is_some();
-        let mut timeline = store.with_fork_history(
-            &source_session.id,
-            TimelineProjector::with_history(
-                timeline,
-                check_history,
+        let timeline = if opening.is_none() {
+            let retired = TimelineProjector::retired_exchange_ids(
                 interaction.iter().chain(&agent_exchange_list),
-            )?,
-            &self.plan_file,
-        )?;
-        timeline = TimelineProjector::with_observed_agents(
-            timeline,
-            store.list_observed_agents(&source_session.id)?,
-            interaction.iter().chain(&agent_exchange_list),
-        )?;
-        let agents = crate::timeline::running_agents(&timeline, status_thoughts);
-        timeline.push(TimelineEntry::Status {
-            checks,
-            agents,
-            status_thoughts,
-            id: format!("{}:status", source_session.id),
-            created_at_ms: 0,
-            status: status.clone(),
-        });
-        let approval = self
-            .permission_coordinator
-            .pending_presentations()?
-            .into_iter()
-            .filter(|approval| {
-                interaction
-                    .iter()
-                    .chain(agent_exchange_list.iter())
-                    .any(|exchange| approval.exchange_id.as_deref() == Some(exchange.id.as_str()))
-            })
-            .collect();
+            );
+            let timeline = TimelineProjector::build(TimelineProjection {
+                interaction_list: interaction,
+                plan_list: &plan_list,
+                lifecycle_list: store.list_plan_lifecycle(&source_session.id)?,
+                execution_list: store.list_plan_execution(&source_session.id)?,
+                deviation_list: store.list_plan_deviation(&source_session.id)?,
+                audit_list: store.list_plan_audit(&source_session.id)?,
+                resolution_list: store.list_plan_resolution(&source_session.id)?,
+                agent_run_list: agent_run_list.clone(),
+                agent_exchange_list,
+                session_event_list,
+                plan_file: &self.plan_file,
+            })?;
+            let timeline = store.with_fork_history(
+                &source_session.id,
+                TimelineProjector::with_history(timeline, check_history, &retired)?,
+                &self.plan_file,
+            )?;
+            let mut timeline = TimelineProjector::with_observed_agents(
+                timeline,
+                store.list_observed_agents(&source_session.id)?,
+                &retired,
+            )?;
+            let agents = crate::timeline::running_agents(&timeline, status_thoughts);
+            timeline.push(TimelineEntry::Status {
+                checks,
+                agents,
+                status_thoughts,
+                id: format!("{}:status", source_session.id),
+                created_at_ms: 0,
+                status: status.clone(),
+            });
+            timeline
+        } else {
+            Vec::new()
+        };
         Ok(BrokerSnapshot {
             activity: self
                 .activity
@@ -721,7 +790,7 @@ impl BrokerObserver {
             checks_deferred: self.completion_queue.deferred()?,
             active_check_run,
             session,
-            exchange: interaction,
+            continuation_source,
             capability: metadata.capability.clone(),
             no_checkpoint: metadata.no_checkpoint,
             // A restore still running owns its incomplete journal; only a stopped one needs recovery.
@@ -750,9 +819,8 @@ impl BrokerObserver {
             agent: AgentSnapshot {
                 revision,
                 runtime_epoch: self.runtime_epoch.clone(),
-                summary: agent_summaries(&agent_run_list, &agent_exchange_list),
+                summary: agent_summary,
                 run: agent_run_list,
-                exchange: agent_exchange_list,
             },
             approval,
             observed_agents: store.list_observed_agents(&source_session.id)?,
@@ -1109,10 +1177,7 @@ impl BrokerObserver {
         };
         let mut report = format!(
             "## {}: {:?}\n\nOriginal approved revision: {}. Current accepted revision: {}.\n\n### Semantic comparison\n\n",
-            execution.phase.label(),
-            execution.state,
-            execution.original_revision,
-            execution.revision
+            "Implement", execution.state, execution.original_revision, execution.revision
         );
         for (label, paths) in [
             ("Matched", &execution.progress.matched),
@@ -1129,32 +1194,6 @@ impl BrokerObserver {
             report.push_str("\n### Unresolved findings\n\n");
             for finding in &execution.findings {
                 report.push_str(&format!("- {finding}\n"));
-            }
-        }
-        for run in &execution.check_runs {
-            if let Some(planned) = &run.planned_tests {
-                report.push_str(&format!("\n### Planned test results · {}\n\n", run.id));
-                for line in planned.review_lines() {
-                    report.push_str(&format!("- {line}\n"));
-                }
-            }
-        }
-        report.push_str("\n### Verification assessments\n\n");
-        for evidence in &execution.verification {
-            report.push_str(&format!(
-                "- Revision {} · {:?}: {}\n  Observed in: {}\n",
-                evidence.revision,
-                evidence.report.status,
-                evidence.summary,
-                evidence
-                    .report
-                    .cited()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-            if let Some(reason) = &evidence.report.reuse_reason {
-                report.push_str(&format!("  Evidence reuse: {reason}\n"));
             }
         }
         report.push_str("\n### Revision history\n\n");

@@ -5,8 +5,8 @@ use super::{SessionTaskController, Task, TaskChange, TaskEvent, TaskPhase, TaskT
 
 /// Prove that rejected gate bypasses leave both the database and published admission unchanged.
 #[test]
-fn implementation_cannot_jump_to_manual_verification_or_completion() -> Result<()> {
-    use crate::plan::{PlanExecutionRecord, PlanExecutionState, PlanPhase};
+fn implementation_observations_cannot_commit_completion() -> Result<()> {
+    use crate::plan::{PlanExecutionRecord, PlanExecutionState};
     let (_root, mut store, controller) = SessionTaskController::test_goal();
     let previous = controller.current()?.unwrap();
     let record: PlanExecutionRecord = serde_json::from_value(json!({
@@ -29,26 +29,6 @@ fn implementation_cannot_jump_to_manual_verification_or_completion() -> Result<(
             2,
         )?
         .unwrap();
-    for phase in [PlanPhase::Verify, PlanPhase::Resolve] {
-        let mut invalid = record.clone();
-        invalid.phase = phase;
-        invalid.generation += 1;
-        assert!(
-            controller
-                .apply(
-                    &mut store,
-                    &installed.permit(),
-                    TaskEvent::ExecutionUpdated(Box::new(invalid)),
-                    3
-                )
-                .is_err()
-        );
-        assert_eq!(controller.current()?.unwrap().revision, installed.revision);
-        assert_eq!(
-            store.load_active_task("session")?.unwrap().phase(),
-            TaskPhase::Implement
-        );
-    }
     let mut invalid = record.clone();
     invalid.state = PlanExecutionState::Complete;
     assert!(
@@ -59,23 +39,6 @@ fn implementation_cannot_jump_to_manual_verification_or_completion() -> Result<(
                 TaskEvent::ExecutionUpdated(Box::new(invalid)),
                 3
             )
-            .is_err()
-    );
-    let mut checking = record;
-    checking.baseline_checkpoint = Some("captured-before-provider".into());
-    checking.phase = PlanPhase::Checking;
-    checking.generation += 1;
-    controller.apply(
-        &mut store,
-        &installed.permit(),
-        TaskEvent::ExecutionUpdated(Box::new(checking)),
-        4,
-    )?;
-    assert_eq!(controller.current()?.unwrap().phase(), TaskPhase::Check);
-    assert!(
-        installed
-            .permit()
-            .validate(controller.current()?.as_ref())
             .is_err()
     );
     let completed_turn = TaskTurnId {
@@ -90,7 +53,7 @@ fn implementation_cannot_jump_to_manual_verification_or_completion() -> Result<(
         5,
     )?;
     let observed = controller.current()?.unwrap();
-    let super::WorkflowSnapshot::Execute { execution } = &observed.workflow else {
+    let super::WorkflowSnapshot::Implement { execution } = &observed.workflow else {
         unreachable!()
     };
     assert_eq!(
@@ -126,7 +89,7 @@ fn implementation_cannot_jump_to_manual_verification_or_completion() -> Result<(
             .is_err(),
         "late evidence affected resumed work"
     );
-    let super::WorkflowSnapshot::Execute { execution } = &resumed.workflow else {
+    let super::WorkflowSnapshot::Implement { execution } = &resumed.workflow else {
         unreachable!()
     };
     assert_eq!(execution.continuation.turn_count, 0);

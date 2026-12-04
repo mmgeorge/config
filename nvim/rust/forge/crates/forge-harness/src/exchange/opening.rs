@@ -51,7 +51,7 @@ impl TaskStart {
         let label = match self.kind {
             crate::task::TaskKind::Goal => "Goal",
             crate::task::TaskKind::Plan => "Plan",
-            crate::task::TaskKind::Execute => "Execution",
+            crate::task::TaskKind::Implement => "Execution",
         };
         format!("{label} started: {}", self.title)
     }
@@ -67,7 +67,7 @@ impl TaskStart {
         let label = match start.kind {
             crate::task::TaskKind::Goal => "Goal",
             crate::task::TaskKind::Plan => "Plan",
-            crate::task::TaskKind::Execute => "Execution",
+            crate::task::TaskKind::Implement => "Execution",
         };
         input.push_notice(forge_provider_api::forge::Notice::TaskStarted {
             label: label.into(),

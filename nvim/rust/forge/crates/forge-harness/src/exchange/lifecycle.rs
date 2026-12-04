@@ -86,12 +86,43 @@ impl From<ExchangeQuestion> for QuestionRecord {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(from = "ClockRecord", into = "ClockRecord")]
 /// Owns the active interval or accumulated paused time without a separate running flag.
 pub(crate) enum ExchangeClock {
     Paused { elapsed_ms: u64 },
     Running { elapsed_ms: u64, started_at_ms: i64 },
+}
+
+/// The fixed-size clock data needed by a tool after its provider turn has left memory.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub(crate) struct ToolClock {
+    pub(crate) clock: ExchangeClock,
+    pub(crate) running: bool,
+    pub(crate) completed_at_ms: Option<i64>,
+}
+
+impl ToolClock {
+    pub(crate) fn elapsed(&self, now_ms: i64) -> u64 {
+        if self.running {
+            self.clock.elapsed(now_ms)
+        } else {
+            self.clock.duration_ms()
+        }
+    }
+
+    pub(crate) fn instant(&self, now_ms: i64) -> crate::turn::ToolInstant {
+        let since_settled = if self.running {
+            0
+        } else {
+            self.completed_at_ms
+                .map_or(0, |at| now_ms.saturating_sub(at).max(0) as u64)
+        };
+        crate::turn::ToolInstant {
+            wall_ms: now_ms,
+            active_ms: Some(self.elapsed(now_ms).saturating_add(since_settled)),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]

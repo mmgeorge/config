@@ -291,7 +291,7 @@ impl HarnessBroker {
         if let Some(target) = target
             && !self.exchange_retracted(target)
         {
-            let mut selected = self
+            let selected = self
                 .store
                 .load_exchange(target.as_str())?
                 .context("collected exchange disappeared")?;
@@ -300,9 +300,7 @@ impl HarnessBroker {
                 "collection target belongs to another session"
             );
             if selected.collection.is_some() {
-                selected.collection = collection;
-                self.store.save_exchange(&selected)?;
-                self.reconcile_live_interaction(Some(&selected), None)?;
+                self.publish_collection_transition(selected, collection)?;
             }
         }
         Ok(events)
@@ -418,21 +416,33 @@ impl HarnessBroker {
         inputs: &[crate::exchange::command::InputId],
     ) -> Result<Vec<SessionEvent>> {
         let mut events = self.drain_session_events()?;
-        let mut exchange = self
-            .store
-            .load_exchange(scope.exchange_id.as_str())?
-            .context("missing interrupted exchange")?;
-        anyhow::ensure!(
-            exchange.is_parked()
-                && exchange
-                    .turn
-                    .last()
-                    .is_some_and(|turn| &turn.provider().scope == scope),
-            "interrupted invocation no longer owns continuation"
-        );
-        let update = queue.transfer_restart_steering(operation.as_str(), &mut exchange, inputs)?;
+        let status_thoughts = self.observer.status_thoughts.load(Ordering::Relaxed);
+        let projected = self.presentation.lock()
+            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .commit_parked_steering(scope, status_thoughts, |exchange| {
+                if !self.store.parked_steering_predecessor_matches(exchange)? {
+                    return Ok(None);
+                }
+                let status = self.live_interaction_status(Some(exchange))?;
+                let update = queue.transfer_restart_steering(operation.as_str(), exchange, inputs)?;
+                Ok(Some((update, status)))
+            })?;
+        let (update, patch) = match projected {
+            Some(committed) => committed,
+            None => {
+                let mut exchange = self.store.load_exchange(scope.exchange_id.as_str())?
+                    .context("missing interrupted exchange")?;
+                anyhow::ensure!(
+                    exchange.is_parked()
+                        && exchange.turn.last().is_some_and(|turn| &turn.provider().scope == scope),
+                    "interrupted invocation no longer owns continuation"
+                );
+                let update = queue.transfer_restart_steering(operation.as_str(), &mut exchange, inputs)?;
+                let patch = self.present_owned_interaction(exchange)?;
+                (update, patch)
+            }
+        };
         events.push(self.event("input_changed", serde_json::to_value(update)?)?);
-        let patch = self.reconcile_live_interaction(Some(&exchange), None)?;
         if !patch.is_empty() {
             events.push(self.event("document_changed", patch.notification())?);
         }
@@ -526,20 +536,22 @@ impl HarnessBroker {
 
     /// Freeze a selected child's active exchange before its worker finishes collection.
     pub(crate) fn owner_mark_child_stopped(&mut self, agent: &str) -> Result<()> {
-        if let Some(task) = self.agent_coordinator.active_task_id(agent)
-            && let Some(mut exchange) = self.store.load_exchange(&task)?
-            && !exchange.is_finished()
+        let Some(task) = self.agent_coordinator.active_task_id(agent) else {
+            return Ok(());
+        };
+        if let Some(runtime) = self.child_exchange_runtime_by_agent.get_mut(agent)
+            && runtime.exchange.id == task
         {
-            if let Some(runtime) = self.child_exchange_runtime_by_agent.get_mut(agent)
-                && runtime.exchange.id == task
-            {
+            if !runtime.exchange.is_finished() {
                 runtime.exchange.cancellation_requested = true;
                 runtime.exchange.pause(self.clock.now_ms());
-                exchange = runtime.exchange.clone();
-            } else {
-                exchange.cancellation_requested = true;
-                exchange.pause(self.clock.now_ms());
+                self.store.save_paused_exchange_clock(&runtime.exchange)?;
             }
+        } else if let Some(mut exchange) = self.store.load_exchange(&task)?
+            && !exchange.is_finished()
+        {
+            exchange.cancellation_requested = true;
+            exchange.pause(self.clock.now_ms());
             self.store.save_exchange(&exchange)?;
         }
         Ok(())
@@ -658,21 +670,37 @@ impl HarnessBroker {
 
     /// Clear the stop label from a parked exchange once the command that stopped it commits.
     fn owner_release_parked_collection(&mut self) -> Result<Vec<SessionEvent>> {
-        let Some(mut exchange) = self
+        let Some(exchange) = self
             .store
             .exchange_in_state(&self.session.id, ExchangeState::Running)?
             .filter(|exchange| exchange.is_parked() && exchange.collection.is_some())
         else {
             return Ok(Vec::new());
         };
-        exchange.collection = None;
-        self.store.save_exchange(&exchange)?;
-        let patch = self.reconcile_live_interaction(Some(&exchange), None)?;
+        let patch = self.publish_collection_transition(exchange, None)?;
         Ok(if patch.is_empty() {
             Vec::new()
         } else {
             vec![self.event("document_changed", patch.notification())?]
         })
+    }
+
+    fn publish_collection_transition(
+        &mut self,
+        mut exchange: Exchange,
+        collection: Option<crate::exchange::ExchangeCollection>,
+    ) -> Result<crate::timeline::stream::TimelinePatch> {
+        self.store.save_exchange_collection(&exchange, collection)?;
+        exchange.collection = collection;
+        let status = self.live_interaction_status(Some(&exchange))?;
+        let status_thoughts = self.observer.status_thoughts.load(std::sync::atomic::Ordering::Relaxed);
+        let patch = self.presentation.lock()
+            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .pause_exchange_clock(&exchange, exchange.clock, &status, status_thoughts)?;
+        match patch {
+            Some(patch) => Ok(patch),
+            None => self.present_owned_interaction(exchange),
+        }
     }
 
     /// Close the exchange that task-control collection parked once no task remains to resume it.
@@ -785,7 +813,7 @@ impl HarnessBroker {
         if self.owner_current_exchange()?.is_some() {
             return Ok(Vec::new());
         }
-        let patch = self.reconcile_live_interaction(None, None)?;
+        let patch = self.publish_idle_status()?;
         if patch.is_empty() {
             return Ok(Vec::new());
         }

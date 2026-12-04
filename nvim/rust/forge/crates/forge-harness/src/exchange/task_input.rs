@@ -84,9 +84,8 @@ pub(super) fn reconcile(services: &OwnerServices) -> Result<TaskInputProduction,
                 .and_then(|turn| turn.continuation.as_ref().map(|input| (turn, input)))
                 .filter(|(_, input)| input.delivery == TaskInputDelivery::Pending)
             {
-                if continuation.work.is_checks()
-                    || !crate::storage::HistoryReader::current(&services.root)?
-                        .continuation_source_complete(services.observer.session_id(), &turn.id)?
+                if !crate::storage::HistoryReader::current(&services.root)?
+                    .continuation_source_complete(services.observer.session_id(), &turn.id)?
                 {
                     return Ok(PreparedProduction::Idle);
                 }

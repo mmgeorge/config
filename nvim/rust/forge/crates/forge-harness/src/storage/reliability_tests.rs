@@ -7,6 +7,8 @@ use anyhow::Result;
 fn matching_version_rejects_changed_structure() -> Result<()> {
     for alteration in [
         "DROP INDEX session_workspace_activity",
+        "DROP INDEX observed_streaming_message",
+        "DROP TABLE observed_usage_report; CREATE TABLE observed_usage_report(exchange_id TEXT,position INTEGER,report_id TEXT,payload TEXT)",
         "DROP TABLE setting_application; CREATE TABLE setting_application(session_id TEXT,payload TEXT)",
     ] {
         let root = tempfile::tempdir()?;
@@ -51,7 +53,29 @@ fn mismatched_versions_reject_both_open_modes() -> Result<()> {
 fn matching_version_missing_table_is_rejected_on_every_open() -> Result<()> {
     let root = tempfile::tempdir()?;
     let connection = super::database::HistoryConnection::open(root.path())?;
-    connection.execute_batch("DROP TABLE terminal_request; DROP TABLE session_question_state; DROP TABLE check_inbox_session; DROP TABLE check_inbox_operation; DROP TABLE check_inbox_submitted;")?;
+    connection.execute_batch(
+        "DROP TABLE terminal_request;
+         DROP TABLE session_question_state;
+         DROP TABLE check_inbox_session;
+         DROP TABLE check_inbox_operation;
+         DROP TABLE check_inbox_submitted;
+         DROP TABLE exchange_tool_timing;
+         DROP TABLE exchange_usage_report;
+         DROP TABLE exchange_usage_completion;
+         DROP TABLE exchange_usage_fingerprint;
+         DROP TABLE exchange_turn_header;
+         DROP TABLE exchange_source_node;
+         DROP TABLE observed_tool_location;
+         DROP TABLE observed_source_node;
+         DROP TABLE observed_item_chunk;
+         DROP TABLE observed_item_record;
+         DROP TABLE observed_usage_report;
+         DROP TABLE observed_usage_completion;
+         DROP TABLE observed_exchange_record;
+         DROP TABLE observed_thread_event;
+         DROP TABLE observed_host_event;
+         DROP TABLE observed_agent_history;",
+    )?;
     drop(connection);
 
     for result in [
@@ -66,7 +90,23 @@ fn matching_version_missing_table_is_rejected_on_every_open() -> Result<()> {
                 "session_question_state",
                 "check_inbox_session",
                 "check_inbox_operation",
-                "check_inbox_submitted"
+                "check_inbox_submitted",
+                "exchange_tool_timing",
+                "exchange_usage_report",
+                "exchange_usage_completion",
+                "exchange_usage_fingerprint",
+                "exchange_turn_header",
+                "exchange_source_node",
+                "observed_tool_location",
+                "observed_source_node",
+                "observed_item_chunk",
+                "observed_item_record",
+                "observed_usage_report",
+                "observed_usage_completion",
+                "observed_exchange_record",
+                "observed_thread_event",
+                "observed_host_event",
+                "observed_agent_history",
             ]
             .iter()
             .all(|table| message.contains(table)),

@@ -96,14 +96,9 @@ pub(super) struct StatusDocument {
     document: BufferDocument,
     source: Option<String>,
     action: Option<(TargetId, TranscriptAction)>,
-    content: StatusContent,
 }
 
-#[derive(Clone, Default)]
-struct StatusContent {
-    phase: Option<BufferBlock>,
-    staging: Option<BufferBlock>,
-}
+pub(super) const STAGING_BLOCK: &str = "harness:staging";
 
 impl StatusDocument {
     pub fn new(parent: &DocumentId) -> Result<Self> {
@@ -113,7 +108,6 @@ impl StatusDocument {
             id,
             source: None,
             action: None,
-            content: StatusContent::default(),
         })
     }
 
@@ -131,45 +125,57 @@ impl StatusDocument {
             StatusProjection::Remove { source } => return self.remove(&source),
             StatusProjection::Replace { source, rendered } => (source, rendered),
         };
-        self.publish(StatusContent {
-            phase: rendered.block,
-            ..self.content.clone()
-        })?;
+        self.set_phase(rendered.block)?;
         self.source = Some(source);
         self.action = rendered.action;
         Ok(())
     }
 
     pub fn clear(&mut self) -> Result<()> {
-        self.publish(StatusContent {
-            phase: None,
-            ..self.content.clone()
-        })?;
+        self.set_phase(None)?;
         self.source = None;
         self.action = None;
         Ok(())
     }
 
     pub fn set_staging(&mut self, staging: Option<BufferBlock>) -> Result<()> {
-        self.publish(StatusContent {
-            staging,
-            ..self.content.clone()
-        })
+        let total = self.document.block_count();
+        let prefix = if self.has_staging() { total.min(2) } else { 0 };
+        let mut replacement = Vec::new();
+        if let Some(staging) = staging {
+            ensure!(staging.id.0 == STAGING_BLOCK, "staging has the wrong block identity");
+            replacement.push(staging);
+            if total > prefix {
+                replacement.push(self.staging_gap()?);
+            }
+        }
+        self.document.edit(0..prefix, replacement)?;
+        Ok(())
     }
 
-    fn publish(&mut self, content: StatusContent) -> Result<()> {
-        let mut blocks: Vec<_> = content.staging.iter().cloned().collect();
-        if content.phase.is_some() && content.staging.is_some() {
-            blocks.push(BufferBlock {
-                id: BlockId(format!("{}:staging-gap", self.id.0)),
-                text: BufferText::from_rows(vec![String::new()])?,
-                metadata: Default::default(),
-            });
+    fn set_phase(&mut self, phase: Option<BufferBlock>) -> Result<()> {
+        let start = usize::from(self.has_staging());
+        let mut replacement = Vec::new();
+        if let Some(phase) = phase {
+            if start != 0 {
+                replacement.push(self.staging_gap()?);
+            }
+            replacement.push(phase);
         }
-        blocks.extend(content.phase.iter().cloned());
-        self.document.edit(0..self.document.block_count(), blocks)?;
-        self.content = content;
+        self.document.edit(start..self.document.block_count(), replacement)?;
         Ok(())
+    }
+
+    fn has_staging(&self) -> bool {
+        self.document.block(&BlockId(STAGING_BLOCK.into())).is_some()
+    }
+
+    fn staging_gap(&self) -> Result<BufferBlock> {
+        Ok(BufferBlock {
+            id: BlockId(format!("{}:staging-gap", self.id.0)),
+            text: BufferText::from_rows([""])?,
+            metadata: Default::default(),
+        })
     }
 
     pub fn remove(&mut self, source: &str) -> Result<()> {
@@ -849,7 +855,7 @@ fn working_status_text(
 ) -> String {
     let phase = activity.active_label();
     if let Some(execution) = execution.filter(|execution| {
-        WorkflowActivity::from(execution.phase) == activity && execution.has_comparison()
+        WorkflowActivity::Implementing == activity && execution.has_comparison()
     }) {
         let progress = &execution.progress;
         let count = progress
@@ -1211,7 +1217,7 @@ mod tests {
         assert_eq!(checks.total_count, 4);
         assert_eq!(checks.completed_count, 2);
         assert_eq!(checks.command_list.len(), 4);
-        assert_eq!(checks.command_list[3].title, "Lua host tests");
+        assert_eq!(checks.command_list[3].title, "Lua host tests · case · 1");
         assert_eq!(checks.command_list[3].selection, None);
         assert_eq!(checks.command_list[0].elapsed_ms(18_000), Some(1000));
         let status = SessionPhase::Working {
@@ -1248,7 +1254,7 @@ mod tests {
                 "├─ ✓ format · 1s · passed",
                 "├─ ✗ lint · 2s · failed · unknown field",
                 "├─ ⠋ tests · 15s · Building · test targets · Running session tests",
-                "└─ ○ Lua host tests · queued",
+                "└─ ○ Lua host tests · case · 1 · queued",
             ]
         );
         let document = BufferDocument::new(DocumentId("status-layout:status".into()), vec![block])?;
@@ -1298,7 +1304,7 @@ mod tests {
         );
         assert_eq!(
             rows.last().copied(),
-            Some("└─ ⠋ Lua host tests · 3s · 1/1 tests · 1 failed"),
+            Some("└─ ⠋ Lua host tests · case · 1 · 3s · 1/1 tests · 1 failed"),
         );
         assert!(
             text.contains("├─ ⠋ tests · 15s · Building · test targets"),
@@ -1333,20 +1339,21 @@ mod tests {
         .unwrap();
         assert_eq!(
             block.text.wire_rows().last().copied(),
-            Some("└─ ✗ Lua host tests · 3s · failed · 1/1 tests · 1 failed"),
+            Some("└─ ✗ Lua host tests · case · 1 · 3s · failed · 1/1 tests · 1 failed"),
         );
         let context = run.commands[3].context.as_mut().unwrap();
         let crate::checks::CheckSelection::Explicit { invocation } = &mut context.selection else {
             unreachable!("fixture selects an explicit case")
         };
-        let forge_protocol::checks::Selector::Case(forge_protocol::checks::CaseAddress::Ids { ids }) =
-            &mut invocation.select
+        let forge_protocol::checks::Selector::Case(forge_protocol::checks::CaseAddress::Ids {
+            ids,
+        }) = &mut invocation.select
         else {
             unreachable!("fixture selects exact IDs")
         };
         ids.push("other.test.lua::another_case".into());
         let checks = CheckActivity::from_run(&run).unwrap();
-        assert_eq!(checks.command_list[3].title, "Lua host tests");
+        assert_eq!(checks.command_list[3].title, "Lua host tests · case · 2");
         assert_eq!(checks.command_list[3].selection, None);
         Ok(())
     }
@@ -1370,7 +1377,7 @@ mod tests {
                 elapsed_ms: 0,
                 started_at_ms: 1_000,
             },
-            metrics,
+            tool_timing: metrics.tool_timing(),
             tool_completed: tools.0,
             tool_denied: 0,
             tool_total: tools.1,

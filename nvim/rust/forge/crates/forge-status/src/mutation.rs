@@ -52,7 +52,7 @@ struct PreparedContext {
     started: Instant,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Debug, Serialize)]
 pub struct StatusUpdate {
     /// Host-local origin for the subscription delivery timer, never sent to the editor.
     #[serde(skip)]

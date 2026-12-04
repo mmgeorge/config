@@ -961,9 +961,15 @@ impl HarnessBroker {
         {
             self.exchange_runtime = None;
         }
-        match self.prepare_live_interaction(publication::LiveUpdate::StateChanged, &staged.exchange)
-        {
-            Ok(effects) => failure.admission_effects = Some(effects),
+        // Failure publication may own a diagnostic that storage could not save. At this point
+        // all staged checkpoint work has ended, so transfer that source to the presentation.
+        let exchange = admission
+            .staged_interaction
+            .take()
+            .expect("staged failure owner")
+            .exchange;
+        match self.present_admitted_interaction(exchange) {
+            Ok(patch) => failure.admission_effects = Some(AppliedProviderEvent::Timeline(patch)),
             Err(error) => failure
                 .secondary
                 .push(format!("stage failed exchange presentation: {error:#}")),
@@ -1962,7 +1968,7 @@ impl HarnessBroker {
             && task.status() == crate::task::TaskStatus::Running
             && matches!(
                 task.kind(),
-                crate::task::TaskKind::Goal | crate::task::TaskKind::Execute
+                crate::task::TaskKind::Goal | crate::task::TaskKind::Implement
             )
         {
             let paused = self.task_controller.change(
@@ -2113,6 +2119,36 @@ impl HarnessBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_admission_failure_presents_diagnostic_without_a_commit() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let data = tempfile::tempdir()?;
+        let mut broker =
+            super::super::test::planning_question_broker(workspace.path(), data.path(), false);
+        let (mut exchange, _, _, _) =
+            broker.stage_interaction_for_turn("prompt", "prompt", true, 100, None)?;
+        broker.store.save_exchange(&exchange)?;
+        let exchange_id = exchange.id.clone();
+        exchange.begin_finalization(crate::exchange::ExchangeOutcome::Failed, 100)?;
+        exchange.finalization_error = Some("checkpoint failure before commit".into());
+
+        assert!(!broker.present_admitted_interaction(exchange)?.is_empty());
+        let durable = broker
+            .store
+            .load_exchange_metadata(&exchange_id)?
+            .expect("stored owner");
+        assert!(durable.finalization_error.is_none());
+        let presentation = broker.presentation.lock().unwrap();
+        let projected = presentation.unfinished_exchange().expect("staged owner");
+        assert_eq!(projected.id, exchange_id);
+        assert_eq!(projected.state(), ExchangeState::Finalizing);
+        assert_eq!(
+            projected.finalization_error.as_deref(),
+            Some("checkpoint failure before commit")
+        );
+        Ok(())
+    }
 
     struct BaselineExit(Option<tokio::sync::oneshot::Sender<()>>);
 
@@ -2304,7 +2340,7 @@ mod tests {
                 .owner(crate::provider::ThreadOwner::root(&broker.session.id))
                 .await?;
             let mut transaction =
-                broker.construct_foreground_transaction(&staged, engine.clone())?;
+                broker.construct_foreground_transaction(&mut Some(staged), engine.clone())?;
             let submission = transaction
                 .request
                 .submission

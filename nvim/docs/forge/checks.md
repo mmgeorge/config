@@ -47,6 +47,12 @@ An old `checks` object does not prevent the session from opening. Checks tools
 report `checks_format_outdated` until you recreate the definitions as a list.
 Forge does not rewrite the old file.
 
+## Checks during Implement
+
+Plan review carries the selected checks, test scope and planned cases into the Implement task. Run the relevant checks with `check_run` and record which passed, failed, or were skipped. The plan can also include manual actions. `plan_complete` compares implemented declarations and configuration with the accepted revision. Check outcomes and manual observations remain available as separate evidence.
+
+The live row shows the requested scope while the adapter builds or discovers tests. A full invocation shows `all`. A case invocation shows `case · N` and the individual case IDs remain in the run details.
+
 ## Define a command
 
 The `checks` list preserves definition order. Each name is unique. Set
@@ -59,8 +65,9 @@ deleting the check or enabling `/checks edit on`. You can toggle it while the
 session or a check is active. Already-admitted runs continue unchanged. The
 new setting applies to subsequent agent catalog, lookup, and run requests.
 
-In the status area, elapsed time follows the check name, before the outcome or
-progress details. The spinner marks running checks. During Nextest's build
+The status area shows the check name and its selector, including `all` for a
+full run and `case · N` for N selected cases. Elapsed time follows that label,
+before the outcome or progress details. The spinner marks running checks. During Nextest's build
 phase, the progress detail shows `Building` and the latest built package name.
 
 ```json

@@ -33,7 +33,7 @@ pub struct ToolOutputView {
     check_log: bool,
     structured_rows: usize,
     database: Option<StoredOutput>,
-    saved: Arc<String>,
+    saved: crate::turn::ToolOutputText,
     parsed: OnceLock<std::result::Result<ParsedOutput, String>>,
     /// Source heading fields and the tool-clock reading captured with them, so an inline
     /// activation renders the same elapsed time as the projection that produced it.
@@ -61,26 +61,28 @@ struct StoredOutput {
     loaded: u64,
 }
 
-/// Owns one incremental terminal parser and its normalized row index.
+/// Owns the writable parsed text and row index for one output reader.
 struct ParsedOutput {
-    display: Arc<String>,
-    row: Arc<Vec<Range<usize>>>,
+    display: String,
+    row: Vec<Range<usize>>,
     parser: strip_ansi_escapes::Writer<OutputCollector>,
     collected: Arc<Mutex<Vec<u8>>>,
     total_rows: usize,
 }
 
 impl ParsedOutput {
-    fn new(saved: &str) -> Result<Self> {
+    fn new(saved: &crate::turn::ToolOutputText) -> Result<Self> {
         let collected = Arc::new(Mutex::new(Vec::new()));
         let mut output = Self {
-            display: Arc::new(String::new()),
-            row: Arc::new(Vec::new()),
+            display: String::new(),
+            row: Vec::new(),
             parser: strip_ansi_escapes::Writer::new(OutputCollector(collected.clone())),
             collected,
             total_rows: 0,
         };
-        output.append(saved)?;
+        for chunk in saved.chunks() {
+            output.append(chunk)?;
+        }
         Ok(output)
     }
 
@@ -93,8 +95,8 @@ impl ParsedOutput {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("tool output collector poisoned"))?,
         ))?;
-        let display = Arc::make_mut(&mut self.display);
-        let row = Arc::make_mut(&mut self.row);
+        let display = &mut self.display;
+        let row = &mut self.row;
         let mut start = display.len();
         if !display.ends_with('\n')
             && let Some(previous) = row.pop()
@@ -127,16 +129,13 @@ impl ParsedOutput {
     }
 }
 
-/// A fixed output version shares parsed bytes without owning a streaming parser.
+/// Owns the output reader for a standalone document.
+/// Capturing an in-memory stream shares its sealed raw chunks. Parsing starts when
+/// the document demands rows, and its parser never shares mutable live indexes.
 pub struct ToolOutputSnapshot {
-    call_id: super::identity::DisplayId,
-    saved: Arc<String>,
-    display: Arc<String>,
-    row: Arc<Vec<Range<usize>>>,
-    total_rows: usize,
+    source: Box<ToolOutputView>,
     loaded_rows: usize,
     expanded: bool,
-    deferred: Option<Box<ToolOutputView>>,
 }
 
 struct OutputCollector(Arc<Mutex<Vec<u8>>>);
@@ -314,11 +313,11 @@ impl ToolOutputView {
             0
         };
         self.parsed.take();
-        self.saved = Arc::new(
+        self.saved = crate::turn::ToolOutputText::from(
             preview
                 .split_inclusive('\n')
                 .take(CHECK_LOG_LINES)
-                .collect(),
+                .collect::<String>(),
         );
         self.file = Some((path.clone(), *total, *total));
         Ok(())
@@ -331,41 +330,31 @@ impl ToolOutputView {
             .map_err(|error| anyhow::anyhow!(error.clone()))
     }
 
-    pub fn snapshot(&self) -> Result<ToolOutputSnapshot> {
-        let parsed = self.parsed()?;
-        Ok(ToolOutputSnapshot {
-            call_id: self.call_id,
-            saved: Arc::clone(&self.saved),
-            display: Arc::clone(&parsed.display),
-            row: Arc::clone(&parsed.row),
-            total_rows: parsed.total_rows,
-            loaded_rows: 0,
-            expanded: false,
-            deferred: None,
-        })
+    fn complete_rows(&self, parsed: &ParsedOutput) -> usize {
+        parsed.total_rows.saturating_sub(usize::from(
+            self.has_unloaded_output() && !parsed.display.ends_with('\n'),
+        ))
+    }
+
+    pub fn snapshot(&self) -> ToolOutputSnapshot {
+        ToolOutputSnapshot::new(Self::from_stream(self.call_id, self.saved.clone()))
     }
 
     /// Captures a deferred source for an explicitly opened output document.
-    pub(crate) fn complete_snapshot(&self) -> Result<ToolOutputSnapshot> {
+    pub(crate) fn complete_snapshot(&self) -> ToolOutputSnapshot {
         if let Some(source) = &self.database {
-            let deferred = Self::stored(
+            return ToolOutputSnapshot::new(Self::stored(
                 self.call_id,
                 &source.root,
                 &source.exchange,
                 &source.turn,
                 &source.tool,
-            );
-            let mut snapshot = deferred.snapshot()?;
-            snapshot.deferred = Some(Box::new(deferred));
-            return Ok(snapshot);
+            ));
         }
         let Some((path, total, _)) = &self.file else {
             return self.snapshot();
         };
-        let deferred = Self::file(self.call_id, path.clone(), *total);
-        let mut snapshot = deferred.snapshot()?;
-        snapshot.deferred = Some(Box::new(deferred));
-        Ok(snapshot)
+        ToolOutputSnapshot::new(Self::file(self.call_id, path.clone(), *total))
     }
     /// Retains source heading fields without copying the saved output or change tree.
     pub(super) fn heading(&mut self, call: &crate::turn::ToolCall, now: crate::turn::ToolInstant) {
@@ -488,13 +477,21 @@ impl ToolOutputView {
 
     /// Retains raw output without parsing until a preview, expansion, or output view needs it.
     pub fn new(call_id: super::identity::DisplayId, saved: &str) -> Self {
+        Self::from_stream(call_id, saved.into())
+    }
+
+    /// Adopt a view's immutable output prefix and its own writable tail.
+    pub(super) fn from_stream(
+        call_id: super::identity::DisplayId,
+        saved: crate::turn::ToolOutputText,
+    ) -> Self {
         Self {
             call_id,
             file: None,
             check_log: false,
             structured_rows: 0,
             database: None,
-            saved: Arc::new(saved.to_owned()),
+            saved,
             parsed: OnceLock::new(),
             heading: None,
             owner: String::new(),
@@ -552,16 +549,54 @@ impl ToolOutputView {
         }
     }
 
+    /// Extend the parsed prefix only if it reaches these saved bytes.
+    pub(super) fn apply_append(&mut self, offset: usize, delta: &str) -> Result<bool> {
+        let mut suffix = delta;
+        if let Some(source) = self.database.as_mut() {
+            let offset = u64::try_from(offset)?;
+            let end = offset
+                .checked_add(u64::try_from(delta.len())?)
+                .context("output offset overflow")?;
+            source.total = Some(source.total.unwrap_or_default().max(end));
+            if source.loaded < offset || source.loaded >= end {
+                return Ok(false);
+            }
+            suffix = delta
+                .get(usize::try_from(source.loaded - offset)?..)
+                .context("saved output splits an appended character")?;
+            source.loaded = end;
+        } else {
+            ensure!(
+                offset == self.saved.len(),
+                "tool output patch has a discontinuous byte offset"
+            );
+        }
+        self.append(suffix)?;
+        Ok(!suffix.is_empty())
+    }
+
+    /// Discard the parsed prefix of an authoritative tool output replacement.
+    pub(super) fn replace_committed(&mut self, output: &crate::turn::ToolOutputText) {
+        self.parsed.take();
+        if let Some(source) = self.database.as_mut() {
+            source.total = Some(output.len() as u64);
+            source.loaded = 0;
+            self.saved = Default::default();
+        } else {
+            self.saved.clone_from(output);
+        }
+    }
+
     pub fn append(&mut self, delta: &str) -> Result<()> {
         let Some(parsed) = self.parsed.get_mut() else {
-            Arc::make_mut(&mut self.saved).push_str(delta);
+            self.saved.push_str(delta);
             return Ok(());
         };
         let parsed = parsed
             .as_mut()
             .map_err(|error| anyhow::anyhow!(error.clone()))?;
         parsed.append(delta)?;
-        Arc::make_mut(&mut self.saved).push_str(delta);
+        self.saved.push_str(delta);
         Ok(())
     }
 
@@ -585,45 +620,28 @@ impl ToolOutputView {
 }
 
 impl ToolOutputSnapshot {
+    fn new(source: ToolOutputView) -> Self {
+        Self {
+            source: Box::new(source),
+            loaded_rows: 0,
+            expanded: false,
+        }
+    }
+
     /// Loads only enough source to produce another complete-line delivery batch.
     pub(super) fn prepare_batch(&mut self) -> Result<()> {
-        let Some(source) = &mut self.deferred else {
-            return Ok(());
-        };
-        loop {
-            let parsed = source.parsed()?;
-            let complete_rows = parsed.total_rows.saturating_sub(usize::from(
-                source.has_unloaded_output() && !parsed.display.ends_with('\n'),
-            ));
-            if complete_rows > self.loaded_rows || !source.has_unloaded_output() {
-                break;
-            }
+        let source = &mut self.source;
+        while source.has_unloaded_output()
+            && source.complete_rows(source.parsed()?) <= self.loaded_rows
+        {
             let previous = source.saved.len();
-            // Release this snapshot's old views before extending the shared source.
-            self.saved = Arc::new(String::new());
-            self.display = Arc::new(String::new());
-            self.row = Arc::new(Vec::new());
             source.load_prefix(previous.saturating_add(65536))?;
             ensure!(
                 source.saved.len() > previous || !source.has_unloaded_output(),
                 "saved output ended before its recorded length"
             );
         }
-        let parsed = source.parsed()?;
-        self.saved = source.saved.clone();
-        self.display = parsed.display.clone();
-        self.row = parsed.row.clone();
-        self.total_rows = parsed.total_rows.saturating_sub(usize::from(
-            source.has_unloaded_output() && !parsed.display.ends_with('\n'),
-        ));
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub fn retained_bytes(&self) -> usize {
-        self.saved.len()
-            + self.display.capacity()
-            + self.row.capacity() * std::mem::size_of::<Range<usize>>()
     }
 
     pub fn expand(&mut self) {
@@ -642,16 +660,21 @@ impl ToolOutputSnapshot {
     ) -> Result<Option<ToolOutputBatch>> {
         let row_limit = row_limit.clamp(1, 256);
         let byte_limit = byte_limit.clamp(128, 65536);
-        if !self.expanded || self.loaded_rows == self.total_rows {
+        if !self.expanded {
+            return Ok(None);
+        }
+        let parsed = self.source.parsed()?;
+        let total_rows = self.source.complete_rows(parsed);
+        if self.loaded_rows == total_rows {
             return Ok(None);
         }
         let mut row = Vec::new();
         let mut bytes = 0;
-        for range in self.row[self.loaded_rows..self.total_rows]
+        for range in parsed.row[self.loaded_rows..total_rows]
             .iter()
             .take(row_limit)
         {
-            let text = &self.display[range.clone()];
+            let text = &parsed.display[range.clone()];
             if !row.is_empty() && bytes + text.len() + 1 > byte_limit {
                 break;
             }
@@ -659,13 +682,10 @@ impl ToolOutputSnapshot {
             row.push(text.to_owned());
         }
         Ok(Some(ToolOutputBatch {
-            call_id: self.call_id,
+            call_id: self.source.call_id,
             start_row: self.loaded_rows,
-            complete: self.loaded_rows + row.len() == self.total_rows
-                && !self
-                    .deferred
-                    .as_ref()
-                    .is_some_and(|source| source.has_unloaded_output()),
+            complete: self.loaded_rows + row.len() == total_rows
+                && !self.source.has_unloaded_output(),
             byte_limit,
             row,
         }))
@@ -688,11 +708,8 @@ impl ToolOutputSnapshot {
         trace: Arc<crate::trace::TraceStore>,
         session_id: &str,
     ) -> Result<OwnedToolExport> {
-        if let Some(source) = &mut self.deferred {
-            source.load_prefix(usize::MAX)?;
-            self.saved = source.saved.clone();
-        }
-        OwnedToolExport::create(directory, &self.saved, trace, session_id)
+        self.source.load_prefix(usize::MAX)?;
+        OwnedToolExport::create(directory, &self.source.saved, trace, session_id)
     }
 }
 
@@ -896,5 +913,34 @@ mod tests {
             vec!["λ", "", "tail continued", "", "last"]
         );
         assert_eq!(output.preview(false).unwrap().hidden_rows, 1);
+    }
+
+    #[test]
+    fn retained_output_snapshot_does_not_copy_the_live_parser_on_append() -> Result<()> {
+        let prefix = "initial λ\n".repeat(2000);
+        let mut output = ToolOutputView::new(crate::buffer::identity::DisplayId::test(), &prefix);
+        output.append("\u{1b}[3")?;
+        output.preview(false)?;
+        let parsed = output.parsed.get_mut().unwrap().as_mut().unwrap();
+        parsed.display.reserve(64);
+        parsed.row.reserve(8);
+        let display_storage = parsed.display.as_ptr();
+        let row_storage = parsed.row.as_ptr();
+
+        let mut snapshot = output.snapshot();
+        output.append("1mlive \u{1b}[0moutput")?;
+        assert_eq!(output.parsed()?.display.as_ptr(), display_storage);
+        assert_eq!(output.parsed()?.row.as_ptr(), row_storage);
+        assert_eq!(output.preview(false)?.row.last(), Some(&"live output"));
+
+        snapshot.expand();
+        let mut rows_read = 0;
+        while let Some(batch) = snapshot.next_batch(256, 65536)? {
+            assert!(batch.row.iter().all(|row| row == "initial λ"));
+            rows_read += batch.row.len();
+            snapshot.accept_batch(&batch)?;
+        }
+        assert_eq!(rows_read, 2000);
+        Ok(())
     }
 }

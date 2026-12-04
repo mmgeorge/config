@@ -628,7 +628,7 @@ If the workspace checkpoint times out before a prompt can be sent, Forge reports
 that it did not send the prompt or make any edits. This is not uncertain delivery.
 
 A reported write while writing is off is rejected without a mode-switch popup.
-Use `/write` explicitly to enable workspace writes. Plan, Execute, Goal, and task
+Use `/write` explicitly to enable workspace writes. Plan, Implement, Goal, and task
 resumption retain selected filesystem access.
 
 Built-in Harness tools, including LSP tools, are allowed without a tool-approval
@@ -849,6 +849,9 @@ submit them; a mode you enter while the host creates the session is kept. The ne
 composer takes your keys at once, and a submit before the session exists keeps the draft
 and reports that Harness is still initializing. A creation the host refuses closes the new
 tab and reports the refusal in the tab where you typed the command.
+
+`/rename` or `/r` generates a short name for the current session. Add a name after
+either command to set it directly, as in `/r Release notes`.
 
 `ForgeHarnessLog` requires an open Harness session. Check-worker and tool-export
 cleanup diagnostics follow the same `/log` setting instead of printing to process
@@ -1585,7 +1588,7 @@ revision whose acceptance is already decided, such as the one a saved comment
 produces under automatic acceptance, goes straight from `plan · draft` to
 `exec · implement`. Resuming Check runs Harness checks locally rather than
 starting a model response. Plan acceptance keeps the same task identity as it
-enters Execute, and planning never enters Verify.
+starts Implement. The implementer runs relevant checks and uses `plan_complete` to request semantic conformance.
 
 Automatic continuation stops after five consecutive model turns without
 observable progress or the configured total allowance, which defaults to 20 turns.
@@ -1741,7 +1744,7 @@ exists in the scope is refused. Turning a check off and back on, or a planner th
 Windows line endings, does not count as a change to the plan.
 Every new Plan task starts with automatic acceptance off.
 Forge gives automated plan resolution ten seconds. If it expires, the agent receives a Harness bug diagnostic asking it to stop and report the error. Your draft stays available. Time spent reviewing a submitted revision is outside this limit.
-Use `/plan accept on` or `/plan accept off` at any time during a Plan or Execute task
+Use `/plan accept on` or `/plan accept off` at any time during a Plan or Implement task
 to change automatic acceptance without interrupting the agent. The winbar appends `pa`
 while it is on. Turning it on while a plan awaits review accepts that revision at once;
 turning it off withdraws an acceptance still waiting for its execution answers, and the plan

@@ -30,6 +30,12 @@ pub(crate) struct PlanAuthoringScope {
     session_id: String,
     plan_id: String,
     write_scope: crate::session::WriteScope,
+    baseline: Option<
+        Arc<(
+            crate::checkpoint::CheckpointRecord,
+            crate::storage::objects::ObjectStore,
+        )>,
+    >,
 }
 
 impl PlanAuthoringScope {
@@ -55,7 +61,38 @@ impl PlanAuthoringScope {
             session_id,
             plan_id,
             write_scope,
+            baseline: None,
         }
+    }
+
+    /// Open the editable amendment and its private capture ledger for one accepted revision.
+    pub(crate) fn amendment(
+        files: Arc<PlanFileStore>,
+        session_id: &str,
+        plan_id: &str,
+        revision: u32,
+        baseline: Option<(
+            crate::checkpoint::CheckpointRecord,
+            crate::storage::objects::ObjectStore,
+        )>,
+        write_scope: crate::session::WriteScope,
+    ) -> Result<Self> {
+        let document = files.read_submitted_document(session_id, plan_id, revision)?;
+        let namespace = format!("{session_id}/amendments/{revision}");
+        let gate = files.working_document_gate(&namespace, plan_id)?;
+        let _guard = gate
+            .lock()
+            .map_err(|_| anyhow::anyhow!("amendment gate poisoned"))?;
+        if !files
+            .authoring_directory(&namespace, plan_id)
+            .try_exists()?
+        {
+            files.write_working_document_locked(&namespace, plan_id, &document)?;
+            files.authoring_create(&namespace, &document)?;
+        }
+        let mut scope = Self::new(files, namespace, plan_id.into(), write_scope);
+        scope.baseline = baseline.map(Arc::new);
+        Ok(scope)
     }
 
     /// Get the sole planning authoring root.
@@ -70,8 +107,12 @@ impl PlanAuthoringScope {
             self.write_scope != crate::session::WriteScope::Off,
             "planning file capture requires writes to be enabled"
         );
-        self.files
-            .authoring_capture(&self.session_id, &self.plan_id, path)?;
+        self.files.capture_from(
+            &self.session_id,
+            &self.plan_id,
+            path,
+            self.baseline.as_deref(),
+        )?;
         Ok(self.directory().join("files").join(path))
     }
 
@@ -517,6 +558,20 @@ impl PlanFileStore {
         plan_id: &str,
         path: &str,
     ) -> Result<()> {
+        self.capture_from(session_id, plan_id, path, None)
+    }
+
+    /// Bind an amendment's captured source to the workspace as implementation began.
+    fn capture_from(
+        &self,
+        session_id: &str,
+        plan_id: &str,
+        path: &str,
+        checkpoint: Option<&(
+            crate::checkpoint::CheckpointRecord,
+            crate::storage::objects::ObjectStore,
+        )>,
+    ) -> Result<()> {
         super::design::validate_path(path)?;
         let gate = self.working_document_gate(session_id, plan_id)?;
         let _guard = gate
@@ -525,6 +580,9 @@ impl PlanFileStore {
         self.authoring_capture_recover(session_id, plan_id)?;
         let ledger = self.authoring_ledger(session_id, plan_id)?;
         if let Some(baseline) = ledger.baseline.get(path) {
+            if checkpoint.is_some() {
+                return Ok(());
+            }
             let source = checked_destination(&dunce::canonicalize(&self.workspace)?, path)?;
             ensure!(
                 super::digest(&fs::read(source)?) == baseline.source_digest,
@@ -538,13 +596,20 @@ impl PlanFileStore {
             !destination.try_exists()?,
             "{path}: an uncaptured proposal already exists; capture never overwrites it"
         );
-        let source = checked_destination(&dunce::canonicalize(&self.workspace)?, path)?;
-        ensure!(
-            fs::symlink_metadata(&source)?.is_file(),
-            "{path}: capture requires a regular source file"
-        );
-        let source =
-            fs::read_to_string(source).with_context(|| format!("read capture source {path}"))?;
+        let source = if let Some((snapshot, objects)) = checkpoint {
+            String::from_utf8(snapshot.read(objects, path)?.with_context(|| {
+                format!(
+                    "{path}: absent from implementation baseline. Add its proposal as a new file"
+                )
+            })?)?
+        } else {
+            let source = checked_destination(&dunce::canonicalize(&self.workspace)?, path)?;
+            ensure!(
+                fs::symlink_metadata(&source)?.is_file(),
+                "{path}: capture requires a regular source file"
+            );
+            fs::read_to_string(source).with_context(|| format!("read capture source {path}"))?
+        };
         let document = self.read_working_document(session_id, plan_id)?;
         let design = document
             .design

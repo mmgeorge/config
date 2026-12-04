@@ -100,9 +100,10 @@ impl HarnessBroker {
 
     /// Retain uncertain host observation without fabricating a native compaction update.
     fn compaction_observation_lost(&mut self, id: &str) -> Result<PendingProviderDelivery> {
-        let session_owned = self.store.list_session_event(&self.session.id)?.iter().any(|record| {
-            matches!(&record.detail, SessionEventKind::Compaction { compaction } if compaction.id == id)
-        });
+        let thread = crate::provider::ThreadOwner::root(&self.session.id).thread_id();
+        let session_owned = self.store
+            .load_session_compaction(&self.session.id, thread.as_str(), id)?
+            .is_some();
         anyhow::ensure!(
             session_owned || self.attempt_exchange(id)?.is_some(),
             "retained compaction attempt is missing"
@@ -124,7 +125,7 @@ impl HarnessBroker {
         if let Some(mut exchange) = self.store.latest_exchange(&self.session.id)?
             && exchange.compaction_started_at_ms().is_some()
         {
-            exchange.unconfirm_compaction(root_thread.as_str(), now_ms);
+            exchange.unconfirm_compactions(Some(root_thread.as_str()), now_ms);
             self.store.save_exchange(&exchange)?;
         }
         for mut record in self.store.list_session_event(&self.session.id)? {
@@ -333,20 +334,12 @@ impl HarnessBroker {
     }
 
     /// Find the exchange whose timeline holds the root-thread attempt `id`.
-    fn attempt_exchange(&self, id: &str) -> Result<Option<Exchange>> {
-        self.store.load_compaction_exchange(
+    fn attempt_exchange(&self, id: &str) -> Result<Option<String>> {
+        self.store.exchange_compaction_owner(
             &self.session.id,
-            &crate::provider::Compaction {
-                id: id.to_owned(),
-                thread_id: crate::provider::ThreadOwner::root(&self.session.id)
-                    .thread_id()
-                    .to_string(),
-                state: crate::provider::CompactionState::Running,
-                manual: true,
-                started_at_ms: None,
-                completed_at_ms: None,
-                result: Default::default(),
-            },
+            crate::provider::ThreadOwner::root(&self.session.id).thread_id().as_str(),
+            id,
+            None,
         )
     }
 
@@ -362,9 +355,7 @@ impl HarnessBroker {
         Ok(match &state.record {
             CompactionRecord::Session(record) => self
                 .store
-                .list_session_event(&self.session.id)?
-                .into_iter()
-                .find(|event| event.id == record.id)
+                .load_session_event(&self.session.id, &record.id)?
                 .and_then(|event| match event.detail {
                     SessionEventKind::Compaction { compaction } => {
                         let compaction = *compaction;
@@ -372,17 +363,11 @@ impl HarnessBroker {
                     }
                     _ => None,
                 }),
-            CompactionRecord::Exchange(id) => {
-                self.store.load_exchange(id.as_str())?.and_then(|exchange| {
-                    exchange.node_list.into_iter().find_map(|node| match node {
-                        crate::exchange::ExchangeNode::Compaction { compaction, .. } => {
-                            let compaction = *compaction;
-                            matches(&compaction).then_some(compaction)
-                        }
-                        _ => None,
-                    })
-                })
-            }
+            CompactionRecord::Exchange(id) => self.store.load_exchange_compaction(
+                &self.session.id,
+                id.as_str(),
+                &state.compaction,
+            )?,
         })
     }
 
@@ -396,26 +381,16 @@ impl HarnessBroker {
                 self.store.save_session_event(record)
             }
             CompactionRecord::Exchange(id) => {
-                let mut exchange = self
-                    .store
-                    .load_exchange(id.as_str())?
-                    .context("the exchange a compaction stopped disappeared")?;
-                let row = exchange.node_list.iter_mut().find_map(|node| match node {
-                    crate::exchange::ExchangeNode::Compaction { compaction, .. }
-                        if compaction.id == state.compaction.id
-                            && compaction.thread_id == state.compaction.thread_id =>
-                    {
-                        Some(compaction)
-                    }
-                    _ => None,
-                });
-                match row {
-                    Some(row) => *row = state.compaction.clone().into(),
-                    None => {
-                        exchange.observe_compaction(state.compaction.clone(), self.clock.now_ms())
-                    }
-                }
-                self.store.save_exchange(&exchange)
+                anyhow::ensure!(
+                    self.store.update_exchange_compaction(
+                        &self.session.id,
+                        id.as_str(),
+                        &state.compaction,
+                        |retained| *retained = state.compaction.clone(),
+                    )?.is_some(),
+                    "the retained compaction attempt is missing from its exchange",
+                );
+                Ok(())
             }
         }
     }
@@ -728,7 +703,7 @@ mod tests {
         let mut observed = job.state.compaction.clone();
         observed.result.model = Some("observed-model".into());
         observed.result.pre_compaction_tokens = Some(52049);
-        broker.retain_external_compaction(observed, None, broker.clock.now_ms())?;
+        let _ = broker.retain_external_compaction(observed, None, broker.clock.now_ms())?;
         let mut declined = job.state.compaction.clone();
         declined.state = crate::provider::CompactionState::Failed;
         declined.result.provider_explanation =

@@ -37,7 +37,6 @@ impl ExchangeDriver {
             failed_work,
             steering_ready,
             automatic_action,
-            task_check_completion,
             ..
         } = state;
         // Collection and terminal evidence must progress even when an ordinary effect phase is deferred.
@@ -79,10 +78,10 @@ impl ExchangeDriver {
         }
         if ready_wake.is_none()
             && effect_phase_ran
-            && (matches!(
+            && matches!(
                 automatic_action,
                 Some(crate::broker::OwnedCheckProgress::Ready(_))
-            ) || task_check_completion.is_some())
+            )
         {
             return StepGate::Restart;
         }
@@ -668,7 +667,6 @@ impl ExchangeDriver {
             || child_work
             || !state.pending.is_empty()
             || !state.check_runs.is_empty()
-            || state.task_verification.is_some()
             || state.automatic_checks.is_some()
             || state.automatic_repair.is_some()
             || !state.pending_automatic_checks.is_empty()
@@ -985,11 +983,6 @@ impl ExchangeDriver {
             let mut failures = Vec::new();
             if let Err(error) = state.check_runs.cancel_all() {
                 failures.push(error.to_string());
-            }
-            if let Some(checks) = state.task_verification.as_mut()
-                && let Err(error) = checks.cancel()
-            {
-                failures.push(format!("task checks: {error:#}"));
             }
             if let Some(checks) = state.automatic_checks.as_mut()
                 && let Err(error) = checks.cancel()
@@ -1516,7 +1509,6 @@ impl ExchangeDriver {
             automatic_checks,
             automatic_action,
             automatic_repair,
-            task_verification,
             tasks:
                 RunningTasks {
                     failed_turns: failed_foregrounds,
@@ -1546,7 +1538,6 @@ impl ExchangeDriver {
                     || !rollback_cleanup.is_empty()
                     || automatic_checks.is_some()
                     || automatic_repair.is_some()
-                    || task_verification.is_some()
                     || !check_runs.is_empty() =>
             {
                 crate::exchange::ActivityPhase::Working
@@ -1574,14 +1565,8 @@ impl ExchangeDriver {
         }
         if closed {
             self.question_waits.close();
-            for reply in self.task_check_requests.drain(..) {
-                let _ = reply.send(Err(InputOfferError::OwnerClosed));
-            }
             let _ = check_runs.cancel_all();
             if let Some(checks) = automatic_checks.as_mut() {
-                let _ = checks.cancel();
-            }
-            if let Some(checks) = task_verification.as_mut() {
                 let _ = checks.cancel();
             }
             *automatic_action = None;

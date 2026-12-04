@@ -59,7 +59,7 @@ impl SqliteStore {
         };
         let primary_agent_id = crate::session::HarnessSession::primary_agent_id(session_id);
         for payload in exchange {
-            let mut exchange: Exchange = serde_json::from_str(&payload)?;
+            let mut exchange = super::history_message::decode(&transaction, &payload)?;
             if interrupt_detached_exchange(
                 &mut exchange,
                 &primary_agent_id,
@@ -67,8 +67,10 @@ impl SqliteStore {
             )? {
                 transaction.execute(
                     "UPDATE exchange_record SET payload=?2 WHERE id=?1",
-                    params![exchange.id, serde_json::to_string(&exchange)?],
+                    params![exchange.id, super::tool_output::encode(&exchange)?],
                 )?;
+                super::history_message::synchronize(&transaction, &exchange)?;
+                super::tool_output::recover_tool_owners(&transaction, &exchange)?;
             }
         }
         let agent = {
@@ -135,32 +137,6 @@ impl SqliteStore {
                 params![task.id, serde_json::to_string(&task)?],
             )?;
         }
-        let active_execution: Option<String> = transaction.query_row(
-            "SELECT json_extract(payload,'$.session.active_task.execution.record') FROM session_record WHERE id=?1",
-            [session_id],
-            |row| row.get(0),
-        )?;
-        let active_execution = active_execution
-            .map(|payload| serde_json::from_str::<crate::plan::PlanExecutionRecord>(&payload))
-            .transpose()?;
-        let executions = {
-            let mut statement = transaction
-                .prepare("SELECT payload FROM plan_execution_record WHERE session_id=?1")?;
-            statement
-                .query_map([session_id], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for payload in executions {
-            let mut execution: crate::plan::PlanExecutionRecord = serde_json::from_str(&payload)?;
-            if let Some(active) = &active_execution
-                && active.id == execution.id
-            {
-                execution = active.clone();
-            }
-            execution.check_runs =
-                crate::checks::recover_runs(&check_root, session_id, &execution.check_runs)?;
-            transaction.execute("UPDATE plan_execution_record SET payload=json_set(payload,'$.check_runs',json(?2)) WHERE id=?1", params![execution.id,serde_json::to_string(&execution.check_runs)?])?;
-        }
         super::task::recover_active_task(&transaction, session_id, &check_root)?;
         transaction.commit()?;
         self.refresh_admission_membership(session_id)
@@ -214,6 +190,7 @@ pub(crate) fn interrupt_detached_exchange(
         )
     });
     let background_changed = exchange.interrupt_detached_background_tools(observed_at)?;
+    let compaction_changed = exchange.unconfirm_compactions(None, observed_at);
     // No provider survives recovery, so no open exchange can still receive consumption
     // evidence. Settling it here covers the branches that never reach `Exchange::finish`,
     // including a finalizing exchange without a running turn.
@@ -228,7 +205,7 @@ pub(crate) fn interrupt_detached_exchange(
         )
         || (exchange.state() == ExchangeState::Finalizing && !running_turn)
     {
-        return Ok(background_changed || consumption_changed);
+        return Ok(background_changed || compaction_changed || consumption_changed);
     }
     // A cancellation that began collecting the exchange, such as the stop an editor exit sends,
     // decided its outcome before the host ended; only an exchange nobody stopped is interrupted.

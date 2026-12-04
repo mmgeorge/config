@@ -1442,6 +1442,27 @@ impl PermissionCoordinator {
             .collect()
     }
 
+    /// Check one pending coordinator identity without copying pending commands.
+    pub(crate) fn has_pending_request(
+        &self,
+        id: &str,
+        scope: &crate::provider::EventScope,
+        execution_kind: ApprovalExecutionKind,
+    ) -> Result<bool> {
+        let owner = scope.owner();
+        let exchange = scope.invocation().map(|scope| scope.exchange_id.as_str());
+        Ok(self
+            .pending_map
+            .lock()
+            .map_err(|_| anyhow::anyhow!("approval registry lock poisoned"))?
+            .get(id)
+            .is_some_and(|pending| {
+                pending.view.execution_owner.as_ref() == Some(&owner)
+                    && pending.view.exchange_id.as_deref() == exchange
+                    && pending.execution_kind == execution_kind
+            }))
+    }
+
     pub fn pending_list(&self) -> Result<Vec<ApprovalRequestView>> {
         Ok(self
             .pending_map

@@ -103,21 +103,10 @@ impl PlanPrompt {
         })
     }
 
-    /// Start execution after the user accepted the plan.
-    ///
-    /// Harness enforces the accepted document's check selection itself, so check-selection
-    /// edits stay in the timeline but are left out of the model's input.
-    pub(crate) fn accepted(mut edits: Vec<PlanEdit>) -> TurnInput {
-        edits.retain(|edit| {
-            !matches!(
-                edit,
-                PlanEdit::SetCheck { .. }
-                    | PlanEdit::SetTestScope { .. }
-                    | PlanEdit::SetCheckInvocations { .. }
-            )
-        });
+    /// Deliver the reviewer's effective choices on acceptance.
+    pub(crate) fn accepted(revision: u32, edits: Vec<PlanEdit>) -> TurnInput {
         TurnInput::new(TurnKind::PlanReview {
-            review: PlanReview::Accepted { edits },
+            review: PlanReview::Accepted { revision, edits },
         })
     }
 
@@ -292,11 +281,9 @@ pub(crate) fn test_scope_edits(
 mod tests {
     use super::*;
 
-    /// Execution follows the accepted document, whose check selection Harness enforces, so the
-    /// accepted-plan input reports renames and deletions but not check-selection edits.
     #[test]
-    fn accepted_input_omits_check_selection_edits() {
-        let input = PlanPrompt::accepted(vec![
+    fn accepted_input_preserves_reviewer_choices() {
+        let edits = vec![
             PlanEdit::SetCheck {
                 id: "lint".into(),
                 enabled: false,
@@ -309,16 +296,11 @@ mod tests {
                 id: "test".into(),
                 scope: forge_provider_api::forge::PlanTestScope::WholeSuite,
             },
-        ]);
+        ];
         assert_eq!(
-            input.kind(),
+            PlanPrompt::accepted(3, edits.clone()).kind(),
             &TurnKind::PlanReview {
-                review: PlanReview::Accepted {
-                    edits: vec![PlanEdit::Rename {
-                        from: "Old".into(),
-                        to: "New".into(),
-                    }],
-                },
+                review: PlanReview::Accepted { revision: 3, edits },
             }
         );
     }
@@ -345,12 +327,12 @@ mod tests {
             from: "A".into(),
             to: "B".into(),
         }];
-        let accepted = forge_provider_api::forge::input_block(&PlanPrompt::accepted(edits));
+        let accepted = forge_provider_api::forge::input_block(&PlanPrompt::accepted(3, edits));
         assert!(accepted.contains("<rename from=\"A\" to=\"B\"/>"));
         let resumed = forge_provider_api::forge::input_block(&PlanPrompt::execution(
             PlanExecutionPromptKind::ResumeAfterInterruption,
         ));
-        assert!(resumed.contains("Resume the same Execute task"));
+        assert!(resumed.contains("Resume the same Implement task"));
         assert!(!resumed.contains("plan_edits"));
     }
 
@@ -374,7 +356,7 @@ mod tests {
             PlanPrompt::feedback(answers),
             PlanPrompt::withdrawn("no material decision remains"),
             PlanPrompt::revision("comment".into(), None, Vec::new(), &[]),
-            PlanPrompt::accepted(Vec::new()),
+            PlanPrompt::accepted(3, Vec::new()),
             PlanPrompt::execution(PlanExecutionPromptKind::Start),
             PlanPrompt::execution(PlanExecutionPromptKind::Continue),
             step(TaskStep::GoalStart),

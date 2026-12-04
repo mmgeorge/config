@@ -3,7 +3,9 @@ mod tests;
 
 use super::logs::{LogFilter, LogSnapshot};
 use super::page::InspectionPage;
-use crate::exchange::{Exchange, ExchangeNode, ExchangeOpening, ExchangeState, HistoryDisposition};
+use crate::exchange::{
+    ConversationSection, ExchangeNode, ExchangeOpening, ExchangeState, HistoryDisposition, InputIntent,
+};
 use crate::permissions::{
     directory::DirectoryPolicy,
     document::PermissionDecision,
@@ -14,8 +16,9 @@ use crate::settings::SettingsStore;
 use crate::storage::inspection::SessionReader;
 use crate::turn::{MessageDelivery, MessageKind, MessageState};
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -268,36 +271,39 @@ impl HarnessInspectionScope {
                         page.push(json!({"session_id":session.id,"workspace":session.workspace,
                             "matched_field":"title","excerpt":excerpt}))?;
                     }
-                    reader.exchanges(&session,|exchange| {
+                    reader.exchanges(&session, |section| {
                         self.check(name)?;
+                        let section_id = section.id();
+                        let disposition = section.exchange.disposition();
                         if search.iter().any(|field|field=="messages") {
-                            for message in conversation(&exchange) {
-                                let text=message["text"].as_str().unwrap_or_default();
-                                if let Some(excerpt)=excerpt(text,query) {
-                                    let mut hit=json!({"session_id":session.id,"exchange_id":exchange.id,
+                            let (messages, _) = conversation(&section);
+                            for message in messages {
+                                if let Some(excerpt)=excerpt(message.text(),query) {
+                                    let mut hit=json!({"session_id":session.id,"exchange_id":section_id,
                                         "workspace":session.workspace,"matched_field":"messages","excerpt":excerpt});
-                                    mark_history(&mut hit,&exchange);
+                                    mark_history(&mut hit, disposition);
                                     page.push(hit)?;
                                 }
                             }
                         }
                         if search.iter().any(|field|field=="tool_outputs") {
-                            for turn in &exchange.turn { for tool in exchange.tools_for_turn(turn.id()) {
+                            let execution_id = section.exchange.execution_exchange_id();
+                            section.visit_tools_in_history_order(|turn, tool| {
                                 let mut tail=String::new();
-                                reader.output(exchange.execution_exchange_id(),turn.id(),&tool.id,|text| {
+                                reader.output(execution_id,turn.id(),&tool.id,|text| {
                                     self.check(name)?;
                                     let combined=format!("{tail}{text}");
                                     if let Some(excerpt)=excerpt(&combined,query) {
-                                        let mut hit=json!({"session_id":session.id,"exchange_id":exchange.id,
+                                        let mut hit=json!({"session_id":session.id,"exchange_id":section_id,
                                             "workspace":session.workspace,"turn_id":turn.id(),"tool_call_id":tool.id,
                                             "matched_field":"tool_outputs","excerpt":excerpt});
-                                        mark_history(&mut hit,&exchange);
+                                        mark_history(&mut hit, disposition);
                                         page.push(hit)?;
                                     }
                                     tail=combined.chars().rev().take(query.chars().count()).collect::<String>().chars().rev().collect();
                                     Ok(())
-                                })?;
-                            }}
+                                })
+                            })?;
                         }
                         Ok(())
                     })?;
@@ -315,12 +321,12 @@ impl HarnessInspectionScope {
                 "harness_session_status" => page.push(self.status(&reader, &session)?)?,
                 // A rolled-back exchange left the conversation, so the list omits it; a direct
                 // read or a search still finds it, marked with its history disposition.
-                "harness_session_exchange_list" => reader.exchanges(&session, |exchange| {
+                "harness_session_exchange_list" => reader.exchanges(&session, |section| {
                     self.check(name)?;
-                    if exchange.disposition() != HistoryDisposition::Current {
+                    if section.exchange.disposition() != HistoryDisposition::Current {
                         return Ok(());
                     }
-                    page.push(exchange_summary(&exchange))
+                    page.push(exchange_summary(section))
                 })?,
                 "harness_session_exchange" => {
                     let exchange = reader.exchange(
@@ -330,7 +336,7 @@ impl HarnessInspectionScope {
                             .as_deref()
                             .context("exchange_id is required")?,
                     )?;
-                    page.push(exchange_summary(&exchange))?;
+                    page.push(exchange_summary(ConversationSection::whole(&exchange)))?;
                     let response = exchange.response().map(|(_, message)| message);
                     for turn in &exchange.turn {
                         for message in turn.messages() {
@@ -552,48 +558,85 @@ fn repository_id(workspace: &str) -> Result<Option<String>> {
         .map(|identity| hex::encode(identity.common_directory.to_string_lossy().as_bytes())))
 }
 
-/// List an exchange's messages in order, naming each by who wrote it.
+/// Borrow one message for a list row or search match.
+#[derive(Serialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+enum ConversationMessage<'source> {
+    Harness {
+        text: Cow<'source, str>,
+    },
+    User {
+        text: &'source str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        intent: Option<&'source InputIntent>,
+    },
+    Assistant {
+        text: &'source str,
+    },
+}
+
+impl ConversationMessage<'_> {
+    fn text(&self) -> &str {
+        match self {
+            Self::Harness { text } => text,
+            Self::User { text, .. } | Self::Assistant { text } => text,
+        }
+    }
+}
+
+/// Visit a conversation section's messages in order and report whether it has a response.
 ///
 /// A task start or continuation opens with instructions Harness wrote, which the transcript shows
 /// only as their notice, so the opening is that notice under the `harness` role rather than a
 /// user message.
-fn conversation(exchange: &Exchange) -> Vec<Value> {
-    let opening = match &exchange.opening {
-        ExchangeOpening::TaskStarted { start } => json!({"role":"harness","text":start.heading()}),
-        ExchangeOpening::TaskContinuation { reason } => json!({"role":"harness","text":reason}),
-        ExchangeOpening::User { .. } | ExchangeOpening::NativeAgent => {
-            json!({"role":"user","text":exchange.prompt})
+fn conversation<'source>(
+    section: &'source ConversationSection<'source>,
+) -> (impl Iterator<Item = ConversationMessage<'source>>, bool) {
+    let exchange = section.exchange;
+    let opening = match (&exchange.opening, section.is_first()) {
+        (ExchangeOpening::TaskStarted { start }, true) => {
+            ConversationMessage::Harness { text: Cow::Owned(start.heading()) }
         }
+        (ExchangeOpening::TaskContinuation { reason }, true) => {
+            ConversationMessage::Harness { text: Cow::Borrowed(reason.as_str()) }
+        }
+        _ => ConversationMessage::User { text: section.prompt(), intent: None },
     };
-    let mut messages = vec![opening];
-    let response = exchange.response();
-    for node in &exchange.node_list {
+    let response = section.response();
+    let messages = section.nodes().filter_map(move |node| {
         if let ExchangeNode::ExchangeInput { prompt } = node {
-            messages.push(json!({"role":"user","text":prompt.text,"intent":prompt.intent}));
+            Some(ConversationMessage::User { text: &prompt.text, intent: Some(&prompt.intent) })
         } else if let Some((answer, message)) = response
             && answer.id() == node.id()
         {
-            messages.push(json!({"role":"assistant","text":message.text()}));
+            Some(ConversationMessage::Assistant { text: message.text() })
+        } else {
+            None
         }
-    }
-    messages
+    });
+    (std::iter::once(opening).chain(messages), response.is_some())
 }
 
-fn exchange_summary(exchange: &Exchange) -> Value {
-    let mut value = json!({"session_id":exchange.session_id,"exchange_id":exchange.id,"messages":conversation(exchange)});
-    mark_history(&mut value, exchange);
-    if exchange.state() != ExchangeState::Complete {
-        value["state"] = json!(exchange.state());
+fn exchange_summary(section: ConversationSection<'_>) -> Value {
+    let (messages, has_response) = conversation(&section);
+    let mut value = json!({
+        "session_id": section.exchange.session_id,
+        "exchange_id": section.id(),
+        "messages": messages.collect::<Vec<_>>(),
+    });
+    mark_history(&mut value, section.exchange.disposition());
+    if section.state() != ExchangeState::Complete {
+        value["state"] = json!(section.state());
     }
-    if exchange.response().is_none() {
+    if !has_response {
         value["final_answer_available"] = json!(false);
     }
     value
 }
 
 /// Mark a result that describes an exchange a rollback removed from the conversation.
-fn mark_history(value: &mut Value, exchange: &Exchange) {
-    match exchange.disposition() {
+fn mark_history(value: &mut Value, disposition: HistoryDisposition) {
+    match disposition {
         HistoryDisposition::Current => {}
         HistoryDisposition::RolledBack => value["history"] = json!("rolled_back"),
         HistoryDisposition::Superseded => value["history"] = json!("superseded"),

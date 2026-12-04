@@ -11,6 +11,28 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 
+/// A published opening needs the normal state payload but no duplicate timeline.
+#[tokio::test]
+async fn opening_state_publication_matches_the_full_snapshot_payload() -> Result<()> {
+    let workspace = repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(workspace.path(), data.path(), false);
+    let (opening, _, _) = broker
+        .test_stage_interaction_for_turn("Fresh opening", true, 1)
+        .await?;
+    broker.store.save_exchange(&opening)?;
+    let live = broker.observer.publish_opening_state(&broker, &opening)?;
+    let full = broker.snapshot()?;
+    assert!(live.timeline.is_empty());
+    assert!(live.continuation_source.is_empty());
+    assert!(!full.timeline.is_empty());
+    let mut expected = serde_json::to_value(&full)?;
+    expected["snapshot_revision"] = json!(live.snapshot_revision);
+    expected["agent"]["revision"] = json!(live.agent.revision);
+    assert_eq!(serde_json::to_value(live)?, expected);
+    Ok(())
+}
+
 /// Preserve a required tool question's exchange when clarification has released its native waiter.
 #[tokio::test]
 async fn detached_required_answer_continues_original_exchange_before_or_after_completion()

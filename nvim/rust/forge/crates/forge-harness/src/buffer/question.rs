@@ -1,4 +1,4 @@
-use crate::exchange::{Exchange, ExchangeInput, ExchangeNode, InputIntent};
+use crate::exchange::{ConversationSection, Exchange, ExchangeInput, ExchangeNode, InputIntent};
 use crate::plan::{
     PlanEventContent, PlanLifecycleKind, PlanQuestion, PlanQuestionResponse, PlanQuestionSet,
 };
@@ -37,12 +37,17 @@ pub(super) struct Clarification<'exchange> {
 
 impl<'exchange> QuestionHistory<'exchange> {
     pub fn new(exchange: &'exchange Exchange) -> Self {
+        let section = ConversationSection::whole(exchange);
+        Self::scoped(section, &section.nodes().collect::<Vec<_>>())
+    }
+
+    pub fn scoped(section: ConversationSection<'exchange>, nodes: &[&'exchange ExchangeNode]) -> Self {
         let mut history = Self {
             group: HashMap::new(),
             nested: HashSet::new(),
         };
         let mut occurrence = Vec::new();
-        for (position, node) in exchange.node_list.iter().enumerate() {
+        for (position, node) in nodes.iter().copied().enumerate() {
             if let ExchangeNode::ExchangeInput { prompt } = node
                 && let InputIntent::User { content } = &prompt.intent
             {
@@ -58,7 +63,7 @@ impl<'exchange> QuestionHistory<'exchange> {
                     answer,
                 } => Some((id.as_str(), question, answer.as_deref())),
                 ExchangeNode::QuestionWithdrawn { id, question, .. }
-                    if !exchange.node_list[..position].iter().any(|node| match node {
+                    if !nodes[..position].iter().any(|node| match node {
                         ExchangeNode::QuestionPresented { question: prior, .. } => prior.id == question.id,
                         ExchangeNode::PlanEvent { event } => matches!(&event.content,
                             PlanEventContent::Lifecycle { lifecycle, .. }
@@ -79,7 +84,7 @@ impl<'exchange> QuestionHistory<'exchange> {
                 _ => None,
             };
             if let Some((id, set, answer)) = source {
-                let withdrawal = exchange.node_list.iter().find_map(|node| match node {
+                let withdrawal = nodes.iter().copied().find_map(|node| match node {
                     ExchangeNode::QuestionWithdrawn {
                         question, reason, ..
                     } if question.id == set.id => Some(reason.as_str()),
@@ -120,7 +125,7 @@ impl<'exchange> QuestionHistory<'exchange> {
                 }) {
                     group.legacy_answer(answer);
                 }
-                for node in &exchange.node_list {
+                for &node in nodes {
                     if let ExchangeNode::QuestionWithdrawn {
                         question, answer, ..
                     } = node
@@ -139,7 +144,7 @@ impl<'exchange> QuestionHistory<'exchange> {
                 occurrence.push((position, group));
             }
         }
-        for node in &exchange.node_list {
+        for &node in nodes {
             if let ExchangeNode::QuestionWithdrawn { id, question, .. } = node
                 && occurrence
                     .iter()
@@ -148,7 +153,7 @@ impl<'exchange> QuestionHistory<'exchange> {
                 history.nested.insert(id);
             }
         }
-        for (position, node) in exchange.node_list.iter().enumerate() {
+        for (position, node) in nodes.iter().copied().enumerate() {
             let ExchangeNode::ExchangeInput { prompt } = node else {
                 continue;
             };
@@ -182,8 +187,7 @@ impl<'exchange> QuestionHistory<'exchange> {
                 }
                 continue;
             }
-            let content = exchange.node_list[position + 1..]
-                .iter()
+            let content = nodes[position + 1..].iter().copied()
                 .take_while(|node| {
                     matches!(
                         node,
@@ -220,7 +224,7 @@ impl<'exchange> QuestionHistory<'exchange> {
                 group.clarification.push(clarification);
             }
         }
-        for node in &exchange.node_list {
+        for &node in nodes {
             if let ExchangeNode::PlanEvent { event } = node
                 && let PlanEventContent::Lifecycle { lifecycle, .. } = &event.content
                 && matches!(
@@ -243,7 +247,8 @@ impl<'exchange> QuestionHistory<'exchange> {
                 history.nested.insert(node.id());
             }
         }
-        if let Some(elicitation) = exchange.elicitation()
+        if section.is_last()
+            && let Some(elicitation) = section.exchange.elicitation()
             && let Some((_, group)) = occurrence
                 .iter_mut()
                 .rev()
@@ -270,9 +275,8 @@ impl<'exchange> QuestionHistory<'exchange> {
             if group.answered()
                 && let Some((previous_position, previous)) = grouped.last_mut()
                 && previous.answered()
-                && exchange.node_list[*previous_position + 1..position]
-                    .iter()
-                    .all(|node| history.nested.contains(node.id()) || !exchange.displays_node(node))
+                && nodes[*previous_position + 1..position].iter()
+                    .all(|node| history.nested.contains(node.id()) || !section.exchange.displays_node(node))
             {
                 history.nested.insert(group.id);
                 previous.branch.append(&mut group.branch);

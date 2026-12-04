@@ -153,7 +153,7 @@ impl Task {
         };
         let reported = match &self.lifecycle.snapshot().workflow {
             WorkflowSnapshot::Goal { goal } => goal.reported_status.as_deref(),
-            WorkflowSnapshot::Execute { .. } => None,
+            WorkflowSnapshot::Implement { .. } => None,
             WorkflowSnapshot::Plan { .. } => return None,
         };
         suspended.reason().blocked_cause(reported)
@@ -235,12 +235,6 @@ impl TryFrom<TaskSnapshot> for Task {
                     .instruction()
                     .is_none_or(|instruction| !instruction.label().trim().is_empty()),
                 "provider continuation instruction is required"
-            );
-            anyhow::ensure!(
-                input.work != TaskWork::Checks
-                    || matches!(&draft.workflow, WorkflowSnapshot::Execute { execution } if execution.record.phase == crate::plan::PlanPhase::Checking)
-                    || input.delivery != TaskInputDelivery::Pending,
-                "pending local checks require the Check phase"
             );
         }
         Ok(Self {
@@ -353,7 +347,6 @@ pub enum TaskWork {
     Provider {
         instruction: forge_provider_api::forge::TurnInput,
     },
-    Checks,
 }
 
 impl TaskWork {
@@ -361,13 +354,7 @@ impl TaskWork {
     pub fn instruction(&self) -> Option<&forge_provider_api::forge::TurnInput> {
         match self {
             Self::Provider { instruction } => Some(instruction),
-            Self::Checks => None,
         }
-    }
-
-    /// Identify local work without an independently mutable operation discriminator.
-    pub fn is_checks(&self) -> bool {
-        matches!(self, Self::Checks)
     }
 }
 
@@ -415,7 +402,7 @@ pub enum TaskInputDelivery {
 pub enum WorkflowSnapshot {
     Goal { goal: GoalSnapshot },
     Plan { plan: Box<PlanSnapshot> },
-    Execute { execution: Box<ExecutionSnapshot> },
+    Implement { execution: Box<ExecutionSnapshot> },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -620,7 +607,7 @@ impl TaskSnapshot {
             entry: None,
             turn: None,
             observed_turn: None,
-            workflow: WorkflowSnapshot::Execute {
+            workflow: WorkflowSnapshot::Implement {
                 execution: Box::new(ExecutionSnapshot {
                     title,
                     record,
@@ -701,7 +688,7 @@ impl TaskSnapshot {
         match &self.workflow {
             WorkflowSnapshot::Goal { goal } => &goal.objective,
             WorkflowSnapshot::Plan { plan } => &plan.artifact.title,
-            WorkflowSnapshot::Execute { execution } => &execution.title,
+            WorkflowSnapshot::Implement { execution } => &execution.title,
         }
     }
 
@@ -709,7 +696,7 @@ impl TaskSnapshot {
         match self.workflow.clone() {
             WorkflowSnapshot::Goal { .. } => super::TaskKind::Goal,
             WorkflowSnapshot::Plan { .. } => super::TaskKind::Plan,
-            WorkflowSnapshot::Execute { .. } => super::TaskKind::Execute,
+            WorkflowSnapshot::Implement { .. } => super::TaskKind::Implement,
         }
     }
 
@@ -733,14 +720,13 @@ impl TaskSnapshot {
                     && plan.paused == other.paused
             }
             (
-                WorkflowSnapshot::Execute { execution },
-                WorkflowSnapshot::Execute { execution: other },
+                WorkflowSnapshot::Implement { execution },
+                WorkflowSnapshot::Implement { execution: other },
             ) => {
                 execution.record.id == other.record.id
                     && execution.record.plan_id == other.record.plan_id
                     && execution.record.revision == other.record.revision
                     && execution.record.generation == other.record.generation
-                    && execution.record.phase == other.record.phase
                     && execution.record.state == other.record.state
                     && execution.record.resume_after_review == other.record.resume_after_review
             }

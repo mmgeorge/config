@@ -4,6 +4,13 @@ Tool-started checks report completion through a Rust-owned internal inbox. `Chec
 
 A check-result delivery asks the agent to give a self-contained answer if it plans to finish. Earlier replies can be folded inside Thought while the agent waits for check results. [Exchange content](timeline.md#exchange-content)
 
+The result inbox reads the original exchange header to authorize delivery.
+New messages capture outstanding result IDs from the receipt index for their
+own exchange. The exchange also indexes candidate responses by awaited run.
+A hidden delivery checks those candidates and the enclosing layout boundary
+before publishing a transcript revision. Retained views share committed
+check evidence by reference.
+
 When a result starts a turn for an older exchange, the host checks whether a later exchange remains in the same agent's current history. If so, further results can still steer their owner, but ordinary user prompts stay in the input queue. After the resumed turn settles, the next prompt starts a new exchange instead of appearing above the conversation it follows.
 
 Check finalization retains a command's completed result even if later bookkeeping fails. The supervisor catches unexpected worker panics and includes their text in the execution error, so a passing test result cannot conceal the cause of a failed run. Synchronous Git commands used by checkpoint verification cross the runtime-safe command boundary described in [Git repositories](git-repositories.md#commands).
@@ -42,7 +49,7 @@ Windows shell and Git launchers create their kill-on-close job before spawning a
 
 Owned Git checkpoint and revision reads disable fsmonitor for each invocation, as repository writes already do. A background monitor would otherwise remain in the owned process tree after Git exits and prevent collection. These command arguments leave saved Git configuration unchanged.
 
-Completion captures retain shared repository access until the owning state transition commits. Plan Check finalization keeps the reservation through report generation and atomically stores its result, report reference, execution, and task retirement. Native phase settlement reacquires access for its final snapshot, and ordinary Goal completion checks required verification under the same protection. A Goal completion whose verification is pending, or whose capture finds the reservation held by another owner, is refused and the goal continues; only progress evidence is captured without protection. The [planning architecture](planning.md) describes these completion paths. External writes and nonparticipating hosts remain outside the reservation protocol.
+Completion captures retain shared repository access until the owning state transition commits. Implement completion reacquires access for its final snapshot and commits conformance, its report reference, and retirement together. Ordinary Goal completion checks required verification under the same protection. A Goal completion whose verification is pending, or whose capture finds the reservation held by another owner, is refused and the goal continues; only progress evidence is captured without protection. The [planning architecture](planning.md) describes these completion paths. External writes and nonparticipating hosts remain outside the reservation protocol.
 
 Host-owned LSP rename transactions acquire exclusive repository access after edit validation and before becoming committable. The blocking worker retains access through commit, then shares its reservation with the retained physical-change record. The broker acknowledges that reservation after saving the root exchange, managed child completion, or observed child record. Every retained copy shares the same acknowledgment; serialization preserves the change facts without serializing the live lock. A failed save leaves the reservation held by retained copies, and the root completion fallback saves a candidate before changing its in-memory record. Cancellation of the tool waiter cannot release a running worker's guard. Disk freshness is checked again at commit, since editor preparation precedes reservation acquisition. Reservation failures preserve their cause and leave source untouched. Abrupt host loss leaves a started journal record that blocks new source access; automated reconciliation of its mutations and child processes remains outstanding.
 

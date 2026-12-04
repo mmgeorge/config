@@ -12,6 +12,17 @@ type Position = (String, u32, u32);
 
 /// Determine external contracts through saved exports and owning-module metadata.
 pub(crate) fn symbols(workspace: &Path, design: &DeclarationDesign) -> Result<BTreeSet<Position>> {
+    snapshot_symbols(workspace, design, &|path| {
+        crate::plan::workspace_source(workspace, path)
+    })
+}
+
+/// Resolve exports from the same captured sources used for comparison.
+pub(crate) fn snapshot_symbols(
+    workspace: &Path,
+    design: &DeclarationDesign,
+    source_at: &impl Fn(&str) -> Result<Option<String>>,
+) -> Result<BTreeSet<Position>> {
     let mut metadata = design.clone();
     let mut inspected = BTreeSet::new();
     for path in design
@@ -25,7 +36,7 @@ pub(crate) fn symbols(workspace: &Path, design: &DeclarationDesign) -> Result<BT
                 .join("Cargo.toml")
                 .to_string_lossy()
                 .replace('\\', "/");
-            if read(workspace, &manifest, &mut metadata, &mut inspected)? {
+            if read(source_at, &manifest, &mut metadata, &mut inspected)? {
                 let value: toml::Value = toml::from_str(&metadata.parsed()?.proposed[&manifest])?;
                 let root = value
                     .get("lib")
@@ -33,13 +44,13 @@ pub(crate) fn symbols(workspace: &Path, design: &DeclarationDesign) -> Result<BT
                     .and_then(toml::Value::as_str)
                     .unwrap_or("src/lib.rs");
                 read(
-                    workspace,
+                    source_at,
                     &directory.join(root).to_string_lossy().replace('\\', "/"),
                     &mut metadata,
                     &mut inspected,
                 )?;
                 read(
-                    workspace,
+                    source_at,
                     &directory
                         .join("src/main.rs")
                         .to_string_lossy()
@@ -58,9 +69,9 @@ pub(crate) fn symbols(workspace: &Path, design: &DeclarationDesign) -> Result<BT
                 .with_extension("rs")
                 .to_string_lossy()
                 .replace('\\', "/");
-            if !read(workspace, &direct, &mut metadata, &mut inspected)? {
+            if !read(source_at, &direct, &mut metadata, &mut inspected)? {
                 read(
-                    workspace,
+                    source_at,
                     &directory
                         .join("mod.rs")
                         .to_string_lossy()
@@ -244,7 +255,7 @@ pub(crate) fn symbols(workspace: &Path, design: &DeclarationDesign) -> Result<BT
 }
 
 fn read(
-    workspace: &Path,
+    source_at: &impl Fn(&str) -> Result<Option<String>>,
     path: &str,
     design: &mut DeclarationDesign,
     inspected: &mut BTreeSet<String>,
@@ -255,7 +266,7 @@ fn read(
     if design.baseline.contains_key(path) || !inspected.insert(path.into()) {
         return Ok(false);
     }
-    if let Some(text) = crate::plan::workspace_source(workspace, path)? {
+    if let Some(text) = source_at(path)? {
         design.parsed_mut()?.proposed.insert(path.into(), text);
         Ok(true)
     } else {

@@ -237,7 +237,8 @@ fn distant_block_changes_publish_separate_edits_without_the_rows_between_them() 
     assert_eq!(patch.text_edit[1].start_row, 3);
     assert_eq!(patch.text_edit[1].removed_rows, 1);
     assert_eq!(patch.text_edit[1].text.wire_rows(), ["header changed"]);
-    assert_eq!(patch.metadata_edit.len(), 2);
+    assert_eq!(patch.metadata_edit.len(), 1);
+    assert_eq!(patch.metadata_edit[0].block, before.block[399].id);
     assert_eq!(
         apply_snapshot_reference(&before, &patch).unwrap(),
         document.snapshot()
@@ -259,4 +260,54 @@ fn distant_block_changes_publish_separate_edits_without_the_rows_between_them() 
         apply_snapshot_reference(&before, &patch).unwrap(),
         document.snapshot()
     );
+}
+
+#[test]
+fn retained_block_tail_replacement_publishes_only_changed_rows() {
+    let mut source = block(2, &[]);
+    source.text =
+        BufferText::from_rows(std::iter::repeat_n("retained λ", 2_048).chain(["unfinished"]))
+            .unwrap();
+    let mut document = BufferDocument::new(
+        DocumentId("streamed-tail".into()),
+        vec![
+            block(1, &["earlier entry"]),
+            source,
+            block(3, &["later entry"]),
+        ],
+    )
+    .unwrap();
+    let before = document.snapshot();
+    let mut replacement = before.block[1].clone();
+    replacement.text = replacement
+        .text
+        .replace_tail(
+            2_048,
+            BufferText::from_rows(["finished", "new line"]).unwrap(),
+        )
+        .unwrap();
+    assert!(std::ptr::eq(
+        before.block[1].text.row(1_000).unwrap(),
+        replacement.text.row(1_000).unwrap()
+    ));
+    let shared_tail = replacement.text.clone();
+    let patch = document.replace_block(replacement).unwrap().unwrap();
+    assert_eq!(patch.text_edit.len(), 1);
+    assert_eq!(patch.text_edit[0].start_row, 2_049);
+    assert_eq!(patch.text_edit[0].removed_rows, 1);
+    assert!(std::ptr::eq(
+        shared_tail.row(2_048).unwrap(),
+        patch.text_edit[0].text.row(0).unwrap()
+    ));
+    assert_eq!(
+        patch.text_edit[0].text.wire_rows(),
+        ["finished", "new line"]
+    );
+    assert_eq!(patch.metadata_edit.len(), 1);
+    assert!(patch.block_edit.is_empty());
+    assert_eq!(
+        apply_snapshot_reference(&before, &patch).unwrap(),
+        document.snapshot()
+    );
+    assert_eq!(before.block[1].text.row(2_048), Some("unfinished"));
 }

@@ -13,6 +13,17 @@ pub(super) fn preserve_answers(
     id: &str,
     encoded: String,
 ) -> Result<String> {
+    let source_withdrawals = if table == "exchange_record"
+        && transaction.query_row(
+            "SELECT coalesce(json_extract(?1,'$.order_format'),0)=1",
+            [&encoded],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        super::history_order::withdrawals(transaction, id)?
+    } else {
+        Vec::new()
+    };
     // Most streaming writes have no question state to merge. Inspect only the
     // stored question fields before allocating two complete exchange JSON trees.
     // Keep the existing merge path whenever answers or withdrawals may exist.
@@ -26,7 +37,7 @@ pub(super) fn preserve_answers(
             [id],
             |row| row.get(0),
         )?;
-        if !needs_merge {
+        if !needs_merge && source_withdrawals.is_empty() {
             return Ok(encoded);
         }
     }
@@ -40,6 +51,9 @@ pub(super) fn preserve_answers(
         .optional()?;
     if let Some(stored) = stored {
         preserve_withdrawals(table, &mut incoming, &serde_json::from_str(&stored)?)?;
+    }
+    for withdrawal in &source_withdrawals {
+        clear_withdrawn_elicitation(&mut incoming, withdrawal);
     }
     for (pointer, path) in [
         ("/elicitation", "$.elicitation"),
@@ -80,10 +94,9 @@ fn preserve_withdrawals(table: &str, incoming: &mut Value, stored: &Value) -> Re
             .flatten()
             .filter(|node| node["kind"] == "question_withdrawn")
         {
-            if incoming["elicitation"]["question_set"]["id"] == withdrawal["question"]["id"] {
-                incoming["elicitation"] = Value::Null;
-                incoming["awaiting_input"] = json!(false);
-                incoming["check_setup"] = Value::Null;
+            clear_withdrawn_elicitation(incoming, withdrawal);
+            if incoming["order_format"] == 1 {
+                continue;
             }
             let nodes = incoming["node_list"]
                 .as_array_mut()
@@ -147,6 +160,14 @@ fn preserve_withdrawals(table: &str, incoming: &mut Value, stored: &Value) -> Re
     Ok(())
 }
 
+fn clear_withdrawn_elicitation(incoming: &mut Value, withdrawal: &Value) {
+    if incoming["elicitation"]["question_set"]["id"] == withdrawal["question"]["id"] {
+        incoming["elicitation"] = Value::Null;
+        incoming["awaiting_input"] = json!(false);
+        incoming["check_setup"] = Value::Null;
+    }
+}
+
 pub(super) fn retire_task_questions(
     transaction: &rusqlite::Transaction<'_>,
     session_id: &str,
@@ -176,17 +197,20 @@ pub(super) fn retire_task_questions(
                 .get("answer")
                 .cloned()
                 .unwrap_or_else(|| json!([]));
-            let nodes = exchange["node_list"]
-                .as_array_mut()
-                .context("pending exchange source nodes are missing")?;
             let withdrawal = format!(
                 "{id}:withdrawn:{}",
                 question["id"]
                     .as_str()
                     .context("pending question identity is missing")?
             );
-            if !nodes.iter().any(|node| node["id"] == withdrawal) {
-                nodes.push(json!({"kind":"question_withdrawn","id":withdrawal,"question":question,"answer":answer,"reason":reason}));
+            let node = json!({"kind":"question_withdrawn","id":withdrawal,"question":question,"answer":answer,"reason":reason});
+            if exchange["order_format"] == 1 {
+                super::history_order::append_withdrawal(transaction, &id, &withdrawal, &node)?;
+            } else {
+                let nodes = exchange["node_list"].as_array_mut().context("pending exchange source nodes are missing")?;
+                if !nodes.iter().any(|node| node["id"] == withdrawal) {
+                    nodes.push(node);
+                }
             }
         }
         exchange["awaiting_input"] = json!(false);
@@ -199,7 +223,7 @@ pub(super) fn retire_task_questions(
     }
     let plan_id = previous.and_then(|task| match &task.workflow {
         crate::task::WorkflowSnapshot::Plan { plan } => Some(plan.artifact.id.as_str()),
-        crate::task::WorkflowSnapshot::Execute { execution } => {
+        crate::task::WorkflowSnapshot::Implement { execution } => {
             Some(execution.record.plan_id.as_str())
         }
         crate::task::WorkflowSnapshot::Goal { .. } => None,
@@ -239,7 +263,7 @@ pub(super) fn retire_task_questions(
     let latest: Option<String> = transaction.query_row("SELECT payload FROM exchange_record WHERE session_id=?1 AND agent_id=?2 ORDER BY ordinal DESC LIMIT 1", params![session_id,crate::session::HarnessSession::primary_agent_id(session_id)],|row|row.get(0)).optional()?;
     let anchor = latest
         .map(|payload| -> Result<_> {
-            let exchange: crate::exchange::Exchange = super::decode(&payload)?;
+            let exchange = super::history_message::decode(transaction, &payload)?;
             Ok(crate::plan::ExchangeAnchor::capture(&exchange))
         })
         .transpose()?;

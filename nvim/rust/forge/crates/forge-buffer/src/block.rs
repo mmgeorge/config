@@ -353,10 +353,10 @@ impl TextRange {
             if position.row == text.row_count() && position.column == 0 {
                 continue;
             }
-            let row = text
-                .row(position.row)
+            let boundary = text
+                .row_boundary(position.row, position.column)
                 .ok_or(ContractError("range row is outside block"))?;
-            if !row.is_char_boundary(position.column) {
+            if !boundary {
                 return Err(ContractError("range column is outside row or splits UTF-8"));
             }
         }

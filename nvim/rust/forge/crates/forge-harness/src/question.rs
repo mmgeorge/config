@@ -3,7 +3,7 @@
 mod batch;
 pub(crate) use batch::QuestionBatch;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -473,7 +473,7 @@ impl QuestionController {
         let Some(payload) = payload else {
             return Ok(false);
         };
-        let exchange: crate::exchange::Exchange = serde_json::from_str(&payload)?;
+        let exchange = crate::storage::decode_exchange_history(&connection, &payload)?;
         let task: Option<String> = connection.query_row(
             "SELECT json_extract(payload,'$.session.active_task') FROM session_record WHERE id=?1",
             [&self.session_id],
@@ -2030,29 +2030,179 @@ pub(crate) fn input_content(
     Ok(UserInputContent::QuestionResponse { responses })
 }
 
-/// Project the current question rows into a copy of one exchange, dropping rows it already shows.
-///
-/// `None` means no question belongs to the exchange, so its rows cannot have changed. Live
-/// redraws use this because they otherwise carry rows forward from the previous frame, and an
-/// accepted answer kept reading `Awaiting answer` until the next full snapshot.
-pub(crate) fn project_exchange(
-    exchange: &crate::exchange::Exchange,
-    snapshot: &QuestionSnapshot,
-) -> Result<Option<crate::exchange::Exchange>> {
-    if !snapshot
-        .questions
-        .iter()
-        .any(|question| question.exchange_id == exchange.id)
-    {
-        return Ok(None);
+/// The authoritative projected questions at stored-node boundaries within one exchange.
+pub(crate) struct QuestionRows {
+    by_boundary: BTreeMap<usize, Vec<crate::exchange::ExchangeNode>>,
+}
+
+impl QuestionRows {
+    /// Read the question rows for a live exchange. An empty row set can withdraw old rows.
+    pub(crate) fn for_exchange(
+        exchange: &crate::exchange::Exchange,
+        snapshot: &QuestionSnapshot,
+    ) -> Result<Option<Self>> {
+        let mut questions = snapshot
+            .questions
+            .iter()
+            .filter(|question| question.exchange_id == exchange.id)
+            .peekable();
+        if questions.peek().is_none() {
+            return Ok(None);
+        }
+        Self::prepare(exchange, questions, &exchange.question_replies().collect()).map(Some)
     }
-    let mut projected = [exchange.clone()];
-    projected[0]
-        .node_list
-        .retain(|node| !node.is_projected_question());
-    project(&mut projected, snapshot)?;
-    let [projected] = projected;
-    Ok(Some(projected))
+
+    fn prepare<'record>(
+        exchange: &crate::exchange::Exchange,
+        questions: impl IntoIterator<Item = &'record QuestionRecord>,
+        replies: &HashSet<(&str, &str)>,
+    ) -> Result<Self> {
+        let mut operations = HashMap::new();
+        let boundaries: Vec<_> = exchange.question_call_boundaries().collect();
+        let mut by_boundary = BTreeMap::<_, Vec<_>>::new();
+        let mut trailing = Vec::new();
+        for question in questions {
+            let operation = question
+                .id
+                .as_str()
+                .rsplit_once(':')
+                .map_or(question.id.as_str(), |(operation, _)| operation);
+            let next = operations.len();
+            let ordinal = *operations.entry(operation).or_insert(next);
+            if let QuestionResolution::Answered { message_id, .. } = &question.resolution
+                && replies.contains(&(question.id.as_str(), message_id.as_str()))
+            {
+                continue;
+            }
+            let row = projected_row(question)?;
+            if let Some(&boundary) = boundaries.get(ordinal) {
+                by_boundary.entry(boundary).or_default().push(row);
+            } else {
+                trailing.push(row);
+            }
+        }
+        if !trailing.is_empty() {
+            by_boundary
+                .entry(exchange.source_node_count())
+                .or_default()
+                .extend(trailing);
+        }
+        Ok(Self { by_boundary })
+    }
+
+    /// Change only question payloads when their identities and source boundaries still match.
+    /// A newly visible, withdrawn, or moved row requires one ordered merge of the source nodes.
+    pub(crate) fn apply(mut self, exchange: &mut crate::exchange::Exchange) -> bool {
+        let row_count = self.by_boundary.values().map(Vec::len).sum::<usize>();
+        let (previous_count, same_position) = {
+            let previous = exchange.projected_question_positions();
+            let previous_count = previous.len();
+            let same_position = previous_count == row_count
+                && previous
+                    .zip(
+                        self.by_boundary
+                            .iter()
+                            .flat_map(|(boundary, rows)| rows.iter().map(move |row| (*boundary, row))),
+                    )
+                    .all(|(position, (boundary, row))| {
+                        exchange.source_boundary(position) == boundary
+                            && exchange.node_list[position].id() == row.id()
+                    });
+            (previous_count, same_position)
+        };
+        if same_position {
+            let mut changed = false;
+            exchange.update_projected_questions(self.by_boundary.into_values().flatten(), |previous, row| {
+                if !same_question_row(previous, &row) {
+                    *previous = row;
+                    changed = true;
+                }
+            });
+            return changed;
+        }
+
+        let mut nodes = Vec::with_capacity(exchange.node_list.len() - previous_count + row_count);
+        let mut boundary = 0;
+        for node in std::mem::take(&mut exchange.node_list) {
+            if node.is_projected_question() {
+                continue;
+            }
+            if !node.is_derived() {
+                nodes.extend(self.by_boundary.remove(&boundary).into_iter().flatten());
+                boundary += 1;
+            }
+            nodes.push(node);
+        }
+        nodes.extend(self.by_boundary.into_values().flatten());
+        exchange.node_list = nodes.into();
+        exchange.reanchor_content();
+        true
+    }
+}
+
+fn same_question_row(
+    previous: &crate::exchange::ExchangeNode,
+    next: &crate::exchange::ExchangeNode,
+) -> bool {
+    use crate::exchange::ExchangeNode::QuestionPresented;
+    matches!((previous, next),
+        (QuestionPresented { question: before, answer: before_answer, .. },
+         QuestionPresented { question: after, answer: after_answer, .. })
+         if before == after && before_answer == after_answer)
+}
+
+fn projected_row(question: &QuestionRecord) -> Result<crate::exchange::ExchangeNode> {
+    let mut text = question.content.question.clone();
+    for message in &question.discussion {
+        let author = match message.kind {
+            QuestionMessageKind::Clarification => "You asked",
+            QuestionMessageKind::Reply => "Explanation",
+            QuestionMessageKind::Answer => continue,
+            QuestionMessageKind::Correction => "You corrected",
+        };
+        text.push_str(&format!("\n\n{author}: {}", message.text));
+    }
+    let answer = match &question.resolution {
+        QuestionResolution::Pending => None,
+        QuestionResolution::Answered { answer, .. } => {
+            Some(answer_text(&question.content, answer)?)
+        }
+        QuestionResolution::Dismissed => Some("Dismissed by user".into()),
+        QuestionResolution::Withdrawn { reason } | QuestionResolution::Retired { reason } => {
+            Some(reason.clone())
+        }
+    };
+    Ok(crate::exchange::ExchangeNode::projected_question(
+        question.id.as_str(),
+        crate::plan::PlanQuestionSet {
+            id: question.id.as_str().into(),
+            questions: vec![crate::plan::PlanQuestion {
+                id: question.id.as_str().into(),
+                header: format!(
+                    "{}{}",
+                    question.content.header,
+                    if question.requirement == QuestionRequirement::Required {
+                        " · Required"
+                    } else {
+                        ""
+                    }
+                ),
+                question: text,
+                options: question
+                    .content
+                    .options
+                    .iter()
+                    .map(|option| crate::plan::PlanQuestionOption {
+                        recommended: option.recommended,
+                        label: option.label.clone(),
+                        description: option.description.clone(),
+                    })
+                    .collect(),
+                allow_freeform: true,
+            }],
+        },
+        answer,
+    ))
 }
 
 /// Project retained questions into their originating exchange without changing stored exchanges.
@@ -2060,144 +2210,34 @@ pub(crate) fn project(
     exchanges: &mut [crate::exchange::Exchange],
     snapshot: &QuestionSnapshot,
 ) -> Result<()> {
-    // Each question row sits after the `question_ask` call that asked it, where the answer was
-    // given, rather than after everything the turn produced since. A question operation's
-    // ordinal among its exchange's operations names that call; a row whose call cannot be found
-    // falls back to the end of the exchange.
-    let mut operation_list: std::collections::HashMap<&str, Vec<&str>> =
-        std::collections::HashMap::new();
-    let mut placement: std::collections::HashMap<
-        String,
-        Vec<(Option<usize>, crate::exchange::ExchangeNode)>,
-    > = std::collections::HashMap::new();
-    let mut call_positions: std::collections::HashMap<String, Vec<usize>> =
-        std::collections::HashMap::new();
+    let mut questions = HashMap::<_, Vec<_>>::new();
     for question in &snapshot.questions {
-        let operation = question
-            .id
-            .as_str()
-            .rsplit_once(':')
-            .map_or(question.id.as_str(), |(operation, _)| operation);
-        let operations = operation_list
+        questions
             .entry(question.exchange_id.as_str())
-            .or_default();
-        let ordinal = operations
-            .iter()
-            .position(|known| *known == operation)
-            .unwrap_or_else(|| {
-                operations.push(operation);
-                operations.len() - 1
-            });
-        if let QuestionResolution::Answered { message_id, .. } = &question.resolution
-            && exchanges.iter().any(|exchange| {
-                let opening_owns_reply = match &exchange.opening {
-                    crate::exchange::ExchangeOpening::User { content } => {
-                        content.owns_reply(question.id.as_str(), message_id)
-                    }
-                    crate::exchange::ExchangeOpening::NativeAgent
-                    | crate::exchange::ExchangeOpening::TaskStarted { .. }
-                    | crate::exchange::ExchangeOpening::TaskContinuation { .. } => false,
-                };
-                opening_owns_reply || exchange.node_list.iter().any(|node| {
-                    matches!(node,
-                        crate::exchange::ExchangeNode::ExchangeInput { prompt }
-                        if matches!(&prompt.intent, crate::exchange::InputIntent::User { content }
-                            if content.owns_reply(question.id.as_str(), message_id))
-                    )
-                })
-            })
-        {
-            continue;
-        }
-        let Some(exchange) = exchanges
-            .iter_mut()
-            .find(|exchange| exchange.id == question.exchange_id)
-        else {
-            continue;
-        };
-        let mut text = question.content.question.clone();
-        for message in &question.discussion {
-            let author = match message.kind {
-                QuestionMessageKind::Clarification => "You asked",
-                QuestionMessageKind::Reply => "Explanation",
-                QuestionMessageKind::Answer => continue,
-                QuestionMessageKind::Correction => "You corrected",
-            };
-            text.push_str(&format!("\n\n{author}: {}", message.text));
-        }
-        let answer = match &question.resolution {
-            QuestionResolution::Pending => None,
-            QuestionResolution::Answered { answer, .. } => {
-                Some(answer_text(&question.content, answer)?)
-            }
-            QuestionResolution::Dismissed => Some("Dismissed by user".into()),
-            QuestionResolution::Withdrawn { reason } | QuestionResolution::Retired { reason } => {
-                Some(reason.clone())
-            }
-        };
-        let anchor = call_positions
-            .entry(exchange.id.clone())
-            .or_insert_with(|| exchange.question_call_positions())
-            .get(ordinal)
-            .copied();
-        placement.entry(exchange.id.clone()).or_default().push((
-            anchor,
-            crate::exchange::ExchangeNode::projected_question(
-                question.id.as_str(),
-                crate::plan::PlanQuestionSet {
-                    id: question.id.as_str().into(),
-                    questions: vec![crate::plan::PlanQuestion {
-                        id: question.id.as_str().into(),
-                        header: format!(
-                            "{}{}",
-                            question.content.header,
-                            if question.requirement == QuestionRequirement::Required {
-                                " · Required"
-                            } else {
-                                ""
-                            }
-                        ),
-                        question: text,
-                        options: question
-                            .content
-                            .options
-                            .iter()
-                            .map(|option| crate::plan::PlanQuestionOption {
-                                recommended: option.recommended,
-                                label: option.label.clone(),
-                                description: option.description.clone(),
-                            })
-                            .collect(),
-                        allow_freeform: true,
-                    }],
-                },
-                answer,
-            ),
-        ));
+            .or_default()
+            .push(question);
     }
-    for exchange in exchanges.iter_mut() {
-        let Some(placed) = placement.remove(&exchange.id) else {
-            continue;
-        };
-        let mut node_list = Vec::with_capacity(exchange.node_list.len() + placed.len());
-        let mut trailing = Vec::new();
-        let mut anchored: std::collections::BTreeMap<usize, Vec<_>> =
-            std::collections::BTreeMap::new();
-        for (anchor, node) in placed {
-            match anchor.filter(|anchor| *anchor < exchange.node_list.len()) {
-                Some(anchor) => anchored.entry(anchor).or_default().push(node),
-                None => trailing.push(node),
-            }
+    if questions.is_empty() {
+        return Ok(());
+    }
+    // A delivered reply can belong to a continuation exchange. Its input row owns the answer.
+    let replies = exchanges
+        .iter()
+        .flat_map(|exchange| exchange.question_replies())
+        .collect();
+    let placements = exchanges
+        .iter()
+        .map(|exchange| {
+            questions
+                .remove(exchange.id.as_str())
+                .map(|questions| QuestionRows::prepare(exchange, questions, &replies))
+                .transpose()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (exchange, rows) in exchanges.iter_mut().zip(placements) {
+        if let Some(rows) = rows {
+            rows.apply(exchange);
         }
-        for (position, node) in std::mem::take(&mut exchange.node_list)
-            .into_iter()
-            .enumerate()
-        {
-            node_list.push(node);
-            node_list.extend(anchored.remove(&position).unwrap_or_default());
-        }
-        node_list.extend(trailing);
-        exchange.node_list = node_list;
     }
     Ok(())
 }
@@ -2205,6 +2245,113 @@ pub(crate) fn project(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answering_a_question_preserves_its_source_anchor_and_exchange() -> Result<()> {
+        use crate::exchange::ExchangeNode;
+        use crate::timeline::{TimelineEntry, stream::TimelineStream};
+        use forge_provider_api::{InspectableArguments, ItemStart, ToolDescriptor};
+
+        let mut exchange = crate::storage::test::running_exchange("question-source");
+        let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
+        let controller = QuestionController::open(root.path(), &exchange.session_id)?;
+        let question = controller
+            .ask(
+                "ask",
+                &exchange.id,
+                QuestionOrigin::Chat,
+                vec![draft(QuestionRequirement::Required)],
+            )?
+            .remove(0);
+        let turn = crate::turn::test_support::address(&exchange, "turn");
+        exchange.start_turn(turn.clone(), 0)?;
+        crate::turn::test_support::tool(
+            &mut exchange,
+            &turn,
+            "ask",
+            ItemStart::CommandExecution(ToolDescriptor {
+                title: "question_ask".into(),
+                name: "question_ask".into(),
+                semantics: Default::default(),
+                arguments: InspectableArguments::new(serde_json::json!({})),
+            }),
+            [],
+            0,
+        )?;
+        exchange.observe_event(
+            &crate::turn::test_support::message(
+                &turn,
+                "progress",
+                Some(forge_provider_api::AgentMessageRole::Commentary),
+                "The turn is still running",
+            ),
+            1,
+        )?;
+        let mut timeline = TimelineStream::new(exchange.session_id.clone());
+        let exchange_id = exchange.id.clone();
+        let rows = QuestionRows::for_exchange(&exchange, &controller.snapshot()?)?;
+        timeline.update_live_with_questions(
+            Some(exchange),
+            crate::session::state_machine::SessionPhase::Idle,
+            false,
+            rows,
+        )?;
+        let presented = |timeline: &TimelineStream| -> Result<*const ExchangeNode> {
+            let Some(TimelineEntry::Exchange { exchange, .. }) = timeline.entry(&exchange_id)
+            else {
+                anyhow::bail!("expected the question's exchange");
+            };
+            assert!(matches!(&exchange.node_list[0], ExchangeNode::TurnContent {
+                item: crate::turn::TurnItem::Tool { id }, ..
+            } if id == "ask"));
+            assert!(exchange.node_list[1].is_projected_question());
+            assert!(matches!(
+                &exchange.node_list[2],
+                ExchangeNode::TurnContent {
+                    item: crate::turn::TurnItem::Message { .. },
+                    ..
+                }
+            ));
+            Ok(std::ptr::from_ref(&exchange.node_list[0]))
+        };
+        let source_nodes = presented(&timeline)?;
+        let snapshot = controller.apply(command(
+            &question,
+            "answer",
+            QuestionAction::Answer {
+                answer: QuestionAnswer::Other {
+                    text: "Tabs".into(),
+                },
+            },
+        ))?;
+        let rows = |timeline: &TimelineStream| -> Result<QuestionRows> {
+            let Some(TimelineEntry::Exchange { exchange, .. }) = timeline.entry(&exchange_id)
+            else {
+                anyhow::bail!("expected the question's exchange");
+            };
+            QuestionRows::for_exchange(exchange, &snapshot)?.context("question")
+        };
+        let patch = timeline.update_question_rows(&exchange_id, rows(&timeline)?)?;
+        assert_eq!(patch.revision, patch.base_revision + 1);
+        assert_eq!(patch.operation.len(), 1);
+        assert_eq!(presented(&timeline)?, source_nodes);
+        let Some(TimelineEntry::Exchange {
+            exchange: displayed,
+            ..
+        }) = timeline.entry(&exchange_id)
+        else {
+            anyhow::bail!("expected the updated exchange");
+        };
+        assert!(
+            matches!(&displayed.node_list[1], ExchangeNode::QuestionPresented {
+            answer: Some(answer), ..
+        } if answer == "Tabs")
+        );
+        let duplicate = timeline.update_question_rows(&exchange_id, rows(&timeline)?)?;
+        assert_eq!(duplicate.revision, patch.revision);
+        assert!(duplicate.operation.is_empty());
+        Ok(())
+    }
 
     /// Keep partial answers inside a waiting call and fall back to messages after cancellation.
     #[tokio::test]
@@ -2566,8 +2713,6 @@ mod tests {
             },
         );
         let content = input_content(&turn, "ignored display label", &snapshot)?;
-        assert!(content.owns_reply(id.as_str(), "answer"));
-        assert!(!content.owns_reply(id.as_str(), "correction"));
         let crate::input::UserInputContent::QuestionResponse { responses } = &content else {
             panic!("lost question category");
         };
@@ -2603,8 +2748,11 @@ mod tests {
             "ignored",
             &snapshot,
         )?;
-        assert!(correction.owns_reply(id.as_str(), "correction"));
-        assert!(!correction.owns_reply(id.as_str(), "answer"));
+        let [response] = correction.question_replies() else {
+            panic!("expected just the delivered correction");
+        };
+        assert_eq!(response.reply.question_id, id.as_str());
+        assert_eq!(response.reply.message_id, "correction");
         let mut exchanges = vec![serde_json::from_value::<crate::exchange::Exchange>(
             serde_json::json!({
                 "id":"exchange", "session_id":"session", "agent_id":"primary", "ordinal":1,
@@ -2619,7 +2767,6 @@ mod tests {
             1,
             "a correction claimed the original answer"
         );
-        exchanges[0].node_list.clear();
         exchanges[0].opening = crate::exchange::ExchangeOpening::User {
             content: content.clone(),
         };

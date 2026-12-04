@@ -9,9 +9,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-/// A deferred follow-up must admit check discovery under its successor invocation's identity.
+/// A deferred follow-up must admit check requests under its successor invocation's identity.
 #[tokio::test]
 async fn deferred_followup_can_start_checks() -> Result<()> {
+    let missing_check = || json!({"check":"missing","operation":"run","select":{"type":"all"}});
     let fixture = tempfile::tempdir()?;
     crate::checks::configure_fixture(fixture.path());
     let service = super::bootstrap::service();
@@ -44,9 +45,9 @@ async fn deferred_followup_can_start_checks() -> Result<()> {
                     crate::provider::test_support::wait_gate(&gate).await?;
                 } else {
                     // The owner rejects this ID after admission, without launching a process.
-                    let result = crate::provider::test_support::call_tool(
-                        &request, "check_discover", json!({"check":"missing"}),
-                    ).await;
+                    let result =
+                        crate::provider::test_support::call_tool(&request, "check_run", missing_check())
+                            .await;
                     let _ = checked.send((request.scope.clone(), result));
                 }
                 Ok(crate::provider::test_support::native_result(
@@ -116,15 +117,12 @@ async fn deferred_followup_can_start_checks() -> Result<()> {
         assert_ne!(scope.turn_id, initial.scope.turn_id);
         let result = result?;
         assert!(
-            result.to_string().contains("unknown discovery check"),
+            result.to_string().contains("unknown check: missing"),
             "{result}"
         );
-        let stale = crate::provider::test_support::call_tool(
-            &initial,
-            "check_discover",
-            json!({"check":"missing"}),
-        )
-        .await;
+        assert!(initial.tools.iter().any(|tool| tool.name == "check_run"));
+        let stale =
+            crate::provider::test_support::call_tool(&initial, "check_run", missing_check()).await;
         assert!(stale.is_err(), "predecessor callback must remain revoked");
         Ok::<(), anyhow::Error>(())
     }

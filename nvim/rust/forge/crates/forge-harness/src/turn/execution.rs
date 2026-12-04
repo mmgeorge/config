@@ -2,6 +2,8 @@ use super::{Message, MessageKind, MessageState, TurnItem};
 use crate::provider::ScopeOwner;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
+use forge_provider_api::{AgentMessageRole, MessageClassification};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::provider::TurnAddress;
 
@@ -18,7 +20,127 @@ pub enum TurnState {
     },
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// A validated model confirmation or diagnostic under its original turn.
+#[derive(Debug)]
+pub(crate) struct TurnMetadataEdit {
+    pub address: TurnAddress,
+    pub state: TurnState,
+    pub elapsed_ms: u64,
+    pub change: TurnMetadataChange,
+}
+
+#[derive(Debug)]
+pub(crate) enum TurnMetadataChange {
+    Model {
+        previous: Option<forge_provider_api::ResolvedModel>,
+        model: forge_provider_api::ResolvedModel,
+    },
+    Diagnostic {
+        position: usize,
+        error: forge_provider_api::ProviderFailure,
+    },
+}
+
+/// Accepted native completion and the exact turn records it changes.
+#[derive(Debug)]
+pub(crate) struct TurnCompletion {
+    pub address: TurnAddress,
+    pub turn_id: String,
+    pub previous_state: TurnState,
+    pub started_at_ms: i64,
+    pub previous_completed_at_ms: Option<i64>,
+    pub completed: forge_provider_api::CompletedTurn,
+    pub reported_duration_ms: Option<u64>,
+    previous_measured_duration_ms: Option<u128>,
+    reports: BTreeMap<forge_provider_api::identity::UsageReportId, CompletionReport>,
+    streaming: Vec<StreamingMessageFinish>,
+}
+
+#[derive(Debug)]
+struct CompletionReport {
+    previous: Option<forge_provider_api::TurnUsageReport>,
+    merged: Option<forge_provider_api::TurnUsageReport>,
+}
+
+#[derive(Debug)]
+pub(crate) struct StreamingMessageFinish {
+    pub id: String,
+    pub provider_id: forge_provider_api::ItemId,
+    pub kind: MessageKind,
+    pub classification: MessageClassification,
+    pub bytes: usize,
+    pub append_sequence: u64,
+    pub settled_role: Option<AgentMessageRole>,
+    visible: bool,
+    layout_changed: bool,
+}
+
+impl StreamingMessageFinish {
+    /// Apply the prepared role and interrupted state to the original message metadata.
+    pub(crate) fn apply_to(&self, message: &mut Message) {
+        debug_assert!(self.matches_metadata(message));
+        finish_streaming_message(message, self.settled_role);
+    }
+
+    fn matches_metadata(&self, message: &Message) -> bool {
+        message.id() == self.id
+            && message.provider_id == self.provider_id
+            && message.kind() == self.kind
+            && message.state == MessageState::Streaming
+            && message.classification() == self.classification
+            && message.append_sequence == self.append_sequence
+            && message.has_visible_text == self.visible
+    }
+}
+
+impl TurnCompletion {
+    pub(crate) fn streaming_message_ids(&self) -> impl Iterator<Item = &str> {
+        self.streaming_messages().map(|message| message.id.as_str())
+    }
+
+    pub(crate) fn streaming_messages(&self) -> impl Iterator<Item = &StreamingMessageFinish> {
+        self.streaming.iter().rev()
+    }
+
+    pub(crate) fn changed_usage_reports(&self) -> impl Iterator<Item = (&forge_provider_api::TurnUsageReport, Option<&forge_provider_api::TurnUsageReport>)> {
+        self.reports.values().filter_map(|edit| Some((edit.merged.as_ref()?, edit.previous.as_ref())))
+    }
+
+    pub(crate) fn changes_message_layout(&self) -> bool {
+        self.streaming.iter().any(|message| message.layout_changed)
+    }
+}
+
+impl TurnMetadataChange {
+    pub(crate) fn prepare(
+        state: TurnState,
+        previous: Option<&forge_provider_api::ResolvedModel>,
+        errors: &[forge_provider_api::ProviderFailure],
+        event: &forge_provider_api::TurnEvent,
+    ) -> Result<Option<Self>> {
+        match event {
+            forge_provider_api::TurnEvent::ModelResolved(model) => {
+                if previous.is_some_and(|previous| previous.model_id == model.model_id) {
+                    return Ok(None);
+                }
+                ensure!(
+                    state == TurnState::Running || previous.is_none(),
+                    "completed turn rejects model changes"
+                );
+                Ok(Some(Self::Model { previous: previous.cloned(), model: model.clone() }))
+            }
+            forge_provider_api::TurnEvent::Error { error } => {
+                Ok((!errors.contains(error)).then_some(Self::Diagnostic {
+                    position: errors.len(),
+                    error: *error,
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(try_from = "TurnWire")]
 /// Owns the identity and lifecycle of one provider turn within an exchange.
 pub struct Turn {
@@ -32,6 +154,8 @@ pub struct Turn {
     started_at_ms: i64,
     completed_at_ms: Option<i64>,
     reported_duration_ms: Option<u64>,
+    #[serde(skip)]
+    measured_duration_ms: Option<u128>,
     #[serde(default)]
     errors: Vec<forge_provider_api::ProviderFailure>,
     #[serde(default)]
@@ -43,7 +167,22 @@ pub struct Turn {
     usage: Option<crate::provider::usage::TokenUsage>,
     message: Vec<Message>,
     item: Vec<TurnItem>,
-    current_message: Option<usize>,
+    #[serde(skip)]
+    message_by_provider: HashMap<forge_provider_api::ItemId, usize>,
+    #[serde(skip)]
+    message_by_id: HashMap<String, usize>,
+    #[serde(skip)]
+    tool_id: HashSet<String>,
+    #[serde(skip)]
+    reasoning_summary: BTreeSet<usize>,
+    #[serde(skip)]
+    streaming_message: BTreeSet<usize>,
+}
+
+/// Restore the lifecycle fields changed by synthetic terminal settlement.
+pub(crate) struct TurnFinishUndo {
+    streaming: BTreeSet<usize>,
+    unclassified: Vec<usize>,
 }
 
 #[derive(Deserialize)]
@@ -69,7 +208,21 @@ struct TurnWire {
     usage: Option<crate::provider::usage::TokenUsage>,
     message: Vec<Message>,
     item: Vec<TurnItem>,
-    current_message: Option<usize>,
+}
+
+/// Serialize turn facts. Message bodies and their metadata have separate records.
+#[derive(Serialize)]
+#[serde(remote = "Turn")]
+pub(crate) struct TurnHeader {
+    id: String,
+    provider: TurnAddress,
+    state: TurnState,
+    completed: Option<forge_provider_api::CompletedTurn>,
+    resolved_model: Option<forge_provider_api::ResolvedModel>,
+    started_at_ms: i64,
+    completed_at_ms: Option<i64>,
+    reported_duration_ms: Option<u64>,
+    errors: Vec<forge_provider_api::ProviderFailure>,
 }
 
 /// Reject persisted state that contradicts canonical native completion evidence.
@@ -102,12 +255,17 @@ impl Turn {
             started_at_ms: now_ms,
             completed_at_ms: None,
             reported_duration_ms: None,
+            measured_duration_ms: None,
             errors: Vec::new(),
             usage_reports: Default::default(),
             usage: None,
             message: Vec::new(),
             item: Vec::new(),
-            current_message: None,
+            message_by_provider: HashMap::new(),
+            message_by_id: HashMap::new(),
+            tool_id: HashSet::new(),
+            reasoning_summary: BTreeSet::new(),
+            streaming_message: BTreeSet::new(),
         }
     }
 
@@ -146,68 +304,176 @@ impl Turn {
         self.resolved_model.as_ref()
     }
 
-    /// Retain native confirmation, allowing first late evidence while freezing ended known models.
-    pub(crate) fn record_model(
-        &mut self,
-        model: &forge_provider_api::ResolvedModel,
-    ) -> Result<bool> {
-        if self
-            .resolved_model
-            .as_ref()
-            .is_some_and(|previous| previous.model_id == model.model_id)
-        {
-            return Ok(false);
+    /// Install validated metadata only when its addressed predecessor is still retained.
+    pub(crate) fn apply_metadata(&mut self, edit: &TurnMetadataEdit) -> bool {
+        if self.provider != edit.address || self.state != edit.state {
+            return false;
         }
-        ensure!(
-            self.state == TurnState::Running || self.resolved_model.is_none(),
-            "completed turn rejects model changes"
-        );
-        self.resolved_model = Some(model.clone());
-        Ok(true)
+        match &edit.change {
+            TurnMetadataChange::Model { previous, model } if &self.resolved_model == previous => {
+                self.resolved_model = Some(model.clone());
+            }
+            TurnMetadataChange::Diagnostic { position, error } if self.errors.len() == *position => {
+                self.errors.push(*error);
+            }
+            _ => return false,
+        }
+        true
     }
 
-    /// Apply one canonical completion atomically while preserving idempotent replay.
-    pub(crate) fn complete(
-        &mut self,
+    /// Undo the just-applied metadata edit when its durable write fails.
+    pub(crate) fn restore_metadata(&mut self, edit: &TurnMetadataEdit) {
+        match &edit.change {
+            TurnMetadataChange::Model { previous, .. } => {
+                self.resolved_model.clone_from(previous);
+            }
+            TurnMetadataChange::Diagnostic { position, .. } => self.errors.truncate(*position),
+        }
+    }
+
+    /// Validate a native completion and prepare its bounded edits without changing the turn.
+    pub(crate) fn prepare_completion(
+        &self,
         completed: &forge_provider_api::CompletedTurn,
-    ) -> Result<bool> {
+    ) -> Result<Option<TurnCompletion>> {
+        self.prepare_completion_with_streaming(
+            completed,
+            self.streaming_message.iter().rev().map(|&position| {
+                let message = &self.message[position];
+                (message, message.text().len())
+            }),
+        )
+    }
+
+    /// Prepare native completion using streaming message metadata in reverse admission order.
+    pub(crate) fn prepare_completion_with_streaming<'message>(
+        &self,
+        completed: &forge_provider_api::CompletedTurn,
+        streaming: impl Iterator<Item = (&'message Message, usize)>,
+    ) -> Result<Option<TurnCompletion>> {
         if let Some(retained) = &self.completed {
             ensure!(retained == completed, "collected turn result cannot change");
-            return Ok(false);
+            return Ok(None);
         }
         ensure!(
             completed.result().completed_at_ms() >= self.started_at_ms,
             "native completion precedes its start"
         );
-        let mut next = self.clone();
-        for report in completed.result().final_usage() {
-            next.record_usage_report(report)?;
+        let result = completed.result();
+        self.validate_outcome(result.outcome())?;
+        let mut reports = BTreeMap::new();
+        for report in result.final_usage() {
+            let edit = reports.entry(report.report_id().clone()).or_insert_with(|| CompletionReport {
+                previous: self.usage_reports.get(report.report_id()).cloned(),
+                merged: None,
+            });
+            if let Some(merged) = Self::merge_report(edit.merged.as_ref().or(edit.previous.as_ref()), report)? {
+                edit.merged = Some(merged);
+            }
         }
-        if let Some(duration) = completed.result().reported_duration_ms() {
-            next.reported_duration_ms = Some(duration);
+        let mut measured_duration_ms = self.measured_duration_ms;
+        for edit in reports.values() {
+            if let Some(duration) = edit.merged.as_ref().and_then(|report| *report.reported_duration_ms())
+                && edit.previous.as_ref().is_none_or(|previous| previous.reported_duration_ms().is_none())
+            {
+                *measured_duration_ms.get_or_insert(0) += u128::from(duration);
+            }
         }
-        next.finish(
-            completed.result().outcome(),
-            completed.result().completed_at_ms(),
-        )?;
-        next.completed_at_ms = Some(completed.result().completed_at_ms());
-        next.completed = Some(completed.clone());
-        *self = next;
-        Ok(true)
+        let reported_duration_ms = result.reported_duration_ms().or_else(|| match measured_duration_ms {
+            Some(duration) => u64::try_from(duration).ok(),
+            None => self.reported_duration_ms,
+        });
+        let mut pending_role = AgentMessageRole::Response;
+        let mut finishes = Vec::new();
+        for (message, bytes) in streaming {
+            ensure!(
+                self.state == TurnState::Running && message.state() == MessageState::Streaming,
+                "native completion has conflicting streaming message evidence"
+            );
+            let settled_role = settled_message_role(message, &mut pending_role);
+            finishes.push(StreamingMessageFinish {
+                id: message.id().to_owned(),
+                provider_id: message.provider_id.clone(),
+                kind: message.kind(),
+                classification: message.classification(),
+                bytes,
+                append_sequence: message.append_sequence,
+                settled_role,
+                visible: message.has_visible_text,
+                layout_changed: message.has_visible_text
+                    && (settled_role.is_some() || message.role() == Some(AgentMessageRole::Response)),
+            });
+        }
+        Ok(Some(TurnCompletion {
+            address: self.provider.clone(),
+            turn_id: self.id.clone(),
+            previous_state: self.state,
+            started_at_ms: self.started_at_ms,
+            previous_completed_at_ms: self.completed_at_ms,
+            completed: completed.clone(),
+            reported_duration_ms,
+            previous_measured_duration_ms: self.measured_duration_ms,
+            reports,
+            streaming: finishes,
+        }))
+    }
+
+    /// Check that the receipt still names the original turn and affected records.
+    pub(crate) fn can_apply_completion(&self, completion: &TurnCompletion) -> bool {
+        self.can_apply_completion_header(completion)
+            && self.streaming_message.len() == completion.streaming.len()
+            && self.streaming_message.iter().rev().zip(&completion.streaming).all(|(&position, edit)| {
+                let message = &self.message[position];
+                edit.matches_metadata(message)
+                    && message.text().len() == edit.bytes
+                    && self.message_by_id.get(&edit.id) == Some(&position)
+                    && self.message_by_provider.get(&edit.provider_id) == Some(&position)
+            })
+    }
+
+    fn can_apply_completion_header(&self, completion: &TurnCompletion) -> bool {
+        self.provider == completion.address
+            && self.id == completion.turn_id
+            && self.state == completion.previous_state
+            && self.started_at_ms == completion.started_at_ms
+            && self.completed_at_ms == completion.previous_completed_at_ms
+            && self.measured_duration_ms == completion.previous_measured_duration_ms
+            && self.completed.is_none()
+            && completion.reports.iter().all(|(id, edit)| self.usage_reports.get(id) == edit.previous.as_ref())
+    }
+
+    /// Install the validated completion after its accounting has been accepted.
+    pub(crate) fn apply_completion(&mut self, completion: &TurnCompletion) {
+        debug_assert!(self.can_apply_completion(completion));
+        if self.state == TurnState::Running {
+            for edit in &completion.streaming {
+                let position = self.message_by_id[&edit.id];
+                edit.apply_to(&mut self.message[position]);
+            }
+            self.streaming_message.clear();
+        }
+        self.apply_completion_header(completion);
+    }
+
+    /// Apply completion facts and reports after item metadata settles independently.
+    pub(crate) fn apply_completion_header(&mut self, completion: &TurnCompletion) {
+        debug_assert!(self.can_apply_completion_header(completion));
+        debug_assert!(self.streaming_message.is_empty());
+        let result = completion.completed.result();
+        if self.state == TurnState::Running {
+            self.state = TurnState::Finished { outcome: result.outcome() };
+        }
+        for (report, _) in completion.changed_usage_reports() {
+            self.retain_usage_report(report.clone());
+        }
+        self.completed_at_ms = Some(result.completed_at_ms());
+        self.completed = Some(completion.completed.clone());
+        self.reported_duration_ms = completion.reported_duration_ms;
     }
 
     /// Get failures natively attributed to this turn without changing its outcome.
     pub fn errors(&self) -> &[forge_provider_api::ProviderFailure] {
         &self.errors
-    }
-
-    /// Retain one correlated error observation without assigning terminal lifecycle authority.
-    pub(crate) fn record_error(&mut self, error: forge_provider_api::ProviderFailure) -> bool {
-        if self.errors.contains(&error) {
-            return false;
-        }
-        self.errors.push(error);
-        true
     }
 
     /// Block automatic follow-up when a native terminal reason requires explicit user action.
@@ -237,55 +503,57 @@ impl Turn {
     pub(crate) fn record_usage_report(
         &mut self,
         report: &forge_provider_api::TurnUsageReport,
-    ) -> Result<bool, forge_provider_api::UsageReportError> {
-        let mut retained = self
-            .usage_reports
-            .get(report.report_id())
-            .cloned()
-            .unwrap_or_else(|| report.clone());
-        if self.usage_reports.contains_key(report.report_id()) && !retained.merge(report)? {
+        record_accounting: impl FnOnce() -> Result<()>,
+    ) -> Result<bool> {
+        let Some(retained) =
+            Self::merge_report(self.usage_reports.get(report.report_id()), report)?
+        else {
             return Ok(false);
-        }
-        self.usage_reports
-            .insert(report.report_id().clone(), retained);
-        if self
+        };
+        record_accounting()?;
+        self.project_usage_report(retained);
+        Ok(true)
+    }
+
+    pub(crate) fn project_usage_report(&mut self, retained: forge_provider_api::TurnUsageReport) {
+        self.retain_usage_report(retained);
+        self.update_reported_duration();
+    }
+
+    fn merge_report(
+        retained: Option<&forge_provider_api::TurnUsageReport>,
+        report: &forge_provider_api::TurnUsageReport,
+    ) -> Result<Option<forge_provider_api::TurnUsageReport>, forge_provider_api::UsageReportError>
+    {
+        let Some(mut merged) = retained.cloned() else {
+            return Ok(Some(report.clone()));
+        };
+        Ok(merged.merge(report)?.then_some(merged))
+    }
+
+    /// Reports can supply a missing duration, and their existing measurements are immutable.
+    fn retain_usage_report(&mut self, report: forge_provider_api::TurnUsageReport) {
+        let duration = *report.reported_duration_ms();
+        let previous = self
             .usage_reports
-            .values()
-            .all(|report| report.cumulative().is_none())
+            .insert(report.report_id().clone(), report);
+        if let Some(duration) = duration
+            && previous.is_none_or(|previous| previous.reported_duration_ms().is_none())
         {
-            let mut reports = self
-                .usage_reports
-                .values()
-                .filter_map(|report| report.usage().as_ref())
-                .filter(|usage| {
-                    usage.input.is_some()
-                        || usage.cached_input.is_some()
-                        || usage.reasoning.is_some()
-                        || usage.output.is_some()
-                });
-            if let Some(mut total) = reports.next().cloned() {
-                for report in reports {
-                    total.accumulate(report);
-                }
-                self.usage = Some(total);
-            }
+            *self.measured_duration_ms.get_or_insert(0) += u128::from(duration);
         }
-        let mut durations = self
-            .usage_reports
-            .values()
-            .filter_map(|report| *report.reported_duration_ms())
-            .peekable();
+    }
+
+    fn update_reported_duration(&mut self) {
         if let Some(duration) = self
             .completed
             .as_ref()
             .and_then(|completed| completed.result().reported_duration_ms())
         {
             self.reported_duration_ms = Some(duration);
-        } else if durations.peek().is_some() {
-            self.reported_duration_ms =
-                durations.try_fold(0_u64, |sum, duration| sum.checked_add(duration));
+        } else if let Some(duration) = self.measured_duration_ms {
+            self.reported_duration_ms = u64::try_from(duration).ok();
         }
-        Ok(true)
     }
 
     /// Replace derived totals from the single canonical accounting ledger.
@@ -298,15 +566,17 @@ impl Turn {
             self.state == TurnState::Running,
             "completed turn rejects tool events"
         );
-        self.current_message = None;
-        if !self
-            .item
-            .iter()
-            .any(|item| matches!(item, TurnItem::Tool { id: existing } if existing == id))
-        {
+        if !self.tool_id.contains(id) {
+            self.tool_id.insert(id.to_owned());
             self.item.push(TurnItem::Tool { id: id.to_owned() });
         }
         Ok(())
+    }
+
+    /// Remove a staged tail admission after its transaction rejects the tool.
+    pub(crate) fn restore_tool_admission(&mut self, id: &str) {
+        assert!(matches!(self.item.pop(), Some(TurnItem::Tool { id: retained }) if retained == id));
+        assert!(self.tool_id.remove(id));
     }
 
     /// Borrow the ordered content positions owned by this execution.
@@ -319,31 +589,194 @@ impl Turn {
         &self.message
     }
 
-    /// Restrict a history view to the items admitted in one conversational exchange.
-    pub(crate) fn retain_history_items(&mut self, keep: impl Fn(&TurnItem) -> bool) {
-        self.item.retain(keep);
-        self.message.retain(|message| {
-            self.item
-                .iter()
-                .any(|item| matches!(item, TurnItem::Message { id } if id == message.id()))
+    /// Resolve a native item within this turn's scope.
+    pub(crate) fn provider_message(
+        &self,
+        item_id: &forge_provider_api::ItemId,
+    ) -> Option<&Message> {
+        self.message_by_provider
+            .get(item_id)
+            .map(|&index| &self.message[index])
+    }
+
+    /// Extend a projected native item at the prefix already accepted by the exchange owner.
+    pub(crate) fn append_projected_message(
+        &mut self,
+        item_id: &forge_provider_api::ItemId,
+        offset: usize,
+        sequence: u64,
+        text: &str,
+    ) -> bool {
+        let Some(&index) = self.message_by_provider.get(item_id) else {
+            return false;
+        };
+        let message = &self.message[index];
+        if message.state != MessageState::Streaming
+            || message.text.len() != offset
+            || message.append_sequence.checked_add(1) != Some(sequence)
+        {
+            return false;
+        }
+        self.append_text(index, text);
+        true
+    }
+
+    /// Install a newly admitted item from the canonical turn.
+    pub(crate) fn admit_projected_message(&mut self, source: &Message) -> bool {
+        if self.state != TurnState::Running
+            || source.state != MessageState::Streaming
+            || source.append_sequence != 0
+            || self.message_by_provider.contains_key(source.provider_id())
+            || self.message_by_id.contains_key(source.id())
+            || self.has_tool(source.provider_id().as_str())
+        {
+            return false;
+        }
+        self.install_message(source.clone());
+        true
+    }
+
+    /// Apply accepted classification and its check associations to the addressed item.
+    pub(crate) fn classify_projected_message(&mut self, source: &Message) {
+        let index = self.message_by_provider[source.provider_id()];
+        let message = &mut self.message[index];
+        message.content.clone_from(&source.content);
+        message
+            .pending_check_results
+            .clone_from(&source.pending_check_results);
+    }
+
+    /// Install terminal text and lifecycle already accepted by the exchange owner.
+    pub(crate) fn complete_projected_message(&mut self, source: &Message) {
+        let index = self.message_by_provider[source.provider_id()];
+        let message = &mut self.message[index];
+        message.state = source.state;
+        if message.text != source.text {
+            message.text.clone_from(&source.text);
+        }
+        message.append_sequence = source.append_sequence;
+        message.has_visible_text = source.has_visible_text;
+        self.streaming_message.remove(&index);
+        if message.kind() == MessageKind::ReasoningSummary {
+            if message.has_visible_text {
+                self.reasoning_summary.insert(index);
+            } else {
+                self.reasoning_summary.remove(&index);
+            }
+        }
+    }
+
+    fn append_text(&mut self, index: usize, text: &str) {
+        let message = &mut self.message[index];
+        if !text.is_empty() {
+            message.append_sequence += 1;
+        }
+        if !message.has_visible_text && !text.trim().is_empty() {
+            message.has_visible_text = true;
+            if message.kind() == MessageKind::ReasoningSummary {
+                self.reasoning_summary.insert(index);
+            }
+        }
+        message.text.push_str(text);
+    }
+
+    fn install_message(&mut self, message: Message) {
+        let index = self.message.len();
+        self.message_by_provider
+            .insert(message.provider_id().clone(), index);
+        self.message_by_id.insert(message.id.clone(), index);
+        if message.has_visible_text && message.kind() == MessageKind::ReasoningSummary {
+            self.reasoning_summary.insert(index);
+        }
+        self.item.push(TurnItem::Message {
+            id: message.id.clone(),
         });
-        self.current_message = None;
+        self.message.push(message);
+        self.streaming_message.insert(index);
+    }
+
+    /// Resolve an admitted message by its local identity.
+    pub(crate) fn message(&self, id: &str) -> Option<&Message> {
+        self.message_by_id
+            .get(id)
+            .map(|&index| &self.message[index])
+    }
+
+    /// Check whether this turn admitted the native item as a tool.
+    pub(crate) fn has_tool(&self, id: &str) -> bool {
+        self.tool_id.contains(id)
+    }
+
+    /// Restrict a history view to the items admitted in one conversational exchange.
+    pub(crate) fn history_section(&self, messages: &HashSet<&str>, tools: &HashSet<&str>) -> Self {
+        let mut section = Self {
+            id: self.id.clone(),
+            provider: self.provider.clone(),
+            state: self.state,
+            completed: self.completed.clone(),
+            resolved_model: self.resolved_model.clone(),
+            started_at_ms: self.started_at_ms,
+            completed_at_ms: self.completed_at_ms,
+            reported_duration_ms: self.reported_duration_ms,
+            measured_duration_ms: self.measured_duration_ms,
+            errors: self.errors.clone(),
+            usage_reports: self.usage_reports.clone(),
+            usage: self.usage.clone(),
+            message: self
+                .message
+                .iter()
+                .filter(|message| messages.contains(message.id()))
+                .cloned()
+                .collect(),
+            item: self
+                .item
+                .iter()
+                .filter(|item| match item {
+                    TurnItem::Message { id } => messages.contains(id.as_str()),
+                    TurnItem::Tool { id } => tools.contains(id.as_str()),
+                })
+                .cloned()
+                .collect(),
+            message_by_provider: HashMap::new(),
+            message_by_id: HashMap::new(),
+            tool_id: HashSet::new(),
+            reasoning_summary: BTreeSet::new(),
+            streaming_message: BTreeSet::new(),
+        };
+        section.index_items();
+        section
     }
 
     /// Return the latest readable reasoning summary section for this execution.
     pub fn latest_reasoning_summary(&self) -> Option<&str> {
-        self.message
-            .iter()
-            .rev()
-            .find(|message| {
-                message.kind() == MessageKind::ReasoningSummary && !message.text().trim().is_empty()
-            })
-            .map(Message::text)
+        self.reasoning_summary
+            .last()
+            .map(|&index| self.message[index].text())
     }
 
-    /// Close presentation grouping without altering any item's native lifecycle.
-    pub(crate) fn close_message(&mut self) {
-        self.current_message = None;
+    fn index_items(&mut self) {
+        self.message_by_provider.clear();
+        self.message_by_id.clear();
+        self.reasoning_summary.clear();
+        self.streaming_message.clear();
+        self.tool_id.clear();
+        for (index, message) in self.message.iter_mut().enumerate() {
+            self.message_by_provider
+                .insert(message.provider_id.clone(), index);
+            self.message_by_id.insert(message.id.clone(), index);
+            message.has_visible_text = !message.text.trim().is_empty();
+            if message.has_visible_text && message.kind() == MessageKind::ReasoningSummary {
+                self.reasoning_summary.insert(index);
+            }
+            if message.state == MessageState::Streaming {
+                self.streaming_message.insert(index);
+            }
+        }
+        self.tool_id
+            .extend(self.item.iter().filter_map(|item| match item {
+                TurnItem::Message { .. } => None,
+                TurnItem::Tool { id } => Some(id.clone()),
+            }));
     }
 
     /// Apply typed message or reasoning activity to its original item atomically.
@@ -352,79 +785,31 @@ impl Turn {
         item_id: &forge_provider_api::ItemId,
         event: &forge_provider_api::ItemEvent,
         pending_check_results: Vec<String>,
-    ) -> Result<(), crate::provider::ProviderError> {
-        use super::message::{MessageContent, MessageStart};
-        use forge_provider_api::{
-            ItemCompletion, ItemEvent, ItemStart, MessageClassification, MessageItemEvent,
-            MessageOutcome, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
-        };
-        let protocol = || {
-            ProviderError::Failure(ProviderFailure::new(
-                ProviderOperation::TurnStart,
-                ProviderFailureKind::Protocol,
-            ))
-        };
-        let existing = self
-            .message
-            .iter()
-            .position(|message| &message.provider_id == item_id);
+    ) -> Result<bool, crate::provider::ProviderError> {
+        use forge_provider_api::{ItemEvent, MessageItemEvent};
+        let protocol = Message::provider_protocol_error;
+        let existing = self.message_by_provider.get(item_id).copied();
         if let ItemEvent::Started(start) = event {
-            let (content, text) = match start {
-                ItemStart::UserMessage(start) => (
-                    MessageContent::User {
-                        submission_id: start.submission_id.clone(),
-                    },
-                    &start.text,
-                ),
-                ItemStart::AgentMessage(start) => (
-                    MessageContent::Agent {
-                        classification: start.classification,
-                    },
-                    &start.text,
-                ),
-                ItemStart::Reasoning(start) => {
-                    (MessageContent::Reasoning { kind: start.kind }, &start.text)
-                }
-                ItemStart::CommandExecution(_)
-                | ItemStart::FileChange(_)
-                | ItemStart::ToolCall(_) => return Err(protocol()),
-            };
-            let start = MessageStart {
-                content: content.clone(),
-                text: text.clone(),
-            };
             if let Some(index) = existing {
-                return if self.message[index].start == start {
-                    Ok(())
-                } else {
-                    Err(protocol())
-                };
+                self.message[index].replay_provider_start(start)?;
+                return Ok(false);
             }
-            if self.state != TurnState::Running
-                || self
-                    .item
-                    .iter()
-                    .any(|item| matches!(item, TurnItem::Tool { id } if id == item_id.as_str()))
-            {
+            if self.state != TurnState::Running || self.has_tool(item_id.as_str()) {
                 return Err(protocol());
             }
-            let index = self.message.len();
-            let id = format!("{}:message:{}", self.id, index + 1);
-            self.message.push(Message {
-                id: id.clone(),
-                provider_id: item_id.clone(),
-                content,
+            let message = Message::from_provider_start(
+                &self.id,
+                self.message.len() + 1,
+                item_id,
                 start,
                 pending_check_results,
-                state: MessageState::Streaming,
-                text: text.clone(),
-            });
-            self.item.push(TurnItem::Message { id });
-            self.current_message = Some(index);
-            return Ok(());
+            )?;
+            self.install_message(message);
+            return Ok(true);
         }
         let index = existing.ok_or_else(protocol)?;
-        let mut message = self.message[index].clone();
+        let message = &mut self.message[index];
+        let had_visible_text = message.has_visible_text;
         if self.state != TurnState::Running {
             match event {
                 ItemEvent::Completed(_) if message.state != MessageState::Streaming => {}
@@ -434,79 +819,42 @@ impl Turn {
                 _ => return Err(protocol()),
             }
         }
-        match event {
-            ItemEvent::Message {
-                event: MessageItemEvent::Classified(classification),
-            } => {
-                let MessageContent::Agent {
-                    classification: current,
-                } = &mut message.content
-                else {
-                    return Err(protocol());
-                };
-                match (*current, classification) {
-                    (_, MessageClassification::Unclassified) => {}
-                    (MessageClassification::Unclassified, MessageClassification::Known(role)) => {
-                        *current = MessageClassification::Known(*role);
-                        if !pending_check_results.is_empty() {
-                            message.pending_check_results.extend(pending_check_results);
-                            message.pending_check_results.sort_unstable();
-                            message.pending_check_results.dedup();
-                        }
-                    }
-                    (
-                        MessageClassification::Known(previous),
-                        MessageClassification::Known(incoming),
-                    ) if previous == *incoming => {}
-                    (MessageClassification::Known(_), MessageClassification::Known(_)) => {
-                        return Err(protocol());
-                    }
-                }
+        if let ItemEvent::Message {
+            event: MessageItemEvent::Delta(text),
+        } = event
+        {
+            if message.state != MessageState::Streaming {
+                return Err(protocol());
             }
-            ItemEvent::Message {
-                event: MessageItemEvent::Delta(text),
-            } => {
-                if message.state != MessageState::Streaming {
-                    return Err(protocol());
-                }
-                message.text.push_str(text);
+            if text.is_empty() {
+                return Ok(false);
             }
-            ItemEvent::Completed(completion) => {
-                let completed = match (&message.content, completion) {
-                    (MessageContent::User { .. }, ItemCompletion::UserMessage(value))
-                    | (MessageContent::Agent { .. }, ItemCompletion::AgentMessage(value))
-                    | (MessageContent::Reasoning { .. }, ItemCompletion::Reasoning(value)) => value,
-                    (
-                        MessageContent::User { .. }
-                        | MessageContent::Agent { .. }
-                        | MessageContent::Reasoning { .. },
-                        ItemCompletion::UserMessage(_)
-                        | ItemCompletion::AgentMessage(_)
-                        | ItemCompletion::Reasoning(_)
-                        | ItemCompletion::CommandExecution(_)
-                        | ItemCompletion::FileChange(_)
-                        | ItemCompletion::ToolCall(_),
-                    ) => return Err(protocol()),
-                };
-                let state = match completed.outcome {
-                    MessageOutcome::Completed => MessageState::Completed,
-                    MessageOutcome::Interrupted => MessageState::Interrupted,
-                };
-                if message.state != MessageState::Streaming
-                    && (message.state != state || message.text != completed.text)
-                {
-                    return Err(protocol());
-                }
-                message.state = state;
-                message.text.clone_from(&completed.text);
-            }
-            ItemEvent::Started(_) | ItemEvent::Tool { .. } => return Err(protocol()),
+            self.append_text(index, text);
+            return Ok(true);
         }
-        if message.state != MessageState::Streaming && self.current_message == Some(index) {
-            self.current_message = None;
+        if !message.record_provider_lifecycle(event, pending_check_results)? {
+            return Ok(false);
         }
-        self.message[index] = message;
-        Ok(())
+        if message.state != MessageState::Streaming {
+            self.streaming_message.remove(&index);
+        }
+        if had_visible_text != message.has_visible_text
+            && message.kind() == MessageKind::ReasoningSummary
+        {
+            if message.has_visible_text {
+                self.reasoning_summary.insert(index);
+            } else {
+                self.reasoning_summary.remove(&index);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Get the local IDs of items a terminal turn observation may still reclassify.
+    pub(crate) fn streaming_message_ids(&self) -> impl Iterator<Item = &str> {
+        self.streaming_message
+            .iter()
+            .map(|&index| self.message[index].id())
     }
 
     /// Permanently settle execution while accepting an identical completion replay.
@@ -518,35 +866,82 @@ impl Turn {
     /// so the same rule applies here. Without it an interrupted reply kept no role, and the
     /// transcript, which hides only an interrupted response, kept showing it.
     pub(crate) fn finish(&mut self, outcome: TurnOutcome, now_ms: i64) -> Result<()> {
-        match self.state {
-            TurnState::Finished { outcome: previous } => {
-                ensure!(previous == outcome, "completed turn outcome cannot change");
-            }
-            TurnState::Running => {
-                use super::message::MessageContent;
-                use forge_provider_api::{AgentMessageRole, MessageClassification};
-                let mut pending_role = AgentMessageRole::Response;
-                for message in self.message.iter_mut().rev() {
-                    if message.state == MessageState::Streaming
-                        && let MessageContent::Agent { classification } = &mut message.content
-                        && *classification == MessageClassification::Unclassified
-                    {
-                        *classification = MessageClassification::Known(pending_role);
-                        pending_role = AgentMessageRole::Commentary;
-                    }
-                }
-                for message in &mut self.message {
-                    if message.state == MessageState::Streaming {
-                        message.state = MessageState::Interrupted;
-                    }
-                }
-                self.current_message = None;
-                self.state = TurnState::Finished { outcome };
-                self.completed_at_ms = Some(now_ms.max(self.started_at_ms));
-            }
+        self.validate_outcome(outcome)?;
+        if self.state == TurnState::Running {
+            self.settle(outcome, now_ms);
         }
         Ok(())
     }
+
+    fn validate_outcome(&self, outcome: TurnOutcome) -> Result<()> {
+        if let TurnState::Finished { outcome: previous } = self.state {
+            ensure!(previous == outcome, "completed turn outcome cannot change");
+        }
+        Ok(())
+    }
+
+    fn settle(&mut self, outcome: TurnOutcome, now_ms: i64) {
+        let streaming = std::mem::take(&mut self.streaming_message);
+        self.settle_streaming(outcome, now_ms, &streaming);
+    }
+
+    /// Settle a running turn provisionally for a checkpoint commit.
+    pub(crate) fn stage_finish(&mut self, outcome: TurnOutcome, now_ms: i64) -> TurnFinishUndo {
+        assert_eq!(self.state, TurnState::Running);
+        let streaming = std::mem::take(&mut self.streaming_message);
+        let unclassified = streaming.iter().copied().filter(|&index| {
+            matches!(self.message[index].content, super::message::MessageContent::Agent {
+                classification: forge_provider_api::MessageClassification::Unclassified,
+            })
+        }).collect();
+        self.settle_streaming(outcome, now_ms, &streaming);
+        TurnFinishUndo { streaming, unclassified }
+    }
+
+    /// Reinstate the streaming items and elapsed-time boundary from before settlement.
+    pub(crate) fn restore_finish(&mut self, undo: TurnFinishUndo) {
+        self.state = TurnState::Running;
+        self.completed_at_ms = None;
+        for &index in &undo.streaming {
+            self.message[index].state = MessageState::Streaming;
+        }
+        for index in undo.unclassified {
+            self.message[index].content = super::message::MessageContent::Agent {
+                classification: forge_provider_api::MessageClassification::Unclassified,
+            };
+        }
+        self.streaming_message = undo.streaming;
+    }
+
+    fn settle_streaming(&mut self, outcome: TurnOutcome, now_ms: i64, streaming: &BTreeSet<usize>) {
+        let mut pending_role = AgentMessageRole::Response;
+        for &index in streaming.iter().rev() {
+            let message = &mut self.message[index];
+            let role = settled_message_role(message, &mut pending_role);
+            finish_streaming_message(message, role);
+        }
+        self.state = TurnState::Finished { outcome };
+        self.completed_at_ms = Some(now_ms.max(self.started_at_ms));
+    }
+}
+
+fn settled_message_role(message: &Message, pending: &mut AgentMessageRole) -> Option<AgentMessageRole> {
+    if matches!(message.content, super::message::MessageContent::Agent {
+        classification: MessageClassification::Unclassified,
+    }) {
+        Some(std::mem::replace(pending, AgentMessageRole::Commentary))
+    } else {
+        None
+    }
+}
+
+fn finish_streaming_message(message: &mut Message, role: Option<AgentMessageRole>) {
+    if let Some(role) = role {
+        message.content = super::message::MessageContent::Agent {
+            classification: MessageClassification::Known(role),
+        };
+    }
+    message.state = MessageState::Interrupted;
 }
 
 impl TryFrom<TurnWire> for Turn {
@@ -568,7 +963,6 @@ impl TryFrom<TurnWire> for Turn {
             usage,
             message,
             item,
-            current_message,
         } = wire;
         if provider.thread_id != provider.scope.owner().thread_id()
             || provider.scope.turn_id().ok().as_ref() != Some(&provider.turn_id)
@@ -644,14 +1038,7 @@ impl TryFrom<TurnWire> for Turn {
                 }
             }
         }
-        if referenced.len() != message.len()
-            || current_message.is_some_and(|index| {
-                state != TurnState::Running
-                    || message
-                        .get(index)
-                        .is_none_or(|entry| entry.state != MessageState::Streaming)
-            })
-        {
+        if referenced.len() != message.len() {
             return Err(TurnLoadError::Content);
         }
         if usage_reports
@@ -683,7 +1070,7 @@ impl TryFrom<TurnWire> for Turn {
                 }
             }
         }
-        Ok(Self {
+        let mut turn = Self {
             id,
             provider,
             state,
@@ -692,13 +1079,24 @@ impl TryFrom<TurnWire> for Turn {
             started_at_ms,
             completed_at_ms,
             reported_duration_ms,
+            measured_duration_ms: usage_reports
+                .values()
+                .filter_map(|report| report.reported_duration_ms().map(u128::from))
+                .reduce(|left, right| left + right),
             errors,
             usage_reports,
             usage,
             message,
             item,
-            current_message,
-        })
+            message_by_provider: HashMap::new(),
+            message_by_id: HashMap::new(),
+            tool_id: HashSet::new(),
+            reasoning_summary: BTreeSet::new(),
+            streaming_message: BTreeSet::new(),
+        };
+        turn.index_items();
+        turn.update_reported_duration();
+        Ok(turn)
     }
 }
 
@@ -713,6 +1111,90 @@ mod tests {
         ItemId, ItemStart, MessageClassification, MessageCompletion, MessageItemEvent,
         MessageOutcome, ToolCompletion, ToolDescriptor, ToolOutcome, TurnUsageReport,
     };
+
+    #[test]
+    fn native_completion_receipt_names_the_original_streams_and_final_reports() -> Result<()> {
+        let address = address();
+        let earlier = ItemId::new("earlier")?;
+        let last = ItemId::new("last")?;
+        let final_report_id = forge_provider_api::identity::UsageReportId::new("terminal")?;
+        let fixture = || -> Result<Turn> {
+            let mut turn = Turn::new("receipt".into(), address.clone(), 10);
+            for (id, text) in [(&earlier, "discussion"), (&last, "answer")] {
+                turn.record_item_message(id, &message(text, None), Vec::new())?;
+            }
+            Ok(turn)
+        };
+        let mut turn = fixture()?;
+        let mut projected = fixture()?;
+        let mut stale = fixture()?;
+        let result = forge_provider_api::TurnResult::new(
+            normal(),
+            20,
+            None,
+            vec![],
+            vec![TurnUsageReport::accounting(final_report_id.clone(), 20, None, Some(8))?],
+            None,
+        )?;
+        let completed = crate::provider::test_support::completed_turn(address.scope.clone(), result)?;
+        let receipt = turn.prepare_completion(&completed)?.expect("first native result");
+        let mut metadata = fixture()?.message;
+        let bytes: Vec<_> = metadata
+            .iter_mut()
+            .map(|message| {
+                let bytes = message.text.len();
+                message.text.clear();
+                bytes
+            })
+            .collect();
+        let mut header = Turn::new(turn.id().to_owned(), turn.provider().clone(), 10);
+        let sparse = header
+            .prepare_completion_with_streaming(&completed, metadata.iter().zip(bytes).rev())?
+            .expect("streaming metadata is sufficient for native completion");
+        stale.record_item_message(
+            &last,
+            &ItemEvent::Message { event: MessageItemEvent::Classified(
+                MessageClassification::Known(AgentMessageRole::Commentary),
+            ) },
+            Vec::new(),
+        )?;
+        assert!(!stale.can_apply_completion(&receipt));
+        assert!(turn.can_apply_completion(&receipt));
+        assert!(turn.completed().is_none());
+        assert_eq!(receipt.streaming_message_ids().collect::<Vec<_>>(),
+            turn.streaming_message_ids().collect::<Vec<_>>());
+        turn.apply_completion(&receipt);
+        assert!(projected.can_apply_completion(&sparse));
+        projected.apply_completion(&sparse);
+        header.apply_completion_header(&sparse);
+        assert_eq!(header.state(), turn.state());
+        assert_eq!(header.completed(), turn.completed());
+        assert_eq!(header.usage_reports, turn.usage_reports);
+        for (edit, message) in sparse.streaming_messages().zip(&mut metadata) {
+            edit.apply_to(message);
+        }
+        assert!(metadata.iter().all(|message| {
+            message.state() == MessageState::Interrupted && message.text().is_empty()
+        }));
+        assert_eq!(metadata[1].role(), Some(AgentMessageRole::Response));
+        assert_eq!(crate::codec::to_value(&turn)?, crate::codec::to_value(&projected)?);
+        assert_eq!(turn.messages()[0].role(), Some(AgentMessageRole::Commentary));
+        assert_eq!(turn.messages()[1].role(), Some(AgentMessageRole::Response));
+        assert!(turn.messages().iter().all(|message| message.state() == MessageState::Interrupted));
+        assert_eq!(turn.duration_ms(), Some(8));
+        assert_eq!(turn.usage_reports.len(), 1);
+        assert!(turn.usage_reports.contains_key(&final_report_id));
+        assert!(turn.prepare_completion(&completed)?.is_none());
+
+        let mut late = Turn::new("late".into(), turn.provider().clone(), 10);
+        late.finish(normal(), 15)?;
+        let receipt = late.prepare_completion(&completed)?.expect("first native result after settlement");
+        assert_eq!(receipt.previous_completed_at_ms, Some(15));
+        late.apply_completion(&receipt);
+        assert_eq!(late.completed_at_ms(), Some(20));
+        assert!(late.prepare_completion(&completed)?.is_none());
+        Ok(())
+    }
 
     /// Keep a readable preview through empty starts and whitespace-only deltas.
     #[test]
@@ -810,9 +1292,10 @@ mod tests {
         );
         assert!(turn.messages().is_empty());
         let started = message("first", None);
-        turn.record_item_message(&id, &started, Vec::new())?;
+        assert!(turn.record_item_message(&id, &started, Vec::new())?);
+        assert_eq!(turn.messages()[0].id(), "local:message:1");
         turn.record_item_message(&id, &delta(" second"), Vec::new())?;
-        turn.record_item_message(&id, &started, Vec::new())?;
+        assert!(!turn.record_item_message(&id, &started, Vec::new())?);
         assert_eq!(turn.messages()[0].text(), "first second");
         turn.record_item_message(
             &id,
@@ -827,6 +1310,17 @@ mod tests {
         turn.record_item_message(&id, &completed, Vec::new())?;
         turn.record_item_message(&id, &completed, Vec::new())?;
         let before = serde_json::to_value(&turn)?;
+        assert!(!turn.record_item_message(&id, &started, Vec::new())?);
+        let conflicting_start = message("different start", None);
+        let error = turn
+            .record_item_message(&id, &conflicting_start, Vec::new())
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            forge_provider_api::ProviderError::Failure(failure)
+                if failure.operation() == forge_provider_api::ProviderOperation::TurnStart
+                    && failure.kind() == forge_provider_api::ProviderFailureKind::Protocol
+        ));
         assert!(
             turn.record_item_message(&id, &message_end("contradictory"), Vec::new())
                 .is_err()
@@ -919,18 +1413,22 @@ mod tests {
             Some("original-task")
         );
         turn.finish(normal(), 20)?;
-        turn.record_usage_report(&TurnUsageReport::accounting(
-            forge_provider_api::identity::UsageReportId::new("late-accounting")?,
+        turn.record_usage(
+            TurnUsageReport::accounting(
+                forge_provider_api::identity::UsageReportId::new("late-accounting")?,
+                21,
+                Some(forge_provider_api::usage::TokenUsage {
+                    input: None,
+                    cached_input: None,
+                    reasoning: None,
+                    output: Some(128),
+                }),
+                Some(8),
+            )?,
             21,
-            Some(forge_provider_api::usage::TokenUsage {
-                input: None,
-                cached_input: None,
-                reasoning: None,
-                output: Some(128),
-            }),
-            None,
-        )?)?;
+        )?;
         assert_eq!(turn.usage().unwrap().output, Some(128));
+        assert_eq!(turn.duration_ms(), Some(8));
         turn.finish(normal(), 90)?;
         assert_eq!(turn.completed_at_ms, Some(20));
         assert!(turn.attribute_tool("tool", "late-task").is_err());

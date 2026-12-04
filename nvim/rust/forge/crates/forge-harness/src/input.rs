@@ -314,6 +314,17 @@ struct InputState {
     operation: HashMap<String, (String, InputUpdate)>,
 }
 
+/// The durable queue predecessor and selected rows for an ownership transfer.
+pub(crate) struct SteeringTransfer<'queue> {
+    pub(crate) revision: u64,
+    pub(crate) control_revision: u64,
+    pub(crate) previous_control: Option<&'queue str>,
+    pub(crate) message_count: usize,
+    pub(crate) operation_id: &'queue str,
+    pub(crate) removed: &'queue [(usize, InputMessage)],
+    pub(crate) source_start: usize,
+}
+
 /// Own one session's accepted input and commit mutations before publishing them.
 #[derive(Default)]
 pub(crate) struct SessionInputQueue {
@@ -1267,11 +1278,12 @@ impl SessionInputQueue {
                     .map_err(|_| anyhow::anyhow!("input journal lock poisoned"))
             })
             .transpose()?;
-        let mut candidate = retained.clone();
-        let mut parked = exchange.clone();
         let mut update = InputUpdate::default();
+        let mut selected = std::collections::BTreeSet::new();
+        let mut retire_attempts = Vec::new();
+        let mut rows = Vec::new();
         for id in input_ids {
-            let Some(index) = candidate
+            let Some(index) = retained
                 .snapshot
                 .messages
                 .iter()
@@ -1279,7 +1291,10 @@ impl SessionInputQueue {
             else {
                 continue;
             };
-            let message = &candidate.snapshot.messages[index];
+            if selected.contains(&index) {
+                continue;
+            }
+            let message = &retained.snapshot.messages[index];
             ensure!(
                 !matches!(message.delivery(), InputDelivery::Unknown) && !message.awaits_resend(),
                 "cannot restart with an unresolved steering delivery"
@@ -1287,15 +1302,7 @@ impl SessionInputQueue {
             if message.reservation().is_some() || !matches!(message.purpose, InputPurpose::User) {
                 continue;
             }
-            let existing = parked.node_list.iter().find_map(|node| match node {
-                crate::exchange::ExchangeNode::ExchangeInput { prompt }
-                    if prompt.id == message.id =>
-                {
-                    Some(prompt)
-                }
-                _ => None,
-            });
-            if let Some(row) = existing {
+            if let Some(row) = exchange.input_node(&message.id) {
                 ensure!(
                     row.text == message.text,
                     "selected steering changed content"
@@ -1309,15 +1316,7 @@ impl SessionInputQueue {
                     continue;
                 }
                 if let Some(submission) = message.submission_id() {
-                    let store = self
-                        .submissions
-                        .as_ref()
-                        .context("missing steering journal")?;
-                    // Retire the unused attempt before removing its queue revision. This
-                    // fences a late worker that still holds a prepared receipt.
-                    store
-                        .submission(submission)?
-                        .retire_for_steering_transfer()?;
+                    retire_attempts.push(submission);
                 }
                 let attachments = if message.attachments.is_empty() {
                     Vec::new()
@@ -1334,24 +1333,62 @@ impl SessionInputQueue {
                                 .collect::<std::result::Result<_, _>>()?,
                         )?
                 };
-                parked.retain_unsent_steer(
+                rows.push(exchange.prepare_unsent_steer(
                     message,
                     attachments,
                     crate::broker::Clock::now_ms(&crate::broker::SystemClock),
-                )?;
+                )?);
             }
-            update
-                .removed
-                .push(candidate.snapshot.messages.remove(index).id);
+            selected.insert(index);
+            update.removed.push(message.id.clone());
         }
-        candidate.snapshot.control_operation_id = Some(operation_id.to_owned());
-        candidate.snapshot.control_revision += 1;
-        Self::advance(&mut candidate.snapshot, &mut update);
-        if let Some(journal) = journal.as_mut() {
-            journal.save_steering_transfer(&retained, &candidate, &parked)?;
+        let source_start = exchange.source_node_count();
+        let revision = retained.snapshot.revision;
+        let control_revision = retained.snapshot.control_revision;
+        let next_revision = revision.checked_add(1).context("input revision exhausted")?;
+        let next_control_revision = control_revision.checked_add(1).context("input control revision exhausted")?;
+        let message_count = retained.snapshot.messages.len();
+        for submission in retire_attempts {
+            let store = self.submissions.as_ref().context("missing steering journal")?;
+            // Fence late workers before removing the queue revisions they could dispatch.
+            store.submission(submission)?.retire_for_steering_transfer()?;
         }
-        *retained = candidate;
-        *exchange = parked;
+        let snapshot = &mut retained.snapshot;
+        let previous_control = snapshot.control_operation_id.replace(operation_id.to_owned());
+        snapshot.control_revision = next_control_revision;
+        snapshot.revision = next_revision;
+        let removed = selected
+            .into_iter()
+            .rev()
+            .map(|index| (index, snapshot.messages.remove(index)))
+            .collect::<Vec<_>>();
+        let result = exchange.commit_unsent_steering(rows, |staged| {
+            if let Some(journal) = journal.as_mut() {
+                journal.save_steering_transfer(staged, SteeringTransfer {
+                    revision,
+                    control_revision,
+                    previous_control: previous_control.as_deref(),
+                    message_count,
+                    operation_id,
+                    removed: &removed,
+                    source_start,
+                })?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            for (index, message) in removed.into_iter().rev() {
+                snapshot.messages.insert(index, message);
+            }
+            snapshot.revision = revision;
+            snapshot.control_revision = control_revision;
+            snapshot.control_operation_id = previous_control;
+            return Err(error);
+        }
+        update.revision = snapshot.revision;
+        update.suspended = snapshot.suspended;
+        update.control_revision = snapshot.control_revision;
+        update.snapshot = Some(snapshot.clone());
         self.changed.notify_one();
         Ok(update)
     }

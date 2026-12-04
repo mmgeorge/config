@@ -6,10 +6,7 @@ use crate::broker::review_question::{
 use crate::exchange::ExchangeState;
 use crate::plan::review_answer::ReviewAnswerScope;
 use crate::session::state_machine::SessionPhase;
-use crate::timeline::{
-    TimelineEntry,
-    stream::{TimelineOperation, TimelinePatch},
-};
+use crate::timeline::stream::{EntryDetail, TimelineOperation, TimelinePatch};
 
 #[derive(Clone, Default, Eq, PartialEq)]
 struct ReviewAnswerActivity {
@@ -21,31 +18,33 @@ impl ReviewAnswerActivity {
     fn observe(&mut self, patch: &TimelinePatch) {
         for operation in &patch.operation {
             let (TimelineOperation::Insert { entry, .. }
-            | TimelineOperation::Replace { entry, .. }) = operation
+            | TimelineOperation::Replace { entry, .. }
+            | TimelineOperation::ClockPaused { entry, .. }
+            | TimelineOperation::AgentWait { entry, .. }
+            | TimelineOperation::ToolLifecycle { entry, .. }) = operation
             else {
                 continue;
             };
-            match entry {
-                TimelineEntry::Exchange { exchange, .. }
-                    if matches!(
-                        exchange.state(),
-                        ExchangeState::Running | ExchangeState::Finalizing
-                    ) =>
-                {
-                    self.exchange = Some(CommentAnswerActivity::from_exchange(exchange));
+            match &entry.detail {
+                EntryDetail::Exchange {
+                    state, activity, ..
+                } if matches!(state, ExchangeState::Running | ExchangeState::Finalizing) => {
+                    self.exchange = Some(activity.clone());
                 }
-                TimelineEntry::Status {
-                    status:
-                        SessionPhase::Working {
-                            reasoning_summary: Some(summary),
-                            ..
-                        },
+                EntryDetail::Status {
+                    status,
                     status_thoughts: true,
                     ..
                 } => {
-                    self.reasoning_summary = Some(summary.clone());
+                    if let SessionPhase::Working {
+                        reasoning_summary: Some(summary),
+                        ..
+                    } = status.as_ref()
+                    {
+                        self.reasoning_summary = Some(summary.clone());
+                    }
                 }
-                TimelineEntry::Status {
+                EntryDetail::Status {
                     status_thoughts: false,
                     ..
                 } => self.reasoning_summary = None,

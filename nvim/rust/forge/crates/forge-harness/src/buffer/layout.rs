@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use forge_buffer::block::{BufferBlock, GutterPlacement, TextPosition, TextRange};
 use forge_buffer::text::BufferText;
 
-use crate::exchange::{Exchange, ExchangeNode};
+use crate::exchange::{ConversationSection, ExchangeNode};
 use crate::turn::{MessageDelivery, TurnItem};
 
 use super::question::QuestionHistory;
@@ -12,7 +12,6 @@ pub(super) struct ExchangeLayout<'exchange> {
     pub opening: Vec<&'exchange ExchangeNode>,
     pub conclusion: Vec<&'exchange ExchangeNode>,
     pub results: Vec<&'exchange ExchangeNode>,
-    pub prompt: &'exchange crate::exchange::ExchangeOpening,
     pub thinking: crate::exchange::ExchangeContentView<'exchange>,
     pub checks: Vec<&'exchange crate::checks::CheckRun>,
     pub response: Option<(&'exchange ExchangeNode, &'exchange crate::turn::Message)>,
@@ -26,21 +25,26 @@ impl<'exchange> ExchangeLayout<'exchange> {
     /// response's turn ended, such as a revision the user accepted between two turns, is not a
     /// result of that turn and keeps its place after the response.
     /// Question clarifications retain their branch ownership. Missing turn or message references fail.
-    pub fn new(exchange: &'exchange Exchange) -> Result<Self> {
-        let questions = QuestionHistory::new(exchange);
+    pub fn scoped(section: ConversationSection<'exchange>) -> Result<Self> {
+        let exchange = section.exchange;
+        let nodes = section.nodes().collect::<Vec<_>>();
+        let questions = QuestionHistory::scoped(section, &nodes);
         let mut opening = Vec::new();
         let mut results = Vec::new();
         let mut conclusion = Vec::new();
         // Steering awaiting consumption and consumption anchors have no transcript position yet,
         // so they cannot mark where a response begins.
-        let nodes = exchange
-            .node_list
-            .iter()
+        let nodes = nodes
+            .into_iter()
             .filter(|node| !questions.nested.contains(node.id()) && exchange.displays_node(node))
             .collect::<Vec<_>>();
-        let answer = exchange.response_from(nodes.iter().copied());
+        let answer = section.response_where(|node| {
+            !questions.nested.contains(node.id()) && exchange.displays_node(node)
+        });
         let response = answer.map(|(node, _)| node.id());
-        let mut activity = nodes.clone();
+        // Resolve tool and check ownership before lifting their anchors out of Thinking.
+        let mut thinking = section.content(&nodes, true)?;
+        let mut activity = nodes;
         // Results move ahead of the response of the turn that produced them, including
         // a plan submission recorded after that response. Once a later turn starts in
         // the same exchange (a continued plan revision, or a restart after interruption),
@@ -52,7 +56,7 @@ impl<'exchange> ExchangeLayout<'exchange> {
                 continue;
             };
             match first_response_turn {
-                None if is_response_boundary(exchange, node, response)? => {
+                None if is_response_boundary(&section, node, response)? => {
                     first_response_turn = Some(turn_id.as_str());
                 }
                 Some(response_turn) if response_turn != turn_id.as_str() => {
@@ -64,9 +68,7 @@ impl<'exchange> ExchangeLayout<'exchange> {
         }
         let response_completed_at_ms = first_response_turn.and_then(|response_turn| {
             exchange
-                .turn
-                .iter()
-                .find(|turn| turn.id() == response_turn)
+                .turn_by_id(response_turn)
                 .and_then(crate::turn::Turn::completed_at_ms)
         });
         let recorded_after_response = |event: &crate::plan::ExchangePlanEvent| {
@@ -158,7 +160,7 @@ impl<'exchange> ExchangeLayout<'exchange> {
         }
         // Keep confirmed native steers in Thought. An input without a confirmed read has no
         // position in the provider's activity, so settling still exposes its text separately.
-        let steering = if exchange.is_finished() {
+        let steering = if section.is_finished() {
             let (steering, remaining) = activity.into_iter().partition(|node| {
                 matches!(node, ExchangeNode::ExchangeInput { prompt } if (prompt.submission_id.is_none()
                     || !prompt.consumption.is_consumed()) && matches!(
@@ -173,8 +175,6 @@ impl<'exchange> ExchangeLayout<'exchange> {
         } else {
             Vec::new()
         };
-        // Resolve tool and check ownership before lifting their anchors out of Thinking.
-        let mut thinking = exchange.content(&nodes, true)?;
         let activity_ids: std::collections::HashSet<_> =
             activity.iter().map(|node| node.id()).collect();
         thinking.part.retain_mut(|part| match part {
@@ -185,16 +185,16 @@ impl<'exchange> ExchangeLayout<'exchange> {
             }
             crate::exchange::EntryPart::Commentary(_) => true,
         });
+        let turns = section.turns();
         let result_turns = first_response_turn
-            .and_then(|id| exchange.turn.iter().position(|turn| turn.id() == id))
-            .map_or(exchange.turn.as_slice(), |index| &exchange.turn[..=index]);
-        let checks = thinking.take_checks(result_turns);
+            .and_then(|id| turns.iter().position(|turn| turn.id() == id))
+            .map_or(turns.as_slice(), |index| &turns[..=index]);
+        let checks = thinking.take_checks(result_turns.iter().copied());
         Ok(Self {
             questions,
             opening,
             results,
             conclusion,
-            prompt: &exchange.opening,
             thinking,
             checks,
             response: answer,
@@ -206,7 +206,7 @@ impl<'exchange> ExchangeLayout<'exchange> {
 /// Preserve placement of results relative to the turn that produced them, even when
 /// a subsequent answer changes which message gets the response marker.
 fn is_response_boundary(
-    exchange: &Exchange,
+    section: &ConversationSection<'_>,
     node: &ExchangeNode,
     response: Option<&str>,
 ) -> Result<bool> {
@@ -221,23 +221,19 @@ fn is_response_boundary(
     else {
         return Ok(false);
     };
-    let turn = exchange
-        .turn
-        .iter()
-        .find(|turn| turn.id() == turn_id)
+    let turn = section.exchange
+        .turn_by_id(turn_id)
         .context("timeline content references a missing provider turn")?;
     let message = turn
-        .messages()
-        .iter()
-        .find(|message| message.id() == id)
+        .message(id)
         .context("timeline content references a missing message")?;
-    Ok(!message.text().trim().is_empty()
+    Ok(message.has_visible_text
         && matches!(
             message.delivery(),
             MessageDelivery::Final | MessageDelivery::Unknown
         )
-        && !exchange.awaits_check_result(node, message)
-        && !exchange.response_continues_with_checks(node))
+        && !section.awaits_check_result(node, message)
+        && !section.response_continues_with_checks(node))
 }
 
 /// Materializes Markdown padding once so native wrapping shares the parser's content origin.
@@ -489,11 +485,89 @@ mod test {
             "{rows:#?}"
         );
         assert!(!rows.iter().any(|row| row.contains(text)), "{rows:#?}");
-        let layout = super::ExchangeLayout::new(&exchange)?;
+        let layout = super::ExchangeLayout::scoped(super::ConversationSection::whole(&exchange))?;
         assert!(layout.thinking.part.iter().any(|part| matches!(part,
             crate::exchange::EntryPart::Event(nodes) if nodes.iter().any(|node| matches!(node,
                 crate::exchange::ExchangeNode::ExchangeInput { prompt } if prompt.text == text))
         )));
+        Ok(())
+    }
+
+    #[test]
+    fn borrowed_conversation_layout_matches_retained_sections() -> anyhow::Result<()> {
+        use crate::exchange::{ConversationSection, EntryPart, ExchangeNode, ExchangeOpening};
+        use forge_provider_api::{InspectableArguments, ToolDescriptor, ToolItemEvent};
+
+        let mut exchange = running_exchange()?;
+        let first = address(&exchange, "first");
+        exchange.start_turn(first.clone(), 0)?;
+        exchange.observe_event(&message(&first, "response", Some(AgentMessageRole::Response), "Initial answer"), 1)?;
+        exchange.observe_event(
+            &crate::turn::test_support::message_completed(&first, "response", "Initial answer"),
+            2,
+        )?;
+        exchange.observe_event(
+            &completed_event(&first, crate::turn::TurnOutcome::Completed {
+                stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+            }, 3),
+            3,
+        )?;
+        let follow_up = address(&exchange, "follow-up");
+        exchange.start_turn(follow_up.clone(), 4)?;
+        exchange.append_dispatched_input(
+            &follow_up.scope,
+            Some("steer-message".into()),
+            Some(SubmissionId::try_from("steer")?),
+            InputIntent::user_text("Next request".into()),
+            "Next request".into(),
+            4,
+        )?;
+        crate::turn::test_support::tool(
+            &mut exchange,
+            &follow_up,
+            "tool",
+            ItemStart::CommandExecution(ToolDescriptor {
+                semantics: Default::default(),
+                name: "shell".into(),
+                title: "Working".into(),
+                arguments: InspectableArguments::new(json!({})),
+            }),
+            [ItemEvent::Tool { event: ToolItemEvent::ExecutionStarted }],
+            5,
+        )?;
+        exchange.append_content_node(ExchangeNode::QuestionPresented {
+            id: "question-row".into(),
+            question: serde_json::from_value(json!({"id":"question-set","questions":[]}))?,
+            answer: None,
+        });
+
+        let shape = |layout: &super::ExchangeLayout<'_>| {
+            layout.thinking.part.iter().map(|part| match part {
+                EntryPart::Event(nodes) => json!({"event":nodes.iter().map(|node| node.id()).collect::<Vec<_>>()}),
+                EntryPart::Commentary(index) => {
+                    let commentary = &layout.thinking.commentary[*index];
+                    json!({
+                        "id":commentary.id,
+                        "message":commentary.message.map(crate::turn::Message::id),
+                        "initial":commentary.initial_heading,
+                        "tools":commentary.tools.call.iter().map(|call| call.id).collect::<Vec<_>>(),
+                        "live":commentary.tools.live
+                    })
+                }
+            }).collect::<Vec<_>>()
+        };
+        for section in exchange.conversation_sections().expect("dispatched follow-up splits the exchange") {
+            let retained = section.snapshot();
+            let borrowed = super::ExchangeLayout::scoped(section)?;
+            let rebuilt = super::ExchangeLayout::scoped(ConversationSection::whole(&retained))?;
+            assert_eq!(shape(&borrowed), shape(&rebuilt));
+            assert_eq!(borrowed.response.map(|(node, _)| node.id()), rebuilt.response.map(|(node, _)| node.id()));
+            assert_eq!(borrowed.questions.group.len(), rebuilt.questions.group.len());
+            assert_eq!(section.user_opening().map(|content| content.label()), match &retained.opening {
+                ExchangeOpening::User { content } => Some(content.label()),
+                _ => None,
+            });
+        }
         Ok(())
     }
 }

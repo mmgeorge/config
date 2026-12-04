@@ -1,4 +1,4 @@
-use super::{InputSnapshot, InputState, InputUpdate};
+use super::{InputSnapshot, InputState, InputUpdate, SteeringTransfer};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, params};
 
@@ -203,16 +203,15 @@ impl InputJournal {
     /// Move ownership from the queue to the parked exchange without a crash window.
     pub(super) fn save_steering_transfer(
         &mut self,
-        previous: &InputState,
-        next: &InputState,
         exchange: &crate::exchange::Exchange,
+        transfer: SteeringTransfer<'_>,
     ) -> Result<()> {
         ensure!(
             self.session_id == exchange.session_id && exchange.is_parked(),
             "steering transfer requires this session's parked exchange"
         );
         self.writer.exclusive(|store| {
-            store.transfer_exchange_inputs(exchange, &previous.snapshot, &next.snapshot)
+            store.transfer_exchange_inputs(exchange, transfer)
         })?
     }
 

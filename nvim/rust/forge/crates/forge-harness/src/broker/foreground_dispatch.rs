@@ -1590,7 +1590,7 @@ impl HarnessBroker {
         }
         let input_id = staged.submission.record()?.input_message_id;
         let task = self.task_controller.current()?.filter(|task| {
-            (task.kind() != crate::task::TaskKind::Execute
+            (task.kind() != crate::task::TaskKind::Implement
                 || staged.mode == PromptMode::ExecutePlan)
                 && (task.entry_accepted()
                     || task
@@ -1600,7 +1600,7 @@ impl HarnessBroker {
         });
         let task_permit = task.as_ref().map(|task| task.permit());
         let execution_id = task.as_ref().and_then(|task| match &task.workflow {
-            crate::task::WorkflowSnapshot::Execute { execution } => {
+            crate::task::WorkflowSnapshot::Implement { execution } => {
                 Some(execution.record.id.clone())
             }
             _ => None,
@@ -1688,7 +1688,7 @@ impl HarnessBroker {
                 PromptMode::PlanDiscussion
             }
             Some(crate::task::WorkflowSnapshot::Plan { .. }) => PromptMode::Plan,
-            Some(crate::task::WorkflowSnapshot::Execute { .. }) => PromptMode::ExecutePlan,
+            Some(crate::task::WorkflowSnapshot::Implement { .. }) => PromptMode::ExecutePlan,
             Some(crate::task::WorkflowSnapshot::Goal { .. }) => PromptMode::GoalContinuation,
             None => PromptMode::Chat,
         };
@@ -1886,7 +1886,7 @@ impl HarnessBroker {
                     PromptMode::PlanDiscussion
                 }
                 crate::task::WorkflowSnapshot::Plan { .. } => PromptMode::Plan,
-                _ if task.kind() == crate::task::TaskKind::Execute => PromptMode::ExecutePlan,
+                _ if task.kind() == crate::task::TaskKind::Implement => PromptMode::ExecutePlan,
                 _ => PromptMode::GoalContinuation,
             };
             admission.planning = self.planning_context(&task, mode)?;
@@ -1950,7 +1950,7 @@ impl HarnessBroker {
         if self
             .task_controller
             .current()?
-            .is_some_and(|task| task.kind() == crate::task::TaskKind::Execute)
+            .is_some_and(|task| task.kind() == crate::task::TaskKind::Implement)
         {
             return self.stage_foreground_interaction(
                 &text,
@@ -2289,12 +2289,8 @@ impl HarnessBroker {
             .as_ref()
             .context("prepared provider engine is missing")?
             .clone();
-        let staged = admission
-            .staged_interaction
-            .as_ref()
-            .context("staged interaction is missing")?;
-        let transaction = self.construct_foreground_transaction(staged, engine)?;
-        admission.staged_interaction.take();
+        let transaction =
+            self.construct_foreground_transaction(&mut admission.staged_interaction, engine)?;
         admission.engine.take();
         let TurnTransaction::Admitting(admission) =
             std::mem::replace(dispatch, TurnTransaction::Transitioning)
@@ -2751,15 +2747,25 @@ mod tests {
             crate::provider::ThreadOwner::root(&broker.session.id),
             original.id.clone(),
         );
-        std::fs::write(receipts.join("run.json"), crate::codec::to_vec(&json!({
-            "scope":scope, "call_id":"call", "request":crate::checks::RunRequest::default(),
-            "run_id":"run", "state":"admitted"
-        }))?)?;
+        std::fs::write(
+            receipts.join("run.json"),
+            crate::codec::to_vec(&json!({
+                "scope":scope, "call_id":"call", "request":crate::checks::RunRequest::default(),
+                "run_id":"run", "state":"admitted"
+            }))?,
+        )?;
         let (sink, _stream) = publication::channel();
         let TurnTransaction::Admitting(mut admission) = broker.begin_foreground_dispatch(
-            Request { id: 1, method: "session.prompt.submit".into(), params: json!({"text":"follow up"}) },
+            Request {
+                id: 1,
+                method: "session.prompt.submit".into(),
+                params: json!({"text":"follow up"}),
+            },
             sink,
-        )? else { unreachable!() };
+        )?
+        else {
+            unreachable!()
+        };
         let staged = broker.normalize_foreground_interaction(&mut admission)?;
         assert_eq!(staged.exchange.id, original.id);
         assert_eq!(staged.exchange.prompt, original.prompt);
@@ -2767,7 +2773,7 @@ mod tests {
         assert!(staged.exchange.node_list.iter().any(|node| matches!(
             node, ExchangeNode::ExchangeInput { prompt } if prompt.text == "follow up"
         )));
-        assert_eq!(staged.exchange.conversation_exchanges().count(), 1);
+        assert!(staged.exchange.conversation_sections().is_none());
         Ok(())
     }
 
@@ -2842,21 +2848,44 @@ mod tests {
             let mut broker =
                 super::super::test::planning_question_broker(workspace.path(), data.path(), false);
             broker.checkpoint = None;
+            let mut document = crate::plan::test_fixture("accepted-plan", "Execute");
+            let mut design = crate::plan::DeclarationDesign::open(workspace.path())?;
+            design.document.objective = "Execute the reviewed plan".into();
+            design.document.background = "The user approved the implementation".into();
+            design.document.design = "Keep the implementation in its owner.".into();
+            design.proposed_source.insert(
+                "src/owner.rs".into(),
+                "/// Own application state.\npub struct Owner;\n".into(),
+            );
+            design.parsed =
+                crate::plan::DeclarationDesign::scratch(design.proposed_source.clone())?.parsed;
+            document.design = Some(design);
             let mut plan = broker
                 .plan_file
                 .prepare_entry(
                     &broker.session.id,
                     "Execute accepted plan".into(),
-                    Some(crate::plan::test_fixture("accepted-plan", "Execute")),
+                    Some(document),
                     1,
                 )?
                 .record;
+            let (submitted, _, digest) = broker.plan_file.submit_document_revision(
+                &broker.session.id,
+                &plan.id,
+                1,
+                plan.document_version,
+            )?;
+            plan.document_version = submitted.version;
+            plan.submitted_version = Some(submitted.version);
+            plan.model_revision = 1;
+            plan.accepted_revision = Some(1);
+            plan.review_digest = Some(digest);
             plan.state = PlanState::Accepted;
             broker.store.save_plan(&plan)?;
             let record: crate::plan::PlanExecutionRecord = serde_json::from_value(json!({
                 "id":"execution", "session_id":broker.session.id, "plan_id":plan.id,
                 "state":state, "phase":"resolve", "original_revision":1,"revision":1,
-                "baseline_checkpoint":"captured-before-provider",
+                "baseline_checkpoint":null,
                 "generation":0, "lifecycle":[],"findings":[],
                 "progress":crate::plan::execution::SemanticProgress::default(),
                 "verification":[],"revision_history":[],"resume_after_review":false,

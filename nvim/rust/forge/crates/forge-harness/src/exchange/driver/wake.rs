@@ -174,14 +174,6 @@ impl ExchangeDriver {
                 self.input_receipt_wake(env, state, step, foreground_status, closed, wake)
                     .await
             }
-            DriverWake::TaskCheck(wake) => {
-                self.task_check_wake(env, state, step, foreground_status, closed, wake)
-                    .await
-            }
-            DriverWake::TaskCheckUpdate(wake) => {
-                self.task_check_update_wake(env, state, step, foreground_status, closed, wake)
-                    .await
-            }
             DriverWake::ToolCheckUpdate(wake) => {
                 self.tool_check_update_wake(env, state, step, foreground_status, closed, wake)
                     .await
@@ -270,9 +262,6 @@ impl ExchangeDriver {
             automatic_checks,
             automatic_publication,
             automatic_repair,
-            task_verification,
-            task_check_updates,
-            task_check_completion,
             tasks:
                 RunningTasks {
                     failed_turns: failed_foregrounds,
@@ -381,18 +370,6 @@ impl ExchangeDriver {
                 receipt = self.input_receipts.next() => DriverWake::InputReceipt(receipt),
                 event = check_events.recv(), if !closed => DriverWake::CheckEvent(event),
                 completed = check_runs.next(), if !check_runs.is_empty() => DriverWake::CheckCollected(completed),
-                event = async {
-                    match task_verification.as_mut() {
-                        Some(checks) => checks.next().await,
-                        None => std::future::pending().await,
-                    }
-                }, if task_check_completion.is_none() => DriverWake::TaskCheck(event),
-                update = async {
-                    match task_check_updates.as_mut() {
-                        Some(updates) => updates.recv().await,
-                        None => std::future::pending().await,
-                    }
-                } => DriverWake::TaskCheckUpdate(update),
                 update = tool_check_updates.recv() => DriverWake::ToolCheckUpdate(update),
                 event = async {
                     match automatic_checks.as_mut() {
@@ -475,9 +452,6 @@ impl ExchangeDriver {
             check_runs,
             automatic_checks,
             automatic_publication,
-            task_verification,
-            task_check_updates,
-            task_check_completion,
             tasks:
                 RunningTasks {
                     failed_turns: failed_foregrounds,
@@ -545,13 +519,6 @@ impl ExchangeDriver {
                     .now_or_never()
                     .map(DriverWake::CheckCollected);
             }
-            if ready_wake.is_none() && task_check_completion.is_none() {
-                ready_wake = task_verification
-                    .as_mut()
-                    .filter(|checks| checks.has_worker())
-                    .and_then(|checks| checks.next().now_or_never())
-                    .map(DriverWake::TaskCheck);
-            }
             if ready_wake.is_none() {
                 ready_wake = automatic_checks
                     .as_mut()
@@ -577,18 +544,6 @@ impl ExchangeDriver {
                         Some(DriverWake::AutomaticUpdate(Ok(None)))
                     }
                     Err(error) => Some(DriverWake::AutomaticUpdate(Err(error))),
-                };
-            }
-            if ready_wake.is_none()
-                && let Some(updates) = task_check_updates.as_mut()
-            {
-                ready_wake = match updates.try_recv() {
-                    Ok(update) => Some(DriverWake::TaskCheckUpdate(Ok(Some(update)))),
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => None,
-                    Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                        Some(DriverWake::TaskCheckUpdate(Ok(None)))
-                    }
-                    Err(error) => Some(DriverWake::TaskCheckUpdate(Err(error))),
                 };
             }
             if ready_wake.is_none() && !failed_foregrounds.is_empty() {

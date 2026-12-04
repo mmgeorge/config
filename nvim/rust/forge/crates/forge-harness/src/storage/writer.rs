@@ -26,7 +26,6 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 
 use super::SqliteStore;
-use crate::exchange::Exchange;
 
 /// How many write-behind commands may queue before `enqueue` waits for the writer.
 const WRITE_BEHIND_HIGH_WATER: usize = 256;
@@ -74,17 +73,10 @@ impl std::ops::Deref for HistoryTransaction<'_> {
 
 type TransactionCommand = Box<dyn FnOnce(&HistoryTransaction<'_>) -> Result<()> + Send>;
 
-/// Describe the content of one write-behind command.
-enum WriteBehindWork {
-    Command(TransactionCommand),
-    /// A whole-exchange save, kept as data so a newer save can replace it while it waits.
-    Exchange(Box<Exchange>),
-}
-
 enum QueuedCommand {
     WriteBehind {
         ticket: WriteTicket,
-        work: WriteBehindWork,
+        work: TransactionCommand,
     },
     Awaited {
         run: TransactionCommand,
@@ -372,26 +364,6 @@ impl HistoryWriter {
         scope: WriteScope,
         command: impl FnOnce(&HistoryTransaction<'_>) -> Result<()> + Send + 'static,
     ) -> Result<WriteTicket, WriteBehindFailure> {
-        self.enqueue_work(scope, WriteBehindWork::Command(Box::new(command)))
-    }
-
-    /// Queue a whole-exchange save. It replaces a save of the same exchange that still waits
-    /// at the tail of the queue, because the newer snapshot contains the older one. A save
-    /// that is not at the tail stays: a tool-output delta queued after it depends on the byte
-    /// offset that save leaves behind.
-    pub(crate) fn enqueue_exchange(
-        &self,
-        exchange: Exchange,
-    ) -> Result<WriteTicket, WriteBehindFailure> {
-        let scope = WriteScope::Session(exchange.session_id.clone());
-        self.enqueue_work(scope, WriteBehindWork::Exchange(Box::new(exchange)))
-    }
-
-    fn enqueue_work(
-        &self,
-        scope: WriteScope,
-        work: WriteBehindWork,
-    ) -> Result<WriteTicket, WriteBehindFailure> {
         let shared = self.shared();
         let mut queue = shared.lock();
         // A lease holder cannot wait for capacity: the writer drains nothing until the lease
@@ -412,21 +384,6 @@ impl HistoryWriter {
                 reason: "the history writer is closed".into(),
             });
         }
-        if let WriteBehindWork::Exchange(newer) = &work
-            && let Some(QueuedCommand::WriteBehind {
-                ticket,
-                work: WriteBehindWork::Exchange(waiting),
-            }) = queue.commands.back_mut()
-            && waiting.id == newer.id
-            && ticket.scope == scope
-        {
-            let ticket = ticket.clone();
-            let WriteBehindWork::Exchange(newer) = work else {
-                unreachable!("the work was matched as an exchange save");
-            };
-            *waiting = newer;
-            return Ok(ticket);
-        }
         queue.issued += 1;
         let ticket = WriteTicket {
             sequence: queue.issued,
@@ -434,7 +391,7 @@ impl HistoryWriter {
         };
         queue.commands.push_back(QueuedCommand::WriteBehind {
             ticket: ticket.clone(),
-            work,
+            work: Box::new(command),
         });
         queue.queued_write_behind += 1;
         drop(queue);
@@ -714,7 +671,6 @@ fn run_batch(
     let mut failures: Vec<(WriteScope, String)> = Vec::new();
     let mut committed_scopes = Vec::new();
     let mut awaiting = Vec::new();
-    let mut saved_exchanges = Vec::new();
     for command in batch {
         match command {
             QueuedCommand::WriteBehind { ticket, work } => {
@@ -723,19 +679,7 @@ fn run_batch(
                 if fenced.contains(&ticket.scope) {
                     continue;
                 }
-                let result = in_savepoint(connection, || match work {
-                    WriteBehindWork::Command(command) => command(&transaction),
-                    WriteBehindWork::Exchange(exchange) => {
-                        SqliteStore::write_exchange(connection, &exchange)
-                            .context("write exchange")?;
-                        saved_exchanges.push((
-                            exchange.session_id.clone(),
-                            exchange.id.clone(),
-                            exchange.awaiting_input() && exchange.elicitation().is_some(),
-                        ));
-                        Ok(())
-                    }
-                });
+                let result = in_savepoint(connection, || work(&transaction));
                 match result {
                     Ok(()) => committed_scopes.push(ticket.scope),
                     Err(error) => {
@@ -770,17 +714,6 @@ fn run_batch(
                 .map(|scope| (scope, reason.clone())),
         );
     } else {
-        for (session, exchange, waiting) in saved_exchanges {
-            if fenced.contains(&WriteScope::Session(session.clone())) {
-                continue;
-            }
-            if let Err(error) = store.publish_admission_exchange(&session, &exchange, Some(waiting))
-            {
-                let scope = WriteScope::Session(session);
-                fenced.insert(scope.clone());
-                failures.push((scope, format!("{error:#}")));
-            }
-        }
         for settle in awaiting {
             settle(Ok(()));
         }
@@ -939,7 +872,7 @@ impl std::ops::DerefMut for OrderedConnection {
 mod tests {
     use super::*;
     use crate::session::SessionStore;
-    use crate::storage::test::{running_exchange, session};
+    use crate::storage::test::session;
     use rusqlite::params;
 
     /// Open a root with one session, scratch tables, and a second connection for observation.
@@ -1108,33 +1041,6 @@ mod tests {
             1,
             "the writer stopped after a failed commit"
         );
-        Ok(())
-    }
-
-    /// A newer exchange save replaces one waiting at the tail, never one behind another command.
-    #[test]
-    fn exchange_saves_collapse_only_at_the_queue_tail() -> Result<()> {
-        let (_root, writer, observer) = fixture()?;
-        let (release, holder) = park(&writer);
-        let mut exchange = running_exchange("active");
-        let first = writer.enqueue_exchange(exchange.clone())?;
-        exchange.prompt = "second".into();
-        let second = writer.enqueue_exchange(exchange.clone())?;
-        assert_eq!(first.sequence, second.sequence);
-        note(&writer, "session", "between")?;
-        exchange.prompt = "third".into();
-        let third = writer.enqueue_exchange(exchange)?;
-        assert!(third.sequence > second.sequence);
-        release.send(()).unwrap();
-        holder.join().unwrap()?;
-
-        writer.wait_committed(&third)?;
-        let prompt: String = observer.query_row(
-            "SELECT json_extract(payload,'$.prompt') FROM exchange_record WHERE id='active'",
-            [],
-            |row| row.get(0),
-        )?;
-        assert_eq!(prompt, "third");
         Ok(())
     }
 }

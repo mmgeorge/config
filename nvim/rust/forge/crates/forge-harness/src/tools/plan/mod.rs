@@ -1,9 +1,6 @@
 mod capture;
 mod catalog;
-mod edit;
-mod phase_done;
-mod read;
-mod state;
+mod complete;
 mod status;
 mod submit;
 

@@ -3,6 +3,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::ContractError;
+use crate::text::BufferText;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +30,18 @@ pub struct WidthProfile {
     pub ambiguous: AmbiguousWidth,
     #[serde(default)]
     pub cell_width: Vec<CellWidthRange>,
+}
+
+/// The visible prefix of a physical row under a fixed display width.
+pub struct WrappedRowPreview {
+    /// End byte of the preview, including any excluded leading source columns.
+    pub end: usize,
+    /// Display rows consumed by the preview.
+    pub rows: usize,
+    /// Whether the physical row has bytes beyond the retained prefix.
+    pub more: bool,
+    /// Whether the boundary survives further appends to the same physical row.
+    pub stable: bool,
 }
 
 impl Default for WidthProfile {
@@ -89,12 +102,61 @@ impl WidthProfile {
         rows: usize,
         continuation_indent: usize,
     ) -> Result<(usize, usize), ContractError> {
+        let (bytes, display_rows, _) = self.measure_wrapped_prefix(text, rows, continuation_indent)?;
+        Ok((bytes, display_rows))
+    }
+
+    /// Measure a row preview from its source fragments with enough lookahead to fix the boundary.
+    pub fn wrapped_row_preview(
+        &self,
+        text: &BufferText,
+        row: usize,
+        skip: usize,
+        rows: usize,
+    ) -> Result<WrappedRowPreview, ContractError> {
+        let length = text.row_byte_count(row).ok_or(ContractError("preview row is outside text"))?;
+        if text.row_boundary(row, skip) != Some(true) {
+            return Err(ContractError("preview starts outside the row or splits UTF-8"));
+        }
+        let remaining = length - skip;
+        // Grow the sample until the measurement proves that the unseen suffix cannot
+        // alter it. An unfinished premeasured word may require the complete row.
+        let mut sample = self.columns.saturating_mul(rows).max(1).min(remaining);
+        loop {
+            let mut end = skip + sample;
+            while text.row_boundary(row, end) != Some(true) {
+                end -= 1;
+            }
+            let prefix = text.row_prefix(row, end).expect("validated sample boundary");
+            let prefix = &prefix[skip..];
+            let indentation_end = prefix.len() - prefix.trim_start().len();
+            let indentation = self.cells(&prefix[..indentation_end], 0)?;
+            let (retained, used, sealed) = self.measure_wrapped_prefix(
+                prefix,
+                rows,
+                indentation.min(self.columns.saturating_sub(20)),
+            )?;
+            let stable = sealed && indentation_end < prefix.len();
+            if end == length || stable {
+                let end = skip + retained;
+                return Ok(WrappedRowPreview { end, rows: used, more: end < length, stable });
+            }
+            sample = sample.saturating_mul(2).min(remaining);
+        }
+    }
+
+    fn measure_wrapped_prefix(
+        &self,
+        text: &str,
+        rows: usize,
+        continuation_indent: usize,
+    ) -> Result<(usize, usize, bool), ContractError> {
         self.validate()?;
         if text.contains(['\n', '\0']) {
             return Err(ContractError("wrapped preview requires one text row"));
         }
         if rows == 0 {
-            return Ok((0, 0));
+            return Ok((0, 0, true));
         }
         let indent = continuation_indent.min(self.columns.saturating_sub(1));
         let mut display_rows = 1;
@@ -102,19 +164,24 @@ impl WidthProfile {
         let mut offset = 0;
         for part in text.split_inclusive(char::is_whitespace) {
             let base = if display_rows == 1 { 0 } else { indent };
-            if column > base && column + self.cells(part, column)? > self.columns {
+            let premeasure = column > base;
+            let complete = part.ends_with(char::is_whitespace);
+            if premeasure && column + self.cells(part, column)? > self.columns {
                 if display_rows == rows {
-                    return Ok((offset, display_rows));
+                    return Ok((offset, display_rows, complete));
                 }
                 display_rows += 1;
                 column = indent;
             }
-            for cluster in part.graphemes(true) {
+            for (index, cluster) in part.grapheme_indices(true) {
                 let cells = self.cells(cluster, column)?;
                 let base = if display_rows == 1 { 0 } else { indent };
                 if column > base && column + cells > self.columns {
                     if display_rows == rows {
-                        return Ok((offset, display_rows));
+                        // Future bytes can change an unfinished word's width or its
+                        // final grapheme. A known following character seals this grapheme.
+                        let stable = complete || (!premeasure && index + cluster.len() < part.len());
+                        return Ok((offset, display_rows, stable));
                     }
                     display_rows += 1;
                     column = indent;
@@ -123,7 +190,7 @@ impl WidthProfile {
                 offset += cluster.len();
             }
         }
-        Ok((offset, display_rows))
+        Ok((offset, display_rows, false))
     }
 
     /// Wraps literal presentation text without interpreting Markdown punctuation.
@@ -263,5 +330,32 @@ impl WidthProfile {
             .copied()
             .unwrap_or(self.tabstop);
         width - remaining % width
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrapped_preview_seals_only_after_its_word_or_grapheme_is_complete() -> Result<(), ContractError> {
+        let profile = WidthProfile { columns: 4, ..WidthProfile::default() };
+        for (initial, deltas, stable) in [
+            ("ab 👩", &["\u{200d}", "💻", " "][..], &[false, false, false, true][..]),
+            ("aaa❤", &["\u{fe0f}", "b"][..], &[false, false, true][..]),
+        ] {
+            let mut source = initial.to_owned();
+            let mut text = BufferText::from_rows([initial])?;
+            for (index, sealed) in stable.iter().copied().enumerate() {
+                let preview = profile.wrapped_row_preview(&text, 0, 0, 1)?;
+                assert_eq!((preview.end, preview.rows), profile.wrapped_prefix(&source, 1, 0)?);
+                assert_eq!(preview.stable, sealed, "{source:?}");
+                if let Some(&delta) = deltas.get(index) {
+                    text = text.append_to_last_row(BufferText::from_rows([delta])?)?;
+                    source.push_str(delta);
+                }
+            }
+        }
+        Ok(())
     }
 }

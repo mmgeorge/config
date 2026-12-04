@@ -262,7 +262,7 @@ impl TaskCommand {
             }
             Self::ExecutePlan(_) | Self::RequestPlanChanges(_) => matches!(
                 kind,
-                crate::task::TaskKind::Plan | crate::task::TaskKind::Execute
+                crate::task::TaskKind::Plan | crate::task::TaskKind::Implement
             ),
             Self::Resume(_) => true,
             Self::Pause(_)

@@ -106,7 +106,44 @@ pub(crate) enum FinalCheckpointCommit {
     Stale,
 }
 
+struct CheckpointFields {
+    before: Option<String>,
+    after: Option<String>,
+    attributed_diff: Option<String>,
+    checkpoint_diff: Option<String>,
+    attributed_matches_checkpoint: bool,
+    finalization_error: Option<String>,
+}
+
+impl CheckpointFields {
+    fn swap_into(&mut self, exchange: &mut Exchange) {
+        std::mem::swap(&mut self.before, &mut exchange.checkpoint_before);
+        std::mem::swap(&mut self.after, &mut exchange.checkpoint_after);
+        std::mem::swap(&mut self.attributed_diff, &mut exchange.attributed_diff_text);
+        std::mem::swap(&mut self.checkpoint_diff, &mut exchange.checkpoint_diff_text);
+        std::mem::swap(&mut self.attributed_matches_checkpoint, &mut exchange.attributed_matches_checkpoint);
+        std::mem::swap(&mut self.finalization_error, &mut exchange.finalization_error);
+    }
+}
+
 impl HarnessBroker {
+    /// Freeze the exchange for checkpoint capture and persist the transition.
+    pub(crate) fn persist_finalization_entry(
+        &mut self,
+        exchange: &mut Exchange,
+        outcome: crate::exchange::ExchangeOutcome,
+        now_ms: i64,
+    ) -> Result<()> {
+        exchange.commit_begin_finalization(outcome, now_ms, |staged, receipt| {
+            if let Some(receipt) = receipt {
+                self.store.save_finalization_entry(staged, &receipt)
+            } else {
+                self.store.commit_exchange_history(staged)
+            }
+        })?;
+        self.store.publish_checkpoint_exchange(exchange)
+    }
+
     /// Capture final-checkpoint authority and inputs after initial checkpoint collection.
     pub(crate) fn prepare_final_checkpoint(
         &self,
@@ -212,21 +249,35 @@ impl HarnessBroker {
         self.store
             .require_settled_descendants(interaction)
             .context("checkpoint save requires settled child work")?;
-        // Publish the complete durable exchange only after all stale-evidence checks pass.
-        let mut settled = interaction.clone();
-        settled.checkpoint_before = Some(captured.baseline);
-        settled.attributed_matches_checkpoint = captured
-            .attributed_diff_text
-            .as_deref()
-            .is_some_and(|diff| diff == captured.checkpoint_diff_text);
-        settled.attributed_diff_text = captured.attributed_diff_text;
-        settled.checkpoint_diff_text = Some(captured.checkpoint_diff_text);
-        settled.checkpoint_after = Some(captured.checkpoint.id.clone());
-        settled.finalization_error = None;
-        settled.finish(captured.outcome, self.clock.now_ms())?;
-        self.store
-            .save_checkpoint_exchange(&captured.checkpoint, &settled)?;
-        *interaction = settled;
+        let mut fields = CheckpointFields {
+            before: Some(captured.baseline),
+            after: Some(captured.checkpoint.id.clone()),
+            attributed_matches_checkpoint: captured.attributed_diff_text.as_deref()
+                .is_some_and(|diff| diff == captured.checkpoint_diff_text),
+            attributed_diff: captured.attributed_diff_text,
+            checkpoint_diff: Some(captured.checkpoint_diff_text),
+            finalization_error: None,
+        };
+        let now = self.clock.now_ms();
+        fields.swap_into(interaction);
+        let committed = interaction.commit_finish(captured.outcome, now, |settled, receipt| {
+            if let Some(receipt) = receipt {
+                self.store.save_final_checkpoint(
+                    &captured.checkpoint,
+                    settled,
+                    fields.before.as_deref(),
+                    fields.after.as_deref(),
+                    &receipt,
+                )
+            } else {
+                self.store.save_checkpoint_exchange(&captured.checkpoint, settled)
+            }
+        });
+        if committed.is_err() {
+            fields.swap_into(interaction);
+        }
+        committed?;
+        self.store.publish_checkpoint_exchange(interaction)?;
         Ok(FinalCheckpointCommit::Committed(captured.checkpoint.id))
     }
 }

@@ -7,7 +7,7 @@ use super::SqliteStore;
 
 /// Records that must become visible in the same commit as the session task mutation.
 #[derive(Default)]
-pub(crate) struct TaskEffects {
+pub(crate) struct TaskEffects<'exchange> {
     pub terminal_commit: Option<super::TerminalCommit>,
     /// Revalidate captured workflow and question revisions before reserving continuation input.
     pub continuation_guard: Vec<crate::exchange::command::WorkflowContinuationRequest>,
@@ -24,6 +24,8 @@ pub(crate) struct TaskEffects {
     pub lifecycle: Vec<crate::plan::PlanLifecycleRecord>,
     pub event: Vec<crate::timeline::SessionEventRecord>,
     pub exchange: Vec<crate::exchange::Exchange>,
+    /// Persist an exchange whose live owner retains it across this commit.
+    pub borrowed_exchange: Option<&'exchange crate::exchange::Exchange>,
     pub checkpoint: Vec<crate::checkpoint::CheckpointRecord>,
 }
 
@@ -63,7 +65,7 @@ fn validate_continuation_guard(
                 params![selection.id().as_str(), session],
                 |row| row.get(0),
             )?;
-            let exchange: crate::exchange::Exchange = super::decode(&payload)?;
+            let exchange = super::history_message::decode(transaction, &payload)?;
             selection.validate(&exchange, task)?;
             if let Some(questions) = questions {
                 questions.validate(exchange.elicitation().ok_or(TaskCommandFailure::Changed)?)?;
@@ -135,7 +137,7 @@ pub(super) fn validate_task(
                 "active plan artifact belongs to another session"
             );
         }
-        crate::task::WorkflowSnapshot::Execute { execution } => {
+        crate::task::WorkflowSnapshot::Implement { execution } => {
             ensure!(
                 execution.record.session_id == session_id,
                 "active execution belongs to another session"
@@ -214,35 +216,35 @@ impl SqliteStore {
         .context("task change unexpectedly reused a command")
     }
 
-    pub(crate) fn commit_task_effects<Output>(
+    pub(crate) fn commit_task_effects<'exchange, Output>(
         &mut self,
         session_id: &str,
         expected: Option<&TaskRevision>,
         now_ms: i64,
-        change: impl FnOnce(&mut Option<Task>) -> Result<(Output, TaskEffects)>,
+        change: impl FnOnce(&mut Option<Task>) -> Result<(Output, TaskEffects<'exchange>)>,
     ) -> Result<Option<Output>> {
         self.commit_task_effects_fenced(session_id, TaskFence::Revision(expected), now_ms, change)
     }
 
     /// Count one admitted turn after its own phase transition without weakening mutation fencing.
-    pub(crate) fn commit_task_observation<Output>(
+    pub(crate) fn commit_task_observation<'exchange, Output>(
         &mut self,
         session_id: &str,
         permit: &crate::task::TaskPermit,
         now_ms: i64,
-        change: impl FnOnce(&mut Option<Task>) -> Result<(Output, TaskEffects)>,
+        change: impl FnOnce(&mut Option<Task>) -> Result<(Output, TaskEffects<'exchange>)>,
     ) -> Result<Option<Output>> {
         self.commit_task_effects_fenced(session_id, TaskFence::Observation(permit), now_ms, change)
     }
 
     /// Commit a task and its effects against an unchanged working document in the same fence.
-    pub(crate) fn commit_task_effects_with_document<Output>(
+    pub(crate) fn commit_task_effects_with_document<'exchange, Output>(
         &mut self,
         session_id: &str,
         permit: &crate::task::TaskPermit,
         now_ms: i64,
         document: crate::plan::WorkingDocumentGuard<'_>,
-        change: impl FnOnce(&mut Option<Task>) -> Result<(Output, TaskEffects)>,
+        change: impl FnOnce(&mut Option<Task>) -> Result<(Output, TaskEffects<'exchange>)>,
     ) -> Result<Output> {
         let admission = self.session_admission(session_id)?;
         admission.with_task_mutation(|| {
@@ -263,12 +265,12 @@ impl SqliteStore {
         })
     }
 
-    fn commit_task_effects_fenced<Output>(
+    fn commit_task_effects_fenced<'exchange, Output>(
         &mut self,
         session_id: &str,
         fence: TaskFence<'_>,
         now_ms: i64,
-        change: impl FnOnce(&mut Option<Task>) -> Result<(Output, TaskEffects)>,
+        change: impl FnOnce(&mut Option<Task>) -> Result<(Output, TaskEffects<'exchange>)>,
     ) -> Result<Option<Output>> {
         let admission = self.session_admission(session_id)?;
         admission.with_task_mutation(|| {
@@ -277,13 +279,13 @@ impl SqliteStore {
     }
 
     /// Commit and publish while the session's task mutation gate excludes dependent writes.
-    fn commit_task_effects_locked<Output>(
+    fn commit_task_effects_locked<'exchange, Output>(
         &mut self,
         session_id: &str,
         fence: TaskFence<'_>,
         now_ms: i64,
         document: Option<&crate::plan::WorkingDocumentCommit<'_>>,
-        change: impl FnOnce(&mut Option<Task>) -> Result<(Output, TaskEffects)>,
+        change: impl FnOnce(&mut Option<Task>) -> Result<(Output, TaskEffects<'exchange>)>,
     ) -> Result<Option<Output>> {
         let artifacts =
             crate::plan::PlanFileStore::new(self.data_root.clone(), std::path::PathBuf::new())?;
@@ -480,7 +482,7 @@ impl SqliteStore {
                 ensure!(written == 1, "plan cannot change its owning session");
             }
             if let Some(task) = &active
-                && let WorkflowSnapshot::Execute { execution } = &task.workflow
+                && let WorkflowSnapshot::Implement { execution } = &task.workflow
             {
                 effects.execution.push(execution.record.clone());
             }
@@ -510,7 +512,7 @@ impl SqliteStore {
             )?;
                 ensure!(written == 1, "lifecycle cannot change its owning session");
             }
-            for exchange in &effects.exchange {
+            for exchange in effects.exchange.iter().chain(effects.borrowed_exchange) {
                 ensure!(
                     exchange.session_id == session_id,
                     "exchange belongs to another session"
@@ -527,6 +529,7 @@ impl SqliteStore {
                 )?;
                 ensure!(written == 1, "task effect exchange is missing");
                 super::tool_output::synchronize(&transaction, exchange)?;
+                super::history_message::synchronize(&transaction, exchange)?;
             }
             for event in &effects.event {
                 ensure!(
@@ -539,7 +542,7 @@ impl SqliteStore {
                         params![exchange_id, session_id],
                         |row| row.get(0),
                     )?;
-                    let exchange: crate::exchange::Exchange = super::decode(&payload)?;
+                    let exchange = super::history_message::decode(&transaction, &payload)?;
                     event.owner.validate_exchange(&exchange)?;
                 }
                 let previous: Option<String> = transaction
@@ -572,10 +575,10 @@ impl SqliteStore {
                 // accepted while that task runs keeps the same task, and its own lifecycle row
                 // records the acceptance.
                 let executing = active.as_ref().is_some_and(|task| {
-                    task.kind() == crate::task::TaskKind::Execute
+                    task.kind() == crate::task::TaskKind::Implement
                         && !previous.as_ref().is_some_and(|previous| {
                             previous.id == task.id
-                                && previous.kind() == crate::task::TaskKind::Execute
+                                && previous.kind() == crate::task::TaskKind::Implement
                         })
                 });
                 super::terminal::commit(&transaction, session_id, receipt, executing)?;
@@ -648,18 +651,16 @@ pub(super) fn recover_active_task(
                 plan.paused = true;
             }
         }
-        WorkflowSnapshot::Execute { execution } => {
+        WorkflowSnapshot::Implement { execution } => {
             if execution.record.state == crate::plan::PlanExecutionState::Active {
                 execution.record.state = crate::plan::PlanExecutionState::Paused;
                 execution.record.generation += 1;
             }
-            execution.record.check_runs =
-                crate::checks::recover_runs(check_root, session_id, &execution.record.check_runs)?;
         }
     }
     draft.renew(draft.updated_at_ms);
     active = Task::try_from(draft)?;
-    if let WorkflowSnapshot::Execute { execution } = &active.workflow {
+    if let WorkflowSnapshot::Implement { execution } = &active.workflow {
         let mut payload = serde_json::to_value(&execution.record)?;
         payload["schema_version"] = serde_json::json!(crate::plan::PLAN_SCHEMA_VERSION);
         connection.execute(
@@ -677,7 +678,11 @@ fn completed_task_turn(
     turn: &crate::task::TaskTurnId,
 ) -> Result<bool> {
     let latest: Option<(i64, String, i64)> = connection.query_row(
-        "SELECT ordinal,json_extract(payload,'$.state'),COALESCE(json_array_length(json_extract(payload,'$.turn')),0) FROM exchange_record WHERE session_id=?1 AND agent_id=?2 AND ordinal=?3",
+        "SELECT exchange.ordinal,json_extract(exchange.payload,'$.state'),COUNT(header.turn_id)
+         FROM exchange_record AS exchange
+         LEFT JOIN exchange_turn_header AS header ON header.exchange_id=exchange.id
+         WHERE exchange.session_id=?1 AND exchange.agent_id=?2 AND exchange.ordinal=?3
+         GROUP BY exchange.id",
         params![session_id, crate::session::HarnessSession::primary_agent_id(session_id), i64::try_from(turn.exchange_ordinal)?],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional()?;

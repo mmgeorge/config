@@ -1,4 +1,5 @@
 use super::*;
+use crate::exchange::Exchange;
 use crate::session::SessionStore;
 use crate::storage::SqliteStore;
 
@@ -317,5 +318,122 @@ fn exchange_list_reads_current_history() -> Result<()> {
     )?["items"][0]
         .clone();
     assert_eq!(direct["history"], json!("rolled_back"));
+    Ok(())
+}
+
+#[test]
+fn inspection_lists_and_searches_borrowed_follow_up_sections() -> Result<()> {
+    use crate::exchange::{ExchangeOutcome, TaskStart};
+    use crate::provider::TurnAddress;
+    use crate::turn::{TurnOutcome, test_support};
+    use forge_provider_api::turn::TurnCompletionReason;
+    use forge_provider_api::{
+        AgentMessageRole, InspectableArguments, ItemEvent, ItemStart, SubmissionId, TextUpdate,
+        ToolDescriptor, ToolItemEvent,
+    };
+
+    let fixture = Fixture::new()?;
+    let initial = test_support::address(
+        &exchange(&fixture.scope.session, "split", "Initial request"),
+        "initial",
+    );
+    let mut source = test_support::TestTurn::new("initial".into(), initial.clone(), 2)
+        .into_exchange();
+    source.ordinal = 2;
+    source.opening = ExchangeOpening::TaskStarted {
+        start: TaskStart { kind: crate::task::TaskKind::Goal, title: "Initial parity".into() },
+    };
+    let record_turn = |source: &mut Exchange, address: &TurnAddress, name: &str, at| -> Result<()> {
+        let output = format!("{name} parity output");
+        test_support::tool(
+            source, address, "tool",
+            ItemStart::CommandExecution(ToolDescriptor {
+                semantics: Default::default(),
+                name: "shell".into(),
+                title: "echo parity".into(),
+                arguments: InspectableArguments::new(json!({})),
+            }),
+            [ItemEvent::Tool { event: ToolItemEvent::Output(TextUpdate::Append(output)) }],
+            at,
+        )?;
+        let reply = format!("{name} parity answer");
+        source.observe_event(
+            &test_support::message(address, "answer", Some(AgentMessageRole::Response), &reply),
+            at + 1,
+        )?;
+        source.observe_event(&test_support::message_completed(address, "answer", &reply), at + 1)?;
+        source.observe_event(
+            &test_support::completed_event(
+                address,
+                TurnOutcome::Completed { stop_reason: TurnCompletionReason::Normal },
+                at + 2,
+            ),
+            at + 2,
+        )?;
+        Ok(())
+    };
+    record_turn(&mut source, &initial, "First", 5)?;
+    let follow_up = test_support::address(&source, "follow-up");
+    source.start_turn(follow_up.clone(), 10)?;
+    let input = source.append_dispatched_input(
+        &follow_up.scope, Some("next".into()), Some(SubmissionId::try_from("next")?),
+        InputIntent::user_text("Next parity prompt".into()), "Next parity prompt".into(), 10,
+    )?;
+    record_turn(&mut source, &follow_up, "Second", 15)?;
+    source.finish(ExchangeOutcome::Complete, 20)?;
+    let follow_up_id = format!("{}:follow-up:{}", source.id, input.id);
+    let mut store = SqliteStore::open(fixture.root.path())?;
+    store.save_exchange(&source)?;
+
+    let list = || fixture.invoke("harness_session_exchange_list", json!({}));
+    let listed = list()?;
+    let rows = listed["items"].as_array().context("listed rows")?;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1]["exchange_id"], "split");
+    assert_eq!(rows[2]["exchange_id"], follow_up_id);
+    assert_eq!(rows[1]["messages"], json!([
+        {"role":"harness","text":"Goal started: Initial parity"},
+        {"role":"assistant","text":"First parity answer"},
+    ]));
+    assert_eq!(rows[2]["messages"], json!([
+        {"role":"user","text":"Next parity prompt"},
+        {"role":"assistant","text":"Second parity answer"},
+    ]));
+    for row in &rows[1..] {
+        let selected = fixture.invoke(
+            "harness_session_exchange", json!({"exchange_id":row["exchange_id"]}),
+        )?;
+        assert_eq!(&selected["items"][0], row);
+    }
+
+    let search = || fixture.invoke(
+        "harness_session_search", json!({"query":"parity","search_in":["messages","tool_outputs"]}),
+    );
+    let matches = search()?;
+    let matches = matches["items"].as_array().context("search hits")?;
+    assert_eq!(
+        matches.iter().map(|hit| hit["excerpt"].as_str().unwrap()).collect::<Vec<_>>(),
+        [
+            "Goal started: Initial parity", "First parity answer", "First parity output",
+            "Next parity prompt", "Second parity answer", "Second parity output",
+        ],
+    );
+    for (hit, address, exchange_id) in [
+        (&matches[2], &initial, source.id.as_str()),
+        (&matches[5], &follow_up, follow_up_id.as_str()),
+    ] {
+        let turn = source.turn_by_address(address).context("tool turn")?;
+        assert_eq!(hit["exchange_id"], exchange_id);
+        assert_eq!(hit["turn_id"], turn.id());
+        assert_eq!(hit["tool_call_id"], "tool");
+    }
+
+    source.set_disposition(HistoryDisposition::RolledBack)?;
+    store.save_exchange(&source)?;
+    assert_eq!(list()?["items"].as_array().context("current history")?.len(), 1);
+    let retired = search()?;
+    let retired = retired["items"].as_array().context("retired search hits")?;
+    assert_eq!(retired.len(), matches.len());
+    assert!(retired.iter().all(|hit| hit["history"] == "rolled_back"));
     Ok(())
 }

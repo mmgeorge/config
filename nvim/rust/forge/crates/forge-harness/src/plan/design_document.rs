@@ -349,7 +349,6 @@ mod tests {
     /// Preserve disabled Whole-suite choices and reject stale keys without mutating the document.
     #[test]
     fn test_scopes_are_review_owned_and_require_test_adapters() -> Result<()> {
-        let workspace = tempfile::tempdir()?;
         let checks = serde_json::json!({
             "tests": {"enabled":false,"trigger":{},"action":{"category":"test","adapter":{"script":{"command":["unused"]}}}},
             "custom": {"trigger":{},"action":{"category":"custom","command":["unused"]}}
@@ -368,8 +367,12 @@ mod tests {
         };
         let parsed = crate::plan::design_artifact::parse_authored("Scope", &design, &config)?;
         assert_eq!(parsed.document.test_scopes, scopes);
-        let mut snapshot = crate::checks::ConfigSnapshot::load(workspace.path())?;
-        snapshot.config = config.clone();
+        let mut snapshot = crate::checks::ConfigSnapshot {
+            digest: "legacy-checks".into(),
+            config: config.clone(),
+            helper_digest: BTreeMap::new(),
+            explicit: None,
+        };
         let test_check = snapshot
             .config
             .definitions

@@ -84,26 +84,26 @@ mod tests {
             other => panic!("expected a failure result, got {other:?}"),
         };
         let refused = native_result(
-            "plan_phase_done",
+            "plan_complete",
             Ok(ToolReply::failed(
-                "plan_phase_done failed with 1 error: task changed",
+                "plan_complete failed with 1 error: task changed",
             )),
         );
         assert_eq!(
             failure(refused),
             (
                 "failure".to_owned(),
-                Some("plan_phase_done failed with 1 error: task changed".to_owned())
+                Some("plan_complete failed with 1 error: task changed".to_owned())
             )
         );
         let (kind, error) = failure(native_result(
-            "plan_phase_done",
+            "plan_complete",
             Err(ProviderError::Cancelled),
         ));
         assert_eq!(kind, "failure");
         let error = error.unwrap();
         assert!(
-            error.starts_with("Harness could not complete plan_phase_done: "),
+            error.starts_with("Harness could not complete plan_complete: "),
             "{error}"
         );
         assert!(

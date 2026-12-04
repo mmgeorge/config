@@ -926,9 +926,21 @@ T["status_tree_preserves_controls_and_question_branch"] = function()
   vim.o.columns = 120
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   local current_time, tick = 0, nil
+  local status
   stub(vim.uv, "now", function() return current_time end)
-  stub(vim.uv, "new_timer", function()
-    return { start = function(_, _, _, callback) tick = callback end, stop = function() end, close = function() end }
+  local new_timer
+  new_timer = stub(vim.uv, "new_timer", function()
+    local timer = assert(new_timer())
+    return {
+      start = function(handle, timeout, interval, callback)
+        if not status or status.timer ~= handle then return timer:start(timeout, interval, callback) end
+        tick = callback
+        return 0
+      end,
+      stop = function() return timer:stop() end,
+      close = function() return timer:close() end,
+      is_closing = function() return timer:is_closing() end,
+    }
   end)
   local snapshot = vim.json.decode(table.concat(vim.fn.readfile("nvim/lua/forge/tests/fixtures/protocol/status-layout.json"), "\n"))
   local commands = require("forge.shared.view_command_set").new()
@@ -937,7 +949,7 @@ T["status_tree_preserves_controls_and_question_branch"] = function()
   local transcript_buffer, transcript_window, composer_buffer, composer_window = require("forge.views.harness.layout").open("status-layout")
   local transcript = require("forge.buffer").open("status-layout", { buffer = transcript_buffer, generated = true,
     expected_changedtick = vim.api.nvim_buf_get_changedtick(transcript_buffer), preserve_view = true })
-  local status = require("forge.views.harness.status_view").new({ transcript = transcript,
+  status = require("forge.views.harness.status_view").new({ transcript = transcript,
     transcript_window = transcript_window, composer_window = composer_window, alive = function() return true end,
     notice = function(message) error(message) end, recover = function() error("unexpected recovery") end })
   MiniTest.finally(function() pcall(status.close, status) pcall(require("forge.buffer").close, transcript) end)
@@ -950,8 +962,8 @@ T["status_tree_preserves_controls_and_question_branch"] = function()
   eq(applied, true)
   eq(status.content.lines[1]:find("  Working · 18s · 2/4 checks finished", 1, true), 1)
   eq(status.content.lines[1]:find("<C-c> cancel · oe answer questions │ ", 1, true) ~= nil, true)
-  eq(status.content.lines[2], "  ├─ ✓ format · passed · 1s")
-  eq(status.content.lines[5], "  ├─ ○ Lua host tests · queued")
+  eq(status.content.lines[2], "  ├─ ✓ format · 1s · passed")
+  eq(status.content.lines[5], "  ├─ ○ Lua host tests · case · 1 · queued")
   eq(table.concat(status.content.lines, "\n"):find("nvim/lua/forge/tests", 1, true), nil)
   eq(status.content.lines[#status.content.lines], "  └─ Should this apply to all sessions?")
   eq(table.concat(status.content.lines, "\n"):find("unknown field", 1, true) ~= nil, true)
@@ -2339,10 +2351,10 @@ do
   receive("session_changed", { snapshot = { runtime_epoch = state.runtime_epoch, snapshot_revision = (state.snapshot_revision or 0) + 1, activity = state.activity,
     access_abbreviation = state.access_abbreviation, capability = state.capability,
     session = { id = "native-controller", provider = "mock", model = "mock", approval_mode = "ask",
-      active_task = { revision = "execution", kind = "execute", phase = "implement", status = "running", execution = {
+      active_task = { revision = "execution", kind = "implement", phase = "implement", status = "running", execution = {
         title = "Implement the design", record = { state = "active", phase = "implement" } } } },
   } }, "native-controller")
-  assert(require("forge.views.harness.activity").busy(state) and state.session.active_task.kind == "execute" and state.session.approval_mode == "ask")
+  assert(require("forge.views.harness.activity").busy(state) and state.session.active_task.kind == "implement" and state.session.approval_mode == "ask")
   title = vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar,
     { use_winbar = true, maxwidth = 200 }).str
   assert(title:find(" · exec", 1, true))

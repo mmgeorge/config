@@ -4,17 +4,331 @@ A transcript that Lua assembles from provider events can disagree with durable h
 
 ## Timeline stream
 
+The exchange indexes steering rows in source order and tracks waiting inputs
+separately for status and settlement. Native echoes resolve through submission
+and invocation identity. A restarted submission can confirm several retained
+inputs. Completed answers are indexed by turn and source order, so a
+steering receipt can find its prior answer, follow-up boundary, and nearest
+check input without walking unrelated nodes. History load and structural
+reanchoring of replaced history rebuild these indexes. A failed checkpoint
+commit restores waiting membership with each input's prior consumption state.
+
+Exchange nodes occupy stable slots in an ordered tree. A move changes the
+order links while keeping the node in its slot. Rendering borrows bounded
+ordinal ranges, and the wire and durable hydration formats still carry an
+ordered node array. Moving a consumed input changes the order keys for that
+input and its entry. Replacing an early native echo keeps its source slot and
+updates the indexes for that slot. Unrelated commentary, checks, and tools keep
+their indexed owners.
+Each commentary indexes its latest tool group by turn while keeping group
+order in the history. Loading reconstructs the index, and a rejected admission
+removes an added group from both the order and the index.
+
+An addressed user acknowledgement updates its retained root and the input's
+staging membership. It can append at the tail, insert before dispatched
+output, or replace the native echo that reserved its position. The
+replacement keeps the echo in its native turn and transfers any reserved
+follow-up marker to the input. A steer awaiting consumption changes
+staging without rebuilding its transcript blocks. A consumed input uses
+the root's transcript projection. Incompatible projections reconcile from
+committed source state.
+
+Native consumption updates the original turn item and the affected steering
+rows in the retained root. The consumed row moves to the recorded tail,
+including when it opens a follow-up section. Restarted rows keep their
+positions. Staging removes the confirmed rows by input identity.
+
+Late skill and instruction reads resolve their original native turn from
+normalized history. The store appends new read identities to the original
+exchange's source tail. A compatible retained timeline updates that exchange
+without republishing the current session status. Native completion still closes
+instruction-read admission, while host skill evidence may follow settlement.
+
+When task execution replaces a report, it stages the new artifacts and moves
+the report's retained slot after them. If the task commit fails, the exchange
+restores the prior report and its exact entry position, then removes the
+staged artifacts.
+
+Active exchange compaction publishes its committed source row by exchange
+identity. A matching retained owner appends a new tail row or updates the row
+at its existing position, then publishes the resulting status in the same
+revision. An incompatible source boundary uses normal reconciliation.
+
+An ordinary admitted root opening publishes its own timeline entry before
+the execution-state snapshot. That snapshot takes the current phase from the
+admitted exchange and reads only the historical fields it sends to the editor.
+Explicit session snapshots still reconstruct the timeline and continuation
+choices for internal consumers.
+
+Periodic execution scans update task progress. Child-wait count updates
+change the parent status without a history write. Starting or ending a child
+wait commits its blocker membership and activity timing together. The
+retained root applies the occupancy change and refreshes its heading and
+status after that commit.
+
 The editor keeps the host's input snapshot for reconciliation but uses each
 entry's purpose to exclude host-generated work from the user queue and steering
 lists. The host still schedules that work and publishes its status independently.
 
 Each session controller owns one `TimelineStream`. It compares stable entry identities and emits ordered `insert`, `replace`, `remove`, `tool_output`, and `message` operations under a monotonic revision. Initial load, reconciliation, resume, and preview carry full snapshots, and streaming carries only changed items. Prompt submission creates no Lua-owned interaction: broker admission emits the first patch, with the durable interaction and a `Working` status. Provider deltas for one owner coalesce on the leading edge: the first delta after a quiet period passes at once, and later deltas merge until 16 ms after the previous emission or 64 KiB. Deltas that queue behind a publication in flight merge again in the session inbox and in the foreground collector, so a slow publication yields fewer, larger updates instead of a backlog. `owner_core_log` records no output deltas.
 
-`TimelineProjector` combines interactions, plan lifecycle records, and executions into one ordered presentation, placing plan events by their `ExchangeAnchor`. An anchor counts only stored nodes: `ExchangeNode::is_derived` excludes plan events, timeline events, and the question rows `question::project` inserts, so a projected question never shifts a plan event. The live path rebuilds an exchange through `plan::event::replacement_exchange`, which carries the projected questions of the current exchange after the node each followed before it inserts plan events, so a live update and a snapshot order the same rows identically; before both rules held, a revision's `Plan submitted` row moved above its artifact on every live update and back on the next snapshot. A plan lifecycle record lives beside its exchange and only a rebuilt timeline attaches it, so `complete_live_plan_submission` reconciles the timeline when `plan_submit` succeeds; the live transcript otherwise showed `Plan submitted` only once the turn settled, while a reopened one showed it at once. `ExchangeLayout` keeps provider activity inside the activity fold and renders artifacts, plan submissions, verification results, and checkpoint changes before the final response of the turn that produced them, including a plan submission recorded after that response. Once a later turn of the same exchange begins, as in a continued plan revision or a resumed interruption, its results stay in source order after the earlier response, so a revision never appears above the answer that preceded it. An execution transition or resolution recorded after the response's turn ended, such as a plan revision the user accepted between two turns, is no result of that turn: `ExchangePlanEvent::occurred_at_ms`, copied from the durable record, tells it apart from a submission at the same source boundary, and it stays after the response. A check run has one owner in the transcript. The runs that commentary of the first response's turn owns are drawn once beneath the activity fold, as the exchange's results, and `ExchangeContentView::take_checks` removes them from that commentary, so an expanded live Thought shows no second `Checks` row; a later turn's commentary draws its own runs where they ran, before that turn's response. Check runs and session events get a `TimelineOwner` at creation, either the session or an exchange position, and that owner never changes.
+Insert and replace operations carry the entry identity. Buffer projection
+borrows the changed entry from the timeline during that revision. Consumers
+outside the presentation owner receive the status and review-answer activity
+captured in the patch alongside that identity.
+
+Ordinary root admission reads the committed opening by exchange identity and
+moves that record into the timeline immediately before the existing status
+entry. It publishes the opening and working status together. Synthetic
+openings keep the structural path. Ordinary resumes and committed question
+waits first try their retained owner. If that owner declines, the broker
+fences queued writes and moves the normalized record into its known slot.
+A missing owner falls back to the structural snapshot.
+
+The exchange reducer supplies accepted message starts, appends, classifications,
+and completions to the projection by native turn and item identity. The
+projection installs the affected record in place. An append checks its prior
+byte offset and sequence before adding text. The renderer updates an existing
+prose block directly. When a running turn has a vacant answer slot at the
+end of its entry or active follow-up section, its first visible response can
+fill that slot with one indexed block insertion. If the current activity has
+one Thought with a completed Tools group, the answer also settles those
+folds without projecting earlier sections. First-visible Commentary and
+unclassified prose fill or extend the existing activity fold when their
+source tail and any preceding folds permit it.
+The insert keeps preceding nested tool folds at their original endpoints.
+When the provider classifies the entry-tail message as the first response,
+the same block takes the response slot and leaves the activity fold. The
+activity's fold ends at its remaining last child or disappears when it has
+no children. The response becomes visible even when the old activity was
+closed.
+The loaded transcript adds the same block with its fold state and syntax
+ownership. Classifying a stationary activity-tail leaf as commentary keeps
+its node identity, refreshes its owned actions and syntax, and moves the
+activity fold endpoint if normalization changes the row count. The host
+uses this path when no earlier fold depends on which Thought is current.
+Other visibility or role changes reproject the containing entry.
+Hidden message changes leave the visible revision intact unless they change
+the status row.
+
+The first ordinary tool can extend a standalone Thought at the end of the
+active section's activity fold. The host verifies the tool's original
+commentary owner and inserts only the Tools branch. It keeps the Thought's
+text, links, syntax, and node identity while updating its fold and the
+enclosing summary. The loaded view keeps the reader's expansion choices.
+An adjacent command in a retained native-observed Tools group uses the
+parent transcript entry's display identities. The host verifies the child
+summary and enclosing folds before adding the command to the group.
+The first visible activity item can likewise fill the retained child
+summary. The host checks the live observation, the exact first source
+item, and the ancestor folds, then materializes only the new prose or
+Tools branch at the child's existing indent.
+
+Instruction and skill reads append their source rows at the validated tail of
+the original root or managed-child exchange. The timeline updates that owner
+in place. The buffer refreshes the containing entry or scoped child view and
+keeps other owners and document views intact.
+
+Native model confirmations and diagnostics also target their original turn.
+Only a diagnostic changes the transcript revision. The winbar still follows
+the latest root turn and its active provider binding.
+
+Execution amendments publish a committed artifact and review event when the
+retained source boundary agrees. Historical recovery moves an already loaded
+exchange into its known timeline slot and carries its derived events and
+questions forward. Missing topology uses session reconciliation.
+
+The first ordinary tool in an empty terminal conversation section fills its
+existing activity heading with a Thoughts subtree. The heading keeps its
+identity, and the loaded transcript applies the usual fold defaults to the
+new subtree. Consecutive admissions in the same visible Tools group can
+extend that group at the previous call's fold endpoint. The transcript moves
+the group and enclosing endpoints that shared that boundary. The previous
+call keeps its own fold and identity. An open group receives the new child
+blocks, while a closed group updates its heading and retains the full tool
+source for expansion. Layout changes and partial loaded sections retain
+their entry projection path.
+
+A standalone provider checklist revision replaces only the last conversation
+section's checklist blocks in both transcript documents. The heading and
+retained items keep their identities, and the loaded section keeps its
+expansion choice. An empty checklist removes the branch, and the first
+nonempty revision inserts one at a certified entry tail. Presence changes
+ahead of later root rows use entry projection to preserve their node order.
+
+Plain prose appends carry the accepted byte range into transcript projection.
+The block retains its prior byte offset and trailing newline count, so the
+renderer can replace the affected physical rows while preserving earlier
+pages and fold boundaries. A complete inline math delimiter on the last
+source row can replace that row after split delimiters have streamed through
+the tail. Changes that can affect earlier rows or target ownership still go
+through the full Markdown renderer.
+
+A timeline entry owns its projected exchanges. A live replacement updates the
+addressed exchange inside that entry, with the other exchanges and their
+delegation rows retained in place. Each managed child exchange belongs to the
+parent delegation that admitted it. The child view uses a run index to read
+those exchanges in task order across parent entries. Preview and fork capture
+move their loaded exchange records into the projection.
+
+During structural replacement, the projection indexes source node identities
+once to carry forward projected questions. It shares immutable plan and
+session event records with the prior projection and merges the retained session
+events in one pass after ordering them by anchor, time, and identity.
+A root turn start appends its turn to the existing projected exchange when the
+source boundary agrees. The transcript can rebuild that entry's layout for the
+new turn while the timeline retains its prior content and derived rows in place.
+An ordinary continuation resumes the retained root when its prior clock,
+phase, source boundary, and selected steering receipt bindings agree. The
+timeline updates those steering indexes and the clock in the same publication
+as the session status. A changed input owner, structural admission, or missing
+predecessor uses reconciliation.
+Rebinding a steering receipt updates the retained index without advancing the
+visible revision when no displayed lifecycle or status changed.
+Foreground question waits apply the committed clock and wait intervals to the
+retained exchange. The timeline applies question rows from the same question
+snapshot before it publishes the exchange and session status.
+Instruction reads and confirmed skill reads append their committed source rows
+to the retained root or managed child. The replacement notification keeps its
+wire shape and carries an internal owner for transcript projection. An open
+child transcript updates only when it contains the addressed exchange.
+Usage reports carry the prepared accounting edits to the matching projected
+ledger. A change to the displayed totals refreshes the existing heading when
+the exchange has one conversation section. Split exchanges still recalculate
+their section headings during reprojection. Each conversation section borrows
+its source range, turn and tool records, and anchored commentary and checks.
+A tool inside a section retains its canonical execution address even when
+its commentary anchor falls before the section. In that case the section
+projects an initial commentary group without taking the earlier commentary
+or check results. Section clocks stop at the next prompt boundary. Sections
+do not divide native token accounting or checkpoint comparisons across prompts.
+Answer selection finds the latest eligible role in the section's indexed source
+range, applying the question-branch filter where needed. A response waiting on
+checks appears only when each named complete result precedes it within that
+section.
+Active managed children use their exchange identities for usage and tool
+lifecycle updates. The parent transcript and a scoped child view resolve the
+same exchange through their own entry positions. A tool change also updates
+that child's status counters. A ledger restored from history accepts a prepared
+usage edit when its accounting inputs match the source ledger.
+The timeline indexes the route and slot of each projected exchange when it
+builds or replaces an entry. Item updates follow that route through delegation
+keys or child positions directly, including provider-observed descendants.
+A committed observed-child edit names the original binding and exchange and
+the prior publication boundary. A matching retained child applies the local
+message change, tool byte change, or addressed exchange replacement, then
+advances that boundary. A first message or tool checks the retained item
+count and source predecessor before admitting its row. A tool also checks
+the commentary group that will own it. Later tool metadata and completion
+validate the original turn state and output prefix before updating the tool.
+Native turn completion checks the retained source and item boundary before
+settling that observed exchange in place. Both paths apply the prepared
+record from storage after validating its predecessor. Usage and turn
+metadata apply their committed edits to that same owner. Instruction reads
+append at the retained source tail after checking the original turn and clock.
+Host receipts also verify the retained host evidence before updating approval,
+retry, or file-change state. A pending file change can appear on the child
+before its owning native exchange is admitted.
+Evidence with no displayed effect keeps the current revision. The child
+summary has its own indexed route before any turn arrives. A lifecycle
+summary updates that owner without revisiting root inputs or managed views.
+The transcript replaces one heading block when the new text fits it and the
+body and fold defaults still agree. Structural admission and a missing or
+stale projection recover from the committed snapshot.
+Task-start events attach at their durable source boundary directly in the
+retained exchange. An ordered append updates the node index without replaying
+the existing event rows. Historical reconstruction groups events by exchange,
+resolves their owners through the timeline index, then merges each group's
+events once by anchor, time, and identity.
+The transcript keeps the newest exchange and the two preceding exchanges with
+final assistant prose unfolded. The timeline maintains ordered response indexes
+for the root and each managed child, so choosing this window does not scan old
+entries or their messages.
+When rendering an exchange, the layout resolves Thinking groups against the
+source node order before moving those same node references into their display
+sections. It resolves message owners through the exchange and turn indexes
+and looks up each tool by its turn and tool identity within the selected nodes.
+
+Full timeline reconciliation matches top-level entries through the identity
+index. It removes moved and retired rows in descending position order before
+inserting the new order. Unmoved entries reuse cached equality values when
+possible. Inserted exchange entries defer serialization until a later
+comparison needs it.
+
+The question projection uses indexed asking calls and delivered replies to
+prepare rows at stored-node boundaries. The timeline applies an answer or
+discussion revision directly to the presented exchange. It updates existing
+rows in place when their identities and anchors match. An insertion, removal,
+or move merges question rows with the source sequence once.
+
+`TimelineProjector` combines interactions, plan lifecycle records, and executions into one ordered presentation, placing plan events by their `ExchangeAnchor`. An anchor counts only stored nodes: `ExchangeNode::is_derived` excludes plan events, timeline events, and the question rows `question::project` inserts, so a projected question never shifts a plan event. The live path rebuilds an exchange through `plan::event::replacement_exchange`, which applies current question rows when available and otherwise carries them after their previous source nodes. It inserts plan events at their anchors, so a live update and a snapshot order the same rows identically. Before both rules held, a revision's `Plan submitted` row moved above its artifact on every live update and back on the next snapshot. After `plan_submit` commits, the live timeline appends the optional comment resolution, artifact, and `Plan submitted` event to the retained exchange when its source boundary agrees. The lifecycle record is stored beside the exchange, and the live and reopened timelines use the same conversion to place its row at the committed source boundary. Receipt replay or a source boundary mismatch uses reconciliation. `ExchangeLayout` keeps provider activity inside the activity fold and renders artifacts, plan submissions, verification results, and checkpoint changes before the final response of the turn that produced them, including a plan submission recorded after that response. Once a later turn of the same exchange begins, as in a continued plan revision or a resumed interruption, its results stay in source order after the earlier response, so a revision never appears above the answer that preceded it. An execution transition or resolution recorded after the response's turn ended, such as a plan revision the user accepted between two turns, is no result of that turn: `ExchangePlanEvent::occurred_at_ms`, copied from the durable record, tells it apart from a submission at the same source boundary, and it stays after the response. A check run has one owner in the transcript. The runs that commentary of the first response's turn owns are drawn once beneath the activity fold, as the exchange's results, and `ExchangeContentView::take_checks` removes them from that commentary, so an expanded live Thought shows no second `Checks` row; a later turn's commentary draws its own runs where they ran, before that turn's response. Check runs and session events get a `TimelineOwner` at creation, either the session or an exchange position, and that owner never changes.
 
 Transcript and tool-output requests share `forge.infra.request_completion`, which settles each request once across response, timeout, and late response. It retires the timer before consumer callbacks and always runs the ownership finalizer, even when a callback or its error reporter throws. The transcript dispatcher releases its active slot in that finalizer; transient retries retain their queued request behind a separate retry gate. Neovim closes a `vim.defer_fn` timer before invoking its callback, so timeout settlement never closes that handle again.
 
 ## Exchange content
+
+For an existing tool, output operations extend its projected stream at the byte
+offset accepted by the exchange. The ordered tool admission write creates the
+durable output owner, so the first append and later appends use the same
+write-behind path. A stream accumulates its digest and character count as it
+appends. An older revision shares its sealed UTF-8 chunks and retains its own
+tail, so an append writes new bytes without copying the preceding output.
+
+The active root projects accepted tool admissions, execution starts, background
+transitions, and completions under the tool's original turn and commentary
+owner. Completion preserves existing output and changes unless it supplies a
+replacement. Visible transitions reproject the containing entry and update
+the working status when its running-tool label changes. Buffer projection
+uses its cached steering and response-settlement state for lifecycle patches.
+An open child transcript advances its revision using the existing rows.
+Backgrounding keeps the current visible revision.
+
+In an open primary transcript, an existing tool's execution start and a
+successful completion that preserves its output and fold ownership refresh
+the tool row, Tools group heading, and Thought heading by block identity.
+The visible group retains its tally and occupied intervals. The Thought
+heading retains its workspace counts and activity label inputs. The update
+keeps the tool's raw and parsed output available for expansion.
+
+Staging retains input ownership and unread steering by root exchange. A
+timeline patch refreshes the affected owners and preserves the timeline
+order of their waiting inputs. Removing one owner leaves a shared input
+hidden while another owner still displays it. When the last owner leaves,
+staging retires any stale editor copy until the editor stops listing it.
+Queue edits, visible input changes, and width changes render staging from
+borrowed input text. Prose and tool patches leave staging in place, and the
+status document updates its phase and staging blocks independently.
+
+The exchange keeps a running-tool index ordered by start timestamp and
+transcript position. Status reads its last item. Admission, start, and
+settlement update the affected positions, and reopening restores the index
+from the tool records.
+
+The Thought heading and agent summaries read occupied tool time from the
+exchange's interval index. Each tool transition changes only its endpoints.
+The index measures overlapping calls once, includes detached calls, and uses
+wall time for the whole exchange when an executing call lacks active-clock
+evidence. Retained projections share the index's untouched subtrees.
+
+Late output uses the original tool's timeline address after its writer
+admission. A tool view that has loaded the append's starting offset extends
+its parsed prefix. A view that has loaded an earlier prefix records the newer
+length and reads the remaining bytes when they are needed. The open view
+skips any bytes it already loaded from storage.
+
+A late completion projects the committed tool into the original timeline
+owner. It preserves the foreground status and publishes a tool lifecycle
+operation. A reopened transcript reads the tool's output from storage.
+
+A standalone output document owns its parser. It starts parsing when it asks
+for rows, using either the captured raw chunks or a paged storage reader.
+The inline transcript keeps its own parsed text and row index writable across
+appends while the standalone document stays open.
+
+Message appends share the accepted offset and sequence with the history
+writer. Authoritative completion text updates the existing item and can
+change which response the transcript shows. Reasoning summaries update the
+root or owning child's status row without projecting a prose block.
 
 A steering interrupt appends a turn to the original exchange. Its restart
 notice belongs to the provider request, not a second opening prompt. The
@@ -45,10 +359,12 @@ A confirmed user steer opens a new conversation exchange when the provider reads
 it after a completed answer. For native steering, the input echo marks the read.
 For a deferred prompt, acceptance marks the read at the start of the receiving
 turn, even if that turn has already streamed output. The renderer and session
-inspection split the recorded nodes at
-the same boundary. Tool results stay with the section containing the tool
-request, even when they settle after the split. Confirmed steers read before
-the answer stay inside Thought. Unconfirmed input does not start an exchange.
+inspection use the same indexed boundary. Rendering, exchange lists, and
+search borrow each section's source range. A direct historical read can
+materialize the selected section. Tool results stay with the section containing
+the request, even when they settle after the split. Search obtains tool output
+from its original execution and turn address. Confirmed steers read before the
+answer stay inside Thought. Unconfirmed input does not start an exchange.
 
 The split does not submit another request or create a checkpoint. The original
 execution record still owns provider callbacks and recovery. `/undo` shows an
@@ -59,6 +375,12 @@ The Thinking and Thought headings place the workspace file tally after elapsed
 time, then show tool and token usage. The edit tally counts distinct workspace
 paths and the added and removed lines in successful reported edits. Both the
 initial projection and live clock refresh wrap and decorate those counts.
+Clock refresh borrows the active section's clock and indexed running tools.
+It reads file counts and occupied tool time from the retained heading facts,
+and redraws a Tools group only while one of its calls runs.
+When root collection pauses the clock, the timeline updates the existing
+entry's clock and cleanup state by address. The transcript refreshes its
+heading in place when the paused clock leaves the fold layout unchanged.
 
 An exchange owns an ordered `ExchangeEntry` list of commentary, steering, responses, and typed event references. Commentary owns its tool records, reported file changes, and completed check runs. Steering and events stay siblings of commentary, so collapsing commentary never hides steering within an expanded Thought. `ExchangeLayout::new` exposes unconfirmed input below the settled heading because it has no confirmed position in the provider's activity. After filtering hidden inputs and tools, `Exchange::content` groups activity with the preceding visible commentary. Internal check results and earlier answers keep that group open. A visible steering message, question, or selected answer ends the group, and an interrupted provider turn keeps its activity separate from its restart. The projection emits one "Considering initial steps" heading for activity before the first commentary and omits groups whose visible activity is empty.
 
@@ -77,6 +399,17 @@ Skill-read and instruction-read events remain siblings of commentary. `Transcrip
 Live status uses the configured check name for exact-case runs and the same progress formatter as a full suite. It shows build progress first, then the runner's finished/total counts, without listing the requested case IDs. The IDs remain available in check details. `append_checks` renders one row per selected command and appends progress and failure details to that row. The check tree reaches its height when the run starts, and each row updates in place. A row wider than the window still wraps.
 
 File writes in one activity section share a `Changed N files` node that composes reported hunks into an original-to-final diff, without reading the workspace. Expanding a diff node replaces its body with saved diff rows that carry no transcript nesting, so `replace_tree` in `buffer/session/diff_view.rs` places them one level under the heading they belong to, wherever that heading sits. Copilot reports a created file with one added row per newline-separated segment of its content, so `copilot/file_change.rs` drops the empty final row that follows the content's last newline; without that the node counts one line more than the checkpoint comparison does. Failed and interrupted edits keep their diagnostic but never count as changes. Commands, formatters, and generators stay ordinary tools, because their filesystem effects come only from checkpoint comparison.
+
+Running file-change metadata can refresh the operation placeholder by its
+tool address. Appended provider output stays with that call while its running
+placeholder remains visible. Stored terminal diagnostics use the ordinary
+tool output view. A successful completion replaces that placeholder with its diff
+when the host can verify that the current Thought's Edits group ends with
+that operation and any earlier siblings are completed diff trees. The host
+updates the owning follow-up's timing contribution, its enclosing fold
+anchors, and the new
+diff targets while preserving the current expansion choices. Layout changes
+and compound updates use the broader projection path.
 
 ## Node state and paging
 
@@ -155,7 +488,7 @@ The root and category summaries count distinct definition IDs using each definit
 
 `CheckActivity` captures every selected command in execution order, including queued and terminal states, from the existing run records. The renderer reconstructs this activity for presentation. The check tree shows structured progress and latest output for running commands, the result for successful commands, and the reported cause for unsuccessful commands. Completed timestamps freeze command durations. During preparation between commands, the timeline retains the preceding tree for the same run until its successor starts. The renderer adds the completed count to the primary status heading. It uses `Working` and the run clock when checks are the only activity, including task verification. Check commands are direct children of the primary row in every phase. Lua appends pending questions as sibling branches and preserves the connecting stems.
 
-`TimelineEntry::Status.agents` lists every unfinished managed child exchange as a `StatusAgent`. `timeline::running_agents` builds the list from the timeline's `AgentLifecycle` entries in delegation order, once per child exchange. It runs at the observation snapshot and after every `TimelineStream::update_live` replacement, and `update_message` reruns it when a child message arrives, so a child's reasoning reaches its own row without touching the root preview. Each snapshot keeps the child exchange's clock and tool metrics, so elapsed time and tool time advance with the status's one-second tick, which a non-empty agent list enables. `append_agents` renders one row per child: a `⠋` spinner, elapsed seconds, the label and selection, the shared `successful/total tools · time` label, and the newest reasoning summary when `status_thoughts` is on. It never substitutes commentary and leaves the column empty when the provider reports no summary. The rows stay unwrapped so the spinner and thought columns are exact. The thought carries `ForgeHarnessAgentThought` rather than `ForgeHarnessCommentary`, because `status_hint.lua` merges every commentary row into the root preview; Lua instead clips each agent row's thought to the window and drops it when no room remains. An idle root shows `Agents · N running` as its primary row, and a root waiting for agents or stopping lists the rows directly beneath its primary row: a branch heading added by the interrupt made the status one row taller just before the cancelled children left it. Otherwise the rows nest under an `Agents · N running` branch after the checks branch, whose heading then becomes `├─` so the stem stays open.
+`TimelineEntry::Status.agents` lists every unfinished managed child exchange as a `StatusAgent`. `timeline::running_agents` builds the list from the timeline's `AgentLifecycle` entries in delegation order, once per child exchange. It runs at the observation snapshot and after every `TimelineStream::update_live` replacement. A reasoning message updates the existing status row of the owning child. Each snapshot keeps the child exchange's clock and tool metrics, so elapsed time and tool time advance with the status's one-second tick, which a non-empty agent list enables. `append_agents` renders one row per child: a `⠋` spinner, elapsed seconds, the label and selection, the shared `successful/total tools · time` label, and the newest reasoning summary when `status_thoughts` is on. It never substitutes commentary and leaves the column empty when the provider reports no summary. The rows stay unwrapped so the spinner and thought columns are exact. The thought carries `ForgeHarnessAgentThought` rather than `ForgeHarnessCommentary`, because `status_hint.lua` merges every commentary row into the root preview; Lua instead clips each agent row's thought to the window and drops it when no room remains. An idle root shows `Agents · N running` as its primary row, and a root waiting for agents or stopping lists the rows directly beneath its primary row: a branch heading added by the interrupt made the status one row taller just before the cancelled children left it. Otherwise the rows nest under an `Agents · N running` branch after the checks branch, whose heading then becomes `├─` so the stem stays open.
 
 Test preparation keeps the current phase message on the same row as its phase, such as `Building · Built forge-diff`. A known test inventory does not replace the Building label before execution starts. Once cases run, the status displays finished and failed test counts, even for a single selected case. Check results retain individual case identities and output.
 
@@ -167,9 +500,13 @@ Check status and `check_status` share the latest-message selector. It removes te
 
 The exchange owner reconciles the native timeline and status document from the same committed cancellation snapshot before publishing its state notification and document wake. Settlement must update that document even after retraction removes the provisional exchange; otherwise Lua can report an idle session while the native status document still renders cancellation in progress.
 
-A finished exchange alone resolves to `SessionPhase::Idle`, and the owner claims the next queued message a few steps later. Publishing that idle phase closed the status split and reopened it at every hand-off, so `BrokerObserver::hand_off_phase` substitutes `Working` with no running clock, which `buffer/status.rs::primary_text` renders as `Working` without a duration because the successor publishes the first clock (a `Working · 0s` row followed the finished turn's clock, then jumped to the successor's), while `task_successor_pending` or `successor_turn_pending` (`exchange/input_readiness.rs`) holds. A task reserves its next turn in task state when the finished turn's evidence is applied, and that continuation becomes queued input only after the finished input settles, while an Execute task's verification checks never become queued input; `task_successor_pending` reports such reserved work from the committed task: a running task whose entry or continuation is still pending, whose next action matches the work, whose source exchange completed, and which no required question, undelivered answer, queued user message, suspended queue, pending approval, or collecting check run holds back, which are the conditions `task_input::reconcile` and `OwnedTaskCheckRun::eligible` apply before starting it. A reserved turn reads as the hand-off. Reserved checks read as `WorkflowActivity::ChecksStarting`, whose row is the finished turn's `Working`, because no exchange replaces the finished one and the rows the run will show exist only once `HarnessBroker::begin_owned_task_checks` prepares its first record, after the owner admits the check work and after this phase was published; that substitute applies only over an idle phase, since a recorded run already gives the execution a `Checking` phase of its own. Run progress reaches the presentation only through `TimelineStream::update_checks`, which turns a `ChecksStarting` phase into `Checking` in the same publication that attaches the run's rows, so entering Check changes the status height once instead of first showing a one-row `Checking` heading, and which sets a `Checking` phase's clock from the run it reports, so the heading counts with the run instead of staying at `0s`. The presentation is otherwise reconciled only by a dispatched request, a foreground turn, or check progress, and settled task verification is none of these, so `OwnedTaskCheckRun` reconciles it when the verification finishes and publishes the resulting `document_changed` with its `session_changed`: a passing final run draws the implementation report and completion rows and closes the status split without waiting for the next prompt. `successor_turn_pending` is true for a user message already claimed for its own turn, or for the message `select_pending_input` would offer next when `TurnOfferGates::admit` passes; the owner's `InputOffer` handler applies the same gates, so the prediction and the offer cannot disagree. The same substitute replaces `AwaitingPlanReview` when the acceptance of the revision in review is already decided, either recorded on the plan (`SessionCommand::recorded_acceptance`) or waiting as a `plan_acceptance:` terminal request of the current task: an automatic acceptance with a saved comment first sends the comment back for revision, and the revision it then accepts reaches review only for the instant before execution starts, which showed `plan · review` and a review status between the revision and the execution. The editor's winbar keeps `plan · draft` through a hand-off (`activity.turn_awaited`, which counts a compaction only when its `turn_waiting` says a turn follows it). Both status resolvers, `HarnessBroker::live_interaction_status` and `BrokerObserver::build`, apply the substitution last, after the cancellation and pause overrides. A suspended queue, a reserved or failed message, a queued follow-up held for checks, a pending approval, an owner whose activity is `Unavailable`, and unreadable admission state each leave the phase idle, because the owner would start no turn and the row would never clear. A local directive is excluded for the same reason. A `/compact` the owner has accepted but whose attempt has not started also reads as the hand-off, because the work it waits for settles to idle first: the idle phase between the preceding work and its own `Compacting` phase closed the status split for a frame. `ExchangeDriver::compaction_wait_publish` records that wait on `BrokerObserver::compaction_waiting` after it starts a command and after every wake, counting the active compaction until its attempt starts and any compaction still queued, and re-projects the status through `owner_refresh_idle_status` whenever the record changes, so the hand-off also ends when the command fails before its attempt. A committed input command can add or withdraw the predicted message without any exchange event, as an edit reservation that lands between a settled turn and the next claim does, so the owner's `finish_input` re-projects the status through `HarnessBroker::owner_refresh_idle_status` before it completes the command. An interrupt between a finished turn and its reserved work withdraws the prediction the same way: it pauses the task with no exchange to stop, and nothing else republishes the status, so `owner_cancel_local` re-projects it through `owner_refresh_idle_status` once the pause commits. Without that, a pause between an Implement turn and its check run left the spinning `Working · 0s` of `ChecksStarting` beside `exec · check · paused` until `/task resume`.
+A finished exchange alone resolves to `SessionPhase::Idle`, and the owner claims the next queued message a few steps later. Publishing that idle phase closed the status split and reopened it at every hand-off, so `BrokerObserver::hand_off_phase` substitutes `Working` with no running clock, which `buffer/status.rs::primary_text` renders as `Working` without a duration because the successor publishes the first clock (a `Working · 0s` row followed the finished turn's clock, then jumped to the successor's), while `task_successor_pending` or `successor_turn_pending` (`exchange/input_readiness.rs`) holds. A task reserves its next turn in task state when the finished turn's evidence is applied, and that continuation becomes queued input only after the finished input settles. `task_successor_pending` reports a pending entry or continuation whose source exchange completed and whose admission gates allow it to run. A required question, undelivered answer, queued user message, pending approval, or collecting check run can hold that work. A reserved turn reads as a hand-off. Check rows use each invocation's recorded selector and adapter progress. Case selectors display their count while full IDs remain in run details. `successor_turn_pending` is true for a user message already claimed for its own turn, or for the message `select_pending_input` would offer next when `TurnOfferGates::admit` passes; the owner's `InputOffer` handler applies the same gates, so the prediction and the offer cannot disagree. The same substitute replaces `AwaitingPlanReview` when the acceptance of the revision in review is already decided, either recorded on the plan (`SessionCommand::recorded_acceptance`) or waiting as a `plan_acceptance:` terminal request of the current task: an automatic acceptance with a saved comment first sends the comment back for revision, and the revision it then accepts reaches review only for the instant before execution starts, which showed `plan · review` and a review status between the revision and the execution. The editor's winbar keeps `plan · draft` through a hand-off (`activity.turn_awaited`, which counts a compaction only when its `turn_waiting` says a turn follows it). Both status resolvers, `HarnessBroker::live_interaction_status` and `BrokerObserver::build`, apply the substitution last, after the cancellation and pause overrides. A suspended queue, a reserved or failed message, a queued follow-up held for checks, a pending approval, an owner whose activity is `Unavailable`, and unreadable admission state each leave the phase idle, because the owner would start no turn and the row would never clear. A local directive is excluded for the same reason. A `/compact` the owner has accepted but whose attempt has not started also reads as the hand-off, because the work it waits for settles to idle first: the idle phase between the preceding work and its own `Compacting` phase closed the status split for a frame. `ExchangeDriver::compaction_wait_publish` records that wait on `BrokerObserver::compaction_waiting` after it starts a command and after every wake, counting the active compaction until its attempt starts and any compaction still queued, and re-projects the status through `owner_refresh_idle_status` whenever the record changes, so the hand-off also ends when the command fails before its attempt. A committed input command can add or withdraw the predicted message without any exchange event, as an edit reservation that lands between a settled turn and the next claim does, so the owner's `finish_input` re-projects the status through `HarnessBroker::owner_refresh_idle_status` before it completes the command. An interrupt between a finished turn and its reserved work withdraws the prediction the same way: it pauses the task with no exchange to stop, and nothing else republishes the status, so `owner_cancel_local` re-projects it through `owner_refresh_idle_status` once the pause commits.
 
 ## Usage and durations
+
+The native-ready clock pause updates the existing exchange clock before finalization.
+The transcript refreshes its cached heading when the pause leaves fold state intact.
+Follow-up sections and live folds still use the entry projection when the clock stops.
 
 Completion stops the exchange clock before finalization and publishes the stopped clock before host effects and the final checkpoint run. The presentation renders running elapsed labels from its last snapshot and the broker's clock so a pause that stayed unpublished until the exchange settled let the heading count on through the checkpoint and settle lower, as `Thinking 5s` followed by `Thought 4s`. `HarnessBroker::present_clock_stop` measures the pause and installs the paused snapshot under the presentation lock, so every label refresh comes either before the pause instant or after the paused snapshot, and `complete_foreground_native` delivers that snapshot as an observation publication that host effects wait to drain. The label refresh follows the clock, not redraws: `presentation.lua`'s `owner.sync` adopts the status and schedules the next refresh from `activity_due_in_ms` as soon as a sync result arrives, before the transcript patch applies. Chained behind the patch, the refresh waited on every resize, which keeps the transcript re-rendering, and the timer stood still until the resizing stopped.
 

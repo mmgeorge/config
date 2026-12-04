@@ -1,4 +1,4 @@
-use crate::exchange::{Exchange, ExchangeEntry, ThoughtCall};
+use crate::exchange::{Exchange, ThoughtCall};
 use crate::provider::{
     ApprovalCancellationReason, ApprovalDecisionSource, ApprovalScope, PermissionApprovalEvent,
     PermissionDecision,
@@ -154,16 +154,7 @@ pub(super) fn execution<'exchange>(
     exchange: &'exchange Exchange,
     call: &ThoughtCall<'_>,
 ) -> Option<&'exchange crate::turn::ToolExecution> {
-    exchange
-        .entry
-        .iter()
-        .filter_map(|entry| match entry {
-            ExchangeEntry::Commentary { commentary } => Some(commentary),
-            _ => None,
-        })
-        .flat_map(|commentary| &commentary.tool)
-        .filter(|tools| tools.turn_id == call.turn.id())
-        .find_map(|tools| tools.store.execution(&call.tool.id))
+    exchange.tool_execution(call.turn.id(), &call.tool.id)
 }
 
 /// Name who ended a pending approval without a permission decision.

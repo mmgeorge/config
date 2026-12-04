@@ -219,6 +219,9 @@ impl ProviderCompletion {
 /// Identifies the exact canonical plan version entering review.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PlanSubmitRequest {
+    /// Rationale shown with the submitted contract diff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub plan_id: String,
     #[serde(default)]
     pub expected_version: u64,

@@ -227,17 +227,11 @@ pub(super) fn present_question_change(services: &OwnerServices) -> anyhow::Resul
     let Some(presented) = presentation.unfinished_exchange() else {
         return Ok(());
     };
-    let Some(projected) = crate::question::project_exchange(&presented, &questions)? else {
+    let Some(rows) = crate::question::QuestionRows::for_exchange(presented, &questions)? else {
         return Ok(());
     };
-    presentation.settle_owned_exchange(
-        &projected,
-        services
-            .observer
-            .status_thoughts
-            .load(std::sync::atomic::Ordering::Relaxed),
-    )?;
-    Ok(())
+    let exchange_id = presented.id.clone();
+    presentation.update_question_rows(&exchange_id, rows)
 }
 
 /// Keep normalized scheduling decisions distinct from legacy store implementation errors.

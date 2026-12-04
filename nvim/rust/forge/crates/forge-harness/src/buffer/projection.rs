@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
@@ -12,7 +13,9 @@ use forge_buffer::node::{NodeDisplay, NodeKind, NodeLifecycle, NodeState};
 use forge_buffer::width::WidthProfile;
 use serde::Serialize;
 
-use crate::exchange::{Exchange, ExchangeActivity, ExchangeNode, ExchangeState};
+use crate::exchange::{
+    ConversationSection, Exchange, ExchangeActivity, ExchangeNode, ExchangeState, ToolClock,
+};
 use crate::session::state_machine::{ExecutionStatus, SessionPhase, WorkflowActivity};
 use crate::timeline::{SessionEventKind, TimelineEntry};
 
@@ -103,7 +106,34 @@ pub struct ProjectedEntry {
     pub prompt: Vec<BlockId>,
     pub action: HashMap<TargetId, TranscriptAction>,
     pub tool: HashMap<super::identity::DisplayId, ToolOutputView>,
+    pub(super) tool_groups: HashMap<String, ToolGroupSummary>,
+    pub(super) exchange_headings: HashMap<String, ExchangeHeading>,
+    pub(super) message_tail: HashMap<BlockId, super::message::MessageTail>,
+    pub(super) response_tail: Option<ResponseTail>,
+    pub(super) checklist_tail: Option<ChecklistTail>,
+    pub(super) activity_tail: Option<ActivityTail>,
     pub(crate) syntax: HashMap<TargetId, super::syntax::MarkdownSyntax>,
+}
+
+/// Record the vacant response slot at the end of a transcript entry.
+pub(super) struct ResponseTail {
+    pub(super) section_id: String,
+    /// A split section can use this slot only for the turn that owned its recorded activity.
+    pub(super) turn_id: Option<String>,
+    pub(super) order: usize,
+}
+
+/// A provider checklist slot that can change presence without moving later root nodes.
+pub(super) struct ChecklistTail {
+    pub section_id: String,
+    pub after: BlockId,
+    pub order: usize,
+}
+
+/// A terminal activity section that accepts source-tail prose without displacing siblings.
+pub(super) struct ActivityTail {
+    pub section_id: String,
+    pub next_order: usize,
 }
 
 impl ProjectedEntry {
@@ -119,6 +149,27 @@ pub(super) struct ProjectedMessage {
     pub block: BufferBlock,
     pub action: HashMap<TargetId, TranscriptAction>,
     pub syntax: HashMap<TargetId, super::syntax::MarkdownSyntax>,
+    pub message_tail: Option<super::message::MessageTail>,
+}
+
+pub(super) struct ProjectedToolAppend {
+    pub block: Vec<BufferBlock>,
+    pub action: HashMap<TargetId, TranscriptAction>,
+    pub call: super::identity::DisplayId,
+    pub output: ToolOutputView,
+}
+
+/// A bounded activity subtree that fills an exchange section's empty tail.
+pub(super) struct ProjectedToolGroup {
+    pub branch: ProjectedToolAppend,
+    pub group_id: String,
+    pub group: ToolGroupSummary,
+    pub heading: Option<ExchangeHeading>,
+}
+
+pub(super) enum FirstToolGroup<'section, 'tool> {
+    EmptyActivity(&'section ExchangeNode),
+    Commentary(crate::exchange::ThoughtCall<'tool>),
 }
 
 struct TimelineRenderer<'profile> {
@@ -132,6 +183,12 @@ struct TimelineRenderer<'profile> {
     prompt: Vec<BlockId>,
     action: HashMap<TargetId, TranscriptAction>,
     tool: HashMap<super::identity::DisplayId, ToolOutputView>,
+    tool_groups: HashMap<String, ToolGroupSummary>,
+    exchange_headings: HashMap<String, ExchangeHeading>,
+    message_tail: HashMap<BlockId, super::message::MessageTail>,
+    response_tail: Option<String>,
+    checklist_tail: Option<(String, BlockId, usize)>,
+    activity_tail: Option<String>,
     syntax: HashMap<TargetId, super::syntax::MarkdownSyntax>,
     leading_separator: bool,
     show_token_usage: bool,
@@ -233,7 +290,7 @@ impl<'source> From<&'source TimelineEntry> for ProjectionSource<'source> {
     }
 }
 
-impl ProjectionSource<'_> {
+impl<'source> ProjectionSource<'source> {
     fn id(self) -> String {
         match self {
             Self::Entry(entry) => entry.id(),
@@ -242,17 +299,17 @@ impl ProjectionSource<'_> {
     }
 
     /// Identify the exchange that owns the whole projected entry, including its activity.
-    fn exchange_id(self) -> Option<String> {
+    fn exchange(self) -> Option<&'source Exchange> {
         let mut entry = match self {
             Self::Entry(entry) => entry,
-            Self::Exchange(exchange) => return Some(exchange.id.clone()),
+            Self::Exchange(exchange) => return Some(exchange),
         };
         loop {
             match entry {
                 TimelineEntry::Inherited {
                     entry: inherited, ..
                 } => entry = inherited,
-                TimelineEntry::Exchange { exchange, .. } => return Some(exchange.id.clone()),
+                TimelineEntry::Exchange { exchange, .. } => return Some(exchange),
                 TimelineEntry::AgentLifecycle { .. }
                 | TimelineEntry::ObservedAgent { .. }
                 | TimelineEntry::SessionEvent { .. }
@@ -293,68 +350,274 @@ pub fn project<'source>(
 }
 
 /// Render a group's tool count and occupied execution time without counting overlaps twice.
+#[cfg(test)]
 fn tool_group_label<'tool>(
     calls: impl IntoIterator<Item = &'tool crate::turn::ToolCall>,
     now: crate::turn::ToolInstant,
 ) -> String {
-    let calls: Vec<_> = calls.into_iter().collect();
-    let tally = ToolTally::from(crate::exchange::ToolCounter::of(calls.iter().copied()));
-    format!(
-        "▸ Tools · {}",
-        tool_tally_label(tally, tool_group_elapsed(&calls, now), "")
-    )
+    ToolGroupSummary::of_calls(calls, false, false).label(now)
 }
 
-/// Get occupied group time on a shared active clock, falling back to a shared wall clock.
-fn tool_group_elapsed(
-    calls: &[&crate::turn::ToolCall],
-    now: crate::turn::ToolInstant,
-) -> Option<u64> {
-    // Announced tools have no execution interval yet; they cannot invalidate known timing.
-    let calls: Vec<_> = calls
-        .iter()
-        .copied()
-        .filter(|tool| {
-            tool.state() != crate::turn::ToolState::Denied
-                && (tool.started_active_ms.is_some() || tool.started_at_ms.is_some())
-        })
-        .collect();
-    if calls.is_empty() {
-        return None;
+/// Retain the tally and occupied time for one visible Tools group.
+pub(super) struct ToolGroupSummary {
+    counter: crate::exchange::ToolCounter,
+    intervals: crate::exchange::tool_duration::ToolDurationIndex,
+    current: bool,
+    live: bool,
+}
+
+impl ToolGroupSummary {
+    fn new(group: &crate::exchange::ThoughtGroup<'_>) -> Self {
+        Self::of_calls(
+            group.call.iter().map(|call| call.tool),
+            group.current,
+            group.live,
+        )
     }
-    let active_intervals = calls
-        .iter()
-        .map(|tool| {
-            let start = tool.started_active_ms?;
-            let end = tool.completed_active_ms.or_else(|| {
-                (tool.state() == crate::turn::ToolState::Running)
-                    .then_some(now.active_ms)
-                    .flatten()
-            })?;
-            Some((i128::from(start), i128::from(end)))
-        })
-        .collect::<Option<Vec<_>>>();
-    let mut intervals = active_intervals.or_else(|| {
-        calls
-            .iter()
-            .map(|tool| {
-                let start = tool.started_at_ms?;
-                let end = tool.completed_at_ms.or_else(|| {
-                    (tool.state() == crate::turn::ToolState::Running).then_some(now.wall_ms)
-                })?;
-                Some((i128::from(start), i128::from(end)))
+
+    fn of_calls<'tool>(
+        calls: impl IntoIterator<Item = &'tool crate::turn::ToolCall>,
+        current: bool,
+        live: bool,
+    ) -> Self {
+        use crate::exchange::tool_duration::ToolInterval;
+        let mut intervals = crate::exchange::tool_duration::ToolDurationIndex::default();
+        let mut counter = crate::exchange::ToolCounter::default();
+        for call in calls {
+            counter.add(crate::exchange::ToolCounter::contribution(call));
+            intervals.replace(None, ToolInterval::of(call));
+        }
+        Self {
+            counter,
+            intervals,
+            current,
+            live,
+        }
+    }
+
+    /// Keep the group in its existing place while its own or its parent fold stays live.
+    pub(super) fn replace(
+        &mut self,
+        before: &crate::turn::ToolCall,
+        after: &crate::turn::ToolCall,
+        executing: bool,
+    ) -> bool {
+        use crate::exchange::{ToolCounter, tool_duration::ToolInterval};
+        let mut counter = self.counter;
+        counter.replace(
+            ToolCounter::contribution(before),
+            ToolCounter::contribution(after),
+        );
+        if self.live != (self.current || (executing && counter.running > 0)) {
+            return false;
+        }
+        self.counter = counter;
+        self.intervals
+            .replace(ToolInterval::of(before), ToolInterval::of(after));
+        true
+    }
+
+    /// Check whether an admission preserves the visible group's lifecycle.
+    pub(super) fn accepts_append(&self) -> bool {
+        self.live
+    }
+
+    pub(super) fn can_settle_current(&self) -> bool {
+        self.current && self.live && self.counter.running == 0
+    }
+
+    pub(super) fn settle_current(&mut self) {
+        debug_assert!(self.can_settle_current());
+        self.current = false;
+        self.live = false;
+    }
+
+    /// Admit one call into the current live group.
+    pub(super) fn append(&mut self, tool: &crate::turn::ToolCall) {
+        use crate::exchange::{ToolCounter, tool_duration::ToolInterval};
+        debug_assert!(self.accepts_append());
+        self.counter.add(ToolCounter::contribution(tool));
+        self.intervals.replace(None, ToolInterval::of(tool));
+    }
+
+    fn label(&self, now: crate::turn::ToolInstant) -> String {
+        format!(
+            "▸ Tools · {}",
+            tool_tally_label(self.counter.into(), self.intervals.elapsed(now), "")
+        )
+    }
+
+    pub(super) fn refresh(
+        &self,
+        previous: &BufferBlock,
+        width: &WidthProfile,
+        now: crate::turn::ToolInstant,
+    ) -> Result<BufferBlock> {
+        refresh_tool_group_heading(previous, width, &self.label(now))
+    }
+}
+
+pub(super) fn heading_width(width: &WidthProfile, previous: &BufferBlock) -> WidthProfile {
+    let mut profile = width.clone();
+    profile.columns = profile.columns.saturating_sub(
+        previous.metadata.layout.as_ref().map_or(0, |layout| layout.indent.saturating_sub(2)),
+    ).max(1);
+    profile
+}
+
+/// Project the same file-change leaf or diff subtree as the complete activity renderer.
+pub(super) fn file_change_blocks(
+    tool: &crate::turn::ToolCall,
+    previous: &BufferBlock,
+    group: &BufferBlock,
+    order: usize,
+    width: &WidthProfile,
+) -> Result<Option<super::changes::ChangeTree>> {
+    use crate::turn::ToolState;
+
+    let profile = heading_width(width, previous);
+    let renderer = TranscriptRenderer::new(&profile)?;
+    let mut tree = match tool.state() {
+        ToolState::Running => {
+            let mut block = renderer.literal(previous.id.clone(), &format!("◇ {}", changing_files_label(tool)), 2)?;
+            if block.text.row_count() != 1 {
+                return Ok(None);
+            }
+            TranscriptRenderer::heading_marker(&mut block, "Normal");
+            block.metadata.content_node = previous.metadata.content_node.clone();
+            super::changes::ChangeTree { block: vec![block], action: HashMap::new(), preview_error: None }
+        }
+        ToolState::Completed if !tool.failed => {
+            let Some(diff) = crate::exchange::ProviderDiffBuilder::build(std::slice::from_ref(tool)) else { return Ok(None) };
+            super::changes::ChangeTree::render(&renderer, &previous.id.0, "Changed", "", &diff, None, None)?
+        }
+        _ => return Ok(None),
+    };
+    let offset = previous.metadata.layout.as_ref().map_or(0, |layout| layout.indent.saturating_sub(2));
+    for block in &mut tree.block {
+        block.metadata.layout.get_or_insert(ContentLayout { indent: 2, marker: None, source_indent: 0 }).indent += offset;
+        block.metadata.transcript_exchange.clone_from(&previous.metadata.transcript_exchange);
+        TranscriptRenderer::prepare_event(block, 1);
+    }
+    if tool.state() == ToolState::Completed {
+        if tree.block.len() < 2 || tree.block[0].metadata.node.is_none() {
+            return Ok(None);
+        }
+        super::nodes::link(&mut tree.block);
+        let root = tree.block[0].metadata.node.as_mut().expect("diff root checked");
+        root.parent = group.metadata.node.as_ref().map(|node| node.id.clone());
+        root.order = order;
+    }
+    for block in &mut tree.block {
+        TranscriptRenderer::resolve_marker(block)?;
+        super::layout::materialize(block)?;
+    }
+    Ok(Some(tree))
+}
+
+pub(super) fn settle_file_change_group(previous: &BufferBlock, width: &WidthProfile, operations: usize) -> Result<BufferBlock> {
+    refresh_tool_group_heading(previous, width, &file_change_group_label(operations))
+}
+
+fn refresh_tool_group_heading(
+    previous: &BufferBlock,
+    width: &WidthProfile,
+    label: &str,
+) -> Result<BufferBlock> {
+    let profile = heading_width(width, previous);
+    let mut block = TranscriptRenderer::new(&profile)?.literal(previous.id.clone(), label, 2)?;
+    block.metadata = previous.metadata.clone();
+    for span in &mut block.metadata.decoration {
+        if span.range.end.row == previous.text.row_count() {
+            span.range.end.row = block.text.row_count();
+        }
+    }
+    TranscriptRenderer::resolve_marker(&mut block)?;
+    Ok(block)
+}
+
+/// Heading facts retained by the currently displayed entry.
+pub(super) struct ActivityHeadings {
+    pub(super) exchange: HashMap<String, ExchangeHeading>,
+    pub(super) tool_group: HashMap<String, ToolGroupSummary>,
+}
+
+struct TimedExchange<'source, 'projection> {
+    exchange: &'source Exchange,
+    section: Option<ConversationSection<'source>>,
+    id: Cow<'source, str>,
+    owner: &'projection str,
+    headings: &'projection ActivityHeadings,
+}
+
+impl<'source> TimedExchange<'source, '_> {
+    fn frame(&self) -> ExchangeHeadingFrame<'_> {
+        ExchangeHeadingFrame::for_section(
+            self.section.unwrap_or_else(|| ConversationSection::whole(self.exchange)),
+            &self.id,
+        )
+    }
+
+    fn running_tools<'a>(
+        &'a self,
+        display: &'a super::identity::DisplayRegistry,
+    ) -> impl Iterator<
+        Item = (
+            &'source crate::turn::Turn,
+            &'source crate::turn::ToolCall,
+            super::identity::DisplayId,
+        ),
+    > + 'a {
+        self.exchange
+            .running_tools()
+            .filter_map(move |(turn, item, tool)| {
+                if self
+                    .section
+                    .as_ref()
+                    .is_some_and(|section| !section.contains_tool(turn.id(), item.as_str()))
+                {
+                    return None;
+                }
+                let id = display.tool(
+                    self.owner,
+                    &crate::turn::ToolAddress {
+                        turn: turn.provider().clone(),
+                        item_id: item.clone(),
+                    },
+                )?;
+                Some((turn, tool, id))
             })
-            .collect::<Option<Vec<_>>>()
-    })?;
-    intervals.sort_unstable();
-    let mut elapsed = 0_u64;
-    let mut previous_end = None;
-    for (start, end) in intervals {
-        let uncovered_start = previous_end.map_or(start, |previous: i128| previous.max(start));
-        elapsed = elapsed.saturating_add(u64::try_from((end - uncovered_start).max(0)).ok()?);
-        previous_end = Some(previous_end.map_or(end, |previous| previous.max(end)));
     }
-    Some(elapsed)
+}
+
+fn timed_exchanges<'source, 'projection>(
+    entry: &'source TimelineEntry,
+    headings: impl Fn(&str) -> Option<(&'projection str, &'projection ActivityHeadings)>,
+) -> Vec<TimedExchange<'source, 'projection>> {
+    let mut exchanges = Vec::new();
+    timing_exchanges(entry, &mut exchanges);
+    exchanges
+        .into_iter()
+        .filter_map(|exchange| {
+            if exchange.state() != ExchangeState::Running {
+                return None;
+            }
+            let (owner, headings) = headings(&exchange.id)?;
+            let section = exchange
+                .conversation_sections()
+                .and_then(|mut sections| sections.next_back());
+            let id = section
+                .as_ref()
+                .map_or(Cow::Borrowed(exchange.id.as_str()), ConversationSection::id);
+            Some(TimedExchange {
+                exchange,
+                section,
+                id,
+                owner,
+                headings,
+            })
+        })
+        .collect()
 }
 
 /// Collect every exchange whose running labels an entry displays, including child agents.
@@ -392,246 +655,100 @@ fn timing_exchanges<'source>(entry: &'source TimelineEntry, result: &mut Vec<&'s
     }
 }
 
-/// Refresh transcript blocks whose elapsed time can change independently of their source.
-pub(super) fn timing_blocks(
+/// Refresh only running tool rows and the headings whose clocks can advance.
+pub(super) fn timing_blocks<'projection>(
     entry: &TimelineEntry,
     width: &WidthProfile,
     now_ms: i64,
     show_token_usage: bool,
     document: &forge_buffer::document::BufferDocument,
     nodes: &super::nodes::NodeMap,
-    display: &crate::buffer::identity::DisplayRegistry,
+    display: &super::identity::DisplayRegistry,
+    headings: impl Fn(&str) -> Option<(&'projection str, &'projection ActivityHeadings)>,
 ) -> Result<Vec<BufferBlock>> {
-    if matches!(entry, TimelineEntry::Status { .. }) {
-        return Ok(Vec::new());
-    }
-    if matches!(entry, TimelineEntry::Checks { .. }) {
-        return Ok(Vec::new());
-    }
-    let mut source = Vec::new();
-    timing_exchanges(entry, &mut source);
     let mut blocks = Vec::new();
-    for exchange in source {
-        if exchange.is_finished() || exchange.state() != ExchangeState::Running {
-            continue;
-        }
-        let current = exchange
-            .has_follow_up()
-            .then(|| exchange.conversation_exchanges().last())
-            .flatten();
-        let exchange = current.as_ref().unwrap_or(exchange);
-        if heading_clock_runs(exchange)
-            && let Some(previous) = document.block(&BlockId(format!("{}:summary", exchange.id)))
+    for timed in timed_exchanges(entry, headings) {
+        let frame = timed.frame();
+        let instant = frame.clock.instant(now_ms);
+        if let Some(heading) = timed.headings.exchange.get(frame.id)
+            && heading.clock_elapsed(&frame.clock, now_ms).is_some()
+            && let Some(previous) = document.block(&BlockId(format!("{}:summary", frame.id)))
         {
-            let mut profile = width.clone();
-            profile.columns = profile
-                .columns
-                .saturating_sub(
-                    previous
-                        .metadata
-                        .layout
-                        .as_ref()
-                        .map_or(0, |layout| layout.indent.saturating_sub(2)),
-                )
-                .max(1);
-            let mut block =
-                exchange_activity_heading(exchange, now_ms, &profile, show_token_usage)?;
-            let decoration = std::mem::take(&mut block.metadata.decoration);
-            block.metadata = previous.metadata.clone();
-            block.metadata.decoration = decoration;
-            TranscriptRenderer::resolve_marker(&mut block)?;
-            blocks.push(block);
+            blocks.push(heading.refresh_frame(frame, previous, width, now_ms, show_token_usage)?);
         }
-        let mut groups: BTreeMap<&str, Vec<_>> = BTreeMap::new();
-        for turn in &exchange.turn {
-            for tool in exchange.tools_for_turn(turn.id()) {
-                let Some(call_id) = display.tool(
-                    &entry.id(),
-                    &crate::turn::ToolAddress {
-                        turn: turn.provider().clone(),
-                        item_id: forge_provider_api::ItemId::new(tool.id.clone())
-                            .expect("retained tool has a validated item identity"),
-                    },
-                ) else {
-                    continue;
-                };
 
-                if let Some(output) = nodes.tool.get(&call_id) {
-                    if output.group.is_empty() {
-                        if tool.state() != crate::turn::ToolState::Running {
-                            continue;
-                        }
-                        if let Some(previous) = document.block(&BlockId(format!("{call_id}:tool")))
-                        {
-                            let mut profile = width.clone();
-                            profile.columns = profile
-                                .columns
-                                .saturating_sub(
-                                    previous
-                                        .metadata
-                                        .layout
-                                        .as_ref()
-                                        .map_or(0, |layout| layout.indent.saturating_sub(2)),
-                                )
-                                .max(1);
-                            let mut heading = crate::buffer::transcript::ToolHeading::of(
-                                tool,
-                                exchange.tool_instant(now_ms),
-                                false,
-                            );
-                            heading.state =
-                                super::tool_outcome::heading_state(exchange, turn, tool);
-                            blocks.push(
-                                TranscriptRenderer::new(&profile)?
-                                    .refresh_tool_heading(previous, heading)?,
-                            );
-                        }
-                    } else {
-                        groups.entry(&output.group).or_default().push((turn, tool));
-                    }
-                }
-            }
-        }
-        for (id, calls) in groups {
-            if !calls
-                .iter()
-                .any(|(_, tool)| tool.state() == crate::turn::ToolState::Running)
-            {
-                continue;
-            }
-            for (turn, tool) in &calls {
-                let Some(call_id) = display.tool(
-                    &entry.id(),
-                    &crate::turn::ToolAddress {
-                        turn: turn.provider().clone(),
-                        item_id: forge_provider_api::ItemId::new(tool.id.clone())
-                            .expect("retained tool has a validated item identity"),
-                    },
-                ) else {
-                    continue;
-                };
-
-                let Some(previous) = document.block(&BlockId(format!("{call_id}:tool"))) else {
-                    continue;
-                };
-                let mut profile = width.clone();
-                profile.columns = profile
-                    .columns
-                    .saturating_sub(
-                        previous
-                            .metadata
-                            .layout
-                            .as_ref()
-                            .map_or(0, |layout| layout.indent.saturating_sub(2)),
-                    )
-                    .max(1);
-                let mut heading = crate::buffer::transcript::ToolHeading::of(
-                    tool,
-                    exchange.tool_instant(now_ms),
-                    nodes.choice.get(&format!("{call_id}:tool")) == Some(&true),
-                );
-                heading.state = super::tool_outcome::heading_state(exchange, turn, tool);
-                blocks.push(
-                    TranscriptRenderer::new(&profile)?.refresh_tool_heading(previous, heading)?,
-                );
-            }
-            let Some(previous) = document.block(&BlockId(id.into())) else {
+        let mut groups = BTreeSet::new();
+        for (turn, tool, id) in timed.running_tools(display) {
+            let Some(output) = nodes.tool.get(&id) else {
                 continue;
             };
-            let mut profile = width.clone();
-            profile.columns = profile
-                .columns
-                .saturating_sub(
-                    previous
-                        .metadata
-                        .layout
-                        .as_ref()
-                        .map_or(0, |layout| layout.indent.saturating_sub(2)),
-                )
-                .max(1);
-            let mut block = TranscriptRenderer::new(&profile)?.literal(
-                previous.id.clone(),
-                &tool_group_label(
-                    calls.iter().map(|(_, tool)| *tool),
-                    exchange.tool_instant(now_ms),
-                ),
-                2,
-            )?;
-            block.metadata = previous.metadata.clone();
-            for span in &mut block.metadata.decoration {
-                if span.range.end.row == previous.text.row_count() {
-                    span.range.end.row = block.text.row_count();
-                }
+            if !output.group.is_empty() {
+                groups.insert(output.group.as_str());
             }
-            blocks.push(block);
+            let Some(previous) = document.block(&BlockId(format!("{id}:tool"))) else {
+                continue;
+            };
+            let mut heading = crate::buffer::transcript::ToolHeading::of(
+                tool,
+                instant,
+                !output.group.is_empty() && nodes.choice.get(&previous.id.0) == Some(&true),
+            );
+            heading.state = super::tool_outcome::heading_state(timed.exchange, turn, tool);
+            blocks.push(
+                TranscriptRenderer::new(&heading_width(width, previous))?
+                    .refresh_tool_heading(previous, heading)?,
+            );
+        }
+        for group in groups {
+            if let Some(summary) = timed.headings.tool_group.get(group)
+                && let Some(previous) = document.block(&BlockId(group.into()))
+            {
+                blocks.push(summary.refresh(previous, width, instant)?);
+            }
         }
     }
     Ok(blocks)
 }
 
-/// Record when a running label that `timing_blocks` refreshes next shows a new value.
-///
-/// It reads the same clocks the refreshed labels format: the exchange heading's elapsed and
-/// tool time, each running tool heading, and each tool group with a running call.
-pub(super) fn timing_label_due(
+/// Schedule the next change using the same section clock and retained groups as refresh.
+pub(super) fn timing_label_due<'projection>(
     entry: &TimelineEntry,
     now_ms: i64,
     tools: &HashMap<super::identity::DisplayId, ToolOutputView>,
-    display: &crate::buffer::identity::DisplayRegistry,
+    display: &super::identity::DisplayRegistry,
+    headings: impl Fn(&str) -> Option<(&'projection str, &'projection ActivityHeadings)>,
     due: &mut super::duration::LabelDue,
 ) {
-    let mut source = Vec::new();
-    timing_exchanges(entry, &mut source);
-    for exchange in source {
-        if exchange.is_finished() || exchange.state() != ExchangeState::Running {
-            continue;
-        }
-        let instant = exchange.tool_instant(now_ms);
-        let mut tool_running = false;
-        let mut groups: BTreeMap<&str, Vec<&crate::turn::ToolCall>> = BTreeMap::new();
-        for turn in &exchange.turn {
-            for tool in exchange.tools_for_turn(turn.id()) {
-                if tool.state() == crate::turn::ToolState::Running {
-                    tool_running = true;
-                    if let Some(elapsed) = tool.elapsed_ms(instant) {
-                        due.elapsed(now_ms, elapsed);
-                    }
-                }
-                let Some(call_id) = display.tool(
-                    &entry.id(),
-                    &crate::turn::ToolAddress {
-                        turn: turn.provider().clone(),
-                        item_id: forge_provider_api::ItemId::new(tool.id.clone())
-                            .expect("retained tool has a validated item identity"),
-                    },
-                ) else {
-                    continue;
-                };
-                if let Some(output) = tools.get(&call_id)
-                    && !output.group.is_empty()
-                {
-                    groups.entry(&output.group).or_default().push(tool);
-                }
+    for timed in timed_exchanges(entry, headings) {
+        let frame = timed.frame();
+        let instant = frame.clock.instant(now_ms);
+        let mut groups = BTreeSet::new();
+        for (_, tool, id) in timed.running_tools(display) {
+            if let Some(elapsed) = tool.elapsed_ms(instant) {
+                due.elapsed(now_ms, elapsed);
+            }
+            if let Some(output) = tools.get(&id)
+                && !output.group.is_empty()
+            {
+                groups.insert(output.group.as_str());
             }
         }
-        for calls in groups.values() {
-            if calls
-                .iter()
-                .any(|tool| tool.state() == crate::turn::ToolState::Running)
-                && let Some(elapsed) = tool_group_elapsed(calls, instant)
+        for group in groups {
+            if let Some(summary) = timed.headings.tool_group.get(group)
+                && let Some(elapsed) = summary.intervals.elapsed(instant)
             {
                 due.elapsed(now_ms, elapsed);
             }
         }
-        if exchange.execution_started_at_ms().is_some() {
-            let elapsed = exchange.elapsed(now_ms);
+        if let Some(heading) = timed.headings.exchange.get(frame.id)
+            && let Some(elapsed) = heading.clock_elapsed(&frame.clock, now_ms)
+        {
             due.elapsed(now_ms, elapsed);
-            if tool_running && let Some(tool_ms) = exchange.metrics.tool_ms(elapsed) {
-                due.elapsed(now_ms, tool_ms);
+            if heading.tool_counter(frame.exchange).running != 0
+                && let Some(elapsed) = heading.tool_duration(&frame, instant)
+            {
+                due.elapsed(now_ms, elapsed);
             }
-        }
-        if let Some(started_at_ms) = exchange.compaction_started_at_ms() {
-            due.elapsed(now_ms, now_ms.saturating_sub(started_at_ms).max(0) as u64);
         }
     }
 }
@@ -640,8 +757,7 @@ pub(super) fn timing_label_due(
 ///
 /// The heading counts the execution clock while a turn runs and the compaction's own interval
 /// while a compaction runs; a compaction stops the turn it interrupts, so either clock alone
-/// can drive it. The timeline's periodic refresh and `timing_blocks` both read this, so a
-/// heading that counts is redrawn every second without a host event.
+/// can drive it. The timeline uses these clocks to retain entries that need periodic refresh.
 pub(crate) fn heading_clock_runs(exchange: &Exchange) -> bool {
     exchange.execution_started_at_ms().is_some() || exchange.compaction_started_at_ms().is_some()
 }
@@ -658,52 +774,23 @@ pub(super) fn message_block(
         .layout
         .as_ref()
         .map_or(2, |layout| layout.indent);
-    let mut content_width = width.clone();
-    content_width.columns = content_width
-        .columns
-        .saturating_sub(indent.saturating_sub(2))
-        .max(1);
-    let mut display = crate::buffer::identity::DisplayRegistry::default();
-    let mut renderer = TimelineRenderer {
-        excerpts,
-        workspace_error: None,
-        display: display.project(previous.id.0.clone()),
-        width: &content_width,
-        margin: RenderMargin::default(),
-        now_ms: 0,
-        block: Vec::new(),
-        prompt: Vec::new(),
-        action: HashMap::new(),
-        tool: HashMap::new(),
-        syntax: HashMap::new(),
-        leading_separator: false,
-        show_token_usage: true,
-        expansion: &HashMap::new(),
-        tool_limit: &HashMap::new(),
-    };
-    let mut block = if user {
-        TranscriptRenderer::new(&renderer.content_width())?.prompt(previous.id.clone(), text)?
-    } else {
-        renderer.markdown_block(
-            &previous.id.0,
-            text,
-            match previous
-                .metadata
-                .layout
-                .as_ref()
-                .and_then(|layout| layout.marker.as_ref())
-            {
-                Some(marker) if marker.capture == "ForgeHarnessResponse" => MarkdownRole::Response,
-                Some(_) => MarkdownRole::Commentary,
-                None => MarkdownRole::Message,
-            },
-        )?
-    };
+    let role = (!user).then(|| match previous
+        .metadata
+        .layout
+        .as_ref()
+        .and_then(|layout| layout.marker.as_ref())
+    {
+        Some(marker) if marker.capture == "ForgeHarnessResponse" => MarkdownRole::Response,
+        Some(_) => MarkdownRole::Commentary,
+        None => MarkdownRole::Message,
+    });
+    let mut projected = render_message(&previous.id, text, role, indent, width, excerpts)?;
+    let block = &mut projected.block;
     block.metadata.layout = previous.metadata.layout.clone();
     if let Some(layout) = &mut block.metadata.layout {
         layout.source_indent = 0;
     }
-    super::layout::materialize(&mut block)?;
+    super::layout::materialize(block)?;
     block.metadata.node = previous.metadata.node.clone();
     block
         .metadata
@@ -726,8 +813,431 @@ pub(super) fn message_block(
             }
         }
     }
-    super::message::prepare(&mut block, width)?;
+    super::message::prepare(block, width)?;
+    Ok(projected)
+}
+
+/// Reuse the response prefix before the first paragraph affected by a source dependency.
+pub(super) fn message_suffix_block(
+    previous: &BufferBlock,
+    replacement: forge_buffer::markdown::MarkdownSuffixReplacement,
+    width: &WidthProfile,
+) -> Result<Option<ProjectedMessage>> {
+    let cut = TextPosition { row: replacement.start_row, column: 0 };
+    let metadata = &previous.metadata;
+    if cut.row >= previous.text.row_count()
+        || !metadata.visible_decoration.is_empty()
+        || !metadata.source_highlight.is_empty()
+        || !metadata.source_overlay.is_empty()
+        || !metadata.conceal.is_empty()
+        || metadata.target.iter().any(|target| target.range.start < cut && target.range.end > cut)
+        || metadata.decoration.iter().any(|span| span.range.start < cut && span.range.end > cut)
+    {
+        return Ok(None);
+    }
+    let suffix = replacement.suffix;
+    let mut block = suffix.block;
+    block.metadata.markdown = metadata.markdown;
+    block.metadata.layout = metadata.layout.clone();
+    if let Some(layout) = &mut block.metadata.layout {
+        layout.source_indent = 0;
+    }
+    block.metadata.decoration = block.metadata.target.iter().map(|target| Decoration {
+        range: target.range.clone(),
+        capture: "ForgeHarnessLink".into(),
+        priority: 200,
+    }).collect();
+    super::layout::materialize(&mut block)?;
+    let mut next = previous.clone();
+    next.text = previous.text.replace_tail(cut.row, block.text)?;
+    let shift = |range: &mut TextRange| {
+        range.start.row += cut.row;
+        range.end.row += cut.row;
+    };
+    next.metadata.target.retain(|target| target.range.end <= cut);
+    next.metadata.target.extend(block.metadata.target.into_iter().map(|mut target| {
+        shift(&mut target.range);
+        target
+    }));
+    next.metadata.decoration.retain(|span| span.range.end <= cut);
+    next.metadata.decoration.extend(block.metadata.decoration.into_iter().map(|mut span| {
+        shift(&mut span.range);
+        span
+    }));
+    super::message::prepare(&mut next, width)?;
+    let action = suffix.link.into_iter().map(|link| (link.target, TranscriptAction::Url {
+        url: link.destination,
+        column: None,
+    })).collect();
+    Ok(Some(ProjectedMessage { block: next, action, syntax: HashMap::new(), message_tail: None }))
+}
+
+/// Render the first response directly in the exchange's tail slot.
+pub(super) fn response_tail_block(
+    id: &BlockId,
+    section_id: &str,
+    text: &str,
+    order: usize,
+    width: &WidthProfile,
+    excerpts: &super::source_excerpt::ExcerptCache,
+) -> Result<ProjectedMessage> {
+    let mut projected = render_message(id, text, Some(MarkdownRole::Response), 2, width, excerpts)?;
+    let block = &mut projected.block;
+    if let Some(node) = &mut block.metadata.node {
+        node.order = order;
+        block.metadata.content_node = Some(node.id.clone());
+    }
+    block.metadata.transcript_exchange = Some(section_id.to_owned());
+    TranscriptRenderer::resolve_marker(block)?;
+    super::layout::materialize(block)?;
+    super::message::prepare(block, width)?;
+    Ok(projected)
+}
+
+/// Render streaming prose at the current exchange activity's child indent.
+pub(super) fn unclassified_activity_block(
+    id: &BlockId,
+    heading: &BufferBlock,
+    text: &str,
+    order: usize,
+    width: &WidthProfile,
+    excerpts: &super::source_excerpt::ExcerptCache,
+) -> Result<ProjectedMessage> {
+    activity_message_block(id, heading, text, order, MarkdownRole::Message, width, excerpts)
+}
+
+/// Reclassify the same activity leaf using the Commentary rendering rules.
+pub(super) fn commentary_activity_block(
+    id: &BlockId,
+    heading: &BufferBlock,
+    text: &str,
+    order: usize,
+    width: &WidthProfile,
+    excerpts: &super::source_excerpt::ExcerptCache,
+) -> Result<ProjectedMessage> {
+    activity_message_block(id, heading, text, order, MarkdownRole::Commentary, width, excerpts)
+}
+
+fn activity_message_block(
+    id: &BlockId,
+    heading: &BufferBlock,
+    text: &str,
+    order: usize,
+    role: MarkdownRole,
+    width: &WidthProfile,
+    excerpts: &super::source_excerpt::ExcerptCache,
+) -> Result<ProjectedMessage> {
+    let parent = heading.metadata.node.as_ref().context("activity heading has no node")?;
+    let indent = heading.metadata.layout.as_ref().map_or(2, |layout| layout.indent) + 2;
+    let mut projected = render_message(id, text, Some(role), indent, width, excerpts)?;
+    let block = &mut projected.block;
+    let layout = block.metadata.layout.get_or_insert(ContentLayout {
+        indent,
+        marker: None,
+        source_indent: 0,
+    });
+    layout.indent = indent;
+    if let Some(node) = &mut block.metadata.node {
+        node.parent = Some(parent.id.clone());
+        node.order = order;
+        block.metadata.content_node = Some(node.id.clone());
+    }
+    block.metadata.transcript_exchange.clone_from(&heading.metadata.transcript_exchange);
+    TranscriptRenderer::resolve_marker(block)?;
+    super::layout::materialize(block)?;
+    super::message::prepare(block, width)?;
+    Ok(projected)
+}
+
+/// Give a previously empty activity heading its first materialized child.
+pub(super) fn activity_heading_with_child(
+    previous: &BufferBlock,
+    child: &BufferBlock,
+) -> Result<BufferBlock> {
+    let mut heading = previous.clone();
+    let node = heading.metadata.node.as_ref().context("activity heading has no node")?;
+    heading.metadata.fold.push(FoldRange {
+        id: node.id.clone(),
+        start: TextPosition { row: 0, column: 0 },
+        end: BlockAnchor {
+            block: child.id.clone(),
+            position: TextPosition { row: child.text.row_count(), column: 0 },
+        },
+        closed: false,
+        heading_start: None,
+        collapsed_suffix: None,
+        collapse_children: false,
+        expand_children: false,
+        heading_marker: false,
+    });
+    TranscriptRenderer::fold_marker(&mut heading);
+    TranscriptRenderer::resolve_marker(&mut heading)?;
+    Ok(heading)
+}
+
+/// Render one admitted call in a retained Tools group.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn tool_append_blocks(
+    section: ConversationSection<'_>,
+    call: &crate::exchange::ThoughtCall<'_>,
+    owner: &str,
+    group: &str,
+    previous: &BufferBlock,
+    width: &WidthProfile,
+    now_ms: i64,
+    display: &mut crate::buffer::identity::DisplayRegistry,
+) -> Result<ProjectedToolAppend> {
+    let exchange = section.exchange;
+    let excerpts = super::source_excerpt::ExcerptCache::default();
+    let profile = heading_width(width, previous);
+    let mut renderer = TimelineRenderer {
+        excerpts: &excerpts,
+        workspace_error: None,
+        display: display.project(owner.to_owned()),
+        width: &profile,
+        margin: RenderMargin::default(),
+        now_ms,
+        block: Vec::new(),
+        prompt: Vec::new(),
+        action: HashMap::new(),
+        tool: HashMap::new(),
+        tool_groups: HashMap::new(),
+        exchange_headings: HashMap::new(),
+        message_tail: HashMap::new(),
+        response_tail: None,
+        checklist_tail: None,
+        activity_tail: None,
+        syntax: HashMap::new(),
+        leading_separator: false,
+        show_token_usage: true,
+        expansion: &HashMap::new(),
+        tool_limit: &HashMap::new(),
+    };
+    let instant = section.tool_clock().instant(now_ms);
+    let (id, _) = renderer.tool(call, None, group, exchange, instant)?;
+    let node_id = format!("{id}:tool");
+    let node = renderer.fold(0, &node_id, true, NodeKind::Tool);
+    node.lifecycle = NodeLifecycle::Live;
+    node.resolve(None);
+    let indent = previous.metadata.layout.as_ref().map_or(2, |layout| layout.indent);
+    let mut block = renderer
+        .block
+        .into_iter()
+        .map(|mut block| {
+            block.layout.indent += indent.saturating_sub(2);
+            let heading_rows = block.heading_rows;
+            let mut block = block.into_block();
+            TranscriptRenderer::prepare_event(&mut block, heading_rows);
+            block
+        })
+        .collect::<Vec<_>>();
+    super::nodes::link(&mut block);
+    let previous_node = previous.metadata.node.as_ref().context("tool predecessor has no node")?;
+    let node = block[0].metadata.node.as_mut().context("admitted tool has no node")?;
+    node.parent = previous_node.parent.clone();
+    node.order = previous_node.order + 1;
+    for block in &mut block {
+        block.metadata.transcript_exchange.clone_from(&previous.metadata.transcript_exchange);
+        TranscriptRenderer::resolve_marker(block)?;
+    }
+    let output = renderer.tool.remove(&id).context("admitted tool output was not retained")?;
+    Ok(ProjectedToolAppend { block, action: renderer.action, call: id, output })
+}
+
+/// Render the first ordinary call under a retained activity or commentary heading.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn first_tool_group(
+    section: ConversationSection<'_>,
+    placement: FirstToolGroup<'_, '_>,
+    owner: &str,
+    previous: &BufferBlock,
+    width: &WidthProfile,
+    now_ms: i64,
+    show_token_usage: bool,
+    display: &mut crate::buffer::identity::DisplayRegistry,
+) -> Result<Option<ProjectedToolGroup>> {
+    let mut profile = heading_width(width, previous);
+    let commentary = matches!(&placement, FirstToolGroup::Commentary(_));
+    let indent = previous.metadata.layout.as_ref().map_or(2, |layout| layout.indent);
+    if commentary {
+        profile.columns = profile.columns.saturating_sub(2).max(1);
+    }
+    let excerpts = super::source_excerpt::ExcerptCache::default();
+    let mut renderer = TimelineRenderer {
+        excerpts: &excerpts,
+        workspace_error: None,
+        display: display.project(owner.to_owned()),
+        width: &profile,
+        margin: RenderMargin::default(),
+        now_ms,
+        block: Vec::new(),
+        prompt: Vec::new(),
+        action: HashMap::new(),
+        tool: HashMap::new(),
+        tool_groups: HashMap::new(),
+        exchange_headings: HashMap::new(),
+        message_tail: HashMap::new(),
+        response_tail: None,
+        checklist_tail: None,
+        activity_tail: None,
+        syntax: HashMap::new(),
+        leading_separator: false,
+        show_token_usage,
+        expansion: &HashMap::new(),
+        tool_limit: &HashMap::new(),
+    };
+    match placement {
+        FirstToolGroup::EmptyActivity(node) => {
+            let mut content = section.content(&[node], true)?;
+            if !content.take_checks(section.turns().into_iter()).is_empty() {
+                return Ok(None);
+            }
+            let fold = renderer.begin_exchange_activity(section)?;
+            renderer.content(section, &HashMap::new(), 0, content, None)?;
+            renderer.finish_exchange_activity(section, fold);
+            renderer.offset_layout(0, indent.saturating_sub(2) / 2);
+        }
+        FirstToolGroup::Commentary(call) => {
+            renderer.tool_group(&crate::exchange::ThoughtGroup { call: vec![call], live: true, current: true }, section)?;
+            renderer.offset_layout(0, indent / 2);
+        }
+    }
+    let (Some((group_id, group)), Some((call, output))) =
+        (renderer.tool_groups.into_iter().next(), renderer.tool.into_iter().next())
+    else {
+        return Ok(None);
+    };
+    let section_id = section.id();
+    let heading = renderer.exchange_headings.remove(section_id.as_ref());
+    let mut block = renderer.block.into_iter().map(|block| {
+        let heading_rows = block.heading_rows;
+        let mut block = block.into_block();
+        TranscriptRenderer::prepare_event(&mut block, heading_rows);
+        block
+    }).collect::<Vec<_>>();
+    super::nodes::link(&mut block);
+    let previous_node = previous.metadata.node.as_ref().context("activity heading has no node")?;
+    let root = block[0].metadata.node.as_mut().context("first tool group has no activity node")?;
+    if commentary {
+        root.parent = Some(previous_node.id.clone());
+    } else {
+        root.parent.clone_from(&previous_node.parent);
+        root.order = previous_node.order;
+    }
+    for block in &mut block {
+        block.metadata.transcript_exchange.clone_from(&previous.metadata.transcript_exchange);
+        TranscriptRenderer::resolve_marker(block)?;
+        super::layout::materialize(block)?;
+        super::message::prepare(block, width)?;
+    }
+    if commentary {
+        let last = block.last().context("first commentary tool group is empty")?;
+        let mut heading = activity_heading_with_child(previous, last)?;
+        heading.metadata.node.as_mut().expect("checked thought node").lifecycle = NodeLifecycle::Live;
+        block.insert(0, heading);
+    }
+    Ok(Some(ProjectedToolGroup {
+        branch: ProjectedToolAppend { block, action: renderer.action, call, output },
+        group_id,
+        group,
+        heading,
+    }))
+}
+
+/// Render the last section's checklist without visiting its exchange siblings.
+pub(super) fn checklist_blocks(
+    section: ConversationSection<'_>,
+    order: usize,
+    width: &WidthProfile,
+) -> Result<Vec<BufferBlock>> {
+    let excerpts = super::source_excerpt::ExcerptCache::default();
+    let mut display = super::identity::DisplayRegistry::default();
+    let mut renderer = TimelineRenderer {
+        excerpts: &excerpts,
+        workspace_error: None,
+        display: display.project(section.exchange.id.clone()),
+        width,
+        margin: RenderMargin::default(),
+        now_ms: 0,
+        block: Vec::new(),
+        prompt: Vec::new(),
+        action: HashMap::new(),
+        tool: HashMap::new(),
+        tool_groups: HashMap::new(),
+        exchange_headings: HashMap::new(),
+        message_tail: HashMap::new(),
+        response_tail: None,
+        checklist_tail: None,
+        activity_tail: None,
+        syntax: HashMap::new(),
+        leading_separator: false,
+        show_token_usage: true,
+        expansion: &HashMap::new(),
+        tool_limit: &HashMap::new(),
+    };
+    renderer.provider_checklist(section)?;
+    let mut block = renderer.block.into_iter().map(|block| {
+        let heading_rows = block.heading_rows;
+        let mut block = block.into_block();
+        TranscriptRenderer::prepare_event(&mut block, heading_rows);
+        block
+    }).collect::<Vec<_>>();
+    super::nodes::link(&mut block);
+    if let Some(node) = block.first_mut().and_then(|root| root.metadata.node.as_mut()) {
+        node.order = order;
+    }
+    let section_id = section.id();
+    for block in &mut block {
+        block.metadata.transcript_exchange = Some(section_id.to_string());
+        TranscriptRenderer::resolve_marker(block)?;
+    }
+    Ok(block)
+}
+
+fn render_message(
+    id: &BlockId,
+    text: &str,
+    role: Option<MarkdownRole>,
+    indent: usize,
+    width: &WidthProfile,
+    excerpts: &super::source_excerpt::ExcerptCache,
+) -> Result<ProjectedMessage> {
+    let mut content_width = width.clone();
+    content_width.columns = content_width
+        .columns
+        .saturating_sub(indent.saturating_sub(2))
+        .max(1);
+    let mut display = crate::buffer::identity::DisplayRegistry::default();
+    let mut renderer = TimelineRenderer {
+        excerpts,
+        workspace_error: None,
+        display: display.project(id.0.clone()),
+        width: &content_width,
+        margin: RenderMargin::default(),
+        now_ms: 0,
+        block: Vec::new(),
+        prompt: Vec::new(),
+        action: HashMap::new(),
+        tool: HashMap::new(),
+        tool_groups: HashMap::new(),
+        exchange_headings: HashMap::new(),
+        message_tail: HashMap::new(),
+        response_tail: None,
+        checklist_tail: None,
+        activity_tail: None,
+        syntax: HashMap::new(),
+        leading_separator: false,
+        show_token_usage: true,
+        expansion: &HashMap::new(),
+        tool_limit: &HashMap::new(),
+    };
+    let block = if let Some(role) = role {
+        renderer.markdown_block(&id.0, text, role)?
+    } else {
+        TranscriptRenderer::new(&renderer.content_width())?.prompt(id.clone(), text)?
+    };
     Ok(ProjectedMessage {
+        message_tail: renderer.message_tail.remove(&block.id),
         block,
         action: renderer.action,
         syntax: renderer.syntax,
@@ -773,6 +1283,12 @@ pub(super) fn project_with_options(
         prompt: Vec::new(),
         action: HashMap::new(),
         tool: HashMap::new(),
+        tool_groups: HashMap::new(),
+        exchange_headings: HashMap::new(),
+        message_tail: HashMap::new(),
+        response_tail: None,
+        checklist_tail: None,
+        activity_tail: None,
         syntax: HashMap::new(),
         leading_separator: options.leading_separator,
         show_token_usage: options.show_token_usage,
@@ -807,10 +1323,36 @@ pub(super) fn project_with_options(
         })
         .collect();
     super::nodes::link(&mut blocks);
-    let exchange = entry.exchange_id();
+    let exchange = entry.exchange();
+    let response_tail = projection.response_tail.and_then(|section_id| {
+        let exchange = exchange?;
+        let turn_id = if exchange.has_follow_up() {
+            Some(exchange.turn.last()?.id().to_owned())
+        } else {
+            None
+        };
+        let order = blocks.iter().filter(|block| {
+            block.metadata.node.as_ref().is_some_and(|node| node.parent.is_none())
+        }).count();
+        Some(ResponseTail { section_id, turn_id, order })
+    });
+    let checklist_tail = projection.checklist_tail.map(|(section_id, after, position)| ChecklistTail {
+        section_id,
+        after,
+        order: blocks[..position].iter().filter(|block| {
+            block.metadata.node.as_ref().is_some_and(|node| node.parent.is_none())
+        }).count(),
+    });
+    let activity_tail = projection.activity_tail.map(|section_id| {
+        let parent = FoldId(format!("{section_id}:exchange"));
+        let next_order = blocks.iter().filter(|block| {
+            block.metadata.node.as_ref().is_some_and(|node| node.parent.as_ref() == Some(&parent))
+        }).count();
+        ActivityTail { section_id, next_order }
+    });
     for block in &mut blocks {
         if block.metadata.transcript_exchange.is_none() {
-            block.metadata.transcript_exchange.clone_from(&exchange);
+            block.metadata.transcript_exchange = exchange.map(|exchange| exchange.id.clone());
         }
         TranscriptRenderer::resolve_marker(block)?;
         super::layout::materialize(block)?;
@@ -831,6 +1373,12 @@ pub(super) fn project_with_options(
         action: projection.action,
         prompt: projection.prompt,
         tool: projection.tool,
+        tool_groups: projection.tool_groups,
+        exchange_headings: projection.exchange_headings,
+        message_tail: projection.message_tail,
+        response_tail,
+        checklist_tail,
+        activity_tail,
         syntax: projection.syntax,
     })
 }
@@ -899,7 +1447,7 @@ impl TimelineRenderer<'_> {
                     activity,
                     ..
                 } = status
-                    && WorkflowActivity::from(execution.phase) == *activity
+                    && WorkflowActivity::Implementing == *activity
                     && execution.has_comparison()
                 {
                     self.declaration_comparison(id, execution)?;
@@ -1017,7 +1565,6 @@ impl TimelineRenderer<'_> {
                     PlanLifecycleKind::Accepted => "Plan accepted",
                     PlanLifecycleKind::Cancelled => "Plan rejected",
                     PlanLifecycleKind::RevisionStopped => "Plan revision stopped",
-                    PlanLifecycleKind::DraftWithdrawn => "Plan draft changed after submission",
                 };
                 let question = matches!(
                     lifecycle.kind,
@@ -1043,11 +1590,6 @@ impl TimelineRenderer<'_> {
                     }
                 } else if question {
                     format!("▸ {label}")
-                } else if lifecycle.kind == PlanLifecycleKind::DraftWithdrawn {
-                    format!(
-                        "▸ {label} · revision {} withdrawn",
-                        lifecycle.model_revision
-                    )
                 } else {
                     format!("▸ {label}: {title} · revision {}", lifecycle.model_revision)
                 };
@@ -1113,7 +1655,7 @@ impl TimelineRenderer<'_> {
             }
             PlanEventContent::Execution { event: lifecycle } => {
                 let label = match lifecycle {
-                    PlanExecutionLifecycleEvent::Phase {
+                    PlanExecutionLifecycleEvent::Review {
                         title, revision, ..
                     } => format!("{title} · revision {revision}"),
                     PlanExecutionLifecycleEvent::Completed { title } => {
@@ -1165,40 +1707,15 @@ impl TimelineRenderer<'_> {
         depth: usize,
     ) -> Result<()> {
         use crate::agent::ObservedAgentState;
-        use forge_provider_api::agent::{AgentActiveState, AgentOutcome};
+        use forge_provider_api::agent::AgentOutcome;
         let description = agent.description();
-        let label = description
-            .nickname
-            .as_deref()
-            .filter(|label| !label.trim().is_empty())
-            .or_else(|| {
-                description
-                    .definition
-                    .as_deref()
-                    .filter(|label| !label.trim().is_empty())
-            })
-            .unwrap_or("child");
-        let state = match agent.state() {
-            ObservedAgentState::NotObserved => "observed",
-            ObservedAgentState::Active(AgentActiveState::Starting) => "starting",
-            ObservedAgentState::Active(AgentActiveState::Running) => "running",
-            ObservedAgentState::Active(AgentActiveState::Waiting) => "waiting",
-            ObservedAgentState::Finished(AgentOutcome::Completed) => "completed",
-            ObservedAgentState::Finished(AgentOutcome::Failed(_)) => "failed",
-            ObservedAgentState::Finished(AgentOutcome::Interrupted) => "cancelled",
-            ObservedAgentState::Finished(AgentOutcome::Closed) => "closed",
-        };
+        let state = observed_state_label(agent.state());
         let unavailable =
             agent.availability() == crate::agent::ObservedAgentAvailability::Unavailable;
         self.literal(
             id,
-            &format!(
-                "Native agent {label} · {}",
-                if unavailable {
-                    "observation unavailable"
-                } else {
-                    state
-                }
+            &observed_heading_text(
+                description, if unavailable { "observation unavailable" } else { state },
             ),
             None,
         )?;
@@ -1245,12 +1762,11 @@ impl TimelineRenderer<'_> {
     /// opens the child's own transcript, but never expand inline.
     fn agent_results(
         &mut self,
-        exchange: &Exchange,
+        section: ConversationSection<'_>,
         agents: &HashMap<&str, &TimelineEntry>,
     ) -> Result<()> {
-        let delegations = exchange
-            .node_list
-            .iter()
+        let exchange = section.exchange;
+        let delegations = section.nodes()
             .filter_map(|node| match node {
                 ExchangeNode::AgentReference { agent } => Some(agent),
                 _ => None,
@@ -1270,21 +1786,20 @@ impl TimelineRenderer<'_> {
         // its children, but the exchange runs on, so the children it cancelled are drawn at once.
         // A child cancelled before the stopped turn started, by a restart or by the user, is
         // already drawn, so the summary keeps it; withholding it emptied the summary mid-stop.
-        let stop_started_ms = (!exchange.is_finished()
+        let stop_started_ms = (!section.is_finished()
             && (exchange.cancellation_requested
                 || exchange.finalization_outcome()
                     == Some(crate::exchange::ExchangeOutcome::Cancelled)))
         .then(|| {
-            exchange
-                .turn
+            section.turns()
                 .last()
                 .map_or(i64::MIN, |turn| turn.started_at_ms())
         });
-        let identity = format!("{}:agents", exchange.id);
+        let identity = format!("{}:agents", section.id());
         self.agent_group(
             &identity,
             &delegations,
-            exchange.is_finished(),
+            section.is_finished(),
             stop_started_ms,
         )
     }
@@ -1557,15 +2072,16 @@ impl TimelineRenderer<'_> {
         agents: &HashMap<&str, &TimelineEntry>,
         depth: usize,
     ) -> Result<()> {
-        if !interaction.has_follow_up() {
-            return self.interaction_section(interaction, agents, depth);
-        }
-        for section in interaction.conversation_exchanges() {
+        let Some(sections) = interaction.conversation_sections() else {
+            return self.interaction_section(ConversationSection::whole(interaction), agents, depth);
+        };
+        for section in sections {
+            let id = section.id();
             let first = self.block.len();
-            self.interaction_section(&section, agents, depth)?;
+            self.interaction_section(section, agents, depth)?;
             for block in &mut self.block[first..] {
                 if block.metadata.transcript_exchange.is_none() {
-                    block.metadata.transcript_exchange = Some(section.id.clone());
+                    block.metadata.transcript_exchange = Some(id.to_string());
                 }
             }
         }
@@ -1574,77 +2090,70 @@ impl TimelineRenderer<'_> {
 
     fn interaction_section(
         &mut self,
-        interaction: &Exchange,
+        section: ConversationSection<'_>,
         agents: &HashMap<&str, &TimelineEntry>,
         depth: usize,
     ) -> Result<()> {
-        if interaction
-            .node_list
-            .iter()
-            .any(|node| matches!(node, ExchangeNode::AgentReference { .. }))
-            && interaction.turn.is_empty()
+        let interaction = section.exchange;
+        let id = section.id();
+        let turns = section.turns();
+        if section.nodes().any(|node| matches!(node, ExchangeNode::AgentReference { .. }))
+            && turns.is_empty()
         {
             self.content(
-                interaction,
+                section,
                 agents,
                 depth,
-                interaction.content(&interaction.node_list.iter().collect::<Vec<_>>(), true)?,
+                section.content(&section.nodes().collect::<Vec<_>>(), true)?,
                 None,
             )?;
-            return self.agent_results(interaction, agents);
+            return self.agent_results(section, agents);
         }
         if depth == 0 && self.leading_separator {
-            self.literal(&format!("{}:separator", interaction.id), "", None)?;
+            self.literal(&format!("{id}:separator"), "", None)?;
         }
-        let layout = super::layout::ExchangeLayout::new(interaction)?;
+        let layout = super::layout::ExchangeLayout::scoped(section)?;
         self.content_nodes(
-            interaction,
+            section,
             agents,
             depth,
             &layout.opening,
             Some(&layout.questions),
         )?;
-        if let crate::exchange::ExchangeOpening::User { content } = layout.prompt {
-            let id = format!("{}:prompt", interaction.id);
-            if let Some(group) = super::question::QuestionGroup::from_content(&id, content) {
-                self.question_group(&group, interaction, agents, depth)?;
+        if let Some(content) = section.user_opening() {
+            let prompt_id = format!("{id}:prompt");
+            if let Some(group) = super::question::QuestionGroup::from_content(&prompt_id, content) {
+                self.question_group(&group, section, agents, depth)?;
             } else {
                 let text = content.label();
                 if !text.is_empty() {
                     let mut prompt = TranscriptRenderer::new(&self.content_width())?
-                        .prompt(BlockId(id), &text)?;
-                    prompt.metadata.prompt_input_id = interaction.input_message_id.clone();
+                        .prompt(BlockId(prompt_id), &text)?;
+                    prompt.metadata.prompt_input_id = section.input_id().map(str::to_owned);
                     self.prompt.push(prompt.id.clone());
                     self.push(prompt)?;
                 }
             }
-        } else if let crate::exchange::ExchangeOpening::TaskStarted { start } = layout.prompt {
+        } else if let crate::exchange::ExchangeOpening::TaskStarted { start } = &interaction.opening {
             self.task_notice(
-                &format!("{}:start", interaction.id),
+                &format!("{id}:start"),
                 &start.heading(),
                 &interaction.prompt,
             )?;
-        } else if let crate::exchange::ExchangeOpening::TaskContinuation { reason } = layout.prompt
+        } else if let crate::exchange::ExchangeOpening::TaskContinuation { reason } = &interaction.opening
         {
             self.task_notice(
-                &format!("{}:origin", interaction.id),
+                &format!("{id}:origin"),
                 reason,
                 &interaction.prompt,
             )?;
         }
         // A task notice whose exchange settled with nothing beneath it stands alone: a heading
         // there would summarize no work, as a goal paused before its first answer shows.
-        if !(agents.is_empty() && interaction.is_settled_output_free_task_notice()) {
-            let heading = exchange_activity_heading(
-                interaction,
-                self.now_ms,
-                &self.content_width(),
-                self.show_token_usage,
-            )?;
-            self.push(heading)?;
-            let section = self.begin_section(2);
+        if !(agents.is_empty() && !section.is_split() && interaction.is_settled_output_free_task_notice()) {
+            let fold = self.begin_exchange_activity(section)?;
             self.content(
-                interaction,
+                section,
                 agents,
                 depth,
                 layout.thinking,
@@ -1657,71 +2166,76 @@ impl TimelineRenderer<'_> {
                 .filter_map(|entry| match entry {
                     TimelineEntry::ObservedAgent {
                         id, created_at_ms, ..
-                    } if interaction.id == interaction.execution_exchange_id() => {
+                    } if section.is_first() => {
                         Some(((*created_at_ms, id.as_str()), *entry))
                     }
                     _ => None,
                 })
                 .collect::<Vec<_>>();
             observed.sort_by_key(|(order, _)| *order);
+            if depth == 0 && section.is_last() && observed.is_empty()
+                && layout.questions.group.is_empty() && layout.questions.nested.is_empty()
+            {
+                self.activity_tail = Some(id.to_string());
+            }
             for (_, entry) in observed {
                 self.entry(entry, depth + 1)?;
             }
-            let exchange_start = section.start;
-            self.finish_section(
-                section,
-                &format!("{}:exchange", interaction.id),
-                interaction.is_finished(),
-            );
-            if let Some(node) = &mut self.block[exchange_start].metadata.node {
-                node.kind = NodeKind::Exchange;
-                node.lifecycle = if interaction.is_finished() {
-                    NodeLifecycle::Settled
-                } else {
-                    NodeLifecycle::Live
-                };
-            }
+            self.finish_exchange_activity(section, fold);
         }
         self.content_nodes(
-            interaction,
+            section,
             agents,
             depth,
             &layout.steering,
             Some(&layout.questions),
         )?;
-        self.provider_checklist(interaction)?;
-        self.host_file_changes(interaction)?;
-        self.agent_results(interaction, agents)?;
-        self.interaction_results(interaction, layout.checks)?;
+        let checklist_position = self.block.len();
+        let checklist_after = self.block.last().map(|block| block.id.clone());
+        self.provider_checklist(section)?;
+        let checklist_end = self.block.len();
+        self.host_file_change_records(section.host_file_changes())?;
+        self.agent_results(section, agents)?;
+        self.interaction_results(section, layout.checks)?;
         self.content_nodes(
-            interaction,
+            section,
             agents,
             depth,
             &layout.results,
             Some(&layout.questions),
         )?;
+        let response_position = self.block.len();
+        let vacant_response_tail = depth == 0
+            && section.is_last()
+            && layout.response.is_none()
+            && layout.questions.group.is_empty()
+            && layout.questions.nested.is_empty()
+            && (!section.is_split() || interaction.turn.last().is_some_and(|turn| {
+                turn.state() == crate::turn::TurnState::Running
+                    && turns.iter().all(|scoped| scoped.id() == turn.id())
+            }));
         if let Some((node, response)) = layout.response {
             self.markdown(node.id(), response.text(), MarkdownRole::Response)?;
         }
         // An execution's completion or failure concludes the exchange, so it follows the response.
         self.content_nodes(
-            interaction,
+            section,
             agents,
             depth,
             &layout.conclusion,
             Some(&layout.questions),
         )?;
-        for (index, record) in interaction.tool_timeout.iter().enumerate() {
+        for (index, record) in section.tool_timeouts().enumerate() {
             self.literal(
-                &format!("{}:tool-timeout:{index}", interaction.id),
+                &format!("{id}:tool-timeout:{index}"),
                 &super::tool_outcome::timeout_notice(interaction, record),
                 None,
             )?;
         }
-        for turn in &interaction.turn {
+        for turn in turns {
             for (index, error) in turn.errors().iter().enumerate() {
                 self.literal(
-                    &format!("{}:turn:{}:error:{index}", interaction.id, turn.id()),
+                    &format!("{id}:turn:{}:error:{index}", turn.id()),
                     &format!("Provider turn error: {error}"),
                     None,
                 )?;
@@ -1746,24 +2260,52 @@ impl TimelineRenderer<'_> {
                 };
                 if let Some(notice) = notice {
                     self.literal(
-                        &format!("{}:turn:{}:stop-reason", interaction.id, turn.id()),
+                        &format!("{id}:turn:{}:stop-reason", turn.id()),
                         notice,
                         None,
                     )?;
                 }
             }
         }
+        if depth == 0 && section.is_last() && checklist_end == self.block.len()
+            && let Some(after) = checklist_after
+        {
+            self.checklist_tail = Some((id.to_string(), after, checklist_position));
+        }
+        if vacant_response_tail && response_position == self.block.len() {
+            self.response_tail = Some(id.into_owned());
+        }
         Ok(())
+    }
+
+    fn begin_exchange_activity(&mut self, section: ConversationSection<'_>) -> Result<Section> {
+        let id = section.id();
+        let facts = ExchangeHeading::for_section(section);
+        let heading = facts.render(
+            ExchangeHeadingFrame::for_section(section, &id),
+            self.now_ms,
+            &self.content_width(),
+            self.show_token_usage,
+        )?;
+        self.exchange_headings.insert(id.to_string(), facts);
+        self.push(heading)?;
+        Ok(self.begin_section(2))
+    }
+
+    fn finish_exchange_activity(&mut self, section: ConversationSection<'_>, fold: Section) {
+        let node = self.finish_section(fold, &format!("{}:exchange", section.id()), section.is_finished());
+        node.kind = NodeKind::Exchange;
+        node.lifecycle = if section.is_finished() { NodeLifecycle::Settled } else { NodeLifecycle::Live };
     }
 
     /// Project the exchange's file changes and the check runs of its first turn.
     fn interaction_results(
         &mut self,
-        interaction: &Exchange,
+        section: ConversationSection<'_>,
         checks: Vec<&crate::checks::CheckRun>,
     ) -> Result<()> {
-        let identity = format!("{}:results", interaction.id);
-        self.workspace_changes(&format!("{identity}:changes"), interaction)?;
+        let identity = format!("{}:results", section.id());
+        self.workspace_changes(&format!("{identity}:changes"), section)?;
         self.check_group(&identity, checks.into_iter())
     }
 
@@ -2054,7 +2596,7 @@ impl TimelineRenderer<'_> {
 
     fn content<'exchange>(
         &mut self,
-        interaction: &'exchange Exchange,
+        section: ConversationSection<'exchange>,
         agents: &HashMap<&str, &TimelineEntry>,
         depth: usize,
         content: crate::exchange::ExchangeContentView<'exchange>,
@@ -2063,10 +2605,10 @@ impl TimelineRenderer<'_> {
         for part in &content.part {
             match part {
                 crate::exchange::EntryPart::Event(nodes) => {
-                    self.content_nodes(interaction, agents, depth, nodes, questions)?;
+                    self.content_nodes(section, agents, depth, nodes, questions)?;
                 }
                 crate::exchange::EntryPart::Commentary(index) => {
-                    self.commentary(interaction, &content.commentary[*index])?;
+                    self.commentary(section, &content.commentary[*index])?;
                 }
             }
         }
@@ -2076,7 +2618,7 @@ impl TimelineRenderer<'_> {
     /// Keep active commentary open so the latest tool heading remains visible.
     fn commentary<'exchange>(
         &mut self,
-        interaction: &'exchange Exchange,
+        interaction: ConversationSection<'exchange>,
         thought: &crate::exchange::CommentaryView<'exchange>,
     ) -> Result<()> {
         let section = if let Some(message) = thought.message {
@@ -2093,10 +2635,15 @@ impl TimelineRenderer<'_> {
             None
         };
         self.tool_group(&thought.tools, interaction)?;
-        self.approval_timeouts(&thought.tools, interaction)?;
+        self.approval_timeouts(&thought.tools, interaction.exchange)?;
         if let Some(first) = thought.writes.call.first() {
             let calls = thought.writes.call.iter().collect::<Vec<_>>();
-            self.file_change_group(first.id, &calls, interaction)?;
+            let tail = self.file_change_group(first.id, &calls, interaction)?;
+            if thought.writes.current
+                && let Some(heading) = self.exchange_headings.get_mut(interaction.id().as_ref())
+            {
+                heading.current_file_change = tail;
+            }
         }
         self.check_group(
             &format!("{}:results", thought.id),
@@ -2104,6 +2651,9 @@ impl TimelineRenderer<'_> {
         )?;
         if let Some(section) = section {
             let live = thought.tools.live || thought.writes.live;
+            if live && let Some(heading) = self.exchange_headings.get_mut(interaction.id().as_ref()) {
+                heading.clock_sensitive_fold = true;
+            }
             let node = self.finish_section(section, &thought.id, !live);
             node.kind = NodeKind::Thought;
             node.lifecycle = if live {
@@ -2186,27 +2736,28 @@ Action",
     fn tool_group(
         &mut self,
         group: &crate::exchange::ThoughtGroup<'_>,
-        exchange: &Exchange,
+        section: ConversationSection<'_>,
     ) -> Result<()> {
         let Some(first) = group.call.first() else {
             return Ok(());
         };
         let start = self.block.len();
         let settled = !group.live;
+        if group.live && let Some(heading) = self.exchange_headings.get_mut(section.id().as_ref()) {
+            heading.clock_sensitive_fold = true;
+        }
         let lifecycle = if settled {
             NodeLifecycle::Settled
         } else {
             NodeLifecycle::Live
         };
         let group_id = format!("{}:tools", first.id);
-        let label = tool_group_label(
-            group.call.iter().map(|call| call.tool),
-            exchange.tool_instant(self.now_ms),
-        );
-        self.literal(&group_id, &label, None)?;
+        let summary = ToolGroupSummary::new(group);
+        let instant = section.tool_clock().instant(self.now_ms);
+        self.literal(&group_id, &summary.label(instant), None)?;
         for call in &group.call {
             let tool_start = self.block.len();
-            let (call_id, more) = self.tool(call, None, &group_id, exchange)?;
+            let (call_id, more) = self.tool(call, None, &group_id, section.exchange, instant)?;
             let node_id = format!("{call_id}:tool");
             let expansion = self.expansion.get(&node_id).copied();
             let node = self.fold(tool_start, &node_id, true, NodeKind::Tool);
@@ -2224,20 +2775,22 @@ Action",
         let node = self.fold(start, &group_id, true, NodeKind::ToolGroup);
         node.lifecycle = lifecycle;
         node.resolve(expansion);
+        self.tool_groups.insert(group_id, summary);
         Ok(())
     }
 
     fn content_nodes<'exchange>(
         &mut self,
-        interaction: &'exchange Exchange,
+        section: ConversationSection<'exchange>,
         agents: &HashMap<&str, &TimelineEntry>,
         depth: usize,
         visible: &[&'exchange ExchangeNode],
         questions: Option<&super::question::QuestionHistory<'exchange>>,
     ) -> Result<()> {
+        let interaction = section.exchange;
         for (position, node) in visible.iter().enumerate() {
             if let Some(group) = questions.and_then(|history| history.group.get(node.id())) {
-                self.question_group(group, interaction, agents, depth)?;
+                self.question_group(group, section, agents, depth)?;
                 continue;
             }
             match node {
@@ -2274,18 +2827,14 @@ Action",
                 ExchangeNode::Compaction { id, compaction } => self.compaction(
                     id,
                     compaction,
-                    compaction_restarted(interaction, compaction),
+                    compaction_restarted(section, compaction),
                 )?,
                 ExchangeNode::TurnContent {
-                    turn_id,
-                    item: crate::turn::TurnItem::Message { id },
+                    item: crate::turn::TurnItem::Message { .. },
                     ..
                 } => {
                     let message = interaction
-                        .turn
-                        .iter()
-                        .find(|turn| turn.id() == turn_id)
-                        .and_then(|turn| turn.messages().iter().find(|message| message.id() == id))
+                        .message_for_node(node)
                         .context("response references a missing provider message")?;
                     if message.kind() == crate::turn::MessageKind::User {
                         self.native_user_message(node.id(), message.text())?;
@@ -2312,7 +2861,7 @@ Action",
                 }
                 ExchangeNode::ExchangeInput { prompt } => {
                     if matches!(prompt.intent, crate::exchange::InputIntent::Clarification | crate::exchange::InputIntent::Answer)
-                        && interaction.node_list.iter().any(|node| matches!(node,
+                        && section.nodes().any(|node| matches!(node,
                             ExchangeNode::PlanEvent { event } if matches!(&event.content,
                                 crate::plan::PlanEventContent::Lifecycle { lifecycle, .. }
                                 if lifecycle.kind == crate::plan::PlanLifecycleKind::QuestionAnswered
@@ -2467,7 +3016,7 @@ Action",
                     self.finish_section(section, id, true);
                 }
                 ExchangeNode::VerificationResult { id, result } => {
-                    self.verification_result(&interaction.id, id, result)?;
+                    self.verification_result(&section.id(), id, result)?;
                 }
                 ExchangeNode::ArtifactChange { change } => {
                     if let Some(declaration) = &change.declaration {
@@ -2485,6 +3034,9 @@ Action",
                         } else {
                             None
                         };
+                        if let Some(reason) = &declaration.reason {
+                            self.literal(&format!("{}:reason", change.id), reason, None)?;
+                        }
                         self.diff(
                             &change.id,
                             if revision_request {
@@ -2751,7 +3303,7 @@ Action",
     fn question_group(
         &mut self,
         group: &super::question::QuestionGroup<'_>,
-        exchange: &Exchange,
+        exchange: ConversationSection<'_>,
         agents: &HashMap<&str, &TimelineEntry>,
         depth: usize,
     ) -> Result<()> {
@@ -2899,7 +3451,7 @@ Action",
     fn clarification(
         &mut self,
         clarification: &super::question::Clarification<'_>,
-        exchange: &Exchange,
+        exchange: ConversationSection<'_>,
         agents: &HashMap<&str, &TimelineEntry>,
         depth: usize,
         closed: bool,
@@ -2923,9 +3475,9 @@ Action",
         Ok(())
     }
 
-    fn workspace_changes(&mut self, identity: &str, exchange: &Exchange) -> Result<()> {
+    fn workspace_changes(&mut self, identity: &str, section: ConversationSection<'_>) -> Result<()> {
         use crate::exchange::ExchangeChangeResult;
-        match exchange.change_result() {
+        match section.change_result() {
             ExchangeChangeResult::NotStarted | ExchangeChangeResult::Delegated => Ok(()),
             ExchangeChangeResult::Captured(comparison) => {
                 self.workspace_comparison(identity, comparison, "")
@@ -2949,25 +3501,20 @@ Action",
         }
     }
 
-    /// Render committed host mutations independently of provider-native final snapshots.
-    fn host_file_changes(&mut self, exchange: &Exchange) -> Result<()> {
-        self.host_file_change_records(&exchange.host_file_changes)
-    }
-
     /// Show the retained provider checklist as reported progress, never as Harness lifecycle.
     ///
     /// The exchange owns the canonical tracker snapshot, so a refresh rebuilds the same block
     /// identities from it. Superseded entries stay in the snapshot and appear only as a count,
     /// and a missing or empty checklist adds no section rather than implying finished work.
-    fn provider_checklist(&mut self, exchange: &Exchange) -> Result<()> {
+    fn provider_checklist(&mut self, exchange: ConversationSection<'_>) -> Result<()> {
         use crate::provider::ChecklistStatus;
-        let Some(checklist) = &exchange.checklist else {
+        let Some(checklist) = exchange.exchange.checklist.as_ref().filter(|_| exchange.is_last()) else {
             return Ok(());
         };
         if checklist.current.is_empty() {
             return Ok(());
         }
-        let identity = format!("{}:provider-checklist", exchange.id);
+        let identity = format!("{}:provider-checklist", exchange.id());
         let completed = checklist
             .current
             .iter()
@@ -2977,9 +3524,7 @@ Action",
             "Provider-reported checklist · {completed}/{} completed",
             checklist.current.len()
         );
-        if let Some(name) = checklist.name.as_deref().map(str::trim)
-            && !name.is_empty()
-        {
+        if let Some(name) = checklist.heading_name() {
             heading = format!("{heading} · {name}");
         }
         if !checklist.superseded.is_empty() {
@@ -3010,9 +3555,9 @@ Action",
     }
 
     /// Keep each committed host callback's diff stable before and after native transcript admission.
-    fn host_file_change_records(
+    fn host_file_change_records<'exchange>(
         &mut self,
-        effects: &[crate::tools::lsp::HostFileChange],
+        effects: impl IntoIterator<Item = &'exchange crate::tools::lsp::HostFileChange>,
     ) -> Result<()> {
         for effect in effects {
             let Some(diff) = crate::exchange::ProviderDiffBuilder::build_changes(&effect.changes)
@@ -3088,8 +3633,8 @@ Action",
         &mut self,
         id: &str,
         calls: &[&crate::exchange::ThoughtCall<'_>],
-        exchange: &Exchange,
-    ) -> Result<()> {
+        section: ConversationSection<'_>,
+    ) -> Result<Option<FileChangeTail>> {
         use crate::turn::ToolState;
         let identity = format!("{id}:changes");
         let running = calls
@@ -3108,15 +3653,7 @@ Action",
                     && (call.tool.failed || call.tool.state() != ToolState::Completed)
             })
             .count();
-        let mut label = format!(
-            "▸ Edits · {} {}",
-            calls.len(),
-            if calls.len() == 1 {
-                "operation"
-            } else {
-                "operations"
-            }
-        );
+        let mut label = file_change_group_label(calls.len());
         if running > 0 {
             label.push_str(&format!(" · {running} running"));
         }
@@ -3127,23 +3664,51 @@ Action",
             label.push_str(&format!(" · {unsuccessful} unsuccessful"));
         }
         self.literal(&identity, &label, None)?;
-        let section = self.begin_section(2);
+        let fold = self.begin_section(2);
+        let instant = section.tool_clock().instant(self.now_ms);
+        let mut stable_prefix = true;
+        let mut tail = None;
         for call in calls {
-            if exchange.output_store.is_some()
+            let start = self.block.len();
+            let operation = BlockId(format!("{}:operation:changes", call.id));
+            if call.tool.state() == ToolState::Running
+                && let Some(heading) = self.exchange_headings.get_mut(section.id().as_ref())
+            {
+                heading.record_file_change_timing(&operation, call.tool);
+            }
+            if section.exchange.output_store.is_some()
                 && call.tool.state() != ToolState::Running
                 && (call.tool.failed
                     || call.tool.state() != ToolState::Completed
                     || call.tool.change.file.is_empty())
             {
                 let tool_start = self.block.len();
-                let (call_id, _) = self.tool(call, Some(&identity), &identity, exchange)?;
+                let (call_id, _) = self.tool(
+                    call,
+                    Some(&identity),
+                    &identity,
+                    section.exchange,
+                    instant,
+                )?;
                 self.fold(tool_start, &format!("{call_id}:tool"), true, NodeKind::Tool);
             } else {
                 self.file_change(&format!("{}:operation", call.id), call.tool)?;
             }
+            if stable_prefix && call.tool.state() == ToolState::Running {
+                tail = Some(FileChangeTail {
+                    anchor: operation,
+                    order: calls.len() - 1,
+                });
+            } else {
+                tail = None;
+            }
+            stable_prefix &= call.tool.state() == ToolState::Completed
+                && !call.tool.failed
+                && self.block.get(start).and_then(|block| block.metadata.node.as_ref())
+                    .is_some_and(|node| node.kind == NodeKind::Changes);
         }
-        self.finish_section(section, &identity, true).kind = NodeKind::Changes;
-        Ok(())
+        self.finish_section(fold, &identity, true).kind = NodeKind::Changes;
+        Ok(tail)
     }
 
     fn file_change(&mut self, id: &str, tool: &crate::exchange::ToolCall) -> Result<()> {
@@ -3154,17 +3719,7 @@ Action",
             return self.diff(&identity, "Changed", &diff, "", None, None);
         }
         let label = match tool.state() {
-            ToolState::Running => {
-                let count = tool.change.file.len();
-                if count == 0 {
-                    "Changing files".into()
-                } else {
-                    format!(
-                        "Changing {count} {}",
-                        if count == 1 { "file" } else { "files" }
-                    )
-                }
-            }
+            ToolState::Running => changing_files_label(tool),
             ToolState::Completed if !tool.failed => "Changed files · details unavailable".into(),
             ToolState::Completed | ToolState::Failed => "File changes failed".into(),
             ToolState::Cancelled => "File changes cancelled".into(),
@@ -3255,6 +3810,7 @@ Action",
         scope: Option<&str>,
         group: &str,
         exchange: &Exchange,
+        instant: crate::turn::ToolInstant,
     ) -> Result<(super::identity::DisplayId, bool)> {
         let interaction = call.turn.id();
         let tool = call.tool;
@@ -3289,9 +3845,9 @@ Action",
                 &tool.id,
             )
         } else {
-            ToolOutputView::new(call_id, &tool.output)
+            ToolOutputView::from_stream(call_id, tool.output.clone())
         };
-        output.heading(tool, exchange.tool_instant(self.now_ms));
+        output.heading(tool, instant);
         // A denial already shows its reason as the body; any other unsuccessful end keeps its
         // output and states how the call ended beneath it. The provider reports a call its
         // deadline stopped as interrupted; Harness knows it failed.
@@ -3308,7 +3864,7 @@ Action",
         let expanded = !group.is_empty() && choice == Some(true);
         let mut heading = crate::buffer::transcript::ToolHeading::of(
             tool,
-            exchange.tool_instant(self.now_ms),
+            instant,
             expanded,
         );
         if let Some(state) = output.heading_state() {
@@ -3452,6 +4008,43 @@ Action",
                     priority: 200,
                 }),
         );
+        let identity_response = matches!(role, MarkdownRole::Response)
+            && super::message::reference_source_is_identity(text);
+        let reference = rendered.reference_tail.take().filter(|_| identity_response);
+        let table = rendered.table_tail.take().filter(|_| identity_response && !metadata.target.is_empty());
+        let source = rendered.source_tail.filter(|_| {
+            identity_response && rendered.linked_fence.is_empty() && rendered.code.is_empty()
+        });
+        let inline_prose = rendered.inline_prose_tail.filter(|_| {
+            identity_response && rendered.linked_fence.is_empty() && rendered.code.is_empty()
+        });
+        let plain_suffix_start = rendered.paragraph_tail.as_ref().filter(|paragraph| {
+            let boundary = TextPosition { row: paragraph.row, column: 0 };
+            identity_response
+                && reference.is_none()
+                && table.is_none()
+                && !metadata.target.is_empty()
+                && metadata.target.iter().all(|target| target.range.end <= boundary)
+                && metadata.decoration.iter().all(|span| span.range.end <= boundary)
+                && rendered.linked_fence.is_empty()
+                && rendered.code.is_empty()
+        }).map(|paragraph| paragraph.byte);
+        if matches!(role, MarkdownRole::Response | MarkdownRole::Commentary | MarkdownRole::Message)
+            && (metadata.target.is_empty() || reference.is_some() || table.is_some() || source.is_some()
+                || inline_prose.is_some() || plain_suffix_start.is_some())
+            && let Some(tail) = super::message::MessageTail::record(
+                text,
+                !matches!(role, MarkdownRole::Message),
+                rendered.tail_fence_start,
+                reference,
+                table,
+                plain_suffix_start,
+                source,
+                inline_prose,
+            )
+        {
+            self.message_tail.insert(rendered.block.id.clone(), tail);
+        }
         if comment {
             rendered.block.metadata.layout = Some(ContentLayout {
                 indent: 4,
@@ -3614,6 +4207,52 @@ Action",
     }
 }
 
+/// Get the prior and next heading when the child body and fold defaults stay compatible.
+pub(crate) fn observed_heading_text_change(
+    previous: &crate::agent::ObservedAgentHead,
+    head: &crate::agent::ObservedAgentHead,
+) -> Option<(String, String)> {
+    use crate::agent::{ObservedAgentAvailability, ObservedAgentState};
+
+    if previous.availability() != ObservedAgentAvailability::Available
+        || head.availability() != ObservedAgentAvailability::Available
+        || matches!(previous.state(), ObservedAgentState::Finished(_))
+        || matches!(head.state(), ObservedAgentState::Finished(_))
+        || previous.description().task != head.description().task
+    {
+        return None;
+    }
+    Some((
+        observed_heading_text(previous.description(), observed_state_label(previous.state())),
+        observed_heading_text(head.description(), observed_state_label(head.state())),
+    ))
+}
+
+fn observed_heading_text(description: &forge_provider_api::agent::AgentDescription, state: &str) -> String {
+    let label = [&description.nickname, &description.definition]
+        .into_iter()
+        .filter_map(|label| label.as_deref())
+        .find(|label| !label.trim().is_empty())
+        .unwrap_or("child");
+    format!("Native agent {label} · {state}")
+}
+
+fn observed_state_label(state: crate::agent::ObservedAgentState) -> &'static str {
+    use crate::agent::ObservedAgentState;
+    use forge_provider_api::agent::{AgentActiveState, AgentOutcome};
+
+    match state {
+        ObservedAgentState::NotObserved => "observed",
+        ObservedAgentState::Active(AgentActiveState::Starting) => "starting",
+        ObservedAgentState::Active(AgentActiveState::Running) => "running",
+        ObservedAgentState::Active(AgentActiveState::Waiting) => "waiting",
+        ObservedAgentState::Finished(AgentOutcome::Completed) => "completed",
+        ObservedAgentState::Finished(AgentOutcome::Failed(_)) => "failed",
+        ObservedAgentState::Finished(AgentOutcome::Interrupted) => "cancelled",
+        ObservedAgentState::Finished(AgentOutcome::Closed) => "closed",
+    }
+}
+
 /// A delegation resolved to its child agent, the exchange it delegated, and the child's own
 /// delegated children.
 struct DelegatedAgent<'source> {
@@ -3752,7 +4391,7 @@ fn session_event_text(event: &SessionEventKind) -> String {
             let label = match outcome.kind {
                 crate::task::TaskKind::Goal => "Goal",
                 crate::task::TaskKind::Plan => "Plan",
-                crate::task::TaskKind::Execute => "Execution",
+                crate::task::TaskKind::Implement => "Execution",
             };
             let state = match outcome.state {
                 crate::task::TaskOutcomeState::Complete => "completed",
@@ -3813,12 +4452,12 @@ fn history_prefix(disposition: crate::exchange::HistoryDisposition) -> &'static 
 ///
 /// `/compact` during a turn records the attempt inside the exchange it stopped; every turn that
 /// started after the compaction began is the replay on the compacted context.
-fn compaction_restarted(exchange: &Exchange, compaction: &crate::provider::Compaction) -> bool {
+fn compaction_restarted(exchange: ConversationSection<'_>, compaction: &crate::provider::Compaction) -> bool {
     compaction.manual
         && compaction.state == crate::provider::CompactionState::Completed
         && compaction.started_at_ms.is_some_and(|started_at_ms| {
             exchange
-                .turn
+                .turns()
                 .iter()
                 .any(|turn| turn.started_at_ms() >= started_at_ms)
         })
@@ -3841,17 +4480,274 @@ fn finalization_label(outcome: Option<crate::exchange::ExchangeOutcome>) -> &'st
     }
 }
 
-fn exchange_activity_label(interaction: &Exchange, now_ms: i64) -> String {
-    let complete = interaction.is_finished();
-    let status = interaction.activity();
+/// Retain edit counts and the timing facts of a rendered follow-up section.
+pub(super) struct FileChangeTail {
+    pub(super) anchor: BlockId,
+    pub(super) order: usize,
+}
+
+pub(super) struct ExchangeHeading {
+    activity: &'static str,
+    compaction: Option<(i64, Option<i64>)>,
+    changes: forge_diff::patch::PatchStats,
+    clock_sensitive_fold: bool,
+    pub(super) current_file_change: Option<FileChangeTail>,
+    file_change_timing: HashMap<BlockId, (crate::exchange::ToolCounter, Option<crate::exchange::tool_duration::ToolInterval>)>,
+    follow_up_tools: Option<(
+        crate::exchange::ToolCounter,
+        crate::exchange::tool_duration::ToolDurationIndex,
+    )>,
+}
+
+struct ExchangeHeadingFrame<'source> {
+    exchange: &'source Exchange,
+    id: &'source str,
+    clock: ToolClock,
+    finished: bool,
+    finalization_error: Option<&'source str>,
+}
+
+impl<'source> ExchangeHeadingFrame<'source> {
+    fn for_section(section: ConversationSection<'source>, id: &'source str) -> Self {
+        Self {
+            exchange: section.exchange,
+            id,
+            clock: section.tool_clock(),
+            finished: section.is_finished(),
+            finalization_error: section.finalization_error(),
+        }
+    }
+}
+
+impl ExchangeHeading {
+    #[cfg(test)]
+    fn new(exchange: &Exchange) -> Self {
+        Self::for_section(ConversationSection::whole(exchange))
+    }
+
+    fn for_section(section: ConversationSection<'_>) -> Self {
+        let (activity, compaction) = exchange_activity_kind(section);
+        let follow_up_tools = section.is_split().then(|| {
+            let mut counter = crate::exchange::ToolCounter::default();
+            let mut intervals = crate::exchange::tool_duration::ToolDurationIndex::default();
+            for (_, tool) in section.tools() {
+                counter.add(crate::exchange::ToolCounter::contribution(tool));
+                intervals.replace(None, crate::exchange::tool_duration::ToolInterval::of(tool));
+            }
+            (counter, intervals)
+        }).or_else(|| {
+            let exchange = section.exchange;
+            (exchange.id != exchange.execution_exchange_id())
+                .then(|| (exchange.tool_counter, exchange.tool_duration_index().clone()))
+        });
+        Self {
+            activity,
+            compaction,
+            changes: crate::exchange::ProviderChangeIndex::workspace_stats(section),
+            clock_sensitive_fold: false,
+            current_file_change: None,
+            file_change_timing: HashMap::new(),
+            follow_up_tools,
+        }
+    }
+
+    fn clock_elapsed(&self, clock: &ToolClock, now_ms: i64) -> Option<u64> {
+        match self.compaction {
+            Some((start, None)) => Some(now_ms.saturating_sub(start).max(0) as u64),
+            Some((_, Some(_))) => None,
+            None => clock.clock.started_at_ms().map(|_| clock.elapsed(now_ms)),
+        }
+    }
+
+    fn tool_duration(
+        &self,
+        frame: &ExchangeHeadingFrame<'_>,
+        instant: crate::turn::ToolInstant,
+    ) -> Option<u64> {
+        self.follow_up_tools.as_ref().map_or_else(
+            || frame.exchange.tool_duration_index().elapsed(instant),
+            |(_, intervals)| intervals.elapsed(instant),
+        )
+    }
+
+    fn tool_counter(&self, exchange: &Exchange) -> crate::exchange::ToolCounter {
+        self.follow_up_tools
+            .as_ref()
+            .map_or(exchange.tool_counter, |(counter, _)| *counter)
+    }
+
+    fn render(
+        &self,
+        frame: ExchangeHeadingFrame<'_>,
+        now_ms: i64,
+        width: &WidthProfile,
+        show_token_usage: bool,
+    ) -> Result<BufferBlock> {
+        render_exchange_activity_heading(self, frame, now_ms, width, show_token_usage)
+    }
+
+    /// Refresh this heading using its section clock and cached facts.
+    pub(super) fn refresh(
+        &self,
+        section: ConversationSection<'_>,
+        previous: &BufferBlock,
+        width: &WidthProfile,
+        now_ms: i64,
+        show_token_usage: bool,
+    ) -> Result<BufferBlock> {
+        self.refresh_frame(
+            ExchangeHeadingFrame::for_section(section, &section.id()),
+            previous,
+            width,
+            now_ms,
+            show_token_usage,
+        )
+    }
+
+    /// Add or revise the cached tool contribution for a split section.
+    pub(super) fn update_tool(
+        &mut self,
+        before: Option<&crate::turn::ToolCall>,
+        after: &crate::turn::ToolCall,
+    ) {
+        use crate::exchange::{ToolCounter, tool_duration::ToolInterval};
+        if let Some((counter, intervals)) = &mut self.follow_up_tools {
+            counter.replace(
+                before.map(ToolCounter::contribution).unwrap_or_default(),
+                ToolCounter::contribution(after),
+            );
+            intervals.replace(before.and_then(ToolInterval::of), ToolInterval::of(after));
+        }
+    }
+
+    /// Include the first live tool under a retained commentary fold.
+    pub(super) fn attach_live_tool(&mut self, tool: &crate::turn::ToolCall) {
+        self.clock_sensitive_fold = true;
+        self.update_tool(None, tool);
+    }
+
+    /// A newly current commentary can leave earlier folds alone when none depends on current activity.
+    pub(super) fn has_clock_sensitive_fold(&self) -> bool {
+        self.clock_sensitive_fold
+    }
+
+    pub(super) fn settle_current_activity(&mut self) {
+        self.clock_sensitive_fold = false;
+    }
+
+    pub(super) fn refresh_file_change(
+        &mut self,
+        section: ConversationSection<'_>,
+        previous: &BufferBlock,
+        width: &WidthProfile,
+        now_ms: i64,
+        show_token_usage: bool,
+    ) -> Result<BufferBlock> {
+        self.changes = crate::exchange::ProviderChangeIndex::workspace_stats(section);
+        self.refresh(section, previous, width, now_ms, show_token_usage)
+    }
+
+    fn record_file_change_timing(&mut self, anchor: &BlockId, tool: &crate::turn::ToolCall) {
+        if self.follow_up_tools.is_some() {
+            self.file_change_timing.insert(anchor.clone(), (
+                crate::exchange::ToolCounter::contribution(tool),
+                crate::exchange::tool_duration::ToolInterval::of(tool),
+            ));
+        }
+    }
+
+    /// Refresh the scoped time and count contribution without visiting the section's other tools.
+    pub(super) fn update_file_change_timing(&mut self, anchor: &BlockId, tool: &crate::turn::ToolCall) -> bool {
+        let Some((counter, intervals)) = &mut self.follow_up_tools else { return true };
+        let Some((previous, interval)) = self.file_change_timing.remove(anchor) else { return false };
+        let next = crate::exchange::ToolCounter::contribution(tool);
+        let next_interval = crate::exchange::tool_duration::ToolInterval::of(tool);
+        counter.replace(previous, next);
+        intervals.replace(interval, next_interval);
+        if tool.state() == crate::turn::ToolState::Running {
+            self.file_change_timing.insert(anchor.clone(), (next, next_interval));
+        }
+        true
+    }
+
+    /// Change the activity label while retaining the presentation's heading facts.
+    pub(super) fn refresh_activity(
+        &mut self,
+        section: ConversationSection<'_>,
+        previous: &BufferBlock,
+        width: &WidthProfile,
+        now_ms: i64,
+        show_token_usage: bool,
+    ) -> Result<BufferBlock> {
+        (self.activity, self.compaction) = exchange_activity_kind(section);
+        self.refresh(section, previous, width, now_ms, show_token_usage)
+    }
+
+    pub(super) fn refresh_after_pause(
+        &mut self,
+        exchange: &Exchange,
+        previous: &BufferBlock,
+        width: &WidthProfile,
+        now_ms: i64,
+        show_token_usage: bool,
+    ) -> Result<Option<BufferBlock>> {
+        if self.clock_sensitive_fold
+            || exchange.tool_counter.running != 0
+            || exchange.has_follow_up()
+        {
+            return Ok(None);
+        }
+        self.refresh_activity(ConversationSection::whole(exchange), previous, width, now_ms, show_token_usage)
+            .map(Some)
+    }
+
+    fn refresh_frame(
+        &self,
+        frame: ExchangeHeadingFrame<'_>,
+        previous: &BufferBlock,
+        width: &WidthProfile,
+        now_ms: i64,
+        show_token_usage: bool,
+    ) -> Result<BufferBlock> {
+        let mut block = self.render(
+            frame,
+            now_ms,
+            &heading_width(width, previous),
+            show_token_usage,
+        )?;
+        let decoration = std::mem::take(&mut block.metadata.decoration);
+        block.metadata = previous.metadata.clone();
+        block.metadata.decoration = decoration;
+        TranscriptRenderer::resolve_marker(&mut block)?;
+        Ok(block)
+    }
+}
+
+fn file_change_group_label(count: usize) -> String {
+    format!("▸ Edits · {count} {}", if count == 1 { "operation" } else { "operations" })
+}
+
+fn changing_files_label(tool: &crate::turn::ToolCall) -> String {
+    let count = tool.change.file.len();
+    if count == 0 {
+        "Changing files".into()
+    } else {
+        format!("Changing {count} {}", if count == 1 { "file" } else { "files" })
+    }
+}
+
+fn exchange_activity_kind(section: ConversationSection<'_>) -> (&'static str, Option<(i64, Option<i64>)>) {
+    let interaction = section.exchange;
+    let complete = section.is_finished();
+    let status = section.activity();
     let paused = status == ExchangeActivity::Paused;
-    let mut duration = interaction.elapsed(now_ms) / 1000;
-    let activity = if let Some(overdue) = interaction
-        .collection
+    let mut compaction = None;
+    let activity = if let Some(overdue) = section
+        .collection()
         .and_then(crate::exchange::ExchangeCollection::overdue_label)
     {
         overdue
-    } else if interaction.collection.is_some() {
+    } else if section.collection().is_some() {
         // The turn is still being collected, which the reader is not shown: a cancelled
         // exchange already reads as cancelled, and a turn stopped to run again as thinking.
         if interaction.cancellation_requested {
@@ -3859,15 +4755,15 @@ fn exchange_activity_label(interaction: &Exchange, now_ms: i64) -> String {
         } else {
             "Thinking"
         }
-    } else if interaction.state() == ExchangeState::Cancelled {
+    } else if section.state() == ExchangeState::Cancelled {
         "Cancelled"
-    } else if interaction.state() == ExchangeState::Finalizing {
+    } else if section.state() == ExchangeState::Finalizing {
         finalization_label(interaction.finalization_outcome())
-    } else if interaction.state() == ExchangeState::Interrupted {
+    } else if section.state() == ExchangeState::Interrupted {
         "Interrupted"
-    } else if interaction.state() == ExchangeState::Failed {
+    } else if section.state() == ExchangeState::Failed {
         "Failed"
-    } else if interaction.state() == ExchangeState::Queued {
+    } else if section.state() == ExchangeState::Queued {
         "Starting"
     } else if status == ExchangeActivity::AwaitingApproval {
         "Waiting for your approval"
@@ -3875,15 +4771,11 @@ fn exchange_activity_label(interaction: &Exchange, now_ms: i64) -> String {
         "Waiting for your answer"
     } else if status == ExchangeActivity::WaitingForAgent {
         "Waiting for agents"
-    } else if let Some((started_at_ms, completed_at_ms)) = heading_compaction(interaction, status) {
+    } else if let Some((started_at_ms, completed_at_ms)) = heading_compaction(section, status) {
         // A compaction stops the turn it interrupts, so the exchange has no live execution and
         // reads as paused; the status row names the compaction and counts it from its start,
         // and so does the heading, until the stopped turn runs again.
-        duration = completed_at_ms
-            .unwrap_or(now_ms)
-            .saturating_sub(started_at_ms)
-            .max(0) as u64
-            / 1000;
+        compaction = Some((started_at_ms, completed_at_ms));
         "Compacting"
     } else {
         if complete {
@@ -3894,21 +4786,42 @@ fn exchange_activity_label(interaction: &Exchange, now_ms: i64) -> String {
             "Thinking"
         }
     };
-    format!(
-        "● {}{activity} {}",
-        history_prefix(interaction.disposition()),
-        super::duration::elapsed_label(duration)
-    )
+    (activity, compaction)
 }
 
+#[cfg(test)]
 fn exchange_activity_heading(
     interaction: &Exchange,
     now_ms: i64,
     width: &WidthProfile,
     show_token_usage: bool,
 ) -> Result<BufferBlock> {
-    let mut summary = exchange_activity_label(interaction, now_ms);
-    let changes = crate::exchange::ProviderChangeIndex::workspace_stats(interaction);
+    ExchangeHeading::new(interaction).render(
+        ExchangeHeadingFrame::for_section(ConversationSection::whole(interaction), &interaction.id),
+        now_ms,
+        width,
+        show_token_usage,
+    )
+}
+
+fn render_exchange_activity_heading(
+    facts: &ExchangeHeading,
+    frame: ExchangeHeadingFrame<'_>,
+    now_ms: i64,
+    width: &WidthProfile,
+    show_token_usage: bool,
+) -> Result<BufferBlock> {
+    let duration = facts.compaction.map_or_else(
+        || frame.clock.elapsed(now_ms),
+        |(start, end)| end.unwrap_or(now_ms).saturating_sub(start).max(0) as u64,
+    ) / 1000;
+    let mut summary = format!(
+        "● {}{} {}",
+        history_prefix(frame.exchange.disposition()),
+        facts.activity,
+        super::duration::elapsed_label(duration)
+    );
+    let changes = facts.changes;
     let mut count_spans = Vec::new();
     if changes.file_count > 0 {
         let noun = if changes.file_count == 1 {
@@ -3927,10 +4840,23 @@ fn exchange_activity_heading(
             count_spans.push((start..summary.len(), capture));
         }
     }
-    let summary = exchange_metrics_summary(interaction, now_ms, summary, None, show_token_usage);
-    let id = BlockId(format!("{}:summary", interaction.id));
+    let tools = tool_count_label(
+        facts.tool_counter(frame.exchange).into(),
+        facts.tool_duration(&frame, frame.clock.instant(now_ms)),
+    );
+    let tokens = (show_token_usage && facts.follow_up_tools.is_none())
+        .then(|| exchange_token_label(frame.exchange))
+        .flatten();
+    let summary = format_exchange_metrics(
+        summary,
+        tools,
+        tokens,
+        None,
+        frame.finalization_error,
+    );
+    let id = BlockId(format!("{}:summary", frame.id));
     let mut block = TranscriptRenderer::new(width)?.literal(id, &summary, 2)?;
-    let capture = if interaction.is_finished() {
+    let capture = if frame.finished {
         "ForgeHarnessThought"
     } else {
         "ForgeHarnessThinking"
@@ -3987,7 +4913,7 @@ fn exchange_activity_heading(
 /// the turn and has completed keeps holding it while the exchange waits, paused, for that turn
 /// to run again; the first turn started after the compaction began releases it.
 fn heading_compaction(
-    interaction: &Exchange,
+    section: ConversationSection<'_>,
     status: ExchangeActivity,
 ) -> Option<(i64, Option<i64>)> {
     if let ExchangeActivity::Compacting { started_at_ms } = status {
@@ -3996,18 +4922,15 @@ fn heading_compaction(
     if status != ExchangeActivity::Paused {
         return None;
     }
-    if let Some(started_at_ms) = interaction.compaction_started_at_ms() {
+    if let Some(started_at_ms) = section.compaction_started_at_ms() {
         return Some((started_at_ms, None));
     }
-    interaction.node_list.iter().rev().find_map(|node| {
-        let ExchangeNode::Compaction { compaction, .. } = node else {
-            return None;
-        };
+    section.compactions().rev().find_map(|compaction| {
         let started_at_ms = compaction.started_at_ms?;
         (compaction.manual
             && compaction.state == crate::provider::CompactionState::Completed
-            && interaction
-                .turn
+            && section
+                .turns()
                 .iter()
                 .all(|turn| turn.started_at_ms() < started_at_ms))
         .then_some((started_at_ms, compaction.completed_at_ms))
@@ -4036,16 +4959,33 @@ fn exchange_metrics_summary(
     trailing_files: Option<String>,
     show_token_usage: bool,
 ) -> String {
+    let tokens = if show_token_usage {
+        exchange_token_label(interaction)
+    } else {
+        None
+    };
+    format_exchange_metrics(
+        summary,
+        exchange_tool_label(interaction, now_ms),
+        tokens,
+        trailing_files,
+        interaction.finalization_error.as_deref(),
+    )
+}
+
+fn format_exchange_metrics(
+    summary: String,
+    tools: Option<String>,
+    tokens: Option<String>,
+    trailing_files: Option<String>,
+    finalization_error: Option<&str>,
+) -> String {
     let mut sections = vec![summary];
-    if let Some(tools) = exchange_tool_label(interaction, now_ms) {
-        sections.push(tools);
-    }
-    if show_token_usage && let Some(tokens) = exchange_token_label(interaction) {
-        sections.push(tokens);
-    }
+    sections.extend(tools);
+    sections.extend(tokens);
     sections.extend(trailing_files);
     let mut summary = sections.join(" │ ");
-    if let Some(error) = &interaction.finalization_error {
+    if let Some(error) = finalization_error {
         summary.push_str(&format!(" — {}", error.replace(['\n', '\r'], " ")));
     }
     summary
@@ -4081,14 +5021,9 @@ pub(super) fn exchange_speed(interaction: &Exchange) -> Option<String> {
 /// The Thought heading, the Agents summary, and running-agent status rows share this label so a
 /// child's tool progress reads the same wherever it appears.
 pub(super) fn exchange_tool_label(interaction: &Exchange, now_ms: i64) -> Option<String> {
-    // The heading measures the same occupied intervals its Tools groups show, so the two agree.
-    let calls = interaction
-        .tools()
-        .map(|(_, tool)| tool)
-        .collect::<Vec<_>>();
     tool_count_label(
-        ToolTally::from(interaction.tool_counter.clone()),
-        tool_group_elapsed(&calls, interaction.tool_instant(now_ms)),
+        ToolTally::from(interaction.tool_counter),
+        interaction.tool_duration(now_ms),
     )
 }
 
@@ -4182,6 +5117,22 @@ pub(crate) mod tests {
     use std::collections::HashMap;
 
     use crate::{exchange::Exchange, timeline::TimelineEntry};
+
+    fn project_exchange_at(exchange: &Exchange, now_ms: i64) -> anyhow::Result<super::ProjectedEntry> {
+        super::project_with_options(
+            super::ProjectionSource::Exchange(exchange),
+            &WidthProfile::default(),
+            now_ms,
+            super::ProjectionOptions {
+                excerpts: &Default::default(),
+                leading_separator: false,
+                show_token_usage: true,
+            },
+            &HashMap::new(),
+            &HashMap::new(),
+            &mut Default::default(),
+        )
+    }
 
     /// Persist one instruction row per turn and show its full navigation path.
     #[test]
@@ -5060,17 +6011,18 @@ pub(crate) mod tests {
             }
         }
 
+        let session_id = exchange.session_id.clone();
+        let heading_id = format!("{}:summary", exchange.id);
         let entry = TimelineEntry::Exchange {
             id: exchange.id.clone(),
             created_at_ms: 0,
-            exchange: exchange.clone().into(),
+            exchange: exchange.into(),
             agent_by_id: HashMap::new(),
         };
         let heading = project_rows(&entry)?.join("\n");
         let usage = "300 (80% cached) -> 40 · 20 tps";
         assert!(heading.contains(usage), "{heading}");
-        let mut presentation =
-            crate::buffer::session::SessionPresentation::new(exchange.session_id.clone());
+        let mut presentation = crate::buffer::session::SessionPresentation::new(session_id);
         presentation.initialize(vec![entry])?;
         let document = forge_buffer::identity::DocumentId("token-usage".into());
         let mut replica = presentation
@@ -5089,7 +6041,6 @@ pub(crate) mod tests {
             for patch in &synced.patch {
                 replica = forge_buffer::patch::apply_snapshot_reference(&replica, patch)?;
             }
-            let heading_id = format!("{}:summary", exchange.id);
             let heading = replica
                 .block
                 .iter()
@@ -5126,13 +6077,11 @@ pub(crate) mod tests {
             )
         };
         let heading = |exchange: &Exchange| -> anyhow::Result<String> {
-            Ok(project_rows(&TimelineEntry::Exchange {
-                id: exchange.id.clone(),
-                created_at_ms: 0,
-                exchange: exchange.clone().into(),
-                agent_by_id: HashMap::new(),
-            })?
-            .join("\n"))
+            Ok(project_exchange_at(exchange, 6_000)?
+                .entry.block.iter()
+                .flat_map(|block| block.text.wire_rows())
+                .collect::<Vec<_>>()
+                .join("\n"))
         };
         exchange.observe_event(
             &usage(TurnUsageReport::call(
@@ -5257,18 +6206,7 @@ pub(crate) mod tests {
             "Prefer the short form".into(),
             2,
         )?;
-        let render = |exchange: &Exchange| -> anyhow::Result<super::ProjectedEntry> {
-            project_at(
-                &TimelineEntry::Exchange {
-                    id: exchange.id.clone(),
-                    created_at_ms: 0,
-                    exchange: exchange.clone().into(),
-                    agent_by_id: HashMap::new(),
-                },
-                &WidthProfile::default(),
-                3,
-            )
-        };
+        let render = |exchange: &Exchange| project_exchange_at(exchange, 3);
         let text = |projected: &super::ProjectedEntry| {
             projected
                 .entry
@@ -5686,7 +6624,16 @@ pub(crate) mod tests {
     fn the_agents_summary_keeps_every_row_it_showed_through_a_restart_and_a_stop()
     -> anyhow::Result<()> {
         use crate::exchange::{ExchangeCollection, ExchangeOutcome};
-        fn delegate(parent: &mut Exchange, run_id: &str, at_ms: i64) -> anyhow::Result<Exchange> {
+        fn parent_mut(entry: &mut TimelineEntry) -> &mut Exchange {
+            let TimelineEntry::Exchange { exchange, .. } = entry else {
+                unreachable!("the fixture owns its parent exchange");
+            };
+            exchange
+        }
+        fn delegate(entry: &mut TimelineEntry, run_id: &str, at_ms: i64) -> anyhow::Result<()> {
+            let TimelineEntry::Exchange { exchange: parent, agent_by_id, .. } = entry else {
+                unreachable!("the fixture owns its parent exchange");
+            };
             assert!(parent.append_delegation(
                 run_id,
                 &format!("call-{run_id}"),
@@ -5700,30 +6647,31 @@ pub(crate) mod tests {
             };
             let mut child = crate::storage::test::running_exchange(&delegation.child_exchange_id);
             child.created_at_ms = at_ms;
-            Ok(child)
+            agent_by_id.insert(run_id.to_owned(), TimelineEntry::AgentLifecycle {
+                id: run_id.to_owned(),
+                created_at_ms: at_ms,
+                run: Box::new(child_agent(run_id, run_id)),
+                exchange: vec![child],
+                agent: Vec::new(),
+            });
+            Ok(())
         }
-        fn frame(parent: &Exchange, children: &[(&str, &Exchange)], now_ms: i64) -> Vec<String> {
-            let entry = TimelineEntry::Exchange {
-                id: parent.id.clone(),
-                created_at_ms: parent.created_at_ms,
-                exchange: parent.clone().into(),
-                agent_by_id: children
-                    .iter()
-                    .map(|(run_id, child)| {
-                        (
-                            (*run_id).to_owned(),
-                            TimelineEntry::AgentLifecycle {
-                                id: (*run_id).to_owned(),
-                                created_at_ms: child.created_at_ms,
-                                run: Box::new(child_agent(run_id, run_id)),
-                                exchange: vec![(*child).clone()],
-                                agent: Vec::new(),
-                            },
-                        )
-                    })
-                    .collect(),
+        fn finish_child(
+            entry: &mut TimelineEntry,
+            run_id: &str,
+            outcome: ExchangeOutcome,
+            at_ms: i64,
+        ) -> anyhow::Result<()> {
+            let TimelineEntry::Exchange { agent_by_id, .. } = entry else {
+                unreachable!("the fixture owns its parent exchange");
             };
-            project_at(&entry, &WidthProfile::default(), now_ms)
+            let Some(TimelineEntry::AgentLifecycle { exchange, .. }) = agent_by_id.get_mut(run_id) else {
+                unreachable!("the fixture owns its delegated exchange");
+            };
+            exchange[0].finish(outcome, at_ms)
+        }
+        fn frame(entry: &TimelineEntry, now_ms: i64) -> Vec<String> {
+            project_at(entry, &WidthProfile::default(), now_ms)
                 .expect("the parent projects")
                 .entry
                 .block
@@ -5749,91 +6697,47 @@ pub(crate) mod tests {
 
         let mut parent = crate::storage::test::running_exchange("parent");
         parent.start_turn(crate::turn::test_support::address(&parent, "first"), 0)?;
-        let mut first = delegate(&mut parent, "explorer-1", 100)?;
-        let mut second = delegate(&mut parent, "explorer-2", 200)?;
+        let mut entry = TimelineEntry::Exchange {
+            id: parent.id.clone(),
+            created_at_ms: parent.created_at_ms,
+            exchange: parent.into(),
+            agent_by_id: HashMap::new(),
+        };
+        delegate(&mut entry, "explorer-1", 100)?;
+        delegate(&mut entry, "explorer-2", 200)?;
         // The restart cancels the first turn's children before it marks the exchange stopping.
-        first.finish(ExchangeOutcome::Cancelled, 900)?;
-        second.finish(ExchangeOutcome::Cancelled, 950)?;
+        finish_child(&mut entry, "explorer-1", ExchangeOutcome::Cancelled, 900)?;
+        finish_child(&mut entry, "explorer-2", ExchangeOutcome::Cancelled, 950)?;
         let mut frames = vec![(
             "the restart cancelled the children",
-            frame(
-                &parent,
-                &[("explorer-1", &first), ("explorer-2", &second)],
-                960,
-            ),
+            frame(&entry, 960),
         )];
+        let parent = parent_mut(&mut entry);
         parent.collection = Some(ExchangeCollection::Pending);
         parent.pause_for_restart(1_000)?;
-        frames.push((
-            "the restart is collecting",
-            frame(
-                &parent,
-                &[("explorer-1", &first), ("explorer-2", &second)],
-                1_100,
-            ),
-        ));
+        frames.push(("the restart is collecting", frame(&entry, 1_100)));
+        let parent = parent_mut(&mut entry);
         parent.collection = None;
-        parent.start_turn(crate::turn::test_support::address(&parent, "second"), 2_000)?;
-        let mut third = delegate(&mut parent, "explorer-3", 2_100)?;
-        let mut fourth = delegate(&mut parent, "explorer-4", 2_200)?;
-        fourth.finish(ExchangeOutcome::Complete, 4_000)?;
-        frames.push((
-            "the restarted turn runs",
-            frame(
-                &parent,
-                &[
-                    ("explorer-1", &first),
-                    ("explorer-2", &second),
-                    ("explorer-3", &third),
-                    ("explorer-4", &fourth),
-                ],
-                5_000,
-            ),
-        ));
+        parent.start_turn(crate::turn::test_support::address(parent, "second"), 2_000)?;
+        delegate(&mut entry, "explorer-3", 2_100)?;
+        delegate(&mut entry, "explorer-4", 2_200)?;
+        finish_child(&mut entry, "explorer-4", ExchangeOutcome::Complete, 4_000)?;
+        frames.push(("the restarted turn runs", frame(&entry, 5_000)));
+        let parent = parent_mut(&mut entry);
         parent.collection = Some(ExchangeCollection::Pending);
         parent.cancellation_requested = true;
         parent.pause(5_100);
-        frames.push((
-            "the user stopped the turn",
-            frame(
-                &parent,
-                &[
-                    ("explorer-1", &first),
-                    ("explorer-2", &second),
-                    ("explorer-3", &third),
-                    ("explorer-4", &fourth),
-                ],
-                5_200,
-            ),
-        ));
-        third.finish(ExchangeOutcome::Cancelled, 5_300)?;
-        let stopping = frame(
-            &parent,
-            &[
-                ("explorer-1", &first),
-                ("explorer-2", &second),
-                ("explorer-3", &third),
-                ("explorer-4", &fourth),
-            ],
-            5_400,
-        );
+        frames.push(("the user stopped the turn", frame(&entry, 5_200)));
+        finish_child(&mut entry, "explorer-3", ExchangeOutcome::Cancelled, 5_300)?;
+        let stopping = frame(&entry, 5_400);
         assert_eq!(
             leaf_names(&stopping),
             leaf_names(&frames[frames.len() - 1].1),
             "the child the stop cancelled joined the summary before the stop settled"
         );
         frames.push(("the stop cancelled the last child", stopping));
-        parent.finish(ExchangeOutcome::Cancelled, 5_500)?;
-        let settled = frame(
-            &parent,
-            &[
-                ("explorer-1", &first),
-                ("explorer-2", &second),
-                ("explorer-3", &third),
-                ("explorer-4", &fourth),
-            ],
-            5_600,
-        );
+        parent_mut(&mut entry).finish(ExchangeOutcome::Cancelled, 5_500)?;
+        let settled = frame(&entry, 5_600);
         assert_eq!(
             leaf_names(&settled),
             ["explorer-1", "explorer-2", "explorer-3", "explorer-4"],

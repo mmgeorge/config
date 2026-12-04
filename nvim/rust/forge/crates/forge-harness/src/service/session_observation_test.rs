@@ -96,7 +96,7 @@ async fn open_root_binding_through_prompt(
     }
     .await;
     controller.attach_input(message_sink).await?;
-    let prior_exchange_count = controller.broker.lock().await.snapshot()?.exchange.len();
+    let prior_exchange_count = controller.broker.lock().await.snapshot()?.root_exchanges().count();
     prompt::apply(
         controller,
         Request {
@@ -113,8 +113,8 @@ async fn open_root_binding_through_prompt(
                 let broker = controller.broker.lock().await;
                 let snapshot = broker.snapshot()?;
                 matches!(snapshot.status, SessionPhase::Idle)
-                    && snapshot.exchange.len() == prior_exchange_count + 1
-                    && snapshot.exchange.last().is_some_and(|exchange| {
+                    && snapshot.root_exchanges().count() == prior_exchange_count + 1
+                    && snapshot.root_exchanges().next_back().is_some_and(|exchange| {
                         exchange.state() == crate::exchange::ExchangeState::Complete
                     })
             };
@@ -288,9 +288,9 @@ async fn accepted_observation_loss_publishes_failed_timeline_and_collects_input_
     );
     let snapshot = broker.snapshot()?;
     assert!(matches!(snapshot.status, SessionPhase::Idle));
-    assert_eq!(snapshot.exchange.len(), 1, "accepted input was replayed");
+    assert_eq!(snapshot.root_exchanges().count(), 1, "accepted input was replayed");
     assert_eq!(
-        snapshot.exchange[0].state(),
+        snapshot.root_exchanges().next().expect("accepted exchange").state(),
         crate::exchange::ExchangeState::Failed
     );
     drop(broker);

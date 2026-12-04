@@ -49,19 +49,6 @@ fn remove_harness_submission_fields(definition: &mut ControlToolDefinition) {
     properties.remove("expected_version");
 }
 
-/// Show plan_submit only while authoring or in Resolve, and plan_edit also in Verify, where it
-/// writes `plan:verification.md`.
-fn plan_mutation_visible(name: &str, phase: Option<crate::plan::PlanPhase>) -> bool {
-    use crate::plan::PlanPhase;
-    match name {
-        "plan_submit" => phase.is_none_or(|phase| phase == PlanPhase::Resolve),
-        "plan_edit" => {
-            phase.is_none_or(|phase| matches!(phase, PlanPhase::Resolve | PlanPhase::Verify))
-        }
-        _ => true,
-    }
-}
-
 /// Owns the canonical Harness control-tool catalog for every provider adapter.
 #[derive(Clone, Debug, Default)]
 pub struct ControlToolRegistry;
@@ -106,21 +93,6 @@ impl ControlToolRegistry {
         .collect()
     }
 
-    /// Expose plan mutation only while authoring a plan, resolving an execution, or writing the
-    /// Verify report.
-    pub fn definition_list_for(
-        &self,
-        phase: Option<crate::plan::PlanPhase>,
-    ) -> Vec<ControlToolDefinition> {
-        self.definition_list()
-            .into_iter()
-            .filter(|definition| {
-                !is_agent_tool(definition.name) && plan_mutation_visible(definition.name, phase)
-            })
-            .map(advertised_definition)
-            .collect()
-    }
-
     /// Select tools from authenticated root ownership and current optional-tool authority.
     pub fn definition_list_for_context(
         &self,
@@ -130,18 +102,11 @@ impl ControlToolRegistry {
         if context.is_some_and(|context| context.mode == crate::provider::PromptMode::Background) {
             return Vec::new();
         }
-        let phase =
-            context.and_then(|context| context.execution.as_ref().map(|execution| execution.phase));
         self.definition_list()
             .into_iter()
             .filter(|definition| {
-                if definition.name == "plan_capture_file" {
+                if matches!(definition.name, "plan_capture_file" | "plan_submit" | "plan_status") {
                     return root && context.is_some_and(|context| context.plan_authoring.is_some());
-                }
-                if context.is_some_and(|context| context.plan_authoring.is_some())
-                    && matches!(definition.name, "plan_read" | "plan_edit")
-                {
-                    return false;
                 }
                 if context.is_some_and(|context| {
                     context.mode == crate::provider::PromptMode::PlanQuestion
@@ -187,17 +152,11 @@ impl ControlToolRegistry {
                         .and_then(|context| context.agent.as_ref())
                         .is_some_and(|scope| scope.available());
                 }
-                plan_mutation_visible(definition.name, phase)
+                definition.name != "plan_complete" || context.is_some_and(|context| context.execution.is_some())
             })
             .map(|mut definition| {
                 if definition.name == "plan_submit" {
                     remove_harness_submission_fields(&mut definition);
-                }
-                if definition.name == "plan_submit"
-                    && context.is_some_and(|context| context.plan_authoring.is_some())
-                {
-                    definition.input_schema["properties"].as_object_mut().expect("plan submit properties are an object").remove("reason");
-                    definition.description = "Submit the active planning directory for review. Supply plan_id without an expected version. Harness snapshots docs/ and files/, reports parsing and reference diagnostics by file and line, and preserves the editable draft on failure. When captured sources changed, this call refreshes their baselines, reports the differences, and asks you to revise or resubmit. Later ordinary edits require resubmission. Wait for Harness execution instructions; submission alone never authorizes implementation.";
                 }
                 if definition.name == "plan_status" && context.is_some_and(|context| context.plan_authoring.is_some()) {
                     definition.description = "Show the active plan ID, its planning directory, proposal inventory, and whether authored files differ from the saved submission. Supply plan_id. Read docs/ and files/ with your usual read tools and edit them with your file-editing tool, not virtual plan tools or shell commands.";
@@ -246,22 +205,17 @@ impl ControlToolRegistry {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::plan::PlanPhase;
 
     #[test]
-    fn verify_exposes_plan_edit_without_plan_submit() {
-        let visible = |phase| {
-            let names = ControlToolRegistry
-                .definition_list_for(phase)
-                .into_iter()
-                .map(|definition| definition.name)
-                .collect::<Vec<_>>();
-            (names.contains(&"plan_edit"), names.contains(&"plan_submit"))
-        };
-        assert_eq!(visible(None), (true, true));
-        assert_eq!(visible(Some(PlanPhase::Resolve)), (true, true));
-        assert_eq!(visible(Some(PlanPhase::Verify)), (true, false));
-        assert_eq!(visible(Some(PlanPhase::Implement)), (false, false));
+    fn filesystem_authoring_exposes_submit_without_virtual_edits() {
+        let names = ControlToolRegistry
+            .definition_list()
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"plan_submit"));
+        assert!(!names.contains(&"plan_edit"));
+        assert!(!names.contains(&"plan_read"));
     }
 
     /// Harness owns the submitted version, so no advertised plan_submit schema asks the model
@@ -269,15 +223,10 @@ mod test {
     #[test]
     fn plan_submit_never_advertises_an_expected_version() {
         let registry = ControlToolRegistry;
-        let advertised = [
-            registry.definition_list_for(None),
-            registry.definition_list_for(Some(PlanPhase::Resolve)),
-            registry.registration_definitions(
-                &crate::provider::ThreadOwner::root("session"),
-                crate::provider::PromptMode::ExecutePlan,
-            ),
-            registry.definition_list_for_context(None, true),
-        ];
+        let advertised = [registry.registration_definitions(
+            &crate::provider::ThreadOwner::root("session"),
+            crate::provider::PromptMode::ExecutePlan,
+        )];
         for list in advertised {
             let submit = list
                 .iter()

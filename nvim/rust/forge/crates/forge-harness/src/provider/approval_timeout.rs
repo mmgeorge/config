@@ -118,7 +118,7 @@ impl ApprovalTimeoutFeedback {
             {
                 let execution = exchanges
                     .iter()
-                    .flat_map(|exchange| &exchange.entry)
+                    .flat_map(|exchange| exchange.entry.iter())
                     .filter_map(|entry| match entry {
                         crate::exchange::ExchangeEntry::Commentary { commentary } => {
                             Some(commentary)

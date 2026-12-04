@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 pub(crate) struct PreparedRollback {
     session: crate::session::HarnessSession,
     expected_session: String,
-    expected_exchanges: Vec<(String, String)>,
+    expected_exchanges: Vec<(String, String, Option<i64>)>,
     updates: Vec<Exchange>,
     /// Session rows recorded during the rolled-back interactions, as stored and as re-owned.
     retired_events: Vec<RetiredSessionEvent>,
@@ -41,21 +41,23 @@ impl PreparedRollback {
             usize::try_from(count)? == self.expected_exchanges.len(),
             "rollback history changed before commit"
         );
-        for (id, expected) in &self.expected_exchanges {
-            let current: String = transaction.query_row(
-                "SELECT payload FROM exchange_record WHERE id=?1 AND session_id=?2",
+        for (id, expected, revision) in &self.expected_exchanges {
+            let (current, current_revision): (String, Option<i64>) = transaction.query_row(
+                "SELECT exchange_record.payload,source.revision FROM exchange_record
+                 LEFT JOIN exchange_source_order AS source ON source.exchange_id=exchange_record.id
+                 WHERE exchange_record.id=?1 AND session_id=?2",
                 params![id, self.session.id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             ensure!(
-                &current == expected,
+                &current == expected && &current_revision == revision,
                 "rollback exchange changed before commit"
             );
         }
         for exchange in &self.updates {
             transaction.execute(
-                "UPDATE exchange_record SET payload=?2 WHERE id=?1",
-                params![exchange.id, serde_json::to_string(exchange)?],
+                "UPDATE exchange_record SET payload=json_set(payload,'$.disposition',json(?2)) WHERE id=?1",
+                params![exchange.id, serde_json::to_string(&exchange.disposition())?],
             )?;
         }
         for event in &self.retired_events {
@@ -158,7 +160,7 @@ impl SqliteStore {
         session_id: &str,
         mut pending: Vec<(String, Option<String>, Option<String>)>,
     ) -> Result<()> {
-        let records: Vec<Exchange> = self.list_payload(
+        let records = self.list_exchange_without_tool_output(
             "SELECT payload FROM exchange_record WHERE session_id=?1",
             [session_id],
         )?;
@@ -234,11 +236,15 @@ impl SqliteStore {
         );
         let expected_exchanges = self
             .connection
-            .prepare("SELECT id,payload FROM exchange_record WHERE session_id=?1")?
-            .query_map([session_id], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+            .prepare(
+                "SELECT exchange_record.id,exchange_record.payload,source.revision FROM exchange_record
+                 LEFT JOIN exchange_source_order AS source ON source.exchange_id=exchange_record.id
+                 WHERE session_id=?1",
+            )?
+            .query_map([session_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         self.require_settled_exchange_tree(session_id, roots)?;
-        let records: Vec<Exchange> = self.list_payload(
+        let records = self.list_exchange_without_tool_output(
             "SELECT payload FROM exchange_record WHERE session_id=?1",
             [session_id],
         )?;
@@ -340,7 +346,7 @@ impl SqliteStore {
 
     /// Resolve a child selection to the primary exchange that owns its checkpoint.
     pub(crate) fn checkpoint_owner(&self, session_id: &str, exchange_id: &str) -> Result<String> {
-        let records: Vec<Exchange> = self.list_payload(
+        let records = self.list_exchange_without_tool_output(
             "SELECT payload FROM exchange_record WHERE session_id=?1",
             [session_id],
         )?;
@@ -449,8 +455,26 @@ mod tests {
             last_activity_at_ms: None,
             completed_at_ms: None,
         };
+        store.save_exchange(&parent)?;
         parent.append_agent_task(&task)?;
+        store.connection().execute_batch(
+            "CREATE TEMP TRIGGER forbid_delegation_parent_rewrite BEFORE UPDATE ON exchange_record
+             WHEN OLD.agent_id='session:agent:primary'
+             BEGIN SELECT RAISE(ABORT,'delegation rewrote the parent'); END;
+             CREATE TEMP TRIGGER refuse_admitted_task BEFORE INSERT ON agent_task_record
+             BEGIN SELECT RAISE(ABORT,'child task unavailable'); END;",
+        )?;
+        let failed = store.admit_agent_task(&agent, &task, &parent, None).unwrap_err();
+        assert!(format!("{failed:#}").contains("child task unavailable"));
+        assert!(store.load_exchange(&task.id)?.is_none());
+        let before = store.load_exchange(&parent.id)?.context("stored parent")?;
+        assert_eq!(before.source_node_count(), 0);
+        assert!(store.list_agent_task("session")?.is_empty());
+        store.connection().execute_batch("DROP TRIGGER refuse_admitted_task")?;
         store.admit_agent_task(&agent, &task, &parent, None)?;
+        let saved = store.load_exchange(&parent.id)?.context("committed parent")?;
+        assert_eq!(saved.source_node_count(), 1);
+        assert_eq!(saved.source_node(0).map(crate::exchange::ExchangeNode::id), parent.source_node(0).map(crate::exchange::ExchangeNode::id));
         let error = store.require_settled_descendants(&parent).unwrap_err();
         let unsettled = error
             .downcast_ref::<DescendantUnsettled>()

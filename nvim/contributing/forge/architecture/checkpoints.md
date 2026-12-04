@@ -16,9 +16,14 @@ Before publishing a checkpoint, Forge retains its base tree, the tree's contents
 
 Capture classifies filesystem entries before reading content. Symlinks retain their targets. Forge excludes sockets, pipes, and device files. Windows Unix-domain sockets are identified by their reparse tag rather than their regular-file metadata. During raw capture, a NUL byte in the first 8 KiB marks binary content for exclusion. The staged-blob path does not inspect bytes for this heuristic. Excluded paths are retained in the checkpoint exclusion set, so comparisons and restoration never treat skipped resources as deleted text files. Ordinary file-access errors remain failures.
 
+Final checkpoint commit stages the changed checkpoint fields and settles an
+already collected exchange in place. On failure it restores the prior clock,
+activity, collection state, and pending input consumption. Settled messages
+and tools retain their existing allocations.
+
 ## Tool barrier
 
-An edit made before the baseline exists cannot be undone, so tools wait for capture. The broker persists the baseline before releasing the exchange's tool barrier. Codex waits on a temporary PreToolUse command that runs `forge checkpoint-wait`, Copilot uses its pre-tool hook, and providers without a hook wait before the model request. A resumed Codex thread with background terminals also waits before inference, because terminal stdin bypasses its hook.
+An edit made before the baseline exists cannot be undone, so tools wait for capture. The broker commits the baseline and check owner on the existing exchange with the initial checkpoint, then releases the tool barrier. Codex waits on a temporary PreToolUse command that runs `forge checkpoint-wait`, Copilot uses its pre-tool hook, and providers without a hook wait before the model request. A resumed Codex thread with background terminals also waits before inference, because terminal stdin bypasses its hook.
 
 Acquisition failure or the 25-second barrier deadline denies tool execution. If the deadline expires in the pre-send barrier, Harness reports that the prompt was not sent and that Forge made no edits. It treats this as a preparation failure, not uncertain delivery. If initial acquisition fails, finalization can retry, and because the closed barrier prevented edits, recovery records the current workspace as both boundaries. Capture runs on the shared read pool during provider reasoning, but it waits for intersecting mutation scopes first.
 
@@ -43,7 +48,14 @@ Check source identities hash each selected path's working-content digest and fil
 
 Gitlinks identify submodules by their recorded commit pointer and mode. Identity comparison never loads the referenced commit from the parent repository, where that object need not exist. A changed submodule pointer invalidates verification, and checkpoint diffs render it as `Subproject commit <id>`. This does not inspect uncommitted content inside the submodule; restoration still rejects changed gitlinks before writing. Missing ordinary file blobs remain errors.
 
-Finalization commits the terminal checkpoint and exchange together, and only a successful commit replaces live comparison state. A failure keeps the earlier evidence and records the error. An empty patch shows no Edits row, and missing evidence shows **Edits unavailable**. `Exchange::change_result` names the cause. A child exchange that holds no checkpoints reports `Delegated` and shows no Edits row, because the exchange that delegated to it captures the checkpoints that cover the shared workspace; managed children never capture their own. A finished record that holds a baseline and no terminal checkpoint, and no recorded capture failure, is pending rather than lost: recovery leaves a killed owner's exchange finalizing, the session's next owner captures its closing checkpoint, and the session preview, which shows that exchange already settled as interrupted before any owner has, therefore shows no Edits row for it. A capture that fails records its error, which the row then reports.
+Finalization commits the terminal checkpoint and exchange together. The broker stages checkpoint evidence and settles outstanding execution in place. If the write fails, the broker restores the prior checkpoint fields and the exchange restores the changed turn, tool, and input lifecycle records and their indexes. An empty patch shows no Edits row, and missing evidence shows **Edits unavailable**. `Exchange::change_result` names the cause. A child exchange that holds no checkpoints reports `Delegated` and shows no Edits row, because the exchange that delegated to it captures the checkpoints that cover the shared workspace; managed children never capture their own. A finished record that holds a baseline and no terminal checkpoint, and no recorded capture failure, is pending rather than lost: recovery leaves a killed owner's exchange finalizing, the session's next owner captures its closing checkpoint, and the session preview, which shows that exchange already settled as interrupted before any owner has, therefore shows no Edits row for it. A capture that fails records its error, which the row then reports.
+
+When the last invocation has a durable native terminal result, entry into
+finalization stores the new phase and frozen clock in the existing exchange.
+The terminal checkpoint transaction also settles pending input consumption.
+Both writes release occupancy for any active background tool while retaining
+that tool's execution and output. Synthetic execution settlement still uses
+the full exchange write. Admission publication follows the durable commit.
 
 An in-progress finalization may change its intended outcome to Failed when capture or cleanup fails. Other outcome changes remain rejected, and a finished exchange cannot re-enter finalization. This lets failure handling retry capture or retain the original capture error instead of repeatedly failing on an outcome conflict.
 

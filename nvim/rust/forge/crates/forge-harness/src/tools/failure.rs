@@ -482,16 +482,6 @@ pub(crate) fn control_tool_failure_text(
         }),
         "plan_submit" if filesystem_planning => Some("Fix the reported files in the planning directory, then call plan_submit with the plan ID. No expected version is required.".into()),
         "plan_submit" => Some("Fix them and call plan_submit again.".into()),
-        "plan_phase_done"
-            if code_hint.contains_key(
-                crate::declaration::DeclarationDiagnosticKind::VerificationReport.code(),
-            ) =>
-        {
-            Some(
-                "Fix plan:verification.md with plan_edit, then call plan_phase_done again."
-                    .to_owned(),
-            )
-        }
         _ => None,
     };
     if let Some(retry) = retry {

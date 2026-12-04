@@ -13,6 +13,9 @@ pub struct TextEdit {
     pub start_row: usize,
     pub removed_rows: usize,
     pub text: BufferText,
+    /// Retain this many bytes of the first base row before inserting the replacement rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub append_column: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,7 +47,8 @@ pub struct BufferPatch {
     pub block_edit: Vec<BlockOrderEdit>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Owns the complete document blocks at a recovery boundary.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BufferSnapshot {
     pub document: DocumentId,
     pub revision: DocumentRevision,
@@ -55,8 +59,7 @@ impl BufferSnapshot {
     pub fn validate(&self) -> Result<(), ContractError> {
         self.document.validate()?;
         self.revision.validate()?;
-        BlockSequence::new(self.block.clone())?;
-        Ok(())
+        BlockSequence::validate_snapshot(&self.block)
     }
 }
 
@@ -82,6 +85,12 @@ impl BufferPatch {
         let mut previous_start = None;
         let mut next_rows = self.base_rows;
         for edit in &self.text_edit {
+            if let Some(column) = edit.append_column
+                && (edit.removed_rows != 1 || edit.text.row_count() == 0
+                    || column > crate::MAX_COUNTER as usize)
+            {
+                return Err(ContractError("row append must extend one existing row"));
+            }
             let end = edit
                 .start_row
                 .checked_add(edit.removed_rows)
@@ -163,9 +172,17 @@ pub fn apply_reference(
     }
     let mut result = rows.to_vec();
     for edit in &patch.text_edit {
+        let mut replacement = edit.text.rows().map(str::to_owned).collect::<Vec<_>>();
+        if let Some(column) = edit.append_column {
+            let base = &rows[edit.start_row];
+            if base.len() != column {
+                return Err(ContractError("row append byte column differs from base"));
+            }
+            replacement[0].insert_str(0, base);
+        }
         result.splice(
             edit.start_row..edit.start_row + edit.removed_rows,
-            edit.text.wire_rows().into_iter().map(str::to_owned),
+            replacement,
         );
     }
     Ok(result)

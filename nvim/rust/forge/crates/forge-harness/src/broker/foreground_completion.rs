@@ -44,7 +44,7 @@ impl HarnessBroker {
                     candidate.check_setup = Some(crate::checks::CheckSetupState::Reviewed);
                 }
                 candidate.set_awaiting_input(false);
-                for node in &mut candidate.node_list {
+                candidate.node_list.visit_mut(|node| {
                     if let ExchangeNode::QuestionPresented {
                         question, answer, ..
                     } = node
@@ -52,7 +52,7 @@ impl HarnessBroker {
                     {
                         *answer = Some(feedback.clone());
                     }
-                }
+                });
                 candidate.append_question_input(
                     crate::exchange::InputIntent::Answer,
                     feedback.clone(),
@@ -122,17 +122,6 @@ impl HarnessBroker {
                         .context("active plan has no elicitation state")?;
                     let feedback = elicitation.feedback();
                     let question = elicitation.question_set.clone();
-                    let mut candidate = interaction.clone();
-                    candidate.append_question_input(
-                        crate::exchange::InputIntent::Answer,
-                        feedback.clone(),
-                        crate::exchange::QuestionInput {
-                            set_id: question.id.clone(),
-                            question_id: None,
-                            answer: elicitation.answer.clone(),
-                        },
-                        now,
-                    )?;
                     for pending in &question.questions {
                         let response = Some(
                             elicitation
@@ -154,39 +143,50 @@ impl HarnessBroker {
                     let document = self
                         .plan_file
                         .read_working_document(&self.session.id, plan_id)?;
-                    let lifecycle = PlanLifecycleRecord {
-                        title: plan.title.clone(),
-                        anchor: Some(crate::plan::ExchangeAnchor::capture(&candidate)),
-                        id: Uuid::new_v4().to_string(),
-                        session_id: self.session.id.clone(),
-                        plan_id: plan.id.clone(),
-                        kind: PlanLifecycleKind::QuestionAnswered,
-                        model_revision: plan.model_revision,
-                        user_revision: plan.user_revision,
-                        overall_comment: None,
-                        annotation: Vec::new(),
-                        question: Some(question),
-                        answer: Some(feedback.clone()),
-                        created_at_ms: now,
-                    };
-                    let event = self.event(
-                        "plan_question_answered",
-                        json!({"plan":plan,"lifecycle":lifecycle}),
-                    )?;
-                    self.task_controller.apply_with_plan_document(
-                        &mut self.store,
-                        &permit,
-                        self.plan_file.guard_working_document(&document),
-                        crate::task::TaskEvent::PlanArtifactUpdated(Box::new(plan.clone())),
-                        crate::storage::TaskEffects {
-                            lifecycle: vec![lifecycle],
-                            exchange: vec![candidate.clone()],
-                            ..Default::default()
+                    let event = interaction.commit_question_feedback(
+                        feedback.clone(),
+                        crate::exchange::QuestionInput {
+                            set_id: question.id.clone(),
+                            question_id: None,
+                            answer: elicitation.answer.clone(),
                         },
                         now,
+                        |staged| {
+                            let lifecycle = PlanLifecycleRecord {
+                                title: plan.title.clone(),
+                                anchor: Some(crate::plan::ExchangeAnchor::capture(staged)),
+                                id: Uuid::new_v4().to_string(),
+                                session_id: self.session.id.clone(),
+                                plan_id: plan.id.clone(),
+                                kind: PlanLifecycleKind::QuestionAnswered,
+                                model_revision: plan.model_revision,
+                                user_revision: plan.user_revision,
+                                overall_comment: None,
+                                annotation: Vec::new(),
+                                question: Some(question),
+                                answer: Some(feedback),
+                                created_at_ms: now,
+                            };
+                            let event = self.event(
+                                "plan_question_answered",
+                                json!({"plan":plan,"lifecycle":lifecycle}),
+                            )?;
+                            self.task_controller.apply_with_plan_document(
+                                &mut self.store,
+                                &permit,
+                                self.plan_file.guard_working_document(&document),
+                                crate::task::TaskEvent::PlanArtifactUpdated(Box::new(plan)),
+                                crate::storage::TaskEffects {
+                                    lifecycle: vec![lifecycle],
+                                    borrowed_exchange: Some(staged),
+                                    ..Default::default()
+                                },
+                                now,
+                            )?;
+                            Ok(event)
+                        },
                     )?;
                     events.push(event);
-                    *interaction = candidate;
                     (
                         match crate::plan::resolved_questions(&elicitation) {
                             Some(answers) => PlanPrompt::feedback(answers),
@@ -353,6 +353,9 @@ impl HarnessBroker {
                 {
                     return self.settle_collected_cancellation(dispatch);
                 }
+                let paused = self.present_clock_stop(&mut transaction.state.interaction)?;
+                let paused = self.prepare_provider_delivery(AppliedProviderEvent::Timeline(paused))?;
+                transaction.observation_publication_in_flight = true;
                 if let Some(finalization) = transaction.finalization.as_mut() {
                     // A continuation turn reuses the envelope that already owns the submission.
                     finalization.mode = transaction.mode;
@@ -383,7 +386,9 @@ impl HarnessBroker {
                     transaction,
                     admission,
                 };
-                return Ok(ForegroundAction::Wait);
+                return Ok(ForegroundAction::Effect(
+                    ForegroundJob::ObservationPublication(paused),
+                ));
             }
             ForegroundOutcome::NativeReady(Err(error)) => {
                 self.reject_terminal_requests(
@@ -422,7 +427,9 @@ impl HarnessBroker {
             self.acknowledge_agent_result(task.clone())?;
         }
         transaction.attached_results.clear();
-        self.store.save_exchange(&transaction.state.interaction)?;
+        // Native readiness follows the drained observations. Those reductions have already
+        // persisted the exchange, and acknowledging child reports updates only their tasks.
+        self.store.verify_committed_exchange(&transaction.state.interaction)?;
         let stopped_child = self.requires_explicit_continuation(&transaction.state.interaction)?;
         let user_decision = question_override.is_some()
             || output.plan_question.is_some()
@@ -594,9 +601,7 @@ impl HarnessBroker {
         // a checkpoint before the exchange settles, and an unpublished pause would leave the
         // editor counting from the last running snapshot until then, above the settled duration.
         // The paused snapshot is published before host effects run, which wait for it to drain.
-        let paused =
-            self.present_clock_stop(&mut transaction.state.interaction, Exchange::pause)?;
-        self.store.save_exchange(&transaction.state.interaction)?;
+        let paused = self.present_clock_stop(&mut transaction.state.interaction)?;
         let paused = self.prepare_provider_delivery(AppliedProviderEvent::Timeline(paused))?;
         transaction.observation_publication_in_flight = true;
         if let Some(finalization) = transaction.finalization.as_mut() {

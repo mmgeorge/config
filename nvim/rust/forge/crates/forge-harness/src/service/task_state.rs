@@ -106,7 +106,7 @@ async fn apply_owned_command(
                             crate::task::WorkflowSnapshot::Plan { plan } => {
                                 Some(plan.artifact.id.as_str())
                             }
-                            crate::task::WorkflowSnapshot::Execute { execution } => {
+                            crate::task::WorkflowSnapshot::Implement { execution } => {
                                 Some(execution.record.plan_id.as_str())
                             }
                             crate::task::WorkflowSnapshot::Goal { .. } => None,
@@ -397,8 +397,8 @@ fn capture_continuation(
     ingress: &ContinuationIngress,
 ) -> Result<crate::exchange::command::WorkflowContinuationRequest> {
     use crate::exchange::command::{
-        ExchangeContinuationSelection, PlanExecutionSelection, PlanQuestionSetSelection,
-        PlanSelection, QuestionContinuationSelection, QuestionWorkflow, TaskSelection,
+        PlanExecutionSelection, PlanQuestionSetSelection, PlanSelection,
+        QuestionContinuationSelection, QuestionWorkflow, TaskSelection,
         WorkflowContinuationRequest, WorkflowContinuationTarget,
     };
     ensure!(
@@ -474,20 +474,17 @@ fn capture_continuation(
             }
             ContinuationTargetIngress::Interaction { .. } => {
                 let exchange = snapshot
-                    .exchange
+                    .continuation_source
                     .iter()
-                    .find(|exchange| exchange.id == *id)
+                    .find(|exchange| exchange.selection.id().as_str() == id)
                     .context("selected question exchange is missing")?;
-                let questions = PlanQuestionSetSelection::capture(
-                    exchange
-                        .elicitation()
-                        .context("selected exchange questions are missing")?,
-                )?;
+                let questions = exchange
+                    .questions
+                    .clone()
+                    .context("selected exchange questions are missing")??;
                 (
                     questions,
-                    QuestionWorkflow::Exchange(ExchangeContinuationSelection::capture(
-                        exchange, current,
-                    )?),
+                    QuestionWorkflow::Exchange(exchange.selection.clone()),
                 )
             }
         };
@@ -513,14 +510,11 @@ fn capture_continuation(
         )?)
     } else {
         let exchange = snapshot
-            .exchange
+            .continuation_source
             .last()
             .context("continuation source exchange is missing")?;
-        let selection = ExchangeContinuationSelection::capture(exchange, current)?;
-        ensure!(
-            exchange.is_finished() || exchange.awaiting_input(),
-            "continuation source has not settled"
-        );
+        let selection = exchange.selection.clone();
+        ensure!(exchange.settled, "continuation source has not settled");
         ensure!(
             ingress
                 .completed_turn

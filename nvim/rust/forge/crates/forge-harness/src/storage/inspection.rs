@@ -1,5 +1,5 @@
-use super::{decode, decode_current_session};
-use crate::{exchange::Exchange, session::HarnessSession};
+use super::decode_current_session;
+use crate::{exchange::{ConversationSection, Exchange}, session::HarnessSession};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, params};
 use std::path::Path;
@@ -44,10 +44,11 @@ impl SessionReader {
         decode_current_session(&payload)?.context("session has an incompatible format")
     }
 
+    /// Visit each conversation section while its original exchange is loaded.
     pub(crate) fn exchanges(
         &self,
         session: &HarnessSession,
-        mut visit: impl FnMut(Exchange) -> Result<()>,
+        mut visit: impl FnMut(ConversationSection<'_>) -> Result<()>,
     ) -> Result<()> {
         let mut statement = self.connection.prepare(
             "SELECT payload FROM exchange_record WHERE session_id=?1 AND agent_id=?2 ORDER BY ordinal,id",
@@ -55,13 +56,13 @@ impl SessionReader {
         for row in statement.query_map(params![session.id, session.primary_agent_id], |row| {
             row.get::<_, String>(0)
         })? {
-            let exchange: Exchange = decode(&row?)?;
-            if exchange.has_follow_up() {
-                for section in exchange.conversation_exchanges() {
+            let exchange = super::history_message::decode(&self.connection, &row?)?;
+            if let Some(sections) = exchange.conversation_sections() {
+                for section in sections {
                     visit(section)?;
                 }
             } else {
-                visit(exchange)?;
+                visit(ConversationSection::whole(&exchange))?;
             }
         }
         Ok(())
@@ -77,16 +78,16 @@ impl SessionReader {
             )
             .optional()?;
         if let Some(payload) = payload {
-            let exchange: Exchange = decode(&payload)?;
-            if !exchange.has_follow_up() {
-                return Ok(exchange);
+            let exchange = super::history_message::decode(&self.connection, &payload)?;
+            if let Some(section) = exchange
+                .conversation_sections()
+                .and_then(|mut sections| sections.next())
+            {
+                return Ok(section.snapshot());
             }
-            return exchange
-                .conversation_exchanges()
-                .next()
-                .context("missing conversation opening");
+            return Ok(exchange);
         }
-        if let Some((owner, _)) = id.split_once(":follow-up:") {
+        if let Some((owner, input_id)) = id.split_once(":follow-up:") {
             let payload: Option<String> = self
                 .connection
                 .query_row(
@@ -96,10 +97,13 @@ impl SessionReader {
                 )
                 .optional()?;
             if let Some(payload) = payload {
-                let exchange: Exchange = decode(&payload)?;
+                let exchange = super::history_message::decode(&self.connection, &payload)?;
                 return exchange
-                    .conversation_exchanges()
-                    .find(|exchange| exchange.id == id)
+                    .conversation_sections()
+                    .and_then(|mut sections| {
+                        sections.find(|section| section.starts_with_input(input_id))
+                    })
+                    .map(|section| section.snapshot())
                     .context("follow-up does not belong to the selected exchange");
             }
         }

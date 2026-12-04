@@ -23,6 +23,38 @@ pub enum TranscriptChange {
     Block {
         block: Box<BufferBlock>,
     },
+    AppendBlock {
+        owner: String,
+        block: Box<BufferBlock>,
+    },
+    AppendFoldChild {
+        owner: String,
+        anchor: BlockId,
+        parent: Vec<BlockId>,
+        block: Vec<BufferBlock>,
+    },
+    ActivateActivity {
+        owner: String,
+        anchor: BlockId,
+        block: Vec<BufferBlock>,
+    },
+    PromoteActivityMessage {
+        owner: String,
+        heading: Box<BufferBlock>,
+        response: Box<BufferBlock>,
+    },
+    ReplaceFoldLeaf {
+        owner: String,
+        anchor: BlockId,
+        parent: Vec<BlockId>,
+        block: Vec<BufferBlock>,
+    },
+    Checklist {
+        owner: String,
+        heading: BlockId,
+        removed: usize,
+        block: Vec<BufferBlock>,
+    },
     ToolBody {
         owner: String,
         node: forge_buffer::identity::FoldId,
@@ -61,6 +93,12 @@ pub(super) struct BodyChange {
 
 enum TrackingChange {
     Block(BlockId),
+    AppendBlock { owner: String, block: BlockId },
+    AppendFoldChild(FoldChildAppend),
+    ActivateActivity(ActivityActivation),
+    PromoteActivityMessage(ActivityPromotion),
+    ReplaceFoldLeaf(FoldLeafReplacement),
+    Checklist(ChecklistChange),
     Body(BodyChange),
     Entry {
         owner: String,
@@ -73,6 +111,41 @@ enum TrackingChange {
         removed: Vec<BlockId>,
     },
 }
+
+pub(super) struct FoldChildAppend {
+    pub owner: String,
+    pub parent: Vec<BlockId>,
+    pub block: Vec<BlockId>,
+}
+
+pub(super) struct ActivityActivation {
+    pub owner: String,
+    pub anchor: BlockId,
+    pub block: Vec<BlockId>,
+}
+
+/// Locates a retained message promoted out of its original activity fold.
+pub(super) struct ActivityPromotion {
+    pub owner: String,
+    pub heading: BlockId,
+    pub response: BlockId,
+}
+
+pub(super) struct FoldLeafReplacement {
+    pub owner: String,
+    pub anchor: BlockId,
+    pub parent: Vec<BlockId>,
+    pub block: Vec<BlockId>,
+}
+
+/// Identifies one changed checklist subtree in the canonical document.
+pub(super) struct ChecklistChange {
+    pub owner: String,
+    pub heading: BlockId,
+    pub removed: Vec<BlockId>,
+    pub block: Vec<BlockId>,
+}
+
 pub struct TranscriptDocument {
     session_id: String,
     timeline_revision: u64,
@@ -82,6 +155,12 @@ pub struct TranscriptDocument {
     synchronized: bool,
     pub(super) dirty: HashSet<String>,
     pub(super) block_dirty: HashSet<BlockId>,
+    pub(super) appended: Vec<(String, BlockId)>,
+    pub(super) appended_fold_child: Vec<FoldChildAppend>,
+    pub(super) activated_activity: Vec<ActivityActivation>,
+    pub(super) promoted_activity: Vec<ActivityPromotion>,
+    pub(super) replaced_fold_leaf: Vec<FoldLeafReplacement>,
+    pub(super) checklist_dirty: Vec<ChecklistChange>,
     pub(super) body_dirty: Vec<BodyChange>,
     pub(super) structure_dirty: bool,
     block_owner: HashMap<BlockId, String>,
@@ -121,6 +200,12 @@ impl TranscriptDocument {
             block_owner,
             dirty: position.iter().map(|entry| entry.id.clone()).collect(),
             block_dirty: HashSet::new(),
+            appended: Vec::new(),
+            appended_fold_child: Vec::new(),
+            activated_activity: Vec::new(),
+            promoted_activity: Vec::new(),
+            replaced_fold_leaf: Vec::new(),
+            checklist_dirty: Vec::new(),
             body_dirty: Vec::new(),
             structure_dirty: true,
             document: BufferDocument::new(document_id, block)?,
@@ -145,6 +230,28 @@ impl TranscriptDocument {
 
     pub(super) fn block_owner(&self, id: &BlockId) -> Option<&str> {
         self.block_owner.get(id).map(String::as_str)
+    }
+
+    /// Check that the owner ends in this block without visiting its preceding blocks.
+    pub(super) fn is_entry_tail(&self, owner: &str, block: &BlockId) -> bool {
+        self.entry_position(owner)
+            .and_then(|index| self.entry_range(index).ok())
+            .zip(self.document.block_index(block))
+            .is_some_and(|(range, block)| range.end.checked_sub(1) == Some(block))
+    }
+
+    /// Resolve the retained checklist's extent in this document's current fold state.
+    pub(super) fn checklist_extent(&self, owner: &str, heading: &BlockId) -> Option<(usize, BlockId)> {
+        let root = self.document.block(heading)?;
+        let node = root.metadata.node.as_ref().filter(|node| node.parent.is_none())?;
+        let last = root.metadata.fold.iter().find(|fold| fold.id == node.id)
+            .map_or(heading, |fold| &fold.end.block);
+        if self.block_owner(heading) != Some(owner) || self.block_owner(last) != Some(owner) {
+            return None;
+        }
+        let start = self.document.block_index(heading)?;
+        let end = self.document.block_index(last)?;
+        Some((end.checked_sub(start)?.checked_add(1)?, last.clone()))
     }
 
     pub(super) fn entry_ids(&self) -> Vec<String> {
@@ -176,6 +283,49 @@ impl TranscriptDocument {
     fn prepare_tracking(&self, change: &TranscriptChange) -> Result<TrackingChange> {
         Ok(match change {
             TranscriptChange::Block { block } => TrackingChange::Block(block.id.clone()),
+            TranscriptChange::AppendBlock { owner, block } => TrackingChange::AppendBlock {
+                owner: owner.clone(),
+                block: block.id.clone(),
+            },
+            TranscriptChange::AppendFoldChild { owner, parent, block, .. } => {
+                TrackingChange::AppendFoldChild(FoldChildAppend {
+                    owner: owner.clone(),
+                    parent: parent.clone(),
+                    block: block.iter().map(|block| block.id.clone()).collect(),
+                })
+            }
+            TranscriptChange::ActivateActivity { owner, anchor, block } => {
+                TrackingChange::ActivateActivity(ActivityActivation {
+                    owner: owner.clone(),
+                    anchor: anchor.clone(),
+                    block: block.iter().map(|block| block.id.clone()).collect(),
+                })
+            }
+            TranscriptChange::PromoteActivityMessage { owner, heading, response } => {
+                TrackingChange::PromoteActivityMessage(ActivityPromotion {
+                    owner: owner.clone(),
+                    heading: heading.id.clone(),
+                    response: response.id.clone(),
+                })
+            }
+            TranscriptChange::ReplaceFoldLeaf { owner, anchor, parent, block } => {
+                TrackingChange::ReplaceFoldLeaf(FoldLeafReplacement {
+                    owner: owner.clone(),
+                    anchor: anchor.clone(),
+                    parent: parent.clone(),
+                    block: block.iter().map(|block| block.id.clone()).collect(),
+                })
+            }
+            TranscriptChange::Checklist { owner, heading, removed, block } => {
+                let range = self.checklist_range(owner, heading, *removed)?;
+                TrackingChange::Checklist(ChecklistChange {
+                    owner: owner.clone(),
+                    heading: heading.clone(),
+                    removed: self.document.blocks(self.document.revision(), range)?
+                        .map(|block| block.id.clone()).collect(),
+                    block: block.iter().map(|block| block.id.clone()).collect(),
+                })
+            }
             TranscriptChange::ToolBody {
                 owner,
                 node,
@@ -218,6 +368,41 @@ impl TranscriptDocument {
     fn commit_tracking(&mut self, change: TrackingChange) {
         match change {
             TrackingChange::Block(block) => self.mark_block_dirty(&block),
+            TrackingChange::AppendBlock { owner, block } => {
+                self.block_owner.insert(block.clone(), owner.clone());
+                self.appended.push((owner, block));
+            }
+            TrackingChange::AppendFoldChild(change) => {
+                for block in &change.block {
+                    self.block_owner.insert(block.clone(), change.owner.clone());
+                }
+                self.appended_fold_child.push(change);
+            }
+            TrackingChange::ActivateActivity(change) => {
+                for block in &change.block {
+                    self.block_owner.insert(block.clone(), change.owner.clone());
+                }
+                self.activated_activity.push(change);
+            }
+            TrackingChange::PromoteActivityMessage(change) => {
+                self.block_owner.insert(change.response.clone(), change.owner.clone());
+                self.promoted_activity.push(change);
+            }
+            TrackingChange::ReplaceFoldLeaf(change) => {
+                for block in &change.block {
+                    self.block_owner.insert(block.clone(), change.owner.clone());
+                }
+                self.replaced_fold_leaf.push(change);
+            }
+            TrackingChange::Checklist(change) => {
+                for block in &change.removed {
+                    self.block_owner.remove(block);
+                }
+                for block in &change.block {
+                    self.block_owner.insert(block.clone(), change.owner.clone());
+                }
+                self.checklist_dirty.push(change);
+            }
             TrackingChange::Body(change) => {
                 for id in &change.removed {
                     self.block_owner.remove(id);
@@ -437,6 +622,47 @@ impl TranscriptDocument {
     fn apply_change(&mut self, change: TranscriptChange) -> Result<Option<BufferPatch>> {
         let tracking = self.prepare_tracking(&change)?;
         let patch: Result<Option<BufferPatch>> = match change {
+            TranscriptChange::AppendFoldChild { owner, anchor, parent, block } => {
+                self.append_fold_child(&owner, &anchor, &parent, block)
+            }
+            TranscriptChange::ActivateActivity { owner, anchor, block } => {
+                ensure!(
+                    self.is_entry_tail(&owner, &anchor)
+                        && block.first().is_some_and(|block| block.id == anchor),
+                    "activity activation changed its heading anchor"
+                );
+                let index = self.entry_position(&owner).expect("checked activity owner");
+                let position = self.entry_range(index)?.end - 1;
+                let added = block.len() - 1;
+                let patch = self.document.edit(position..position + 1, block)?;
+                self.entry[index].blocks += added;
+                Ok(patch)
+            }
+            TranscriptChange::PromoteActivityMessage { owner, heading, response } => {
+                self.promote_activity_message(&owner, *heading, *response)
+            }
+            TranscriptChange::ReplaceFoldLeaf { owner, anchor, parent, block } => {
+                self.replace_fold_leaf(&owner, &anchor, &parent, block)
+            }
+            TranscriptChange::Checklist { owner, heading, removed, block } => {
+                ensure!(
+                    block.first().is_none_or(|block| block.id == heading),
+                    "provider checklist changed its heading identity"
+                );
+                let range = self.checklist_range(&owner, &heading, removed)?;
+                let index = self.entry_position(&owner).expect("checked checklist owner");
+                let added = block.len();
+                let patch = self.document.edit(range, block)?;
+                self.entry[index].blocks = self.entry[index].blocks - removed + added;
+                Ok(patch)
+            }
+            TranscriptChange::AppendBlock { owner, block } => {
+                let index = self.entry_position(&owner).context("append owner is missing")?;
+                let end = self.entry_range(index)?.end;
+                let patch = self.document.splice(end..end, vec![*block])?;
+                self.entry[index].blocks += 1;
+                Ok(patch)
+            }
             TranscriptChange::ToolBody {
                 owner,
                 anchor,
@@ -559,6 +785,224 @@ impl TranscriptDocument {
         };
         let patch = patch?;
         self.commit_tracking(tracking);
+        Ok(patch)
+    }
+
+    /// Shorten the activity fold at its last child before promoting that child's block.
+    pub(super) fn activity_heading_before_promotion(
+        &self,
+        owner: &str,
+        id: &BlockId,
+        response: &BlockId,
+        source_remains: Option<bool>,
+    ) -> Result<Option<BufferBlock>> {
+        use forge_buffer::block::{BlockAnchor, TextPosition};
+
+        if self.block_owner(id) != Some(owner) {
+            return Ok(None);
+        }
+        let Some(mut heading) = self.document.block(id).cloned() else { return Ok(None) };
+        let Some(node) = &mut heading.metadata.node else { return Ok(None) };
+        if node.more {
+            return Ok(None);
+        }
+        let (last, remains) = if let Some(child) = self.document.block(response) {
+            if !self.is_entry_tail(owner, response)
+                || child.metadata.node.as_ref().and_then(|child| child.parent.as_ref()) != Some(&node.id)
+            {
+                return Ok(None);
+            }
+            let Some(fold) = heading.metadata.fold.iter_mut().find(|fold| fold.id == node.id) else {
+                return Ok(None);
+            };
+            if &fold.end.block != response
+                || fold.end.position != (TextPosition { row: child.text.row_count(), column: 0 })
+            {
+                return Ok(None);
+            }
+            let Some(previous) = self.document.block_index(response).and_then(|index| index.checked_sub(1)) else {
+                return Ok(None);
+            };
+            let mut blocks = self.document.blocks(self.document.revision(), previous..previous + 1)?;
+            let Some(previous) = blocks.next() else { return Ok(None) };
+            let remains = &previous.id != id;
+            node.loaded_rows = node.loaded_rows.saturating_sub(child.text.row_count());
+            node.loaded_bytes = node.loaded_bytes.saturating_sub(child.text.byte_count());
+            (Some(BlockAnchor {
+                block: previous.id.clone(),
+                position: TextPosition { row: previous.text.row_count(), column: 0 },
+            }), remains)
+        } else {
+            let Some(remains) = source_remains else { return Ok(None) };
+            if !self.is_entry_tail(owner, id)
+                || heading.metadata.section.iter().any(|section| section.open)
+            {
+                return Ok(None);
+            }
+            (None, remains)
+        };
+        if source_remains.is_some_and(|source| source != remains) {
+            return Ok(None);
+        }
+        if !remains && heading.text.row_count() > 1 {
+            return Ok(None);
+        }
+        if remains {
+            let node_id = &node.id;
+            if let Some(last) = last
+                && let Some(fold) = heading.metadata.fold.iter_mut().find(|fold| &fold.id == node_id)
+            {
+                fold.end = last;
+            }
+            if let Some(section) = heading.metadata.section.iter_mut().find(|section| &section.id == node_id) {
+                section.revision = self.document.revision().0 + 1;
+            }
+        } else {
+            heading.metadata.fold.retain(|fold| fold.id != node.id);
+            heading.metadata.section.retain(|section| section.id != node.id);
+            if let Some(marker) = heading.metadata.layout.as_mut().and_then(|layout| layout.marker.as_mut()) {
+                marker.text = "●".into();
+            }
+            super::transcript::TranscriptRenderer::resolve_marker(&mut heading)?;
+        }
+        Ok(Some(heading))
+    }
+
+    fn promote_activity_message(
+        &mut self,
+        owner: &str,
+        heading: BufferBlock,
+        response: BufferBlock,
+    ) -> Result<Option<BufferPatch>> {
+        use forge_buffer::sequence::SequenceEdit;
+
+        let owner_index = self.entry_position(owner).context("promoted message owner is missing")?;
+        let range = self.entry_range(owner_index)?;
+        let heading_index = self.document.block_index(&heading.id).context("promoted activity heading is missing")?;
+        ensure!(range.contains(&heading_index), "promoted message has a foreign activity heading");
+        let old = self.document.block_index(&response.id);
+        ensure!(
+            old.is_none_or(|index| index + 1 == range.end && index > heading_index),
+            "promoted message is not the activity tail"
+        );
+        let replacement = old.unwrap_or(range.end)..range.end;
+        let patch = self.document.edit_many(vec![
+            SequenceEdit { range: heading_index..heading_index + 1, block: vec![heading] },
+            SequenceEdit { range: replacement, block: vec![response] },
+        ])?;
+        self.entry[owner_index].blocks += usize::from(old.is_none());
+        Ok(patch)
+    }
+
+    fn checklist_range(&self, owner: &str, heading: &BlockId, count: usize) -> Result<Range<usize>> {
+        let index = self.entry_position(owner).context("provider checklist owner is missing")?;
+        let entry = self.entry_range(index)?;
+        if count == 0 {
+            return Ok(entry.end..entry.end);
+        }
+        let start = self.document.block_index(heading).context("provider checklist heading is missing")?;
+        let end = start.checked_add(count).context("provider checklist range overflow")?;
+        ensure!(start > entry.start && end <= entry.end, "provider checklist exceeds its section");
+        Ok(start..end)
+    }
+
+    /// Extend only the selected enclosing folds when appending a sibling branch.
+    fn append_fold_child(
+        &mut self,
+        owner: &str,
+        anchor: &BlockId,
+        parent: &[BlockId],
+        block: Vec<BufferBlock>,
+    ) -> Result<Option<BufferPatch>> {
+        use forge_buffer::block::{BlockAnchor, TextPosition};
+        use forge_buffer::sequence::SequenceEdit;
+
+        let entry_index = self.entry_position(owner).context("fold child owner is missing")?;
+        let entry = self.entry_range(entry_index)?;
+        let anchor_index = self.document.block_index(anchor).context("fold child anchor is missing")?;
+        ensure!(entry.contains(&anchor_index), "fold child anchor differs from its owner");
+        let prior_end = TextPosition {
+            row: self.document.block(anchor).context("fold child anchor is missing")?.text.row_count(),
+            column: 0,
+        };
+        let last = block.last().context("fold child append has no blocks")?;
+        let new_end = BlockAnchor {
+            block: last.id.clone(),
+            position: TextPosition { row: last.text.row_count(), column: 0 },
+        };
+        let rows: usize = block.iter().map(|block| block.text.row_count()).sum();
+        let bytes: usize = block.iter().map(|block| block.text.byte_count()).sum();
+        let count = block.len();
+        let mut edits = Vec::with_capacity(parent.len() + 1);
+        for id in parent {
+            let index = self.document.block_index(id).context("fold child parent is missing")?;
+            ensure!(entry.contains(&index) && index <= anchor_index, "fold child parent differs from its owner");
+            let mut parent = self.document.block(id).context("fold child parent is missing")?.clone();
+            let node = parent.metadata.node.as_mut().context("fold child parent has no node")?;
+            let fold = parent.metadata.fold.iter_mut().find(|fold| fold.id == node.id)
+                .context("fold child parent has no fold")?;
+            if &fold.end.block == anchor && fold.end.position == prior_end {
+                fold.end = new_end.clone();
+            }
+            if let Some(section) = parent.metadata.section.iter_mut().find(|section| section.id == node.id) {
+                node.loaded_rows += rows;
+                node.loaded_bytes += bytes;
+                section.revision = self.document.revision().0 + 1;
+            }
+            edits.push(SequenceEdit { range: index..index + 1, block: vec![parent] });
+        }
+        edits.push(SequenceEdit { range: anchor_index + 1..anchor_index + 1, block });
+        let patch = self.document.edit_many(edits)?;
+        self.entry[entry_index].blocks += count;
+        Ok(patch)
+    }
+
+    fn replace_fold_leaf(
+        &mut self,
+        owner: &str,
+        anchor: &BlockId,
+        parent: &[BlockId],
+        block: Vec<BufferBlock>,
+    ) -> Result<Option<BufferPatch>> {
+        use forge_buffer::block::{BlockAnchor, TextPosition};
+        use forge_buffer::sequence::SequenceEdit;
+
+        let owner = self.entry_position(owner).context("fold leaf owner is missing")?;
+        let entry = self.entry_range(owner)?;
+        let position = self.document.block_index(anchor).context("fold leaf anchor is missing")?;
+        ensure!(entry.contains(&position) && block.first().is_some_and(|first| first.id == *anchor),
+            "fold leaf anchor differs from its owner");
+        let previous = self.document.block(anchor).context("fold leaf anchor is missing")?;
+        let prior_end = TextPosition { row: previous.text.row_count(), column: 0 };
+        let last = block.last().context("fold leaf has no replacement")?;
+        let end = BlockAnchor {
+            block: last.id.clone(),
+            position: TextPosition { row: last.text.row_count(), column: 0 },
+        };
+        let count = block.len();
+        let rows: usize = block.iter().map(|block| block.text.row_count()).sum();
+        let bytes: usize = block.iter().map(|block| block.text.byte_count()).sum();
+        let mut edits = Vec::with_capacity(parent.len() + 1);
+        for id in parent {
+            let index = self.document.block_index(id).context("fold leaf ancestor is missing")?;
+            ensure!(entry.contains(&index) && index < position, "fold leaf ancestor differs from its owner");
+            let mut ancestor = self.document.block(id).context("fold leaf ancestor is missing")?.clone();
+            let node = ancestor.metadata.node.as_mut().context("fold leaf ancestor has no node")?;
+            if let Some(fold) = ancestor.metadata.fold.iter_mut().find(|fold| fold.id == node.id)
+                && fold.end.block == *anchor && fold.end.position == prior_end
+            {
+                fold.end = end.clone();
+            }
+            if let Some(section) = ancestor.metadata.section.iter_mut().find(|section| section.id == node.id) {
+                node.loaded_rows = node.loaded_rows.saturating_sub(previous.text.row_count()) + rows;
+                node.loaded_bytes = node.loaded_bytes.saturating_sub(previous.text.byte_count()) + bytes;
+                section.revision = self.document.revision().0 + 1;
+            }
+            edits.push(SequenceEdit { range: index..index + 1, block: vec![ancestor] });
+        }
+        edits.push(SequenceEdit { range: position..position + 1, block });
+        let patch = self.document.edit_many(edits)?;
+        self.entry[owner].blocks += count - 1;
         Ok(patch)
     }
 

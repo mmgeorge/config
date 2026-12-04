@@ -8,6 +8,5 @@ pub(crate) enum TaskEvent {
     ExecutionUpdated(Box<PlanExecutionRecord>),
     ExecutionBaselineCaptured(String),
     GoalWorkspaceObserved(String),
-    CheckPreparationFailed(String),
     EntryPreparationFinished,
 }

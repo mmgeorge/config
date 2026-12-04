@@ -11,12 +11,6 @@ pub(crate) struct PlanProgressJob {
     permit: crate::task::TaskPermit,
     previous: Option<crate::checkpoint::CheckpointRecord>,
     capture: execution::WorkspaceCaptureJob,
-    commands: Vec<CommandEvidence>,
-}
-
-struct CommandEvidence {
-    title: String,
-    output: crate::turn::ToolOutputText,
 }
 
 /// Retain the captured authority with a fully computed progress observation.
@@ -42,7 +36,6 @@ impl PlanProgressJob {
             permit,
             previous,
             capture,
-            commands,
         } = self;
         let scan_files = files.clone();
         let scan_session = session_id.clone();
@@ -58,19 +51,7 @@ impl PlanProgressJob {
                 .design
                 .as_ref()
                 .context("execution requires a semantic design")?;
-            let progress = if scan_execution.phase == crate::plan::PlanPhase::Verify {
-                crate::plan::execution::SemanticProgress::scan(design, &scan_workspace)?
-            } else {
-                let mut progress = crate::plan::execution::SemanticProgress::default();
-                for path in design.proposed_source.keys() {
-                    if let Some(source) = crate::plan::workspace_source(&scan_workspace, path)? {
-                        progress
-                            .source_digest
-                            .insert(path.clone(), crate::plan::digest(source.as_bytes()));
-                    }
-                }
-                progress
-            };
+            let progress = crate::plan::execution::SemanticProgress::scan(design, &scan_workspace)?;
             Ok((
                 progress,
                 scan_files.read_working_document(&scan_session, &scan_execution.plan_id)?,
@@ -93,17 +74,7 @@ impl PlanProgressJob {
         if let Some(checkpoint) = &checkpoint {
             execution.observed_checkpoint = Some(checkpoint.id.clone());
         }
-        changed |= execution.observed_document_version != 0
-            && execution.observed_document_version != document.version;
-        if execution.phase == crate::plan::PlanPhase::Verify {
-            let source = serde_json::to_string(&progress.source_digest)?;
-            for command in commands {
-                let identity = crate::plan::digest(
-                    format!("{}\n{}\n{source}", command.title, command.output).as_bytes(),
-                );
-                changed |= execution.observed_check.insert(identity);
-            }
-        }
+        changed |= execution.observed_source != progress.source_digest;
         execution.observed_source = progress.source_digest.clone();
         execution.observed_document_version = document.version;
         execution.progress = progress;
@@ -130,7 +101,7 @@ impl HarnessBroker {
     /// Capture the exact execution observation before scanning a completed turn.
     pub(crate) fn prepare_plan_progress(
         &self,
-        interaction: &Exchange,
+        _interaction: &Exchange,
     ) -> Result<Option<PlanProgressJob>> {
         let Some(execution::ExecutionCapture { permit, record }) = self.capture_execution()? else {
             return Ok(None);
@@ -145,18 +116,6 @@ impl HarnessBroker {
                     .context("execution progress checkpoint is missing")
             })
             .transpose()?;
-        let commands = interaction
-            .turn
-            .iter()
-            .flat_map(|turn| interaction.tools_for_turn(turn.id()))
-            .filter(|tool| {
-                matches!(tool.state(), crate::turn::ToolState::Completed) && tool.kind == "command"
-            })
-            .map(|tool| CommandEvidence {
-                title: tool.title.clone(),
-                output: tool.output.clone(),
-            })
-            .collect();
         Ok(Some(PlanProgressJob {
             files: self.plan_file.clone(),
             session_id: self.session.id.clone(),
@@ -165,7 +124,6 @@ impl HarnessBroker {
             permit,
             previous,
             capture: self.prepare_workspace_capture(),
-            commands,
         }))
     }
 
@@ -194,12 +152,10 @@ impl HarnessBroker {
         if !(record.id == before.id
             && record.generation == before.generation
             && record.revision == before.revision
-            && record.phase == before.phase
             && record.state == before.state
             && record.baseline_checkpoint == before.baseline_checkpoint
             && record.observed_checkpoint == before.observed_checkpoint
             && record.observed_document_version == before.observed_document_version
-            && record.observed_check == before.observed_check
             && record.observed_source == before.observed_source)
         {
             return Err(crate::task::StaleTask.into());

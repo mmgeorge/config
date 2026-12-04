@@ -6,7 +6,7 @@ local M = {}
 
 ---@class ForgeTaskStartedOpening
 ---@field kind 'task_started'
----@field start { kind: 'goal'|'plan'|'execute', title: string }
+---@field start { kind: 'goal'|'plan'|'implement', title: string }
 
 ---@class ForgeTaskContinuationOpening
 ---@field kind 'task_continuation'
@@ -23,7 +23,7 @@ local M = {}
 function M.notice(opening)
   if not opening then return nil end
   if opening.kind == "task_started" then
-    local label = ({ goal = "Goal", plan = "Plan", execute = "Execution" })[opening.start.kind]
+    local label = ({ goal = "Goal", plan = "Plan", implement = "Implement" })[opening.start.kind]
     return label .. " started: " .. opening.start.title
   elseif opening.kind == "task_continuation" then
     return opening.reason

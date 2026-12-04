@@ -456,7 +456,11 @@ impl BufferDocument {
             let mut adjacent = vec![first];
             while pending
                 .peek()
-                .is_some_and(|edit| edit.start_row + edit.removed_rows == start_row)
+                .is_some_and(|edit| {
+                    edit.start_row + edit.removed_rows == start_row
+                        && (edit.start_row == start_row
+                            || (edit.append_column.is_none() && adjacent[0].append_column.is_none()))
+                })
             {
                 let lower = pending.next().expect("peeked edit");
                 start_row = lower.start_row;
@@ -466,12 +470,26 @@ impl BufferDocument {
             if adjacent.len() == 1 {
                 text_edit.push(adjacent.pop().expect("first edit"));
             } else {
+                let text = if adjacent[0].append_column.is_some() {
+                    // An insertion before the appended row shares its base coordinate.
+                    let (block, offset) = self.sequence.locate(start_row)
+                        .ok_or(ContractError("append row is outside the document"))?;
+                    let first = adjacent[0].text.row(0).expect("append has a first row");
+                    let joined = format!("{}{first}", block.text.row(offset)
+                        .expect("append row exists"));
+                    BufferText::from_rows(
+                        adjacent[1..].iter().rev().flat_map(|edit| edit.text.rows())
+                            .chain(std::iter::once(joined.as_str()))
+                            .chain(adjacent[0].text.rows().skip(1)),
+                    )?
+                } else {
+                    BufferText::from_rows(adjacent.iter().rev().flat_map(|edit| edit.text.rows()))?
+                };
                 text_edit.push(TextEdit {
                     start_row,
                     removed_rows,
-                    text: BufferText::from_rows(
-                        adjacent.iter().rev().flat_map(|edit| edit.text.wire_rows()),
-                    )?,
+                    text,
+                    append_column: None,
                 });
             }
         }
@@ -526,6 +544,35 @@ impl BufferDocument {
             start_row: start_row + prefix,
             removed_rows: old_rows.len() - prefix - suffix,
             text: BufferText::from_rows(new_rows[prefix..new_rows.len() - suffix].iter())?,
+            append_column: None,
+        }))
+    }
+
+    /// Compare shared row pages before emitting only the changed span of a stable block.
+    fn block_row_edit(
+        start_row: usize,
+        old: &BufferText,
+        new: &BufferText,
+    ) -> Result<Option<TextEdit>, ContractError> {
+        if let Some((column, suffix)) = new.tail_append(old) {
+            return Ok(Some(TextEdit {
+                start_row: start_row + old.row_count() - 1,
+                removed_rows: 1,
+                text: suffix.clone(),
+                append_column: Some(column),
+            }));
+        }
+        let shared_limit = old.row_count().min(new.row_count());
+        let prefix = old.common_rows(new, shared_limit, false);
+        if prefix == old.row_count() && prefix == new.row_count() {
+            return Ok(None);
+        }
+        let suffix = old.common_rows(new, shared_limit - prefix, true);
+        Ok(Some(TextEdit {
+            start_row: start_row + prefix,
+            removed_rows: old.row_count() - prefix - suffix,
+            text: new.patch_rows(prefix..new.row_count() - suffix)?,
+            append_column: None,
         }))
     }
 
@@ -549,37 +596,24 @@ impl BufferDocument {
             self.sequence.position(&first.id).expect("indexed block")
         };
         let next = self.revision.next()?;
-        let old_rows: Vec<&str> = old
-            .iter()
-            .flat_map(|block| block.text.wire_rows())
-            .collect();
-        let new_rows: Vec<&str> = block
-            .iter()
-            .flat_map(|block| block.text.wire_rows())
-            .collect();
+        let old_row_count = old.iter().map(|block| block.text.row_count()).sum::<usize>();
+        let new_row_count = block.iter().map(|block| block.text.row_count()).sum::<usize>();
         let aligned =
             old.len() == block.len() && old.iter().zip(block).all(|(old, new)| old.id == new.id);
         let text_edit = if aligned {
             // Blocks keep their identities, so each changed block gets its own edit. One edit
             // spanning the first to the last changed row would replace every unchanged row
             // between two distant changes, and the editor pays for a replaced row as a change.
-            let mut block_start = start_row + old_rows.len();
+            let mut block_start = start_row + old_row_count;
             let mut text_edit = Vec::new();
             for (old, new) in old.iter().zip(block).rev() {
-                let old_block_rows = old.text.wire_rows();
-                block_start -= old_block_rows.len();
-                if old.text == new.text {
-                    continue;
-                }
-                let new_block_rows = new.text.wire_rows();
-                text_edit.extend(Self::row_edit(
-                    block_start,
-                    &old_block_rows,
-                    &new_block_rows,
-                )?);
+                block_start -= old.text.row_count();
+                text_edit.extend(Self::block_row_edit(block_start, &old.text, &new.text)?);
             }
             text_edit
         } else {
+            let old_rows: Vec<_> = old.iter().flat_map(|block| block.text.rows()).collect();
+            let new_rows: Vec<_> = block.iter().flat_map(|block| block.text.rows()).collect();
             Self::row_edit(start_row, &old_rows, &new_rows)?
                 .into_iter()
                 .collect()
@@ -590,7 +624,9 @@ impl BufferDocument {
             .filter(|block| {
                 old_block
                     .get(&block.id)
-                    .is_none_or(|old| old.metadata != block.metadata || old.text != block.text)
+                    .is_none_or(|old| {
+                        old.metadata != block.metadata || old.text.row_count() != block.text.row_count()
+                    })
             })
             .map(|block| MetadataEdit {
                 block: block.id.clone(),
@@ -607,8 +643,8 @@ impl BufferDocument {
             next_rows: self
                 .sequence
                 .row_count()
-                .checked_sub(old_rows.len())
-                .and_then(|rows| rows.checked_add(new_rows.len()))
+                .checked_sub(old_row_count)
+                .and_then(|rows| rows.checked_add(new_row_count))
                 .ok_or(ContractError("document row count overflow"))?,
             base_blocks: self.sequence.len(),
             next_blocks: self.sequence.len() - old.len() + block.len(),

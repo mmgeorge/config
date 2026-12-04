@@ -35,6 +35,9 @@ pub use identity::{Agent, AgentContinuationPolicy, AgentState, ContinuationRequi
 pub use observed::{
     ObservedAgent, ObservedAgentAvailability, ObservedAgentKey, ObservedAgentState,
 };
+pub(crate) use observed::{
+    ObservedAgentError, ObservedAgentHead, ObservedAgentHistory, ObservedHostEvent, ObservedNativeEvent, ObservedThreadEvent, apply_observed_host,
+};
 pub use provider::AgentProviderFactory;
 pub use registry::AgentRegistry;
 pub use runtime::AgentRuntime;

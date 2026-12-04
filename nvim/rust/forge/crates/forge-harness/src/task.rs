@@ -25,8 +25,7 @@ pub(crate) use controller::{
 pub(crate) use event::TaskEvent;
 pub(crate) use state::TaskNextAction;
 pub use state::{
-    ExecutionContract, ExecutionState, GoalState, PlanningState, SuspensionReason, TaskLifecycle,
-    TaskPhase, WorkflowState,
+    GoalState, PlanningState, SuspensionReason, TaskLifecycle, TaskPhase, WorkflowState,
 };
 
 impl PermissionChange {
@@ -206,7 +205,7 @@ pub enum TaskKind {
     /// Creates a reviewable design.
     Plan,
     /// Implements an accepted design through its verification gates.
-    Execute,
+    Implement,
     /// Continues toward an explicit objective.
     Goal,
 }

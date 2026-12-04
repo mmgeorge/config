@@ -253,8 +253,10 @@ impl ExchangeRollbackReview {
             .into_iter()
             .zip(unavailable)
             .flat_map(|(exchange, rollback_unavailable)| {
-                let sections = if exchange.has_follow_up() {
-                    exchange.conversation_exchanges().collect::<Vec<_>>()
+                let sections = if let Some(sections) = exchange.conversation_sections() {
+                    sections
+                        .map(|section| section.snapshot())
+                        .collect::<Vec<_>>()
                 } else {
                     vec![exchange]
                 };
@@ -315,7 +317,7 @@ fn task_command(exchange: &Exchange, plan_list: &[crate::plan::PlanRecord]) -> O
             .max_by_key(|plan| plan.created_at_ms)
             .filter(|plan| !plan.request.trim().is_empty())
             .map(|plan| format!("/plan {}", plan.request)),
-        crate::task::TaskKind::Execute => None,
+        crate::task::TaskKind::Implement => None,
     }
 }
 
@@ -633,27 +635,30 @@ mod tests {
             );
             exchange
         };
-        let mut compacted = completed_at("third", 3, 30);
-        compacted.observe_compaction(
-            crate::provider::Compaction {
-                id: "mid-turn".into(),
-                thread_id: crate::provider::ThreadOwner::root("session")
-                    .thread_id()
-                    .to_string(),
-                state: crate::provider::CompactionState::Completed,
-                manual: true,
-                started_at_ms: Some(25),
-                completed_at_ms: Some(27),
-                result: Default::default(),
-            },
-            25,
-        );
-        let exchanges = vec![
-            completed_at("first", 1, 10),
-            completed_at("second", 2, 20),
-            compacted,
-            completed_at("fourth", 4, 40),
-        ];
+        let fixture = || {
+            let mut compacted = completed_at("third", 3, 30);
+            compacted.observe_compaction(
+                crate::provider::Compaction {
+                    id: "mid-turn".into(),
+                    thread_id: crate::provider::ThreadOwner::root("session")
+                        .thread_id()
+                        .to_string(),
+                    state: crate::provider::CompactionState::Completed,
+                    manual: true,
+                    started_at_ms: Some(25),
+                    completed_at_ms: Some(27),
+                    result: Default::default(),
+                },
+                25,
+            );
+            vec![
+                completed_at("first", 1, 10),
+                completed_at("second", 2, 20),
+                compacted,
+                completed_at("fourth", 4, 40),
+            ]
+        };
+        let exchanges = fixture();
         let capability = crate::provider::ProviderCapability {
             native_conversation_rewind: true,
             conversation_rewind_requires_checkpoint: true,
@@ -673,7 +678,7 @@ mod tests {
             rewind_target(&exchanges, 3, &provider),
             Ok(Some(Some(checkpoint))) if checkpoint == "checkpoint-third"
         ));
-        let review = ExchangeRollbackReview::list(0, exchanges.clone(), &[], &provider);
+        let review = ExchangeRollbackReview::list(0, fixture(), &[], &provider);
         let unavailable = review
             .iter()
             .map(|entry| entry.rollback_unavailable.is_some())
@@ -781,7 +786,7 @@ mod tests {
             task_start(
                 "execution",
                 4,
-                crate::task::TaskKind::Execute,
+                crate::task::TaskKind::Implement,
                 "Add moneyHalve",
             ),
         ];

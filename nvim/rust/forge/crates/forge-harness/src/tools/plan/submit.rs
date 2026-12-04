@@ -13,23 +13,7 @@ pub(super) const NAME: &str = "plan_submit";
 pub(super) fn definition() -> ControlToolDefinition {
     ControlToolDefinition {
         name: NAME,
-        description: "Submit the exact canonical declaration design for user review. Parse every artifact and \
-                proposed file, reporting each structure problem by line, and automatically validate \
-                Rust and TypeScript imports and signature references against the proposed declarations and \
-                available sources. Proven invalid references return actionable errors and remain editable. \
-                Unavailable or unsupported evidence remains in saved diagnostics and permits submission. \
-                Validate named checks and explicit test targets against configuration. Test paths and case \
-                names are resolved during Checking, not at submission. Success \
-                confirms submission and the current version. Harness submits the current saved version; supply                 only plan_id, and during execution also a reason. No implementation build or second model review runs. \
-                Harness accepts full submissions automatically only when the task's auto-accept policy is \
-                enabled; the user controls it with /plan accept on or /plan accept off. Wait for Harness \
-                execution instructions rather than treating submission itself as implementation authority. In \
-                Plan, tools remain available after submission. Continue on further work or user input, then \
-                submit the latest version again. Any later accepted edit invalidates the pending submission until \
-                resubmitted. During execution, revisions are allowed only in Resolve. Submit one consolidated \
-                contract change with a concrete reason. Internal helper differences do not require a \
-                revision. The execution tool call waits for the review decision. \
-                Continue the same turn using its returned revision and feedback.",
+        description: "Submit the planning directory for review. Supply plan_id and an optional reason. An amendment to the accepted contract requires a nonblank reason. Harness validates the draft and freezes the submitted revision. End the turn after successful submission.",
         input_schema: strict_object_input_schema(
             vec![
                 ("plan_id", string_schema()),
@@ -83,9 +67,8 @@ async fn submit(
     );
     if let Some(authoring) = runtime.context.plan_authoring.clone() {
         crate::tools::error::ensure!(
-            invocation.arguments.get("expected_version").is_none()
-                && invocation.arguments.get("reason").is_none(),
-            "planning submission takes only the plan ID; omit expected_version and reason"
+            invocation.arguments.get("expected_version").is_none(),
+            "Harness owns the submitted version"
         );
         let requested = invocation.arguments["plan_id"]
             .as_str()
@@ -107,6 +90,49 @@ async fn submit(
             .workspace_root
             .as_deref()
             .context("submission requires a workspace")?;
+        if let Some(execution) = &runtime.context.execution {
+            let reason = invocation.arguments["reason"]
+                .as_str()
+                .filter(|text| !text.trim().is_empty())
+                .context("an amendment requires a nonblank reason")?;
+            let design = document
+                .design
+                .as_ref()
+                .context("amendment requires semantic structure")?;
+            let validated = deadline
+                .wait(design.validated_revision(workspace, &document.title))
+                .await?;
+            document.design = Some(validated.into_design());
+            document.validate_for_submission()?;
+            authoring.snapshot_save(&document)?;
+            if let Some(design) = &mut document.design {
+                // The immutable review lives independently of the editable amendment.
+                design.authoring_fingerprint = None;
+            }
+            let response = execution
+                .send(crate::plan::execution::ExecutionOperation::Submit {
+                    baseline: Box::new(original),
+                    document: Box::new(document),
+                    reason: reason.to_owned(),
+                    resolution_remaining: deadline.remaining()?,
+                })
+                .await?;
+            let message = if response["plan_state"] == "accepted" {
+                format!(
+                    "Submitted revision {}. Automatic acceptance recorded the decision. End this turn.",
+                    response["submitted_revision"]
+                )
+            } else {
+                format!(
+                    "Submitted revision {} for review. End this turn.",
+                    response["submitted_revision"]
+                )
+            };
+            return Ok(crate::tools::ControlToolResult {
+                invocation: None,
+                message,
+            });
+        }
         let validation = observe(
             "tool.validate",
             None,
@@ -143,7 +169,18 @@ async fn submit(
         return Ok(crate::tools::ControlToolResult {
             invocation: Some(invocation),
             message: format!(
-                "Planning directory submitted for review.{}",
+                "Submitted revision {} for review. End this turn.{}",
+                runtime
+                    .context
+                    .task_controller
+                    .as_ref()
+                    .and_then(|controller| controller.current().ok().flatten())
+                    .and_then(|task| match &task.workflow {
+                        crate::task::WorkflowSnapshot::Plan { plan } =>
+                            Some(plan.artifact.model_revision + 1),
+                        _ => None,
+                    })
+                    .unwrap_or(1),
                 if warnings.is_empty() {
                     String::new()
                 } else {
@@ -152,6 +189,10 @@ async fn submit(
             ),
         });
     }
+    crate::tools::error::ensure!(
+        runtime.context.execution.is_none(),
+        "Implement has no authorized amendment directory"
+    );
     let submission = output
         .plan_submit
         .as_ref()
@@ -173,65 +214,13 @@ async fn submit(
             .workspace_root
             .as_deref()
             .context("design submission has no workspace root")?;
-        let design = if runtime.context.execution.is_some() {
-            deadline
-                .wait(design.validated_revision(workspace, &document.title))
-                .await?
-        } else {
-            deadline
-                .wait(design.validated(workspace, &document.title))
-                .await?
-        };
+        let design = deadline
+            .wait(design.validated(workspace, &document.title))
+            .await?;
         let warnings = grouped_warnings(design.warnings());
         let mut submitted = document.clone();
         submitted.design = Some(design.into_design());
         submitted.validate_for_submission()?;
-        if let Some(execution) = &runtime.context.execution {
-            let reason = invocation
-                .arguments
-                .get("reason")
-                .and_then(serde_json::Value::as_str)
-                .filter(|reason| !reason.trim().is_empty())
-                .context("execution revision requires a reason")?;
-            let mut response = execution
-                .send(crate::plan::execution::ExecutionOperation::Submit {
-                    baseline: Box::new(document.clone()),
-                    document: Box::new(submitted),
-                    reason: reason.into(),
-                    resolution_remaining: deadline.remaining()?,
-                })
-                .await?;
-            let generation = response["generation"]
-                .as_u64()
-                .context("revision response has no generation")?;
-            let plan_state = serde_json::from_value(response["plan_state"].clone())?;
-            let document = serde_json::from_value(
-                response
-                    .as_object_mut()
-                    .context("revision response is not an object")?
-                    .remove("document")
-                    .context("revision response has no canonical document")?,
-            )?;
-            runtime.context.execution.as_mut().unwrap().generation = generation;
-            // The review decision renews the task; this invocation adopts that renewal.
-            if let Some(progress) = &runtime.context.task_authority_progress {
-                progress.await_execution_review(
-                    &runtime.context.execution.as_ref().unwrap().execution_id,
-                    generation,
-                )?;
-            }
-            runtime.context.plan_state = Some(plan_state);
-            runtime.plan_document = Some(document);
-            let mut message =
-                super::phase_done::execution_response_text("Revision reviewed.", &response);
-            if !warnings.is_empty() {
-                message.push_str(&format!("\n{}", warnings.join("\n")));
-            }
-            return Ok(crate::tools::ControlToolResult {
-                invocation: None,
-                message,
-            });
-        }
         invocation.arguments["resolution_remaining"] = json!(deadline.remaining()?);
         runtime.plan_document = Some(submitted);
         runtime.context.plan_state = Some(PlanState::AwaitingReview);

@@ -183,13 +183,6 @@ impl SessionController {
             // Supply the current transport; the exchange owner schedules internal results itself.
             self.exchange_owner.input_ready(sink.clone()).await?;
         }
-        if let Some(progress) = self.exchange_owner.task_checks_ready(sink.clone()).await? {
-            return Ok(match progress {
-                crate::exchange::InputReadiness::Started => InputProgress::Started,
-                crate::exchange::InputReadiness::WaitExecution => InputProgress::WaitExecution,
-                crate::exchange::InputReadiness::Waiting => InputProgress::Waiting,
-            });
-        }
         if matches!(
             self.recover_automatic_plan_acceptance(sink).await?,
             AutomaticAcceptanceRecovery::Applied

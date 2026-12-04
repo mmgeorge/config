@@ -655,7 +655,8 @@ mod tests {
             DiffPresentation::Full
         );
         assert_eq!(opened.diff_view.unwrap().visibility, DiffVisibility::All);
-        let mut frame = opened.snapshot.clone();
+        let initial = serde_json::to_value(&opened)?;
+        let mut frame = opened.snapshot;
         let mut transition = Vec::new();
         for (sequence, action) in [
             "toggle_presentation",
@@ -775,7 +776,7 @@ mod tests {
         assert_eq!(diff.analysis_pool().usage().admitted_jobs, 0);
         forge_recorded_fixtures::assert_matches_recording(
             "saved-diff-controls.json",
-            &serde_json::json!({"initial":opened,"transition":transition}),
+            &serde_json::json!({"initial":initial,"transition":transition}),
         );
         Ok(())
     }

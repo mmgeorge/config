@@ -44,12 +44,10 @@ impl UserInputContent {
         }
     }
 
-    pub(crate) fn owns_reply(&self, question_id: &str, message_id: &str) -> bool {
+    pub(crate) fn question_replies(&self) -> &[QuestionReplyContent] {
         match self {
-            Self::UserText { .. } | Self::CheckResult { .. } => false,
-            Self::QuestionResponse { responses } => responses.iter().any(|response| {
-                response.reply.question_id == question_id && response.reply.message_id == message_id
-            }),
+            Self::UserText { .. } | Self::CheckResult { .. } => &[],
+            Self::QuestionResponse { responses } => responses,
         }
     }
 

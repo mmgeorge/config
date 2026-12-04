@@ -1,8 +1,8 @@
-use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeSet, HashMap, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{BrokenLink, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::ContractError;
@@ -36,6 +36,115 @@ pub struct RenderedMarkdown {
     pub code: Vec<MarkdownCode>,
     /// Completed source-linked fences whose authored code remains in the projected text.
     pub linked_fence: Vec<LinkedCodeFence>,
+    /// Source offset of a top-level unindented fence reaching the end of the parse.
+    pub tail_fence_start: Option<usize>,
+    /// Dependencies available for a later reference definition in a flat paragraph stream.
+    pub reference_tail: Option<MarkdownReferenceTail>,
+    /// Closed source boundary before a table header awaiting its delimiter.
+    pub table_tail: Option<MarkdownTableTail>,
+    /// Final top-level paragraph after a blank line in a document with no reference definitions.
+    pub paragraph_tail: Option<MarkdownParagraphTail>,
+    /// Last top-level block separated from a sealed paragraph or heading by a blank line.
+    pub source_tail: Option<MarkdownSourceTail>,
+    /// Final source paragraph whose ordinary same-row prose can follow settled inline syntax.
+    pub inline_prose_tail: Option<MarkdownInlineProseTail>,
+    source_tail_allowed: bool,
+    reference_definitions: Option<HashMap<String, ReferenceDefinition>>,
+    reference_candidates: Option<ReferenceCandidates>,
+}
+
+/// Unresolved uses and first definitions in a stable top-level paragraph stream.
+pub struct MarkdownReferenceTail {
+    first_use: HashMap<String, ReferenceBoundary>,
+    use_by_start: BTreeSet<(usize, String)>,
+    last_paragraph_start: usize,
+    definition: HashMap<String, ReferenceDefinition>,
+    definition_span: Vec<(usize, usize)>,
+    largest_expansion: usize,
+    opening_count: usize,
+    source_size: usize,
+}
+
+struct ReferenceCandidates {
+    first_use: HashMap<String, ReferenceBoundary>,
+    last_paragraph_start: usize,
+}
+
+/// Changes to a reference certificate after an accepted source suffix replacement.
+pub struct MarkdownReferenceUpdate {
+    boundary: ReferenceBoundary,
+    candidate: ReferenceCandidates,
+    definition: ReferenceDefinition,
+    largest_expansion: usize,
+    opening_count: usize,
+    source_size: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ReferenceBoundary {
+    byte: usize,
+    row: usize,
+}
+
+#[derive(PartialEq, Eq)]
+struct ReferenceDefinition {
+    label: String,
+    destination: String,
+    title: Option<String>,
+    start: usize,
+    end: usize,
+}
+
+/// Reprojected suffix beginning at the earliest paragraph affected by a new definition.
+pub struct MarkdownSuffixReplacement {
+    /// First source row replaced by the projection.
+    pub start_row: usize,
+    /// Replacement rows with local positions and original link identities.
+    pub suffix: RenderedMarkdown,
+    /// Continuation of the retained reference certificate after applying this suffix.
+    pub reference_update: Option<MarkdownReferenceUpdate>,
+}
+
+/// A top-level table header whose next physical line may decide its interpretation.
+#[derive(Clone, Copy)]
+pub struct MarkdownTableTail(ReferenceBoundary);
+
+/// Source coordinates of a paragraph separated from earlier Markdown by a blank line.
+pub struct MarkdownParagraphTail {
+    /// Byte offset of the first source row.
+    pub byte: usize,
+    /// Zero-based number of the first source row.
+    pub row: usize,
+}
+
+/// Source seam after a sealed block in a document without global link or footnote definitions.
+#[derive(Clone, Copy)]
+pub struct MarkdownSourceTail(ReferenceBoundary);
+
+/// Proof that delimiter-free text can extend a final inline prose row.
+#[derive(Clone, Copy)]
+pub struct MarkdownInlineProseTail(());
+
+impl MarkdownInlineProseTail {
+    fn record(paragraph: &str) -> Option<Self> {
+        if paragraph.contains('\n') || paragraph.contains("]:")
+            || paragraph.contains("![") || paragraph.contains("[[")
+            || !paragraph.contains(['[', '&'])
+        {
+            return None;
+        }
+        let (_, suffix) = paragraph.rsplit_once([')', ']', '&', ';'])?;
+        let prose = suffix.trim_start_matches([' ', '\t']);
+        let certificate = Self(());
+        (prose.len() < suffix.len() && !prose.is_empty() && certificate.accepts(prose)).then_some(certificate)
+    }
+
+    /// Accept prose characters that cannot close a bracket, entity, or Markdown block.
+    pub fn accepts(self, text: &str) -> bool {
+        text.chars().all(|character| {
+            character.is_alphanumeric() || matches!(character, ' ' | '\t' | '.' | ',' | '?' | '!' | '—')
+        })
+    }
 }
 
 /// Authored code and its claimed location in a workspace file.
@@ -182,7 +291,7 @@ impl MarkdownRenderer {
         source: &str,
         profile: &WidthProfile,
     ) -> Result<RenderedMarkdown, ContractError> {
-        Self::project_source(id, source, profile, false)
+        Self::project_source(id, source, profile, false, 0, None)
     }
 
     /// Presents labelled links, file and web alike, as their labels, retaining destinations as
@@ -194,14 +303,16 @@ impl MarkdownRenderer {
         source: &str,
         profile: &WidthProfile,
     ) -> Result<RenderedMarkdown, ContractError> {
-        Self::project_source(id, source, profile, true)
+        Self::project_source(id, source, profile, true, 0, None)
     }
 
-    fn project_source(
+    fn project_source<'source>(
         id: BlockId,
-        source: &str,
+        source: &'source str,
         profile: &WidthProfile,
         labels: bool,
+        origin: usize,
+        prefix_definition: Option<&'source HashMap<String, ReferenceDefinition>>,
     ) -> Result<RenderedMarkdown, ContractError> {
         id.validate()?;
         profile.validate()?;
@@ -230,7 +341,7 @@ impl MarkdownRenderer {
             }
         };
         let mut add_link = |range: &Range<usize>, destination: String, kind| {
-            let target = link_target(&id, range.start, &destination);
+            let target = link_target(&id, origin + range.start, &destination);
             metadata.target.push(TargetRange {
                 id: target.clone(),
                 range: TextRange {
@@ -248,7 +359,137 @@ impl MarkdownRenderer {
         let mut omission = Vec::new();
         let mut linked_fence = Vec::new();
         let mut open_fence: Option<LinkedCodeFence> = None;
-        for (event, range) in Parser::new_ext(source, Options::all()).into_offset_iter() {
+        let mut tail_fence_start = None;
+        let mut depth = 0usize;
+        let mut candidate = Vec::new();
+        let mut supported_alias = true;
+        let has_footnote = labels && source.contains("[^");
+        let record = labels
+            && source.contains('[')
+            && !has_footnote
+            && !source.contains("![")
+            && !source.contains("[[");
+        let parser = Parser::new_with_broken_link_callback(source, Options::all(), Some(
+            |broken: BrokenLink<'source>| {
+                if let Some(prefix) = prefix_definition {
+                    let label = broken.reference.as_ref();
+                    if !label.is_ascii() {
+                        supported_alias = false;
+                    } else if let Some(definition) = prefix.get(&label.to_ascii_lowercase())
+                        && definition.end <= origin
+                    {
+                        return Some((
+                            definition.destination.as_str().into(),
+                            definition.title.as_deref().unwrap_or_default().into(),
+                        ));
+                    }
+                }
+                if record {
+                    candidate.push((broken.reference.into_string(), broken.span.start));
+                }
+                None
+            },
+        ));
+        let no_definition = parser.reference_definitions().iter().next().is_none();
+        let definitions = if record || prefix_definition.is_some() {
+            parser.reference_definitions().iter().map(|(label, definition)| {
+                label.is_ascii().then(|| {
+                    let key = label.to_ascii_lowercase();
+                    let value = ReferenceDefinition::new(
+                        &key,
+                        &definition.dest,
+                        definition.title.as_deref(),
+                        origin + definition.span.start..origin + definition.span.end,
+                    );
+                    (key, value)
+                })
+            }).collect::<Option<HashMap<_, _>>>()
+        } else {
+            None
+        };
+        let mut flat_paragraph = record && definitions.is_some();
+        let mut paragraphs = Vec::new();
+        let mut table_tail = None;
+        let mut paragraph_tail = None;
+        let source_tail_allowed = labels && no_definition && !has_footnote && prefix_definition.is_none();
+        let mut source_tail = None;
+        let mut inline_prose_tail = None;
+        let mut previous_sealable = false;
+        for (event, range) in parser.into_offset_iter() {
+            match &event {
+                Event::Start(tag) => {
+                    if depth == 0 && source_tail_allowed {
+                        let position = position_at(range.start);
+                        if previous_sealable
+                            && position.column == 0
+                            && source[..range.start].ends_with("\n\n")
+                        {
+                            source_tail = Some(MarkdownSourceTail(ReferenceBoundary {
+                                byte: range.start,
+                                row: position.row,
+                            }));
+                        }
+                        previous_sealable = matches!(tag, Tag::Paragraph | Tag::Heading { .. });
+                        if matches!(tag, Tag::Paragraph) && range.end == source.len()
+                            && position.column == 0
+                        {
+                            inline_prose_tail = MarkdownInlineProseTail::record(&source[range.clone()]);
+                        }
+                    }
+                    if depth == 0
+                        && no_definition
+                        && labels
+                        && !has_footnote
+                        && matches!(tag, Tag::Paragraph)
+                        && range.end == source.len()
+                        && source[..range.start].ends_with("\n\n")
+                    {
+                        let position = position_at(range.start);
+                        if position.column == 0 {
+                            paragraph_tail = Some(MarkdownParagraphTail {
+                                byte: range.start,
+                                row: position.row,
+                            });
+                        }
+                    }
+                    if depth == 0
+                        && no_definition
+                        && labels
+                        && !has_footnote
+                        && range.end == source.len()
+                        && matches!(tag, Tag::Paragraph | Tag::Table(_))
+                        && position_at(range.start).column == 0
+                        && (range.start == 0 || source[..range.start].ends_with("\n\n"))
+                        && MarkdownTableTail::supports(&source[range.start..])
+                    {
+                        table_tail = Some(MarkdownTableTail(ReferenceBoundary {
+                            byte: range.start,
+                            row: position_at(range.start).row,
+                        }));
+                    }
+                    if depth == 0 && flat_paragraph {
+                        let position = position_at(range.start);
+                        if matches!(tag, Tag::Paragraph) && position.column == 0
+                            && (range.start == 0 || source[..range.start].ends_with("\n\n"))
+                        {
+                            paragraphs.push((range.clone(), position.row));
+                        } else {
+                            flat_paragraph = false;
+                        }
+                    }
+                    if depth == 0
+                        && matches!(tag, Tag::CodeBlock(CodeBlockKind::Fenced(_)))
+                        && range.end == source.len()
+                        && position_at(range.start).column == 0
+                    {
+                        tail_fence_start = Some(range.start);
+                    }
+                    depth += 1;
+                }
+                Event::End(_) => depth -= 1,
+                Event::Rule if depth == 0 => previous_sealable = false,
+                _ => {}
+            }
             if matches!(event, Event::End(TagEnd::Link)) {
                 if let Some((whole, Some(label))) = labelled_link.take() {
                     omission.extend([whole.start..label.start, label.end..whole.end]);
@@ -351,7 +592,7 @@ impl MarkdownRenderer {
         } else {
             project_link_labels(source, &start, &omission, &mut metadata)?
         };
-        let source = (0..row.len())
+        let source_map = (0..row.len())
             .map(|row| MarkdownSourceRange {
                 source: row..row + 1,
                 output: row..row + 1,
@@ -359,12 +600,37 @@ impl MarkdownRenderer {
             .collect();
         let block = BufferBlock { id, text, metadata };
         block.validate()?;
+        let candidates = if flat_paragraph {
+            ReferenceCandidates::record(candidate, &paragraphs)
+        } else {
+            None
+        };
+        let (reference_tail, reference_definitions, reference_candidates) = if prefix_definition.is_some() {
+            (None, if supported_alias { definitions } else { None }, candidates)
+        } else {
+            (
+                candidates.zip(definitions).and_then(|(candidates, definitions)| {
+                    MarkdownReferenceTail::record(candidates, definitions, source)
+                }),
+                None,
+                None,
+            )
+        };
         Ok(RenderedMarkdown {
             block,
             link,
-            source,
+            source: source_map,
             code: Vec::new(),
             linked_fence,
+            tail_fence_start,
+            reference_tail,
+            table_tail,
+            paragraph_tail,
+            source_tail,
+            inline_prose_tail,
+            source_tail_allowed,
+            reference_definitions,
+            reference_candidates,
         })
     }
 
@@ -585,7 +851,285 @@ impl MarkdownRenderer {
             source: source_map,
             code: state.code_block,
             linked_fence: Vec::new(),
+            tail_fence_start: None,
+            reference_tail: None,
+            table_tail: None,
+            paragraph_tail: None,
+            source_tail: None,
+            inline_prose_tail: None,
+            source_tail_allowed: false,
+            reference_definitions: None,
+            reference_candidates: None,
         })
+    }
+}
+
+impl MarkdownReferenceTail {
+    /// Advance source coordinates after a certified append with no reference delimiters.
+    pub fn append_plain_prose(&mut self, bytes: usize) {
+        self.source_size += bytes;
+    }
+
+    fn record(
+        candidates: ReferenceCandidates,
+        definition: HashMap<String, ReferenceDefinition>,
+        source: &str,
+    ) -> Option<Self> {
+        if candidates.first_use.is_empty() {
+            return None;
+        }
+        let opening_count = source.bytes().filter(|&byte| byte == b'[').count();
+        let largest_expansion = definition.values().try_fold(0, |largest, item| {
+            Some(largest.max(item.expansion()?))
+        })?;
+        if !Self::fits_expansion(opening_count, largest_expansion, source.len()) {
+            return None;
+        }
+        let mut definition_span = definition.values()
+            .map(|item| (item.start, item.end))
+            .collect::<Vec<_>>();
+        definition_span.sort_unstable();
+        let use_by_start = candidates.first_use.iter()
+            .map(|(label, boundary)| (boundary.byte, label.clone()))
+            .collect();
+        Some(Self {
+            first_use: candidates.first_use,
+            use_by_start,
+            last_paragraph_start: candidates.last_paragraph_start,
+            definition,
+            definition_span,
+            largest_expansion,
+            opening_count,
+            source_size: source.len(),
+        })
+    }
+
+    /// Reproject a flat source suffix when a new definition resolves an earlier candidate.
+    ///
+    /// The caller supplies the latest append of the same source with identity row mapping.
+    /// Other syntax or reference environments require full projection.
+    pub fn resolve_definition(
+        &self,
+        id: BlockId,
+        source: &str,
+        profile: &WidthProfile,
+    ) -> Result<Option<MarkdownSuffixReplacement>, ContractError> {
+        let Some(active) = source.get(self.last_paragraph_start..) else { return Ok(None) };
+        let definition_start = if let Some(blank) = active.rfind("\n\n") {
+            self.last_paragraph_start + blank + 2
+        } else {
+            self.last_paragraph_start
+        };
+        let mut definition_parser = Parser::new_ext(&source[definition_start..], Options::all());
+        let definition = {
+            let mut definitions = definition_parser.reference_definitions().iter();
+            let Some((label, definition)) = definitions.next() else { return Ok(None) };
+            if !label.is_ascii() || definition.span.start != 0 || definitions.next().is_some() {
+                return Ok(None);
+            }
+            ReferenceDefinition::new(
+                label,
+                &definition.dest,
+                definition.title.as_deref(),
+                definition_start..definition_start + definition.span.end,
+            )
+        };
+        if definition_parser.next().is_some() {
+            return Ok(None);
+        }
+        let Some(first) = self.first_use.get(&definition.label) else { return Ok(None) };
+        let Some(suffix) = source.get(first.byte..) else { return Ok(None) };
+        if suffix.contains("[^") || suffix.contains("![") || suffix.contains("[[") {
+            return Ok(None);
+        }
+        let Some(new_source) = source.get(self.source_size..) else { return Ok(None) };
+        let Some(expansion) = definition.expansion() else { return Ok(None) };
+        let largest = self.largest_expansion.max(expansion);
+        let openings = |text: &str| text.bytes().filter(|&byte| byte == b'[').count();
+        if !Self::fits_expansion(self.opening_count + openings(new_source), largest, source.len())
+            || !Self::fits_expansion(openings(suffix), largest, suffix.len())
+        {
+            return Ok(None);
+        }
+        let split = self.definition_span.partition_point(|(start, _)| *start < first.byte);
+        if split > 0 && self.definition_span[split - 1].1 > first.byte {
+            return Ok(None);
+        }
+        let mut rendered = MarkdownRenderer::project_source(
+            id, suffix, profile, true, first.byte, Some(&self.definition),
+        )?;
+        let Some(definitions) = &rendered.reference_definitions else { return Ok(None) };
+        if definitions.get(&definition.label) != Some(&definition) {
+            return Ok(None);
+        }
+        let mut expected = self.definition_span.len() - split + 1;
+        for (label, local) in definitions {
+            if label == &definition.label {
+                continue;
+            }
+            let Some(before) = self.definition.get(label) else { return Ok(None) };
+            if before.end <= first.byte {
+                // A local alias cannot override the earlier document definition.
+                if !before.same_value(local) {
+                    return Ok(None);
+                }
+                expected += 1;
+            } else if before != local {
+                return Ok(None);
+            }
+        }
+        if definitions.len() != expected {
+            return Ok(None);
+        }
+        let reference_update = rendered.reference_candidates.take().map(|candidate| {
+            MarkdownReferenceUpdate {
+                boundary: *first,
+                candidate,
+                definition,
+                largest_expansion: largest,
+                opening_count: self.opening_count + openings(new_source),
+                source_size: source.len(),
+            }
+        });
+        Ok(Some(MarkdownSuffixReplacement {
+            start_row: first.row,
+            suffix: rendered,
+            reference_update,
+        }))
+    }
+
+    /// Apply the dependency changes after the matching source suffix is accepted.
+    pub fn install(&mut self, update: MarkdownReferenceUpdate) {
+        let removed = self.use_by_start.split_off(&(update.boundary.byte, String::new()));
+        for (_, label) in removed {
+            self.first_use.remove(&label);
+        }
+        for (label, local) in update.candidate.first_use {
+            let start = ReferenceBoundary {
+                byte: update.boundary.byte + local.byte,
+                row: update.boundary.row + local.row,
+            };
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.first_use.entry(label.clone()) {
+                self.use_by_start.insert((start.byte, label));
+                entry.insert(start);
+            }
+        }
+        let definition = update.definition;
+        let position = self.definition_span.partition_point(|(start, _)| *start < definition.start);
+        self.definition_span.insert(position, (definition.start, definition.end));
+        self.definition.insert(definition.label.clone(), definition);
+        self.last_paragraph_start = update.boundary.byte + update.candidate.last_paragraph_start;
+        self.largest_expansion = update.largest_expansion;
+        self.opening_count = update.opening_count;
+        self.source_size = update.source_size;
+    }
+
+    fn fits_expansion(opening_count: usize, largest: usize, bytes: usize) -> bool {
+        // Each potential lookup consumes an open bracket. Keep fuel available even for
+        // a zero-cost lookup after all charged references have resolved.
+        opening_count.checked_mul(largest).is_some_and(|cost| cost < bytes)
+    }
+}
+
+impl ReferenceCandidates {
+    fn record(candidate: Vec<(String, usize)>, paragraphs: &[(Range<usize>, usize)]) -> Option<Self> {
+        let mut first_use = HashMap::<String, ReferenceBoundary>::new();
+        for (label, start) in candidate {
+            if !label.is_ascii() {
+                return None;
+            }
+            let paragraph = paragraphs.partition_point(|(range, _)| range.end <= start);
+            let (range, row) = paragraphs.get(paragraph)?;
+            if !range.contains(&start) {
+                return None;
+            }
+            let boundary = ReferenceBoundary { byte: range.start, row: *row };
+            first_use.entry(label.to_ascii_lowercase())
+                .and_modify(|first| {
+                    if boundary.byte < first.byte {
+                        *first = boundary;
+                    }
+                })
+                .or_insert(boundary);
+        }
+        Some(Self {
+            first_use,
+            last_paragraph_start: paragraphs.last()?.0.start,
+        })
+    }
+}
+
+impl MarkdownTableTail {
+    /// Reparse the header and its delimiter without rerunning earlier paragraphs.
+    pub fn resolve_delimiter(
+        self,
+        id: BlockId,
+        source: &str,
+        profile: &WidthProfile,
+    ) -> Result<Option<MarkdownSuffixReplacement>, ContractError> {
+        let boundary = self.0;
+        let Some(suffix) = source.get(boundary.byte..) else { return Ok(None) };
+        if !Self::supports(suffix) || !suffix.contains('\n') {
+            return Ok(None);
+        }
+        let suffix = MarkdownRenderer::project_source(id, suffix, profile, true, boundary.byte, None)?;
+        if suffix.table_tail.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(MarkdownSuffixReplacement { start_row: boundary.row, suffix, reference_update: None }))
+    }
+
+    fn supports(source: &str) -> bool {
+        let (header, delimiter) = source.split_once('\n').unwrap_or((source, ""));
+        header.starts_with('|')
+            && delimiter.bytes().all(|byte| matches!(byte, b'-' | b':' | b'|' | b' ' | b'\t'))
+    }
+}
+
+impl MarkdownSourceTail {
+    /// Reparse the current source tail and advance the seam past newly sealed blocks.
+    pub fn reparse(
+        self,
+        id: BlockId,
+        source: &str,
+        profile: &WidthProfile,
+    ) -> Result<Option<(MarkdownSuffixReplacement, Self)>, ContractError> {
+        let boundary = self.0;
+        let Some(source) = source.get(boundary.byte..) else { return Ok(None) };
+        let suffix = MarkdownRenderer::project_source(id, source, profile, true, boundary.byte, None)?;
+        if !suffix.source_tail_allowed || suffix.link.iter().any(|link| link.kind != MarkdownLinkKind::Inline) {
+            return Ok(None);
+        }
+        let next = suffix.source_tail.map_or(self, |local| Self(ReferenceBoundary {
+            byte: boundary.byte + local.0.byte,
+            row: boundary.row + local.0.row,
+        }));
+        Ok(Some((MarkdownSuffixReplacement { start_row: boundary.row, suffix, reference_update: None }, next)))
+    }
+
+    /// Borrow just the source that participates in this partial projection.
+    pub fn source(self, source: &str) -> Option<&str> {
+        source.get(self.0.byte..)
+    }
+}
+
+impl ReferenceDefinition {
+    fn new(label: &str, destination: &str, title: Option<&str>, span: Range<usize>) -> Self {
+        Self {
+            label: label.to_ascii_lowercase(),
+            destination: destination.to_owned(),
+            title: title.map(str::to_owned),
+            start: span.start,
+            end: span.end,
+        }
+    }
+
+    fn expansion(&self) -> Option<usize> {
+        self.destination.len().checked_add(self.title.as_ref().map_or(0, String::len))
+    }
+
+    fn same_value(&self, other: &Self) -> bool {
+        self.destination == other.destination && self.title == other.title
     }
 }
 

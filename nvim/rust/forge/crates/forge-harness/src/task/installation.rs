@@ -18,12 +18,12 @@ pub(crate) enum TaskInstallationWork {
 pub(crate) struct TaskInstallation {
     task: Task,
     work: TaskInstallationWork,
-    effects: TaskEffects,
+    effects: TaskEffects<'static>,
 }
 
 impl TaskInstallation {
     /// Create an installation only for a live model entry or a plan awaiting user decisions.
-    pub(crate) fn new(task: Task, effects: TaskEffects) -> Result<Self, TaskCommandFailure> {
+    pub(crate) fn new(task: Task, effects: TaskEffects<'static>) -> Result<Self, TaskCommandFailure> {
         if task.status().terminal() {
             return Err(TaskCommandFailure::PreparationUnavailable);
         }
@@ -48,7 +48,7 @@ impl TaskInstallation {
                 }
                 WorkflowSnapshot::Plan { .. }
                 | WorkflowSnapshot::Goal { .. }
-                | WorkflowSnapshot::Execute { .. } => {
+                | WorkflowSnapshot::Implement { .. } => {
                     return Err(TaskCommandFailure::PreparationUnavailable);
                 }
             }
@@ -68,7 +68,7 @@ impl TaskInstallation {
     }
 
     /// Consume the validated installation into its atomic task/checkpoint transaction.
-    pub(crate) fn into_parts(self) -> (Task, TaskInstallationWork, TaskEffects) {
+    pub(crate) fn into_parts(self) -> (Task, TaskInstallationWork, TaskEffects<'static>) {
         let Self {
             task,
             work,

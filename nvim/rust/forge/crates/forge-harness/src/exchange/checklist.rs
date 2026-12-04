@@ -26,6 +26,35 @@ pub struct ChecklistSnapshot {
     pub superseded: Vec<ChecklistItem>,
 }
 
+impl ChecklistSnapshot {
+    /// Compare the visible rows independently of receipt revision and provider bookkeeping.
+    pub(crate) fn same_presentation(previous: Option<&Self>, next: Option<&Self>) -> bool {
+        let previous = previous.filter(|snapshot| !snapshot.current.is_empty());
+        let next = next.filter(|snapshot| !snapshot.current.is_empty());
+        match (previous, next) {
+            (Some(previous), Some(next)) => {
+                previous.heading_name() == next.heading_name()
+                    && previous.superseded.len() == next.superseded.len()
+                    && previous.current.iter().map(|item| (&item.id, item.title.trim(), item.status))
+                        .eq(next.current.iter().map(|item| (&item.id, item.title.trim(), item.status)))
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn heading_name(&self) -> Option<&str> {
+        self.name.as_deref().map(str::trim).filter(|name| !name.is_empty())
+    }
+}
+
+/// Bind one native tool to the checklist revision that first attributes it.
+pub(crate) struct ChecklistAttribution {
+    pub(crate) call: crate::turn::ToolAddress,
+    pub(crate) target: String,
+    pub(crate) snapshot: ChecklistSnapshot,
+}
+
 /// Reconciles complete provider item replacements without losing attributed history.
 #[derive(Clone, Debug, Default)]
 pub struct ChecklistTracker {

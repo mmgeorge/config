@@ -1,7 +1,7 @@
 //! Holds authored plan artifacts and derives execution inputs at submission.
 //!
 //! An artifact edit stores the agent's text verbatim, so every submission diagnostic names a line
-//! the agent actually wrote. Submission retains the overview as Markdown and extracts Verify actions.
+//! the agent actually wrote. Submission retains the overview as Markdown and extracts manual actions.
 //! An artifact without stored text renders from the document, which keeps Harness-side writers
 //! consistent: the review check toggle and test removal change the document and drop the stored
 //! text, and the next read renders the result in the same grammar the agent edits.
@@ -37,12 +37,6 @@ pub(crate) enum PlanArtifact {
     Checks,
     /// Holds the ordered inline comments for declaration review.
     Walkthrough,
-    /// Lists execution findings that Resolve must address; read-only.
-    Findings,
-    /// Lists the tool results a Verify report may cite; read-only.
-    Evidence,
-    /// Holds the Verify report, which the agent writes only in Verify.
-    Verification,
 }
 
 impl PlanArtifact {
@@ -55,18 +49,6 @@ impl PlanArtifact {
         Self::Walkthrough,
     ];
 
-    /// Every artifact, in presentation order.
-    const ALL: [Self; 8] = [
-        Self::Overview,
-        Self::Flows,
-        Self::Tests,
-        Self::Checks,
-        Self::Walkthrough,
-        Self::Findings,
-        Self::Evidence,
-        Self::Verification,
-    ];
-
     /// Return the reserved path that addresses this artifact.
     pub(crate) fn path(self) -> &'static str {
         match self {
@@ -75,9 +57,6 @@ impl PlanArtifact {
             Self::Tests => "plan:tests.md",
             Self::Checks => "plan:checks.md",
             Self::Walkthrough => "plan:walkthrough.json",
-            Self::Findings => "plan:findings.md",
-            Self::Evidence => "plan:evidence.md",
-            Self::Verification => "plan:verification.md",
         }
     }
 
@@ -86,14 +65,14 @@ impl PlanArtifact {
         if !path.starts_with(ARTIFACT_PREFIX) {
             return Ok(None);
         }
-        Self::ALL
+        Self::AUTHORED
             .into_iter()
             .find(|artifact| artifact.path() == path)
             .map(Some)
             .with_context(|| {
                 format!(
                     "unknown plan artifact {path}; artifacts are {}",
-                    Self::ALL.map(Self::path).join(", ")
+                    Self::AUTHORED.map(Self::path).join(", ")
                 )
             })
     }
@@ -185,9 +164,6 @@ fn render(artifact: PlanArtifact, title: &str, document: &DesignDocument) -> Res
         PlanArtifact::Tests => tests_text(&document.tests),
         PlanArtifact::Checks => checks_text(document)?,
         PlanArtifact::Walkthrough => serde_json::to_string_pretty(&document.walkthrough)?,
-        PlanArtifact::Findings | PlanArtifact::Evidence | PlanArtifact::Verification => {
-            bail!("{} is generated from execution state", artifact.path())
-        }
     })
 }
 
@@ -1548,10 +1524,7 @@ mod test {
             PlanArtifact::from_path("plan:flows.md").unwrap(),
             Some(PlanArtifact::Flows)
         );
-        assert_eq!(
-            PlanArtifact::from_path("plan:evidence.md").unwrap(),
-            Some(PlanArtifact::Evidence)
-        );
+        assert!(PlanArtifact::from_path("plan:evidence.md").is_err());
         assert_eq!(PlanArtifact::from_path("src/plan.rs").unwrap(), None);
         assert!(PlanArtifact::from_path("plan:notes.md").is_err());
     }

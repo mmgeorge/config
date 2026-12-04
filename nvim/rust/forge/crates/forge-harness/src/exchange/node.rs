@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::agent::Delegation;
 use crate::plan::PlanAnnotation;
 use serde::{Deserialize, Serialize};
@@ -8,7 +10,7 @@ use serde::{Deserialize, Serialize};
 pub enum ExchangeNode {
     /// Keeps an owned check or session event at its captured source boundary.
     TimelineEvent {
-        event: Box<crate::timeline::TimelineEvent>,
+        event: Arc<crate::timeline::TimelineEvent>,
     },
     /// Records one successful selected-skill read per provider turn.
     SkillRead {
@@ -53,7 +55,7 @@ pub enum ExchangeNode {
         answer: Vec<crate::plan::PlanQuestionAnswer>,
     },
     PlanEvent {
-        event: Box<crate::plan::ExchangePlanEvent>,
+        event: Arc<crate::plan::ExchangePlanEvent>,
     },
     TurnContent {
         id: String,
@@ -80,14 +82,73 @@ pub enum ExchangeNode {
 const PROJECTED_QUESTION_PREFIX: &str = "question:";
 
 impl ExchangeNode {
-    /// Identify a full result in an accepted check delivery, including a grouped delivery.
-    pub(crate) fn reports_complete_check(&self, run: &str) -> bool {
-        matches!(self, Self::ExchangeInput { prompt } if matches!(
-            &prompt.intent, InputIntent::User {
-                content: crate::input::UserInputContent::CheckResult { result, additional_results }
-            } if std::iter::once(result.as_ref()).chain(additional_results)
-                .any(|result| result.complete && result.run_id == run)
-        ))
+    pub(crate) fn instruction_read(turn_id: &str, read: forge_provider_api::InstructionRead) -> Self {
+        Self::InstructionRead {
+            id: format!("{turn_id}:instruction:{}", read.path),
+            turn_id: turn_id.to_owned(),
+            read,
+        }
+    }
+
+    pub(crate) fn skill_read(turn_id: &str, read: crate::skill::SkillRead) -> Self {
+        Self::SkillRead {
+            id: format!("{turn_id}:skill:{}", read.resource_id),
+            turn_id: turn_id.to_owned(),
+            read,
+        }
+    }
+
+    /// Create the first observed row for one exchange-owned compaction.
+    pub(crate) fn observed_compaction(
+        exchange_id: &str,
+        compaction: crate::provider::Compaction,
+        now_ms: i64,
+    ) -> Self {
+        Self::Compaction {
+            id: format!(
+                "{exchange_id}:compaction:{}:{}",
+                compaction.thread_id, compaction.id
+            ),
+            compaction: Box::new(compaction.observed(now_ms)),
+        }
+    }
+
+    pub(super) fn question_replies(&self) -> &[crate::input::QuestionReplyContent] {
+        match self {
+            Self::ExchangeInput { prompt } => match &prompt.intent {
+                InputIntent::User { content } => content.question_replies(),
+                _ => &[],
+            },
+            _ => &[],
+        }
+    }
+
+    pub(super) fn follow_up(&self) -> Option<(&ExchangeInput, i64)> {
+        match self {
+            Self::ExchangeInput { prompt } => prompt.follow_up_at_ms.map(|at| (prompt, at)),
+            _ => None,
+        }
+    }
+
+    /// Identify the complete results included in one accepted check delivery.
+    pub(super) fn complete_check_results(&self) -> impl Iterator<Item = &str> {
+        let results = match self {
+            Self::ExchangeInput { prompt } => match &prompt.intent {
+                InputIntent::User {
+                    content:
+                        crate::input::UserInputContent::CheckResult {
+                            result,
+                            additional_results,
+                        },
+                } => Some(std::iter::once(result.as_ref()).chain(additional_results)),
+                _ => None,
+            },
+            _ => None,
+        };
+        results
+            .into_iter()
+            .flatten()
+            .filter_map(|result| result.complete.then_some(result.run_id.as_str()))
     }
 
     /// Build the question row a question snapshot places into a copy of its exchange.
@@ -163,7 +224,7 @@ pub struct ArtifactChange {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct VerificationResult {
     pub status: crate::plan::execution::VerificationStatus,
-    /// Holds the summary the agent passed to `plan_phase_done`.
+    /// Holds the summary the agent passed to `plan_complete`.
     pub phase_summary: Option<String>,
     #[serde(default)]
     pub findings: Vec<String>,
@@ -180,6 +241,9 @@ pub struct VerificationResult {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 /// Identifies immutable declaration revisions and their separate task and description delta.
 pub struct DeclarationRevision {
+    /// Rationale supplied with this revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub plan_id: String,
     pub revision: u32,
     pub document_diff: String,
@@ -235,6 +299,10 @@ pub struct ExchangeInput {
 }
 
 impl ExchangeInput {
+    pub(crate) fn is_check_result(&self) -> bool {
+        matches!(&self.intent, InputIntent::User { content: crate::input::UserInputContent::CheckResult { .. } })
+    }
+
     /// Report whether this input waits in the status area for its provider's consumption report.
     pub fn is_awaiting_consumption(&self) -> bool {
         matches!(

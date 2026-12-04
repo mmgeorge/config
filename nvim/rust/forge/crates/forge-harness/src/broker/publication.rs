@@ -67,16 +67,20 @@ impl DiagnosticView {
     }
 }
 
-pub enum LiveUpdate {
-    StateChanged,
-    Observation(Box<HarnessEvent>),
+pub(crate) enum LiveUpdate {
+    QuestionWaitChanged(Option<crate::question::QuestionRows>),
+    Observation {
+        event: Box<HarnessEvent>,
+        read_source_start: Option<usize>,
+        native_input: Option<crate::exchange::NativeInputHistoryEdit>,
+        turn_metadata: Option<crate::turn::TurnMetadataEdit>,
+        tool_output: Option<Box<crate::exchange::ToolOutputAppend>>,
+        tool_output_replacement: Option<Box<crate::exchange::ToolOutputReplacement>>,
+        tool_lifecycle: Option<crate::exchange::ToolLifecycleUpdate>,
+        message: Option<crate::exchange::MessageUpdate>,
+        usage: Option<crate::exchange::UsageMutation>,
+    },
     Notification(Box<SessionUpdate>),
-}
-
-impl From<HarnessEvent> for LiveUpdate {
-    fn from(event: HarnessEvent) -> Self {
-        Self::Observation(Box::new(event))
-    }
 }
 
 impl From<SessionUpdate> for LiveUpdate {
@@ -85,7 +89,7 @@ impl From<SessionUpdate> for LiveUpdate {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum SessionUpdate {
     /// Invalidate check catalogs after a committed check update.
     ChecksChanged,
@@ -183,7 +187,6 @@ pub enum TimelineUpdate {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PlanProgressUpdate {
     pub execution_id: String,
-    pub phase: crate::plan::PlanPhase,
     pub revision: u32,
     pub progress: crate::plan::execution::SemanticProgress,
 }

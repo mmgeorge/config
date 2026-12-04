@@ -106,7 +106,7 @@ impl HarnessBroker {
                 return Ok(None);
             };
             let purpose = match &task.workflow {
-                crate::task::WorkflowSnapshot::Execute { execution }
+                crate::task::WorkflowSnapshot::Implement { execution }
                     if staged.mode == PromptMode::ExecutePlan
                         && execution.record.baseline_checkpoint.is_none() =>
                 {
@@ -119,7 +119,7 @@ impl HarnessBroker {
                 {
                     WorkspacePurpose::GoalObservation
                 }
-                crate::task::WorkflowSnapshot::Execute { .. }
+                crate::task::WorkflowSnapshot::Implement { .. }
                 | crate::task::WorkflowSnapshot::Goal { .. }
                 | crate::task::WorkflowSnapshot::Plan { .. } => return Ok(None),
             };
@@ -193,7 +193,7 @@ impl HarnessBroker {
                 permit.validate(Some(&task))?;
                 let event: fn(String) -> crate::task::TaskEvent = match purpose {
                     WorkspacePurpose::ExecutionBaseline { execution_id } => {
-                        let crate::task::WorkflowSnapshot::Execute { execution } = &task.workflow
+                        let crate::task::WorkflowSnapshot::Implement { execution } = &task.workflow
                         else {
                             return Err(crate::task::StaleTask.into());
                         };

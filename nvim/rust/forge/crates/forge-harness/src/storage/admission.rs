@@ -350,7 +350,7 @@ impl SqliteStore {
         let active_task = self.load_active_task(session_id)?;
         let plan = match active_task.as_ref().map(|task| &task.workflow) {
             Some(crate::task::WorkflowSnapshot::Plan { plan }) => Some((&plan.artifact).into()),
-            Some(crate::task::WorkflowSnapshot::Execute { execution }) => self
+            Some(crate::task::WorkflowSnapshot::Implement { execution }) => self
                 .load_plan(&execution.record.plan_id)?
                 .as_ref()
                 .map(Into::into),

@@ -56,6 +56,18 @@ pub(crate) enum PlanSubmissionResult {
     Written(Box<PlanSubmissionWrite>),
 }
 
+/// Publish the events and optional source-tail change produced by a committed submission.
+pub(crate) struct CommittedPlanSubmission {
+    pub(super) events: Vec<SessionEvent>,
+    pub(super) projection: Option<PlanSubmissionProjection>,
+}
+
+/// Identify which source rows and durable lifecycle event the live timeline can append.
+pub(super) struct PlanSubmissionProjection {
+    pub(super) source_start: usize,
+    pub(super) lifecycle: PlanLifecycleRecord,
+}
+
 /// Retain one submitted revision and its receipt through host commit.
 pub(crate) struct PlanSubmissionWrite {
     before: Box<PlanRecord>,
@@ -250,6 +262,7 @@ impl PlanSubmissionJob {
             (
                 delta.files,
                 Some(crate::exchange::DeclarationRevision {
+                    reason: request.reason,
                     plan_id: plan.id.clone(),
                     revision,
                     document_diff: delta.document,
@@ -525,7 +538,7 @@ impl HarnessBroker {
                         .iter()
                         .any(|existing| existing.id() == node.id())
                     {
-                        interaction.node_list.push(node);
+                        interaction.append_content_node(node);
                     }
                 }
                 if interaction.elicitation().is_none() && output.elicitation.is_some() {
@@ -560,9 +573,9 @@ impl HarnessBroker {
                     "planning task entry changed"
                 );
                 let mut plan = before;
-                let mut candidate = interaction.clone();
                 let mut events = Vec::new();
                 let mut lifecycle = Vec::new();
+                let previous_waiting = interaction.awaiting_input();
                 if let Some(question) = plan.question_ledger.unresolved(question) {
                     match plan.elicitation.as_mut() {
                         Some(elicitation) => elicitation.replace_question_set(question.clone()),
@@ -573,10 +586,9 @@ impl HarnessBroker {
                         PlanEvent::QuestionAsked,
                         self.clock.now_ms(),
                     )?;
-                    candidate.set_awaiting_input(true);
                     let record = PlanLifecycleRecord {
                         title: plan.title.clone(),
-                        anchor: Some(crate::plan::ExchangeAnchor::capture(&candidate)),
+                        anchor: Some(crate::plan::ExchangeAnchor::capture(interaction)),
                         id: Uuid::new_v4().to_string(),
                         session_id: self.session.id.clone(),
                         plan_id: plan.id.clone(),
@@ -597,7 +609,25 @@ impl HarnessBroker {
                 } else {
                     plan.updated_at_ms = self.clock.now_ms();
                 }
+                let waiting = previous_waiting || !lifecycle.is_empty();
+                let output = HostEffectOutput {
+                    nodes: Vec::new(),
+                    events: events.clone(),
+                    elicitation: interaction.elicitation().cloned(),
+                    awaiting_input: waiting,
+                    publication_drained: false,
+                    plan_document: Some((
+                        plan.id.clone(),
+                        document.version,
+                        crate::plan::digest(&serde_json::to_vec(&document)?),
+                    )),
+                    continuing: None,
+                    plan_record: Some(plan.clone()),
+                };
+
+                // Stage only the wait flag while the task transaction borrows the exchange.
                 guard.begin_mutation();
+                interaction.set_awaiting_input(waiting);
                 let result = self.task_controller.apply_with_plan_document(
                     &mut self.store,
                     permit,
@@ -605,12 +635,13 @@ impl HarnessBroker {
                     crate::task::TaskEvent::PlanArtifactUpdated(Box::new(plan.clone())),
                     crate::storage::TaskEffects {
                         lifecycle,
-                        exchange: vec![candidate.clone()],
+                        borrowed_exchange: Some(interaction),
                         ..Default::default()
                     },
                     self.clock.now_ms(),
                 );
                 if let Err(error) = result {
+                    interaction.set_awaiting_input(previous_waiting);
                     if error
                         .downcast_ref::<crate::plan::WorkingDocumentChanged>()
                         .is_some()
@@ -620,21 +651,10 @@ impl HarnessBroker {
                     }
                     return Err(error);
                 }
-                guard.commit_output(HostEffectOutput {
-                    nodes: Vec::new(),
-                    events: events.clone(),
-                    elicitation: candidate.elicitation().cloned(),
-                    awaiting_input: candidate.awaiting_input(),
-                    publication_drained: false,
-                    plan_document: Some((
-                        plan.id.clone(),
-                        document.version,
-                        crate::plan::digest(&serde_json::to_vec(&document)?),
-                    )),
-                    continuing: None,
-                    plan_record: Some(plan.clone()),
-                })?;
-                *interaction = candidate;
+                if let Err(error) = guard.commit_output(output) {
+                    interaction.set_awaiting_input(previous_waiting);
+                    return Err(error.into());
+                }
                 *current = plan;
                 Ok(events)
             }
@@ -649,29 +669,24 @@ impl HarnessBroker {
         permit: &crate::task::TaskPermit,
         entry_id: Option<&crate::task::TaskInputId>,
         result: PlanSubmissionResult,
-    ) -> Result<Vec<SessionEvent>> {
+    ) -> Result<CommittedPlanSubmission> {
         permit.validate(self.task_controller.current()?.as_ref())?;
         match result {
             PlanSubmissionResult::Applied(output) => {
                 let output = *output;
                 interaction::reconcile_plan_effect(current, output.plan_record.clone())?;
                 for node in output.nodes {
-                    if !interaction
-                        .node_list
-                        .iter()
-                        .any(|existing| existing.id() == node.id())
-                    {
-                        interaction.node_list.push(node);
+                    if !interaction.has_content_node(node.id()) {
+                        interaction.append_content_node(node);
                     }
                 }
                 if interaction.elicitation().is_none() && output.elicitation.is_some() {
                     interaction.set_elicitation(output.elicitation);
                     interaction.set_awaiting_input(output.awaiting_input);
                 }
-                Ok(if output.publication_drained {
-                    Vec::new()
-                } else {
-                    output.events
+                Ok(CommittedPlanSubmission {
+                    events: if output.publication_drained { Vec::new() } else { output.events },
+                    projection: None,
                 })
             }
             PlanSubmissionResult::Written(write) => {
@@ -736,6 +751,7 @@ impl HarnessBroker {
                 )?;
                 self.record_plan_trace("plan_submitted", plan_trace_fields(&plan));
                 let node_start = interaction.node_list.len();
+                let source_start = interaction.source_node_count();
                 if lifecycle_kind == PlanLifecycleKind::RevisionCreated {
                     let lifecycle = self
                         .store
@@ -748,21 +764,19 @@ impl HarnessBroker {
                                 && item.user_revision == plan.user_revision
                         });
                     if let Some(lifecycle) = lifecycle.filter(|item| !item.annotation.is_empty()) {
-                        interaction
-                            .node_list
-                            .push(ExchangeNode::PlanCommentResolution {
-                                resolution: crate::exchange::PlanCommentResolution {
-                                    id: format!(
-                                        "{}:resolved-comments:{}",
-                                        interaction.id, plan.user_revision
-                                    ),
-                                    annotation: lifecycle.annotation,
-                                    created_at_ms: self.clock.now_ms(),
-                                },
-                            });
+                        interaction.append_content_node(ExchangeNode::PlanCommentResolution {
+                            resolution: crate::exchange::PlanCommentResolution {
+                                id: format!(
+                                    "{}:resolved-comments:{}",
+                                    interaction.id, plan.user_revision
+                                ),
+                                annotation: lifecycle.annotation,
+                                created_at_ms: self.clock.now_ms(),
+                            },
+                        });
                     }
                 }
-                interaction.node_list.push(ExchangeNode::ArtifactChange {
+                interaction.append_content_node(ExchangeNode::ArtifactChange {
                     change: crate::exchange::ArtifactChange {
                         id: format!("{}:artifact:{}", interaction.id, plan.model_revision),
                         path: plan.working_path.clone(),
@@ -791,7 +805,7 @@ impl HarnessBroker {
                 let event = self.event(if lifecycle_kind == PlanLifecycleKind::Created { "plan_created" } else { "plan_revision_created" },
                     json!({"plan":plan,"lifecycle":lifecycle,"document":document,"content":rendered.markdown,"navigation":rendered.navigation}))?;
                 guard.commit_output(HostEffectOutput {
-                    nodes: interaction.node_list[node_start..].to_vec(),
+                    nodes: interaction.node_list.range(node_start..interaction.node_list.len()).cloned().collect(),
                     events: vec![event.clone()],
                     elicitation: interaction.elicitation().cloned(),
                     awaiting_input: interaction.awaiting_input(),
@@ -805,7 +819,10 @@ impl HarnessBroker {
                     plan_record: Some(plan.clone()),
                 })?;
                 *current = plan;
-                Ok(vec![event])
+                Ok(CommittedPlanSubmission {
+                    events: vec![event],
+                    projection: Some(PlanSubmissionProjection { source_start, lifecycle }),
+                })
             }
         }
     }

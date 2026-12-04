@@ -131,7 +131,7 @@ impl DeclarationDiagnosticKind {
                 "Mark only check IDs that plan:checks.md lists as configured, and also mark every prerequisite of a marked check."
             }
             Self::VerificationReport => {
-                "Correct the reported line in plan:verification.md with plan_edit, then call plan_phase_done again."
+                "Correct the reported line in plan:verification.md with plan_edit, then call plan_complete again."
             }
         }
     }

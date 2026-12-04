@@ -1,4 +1,4 @@
-use crate::exchange::{Exchange, ToolCall};
+use crate::exchange::{ConversationSection, Exchange, ToolCall};
 use crate::provider::{ProviderChangeKind, ProviderFileChange};
 use std::collections::BTreeSet;
 
@@ -16,16 +16,16 @@ impl ProviderChangeIndex {
     }
 
     /// Count reported workspace paths and the textual rows of their successful edits.
-    pub(crate) fn workspace_stats(interaction: &Exchange) -> forge_diff::patch::PatchStats {
+    pub(crate) fn workspace_stats(section: ConversationSection<'_>) -> forge_diff::patch::PatchStats {
         let mut paths = BTreeSet::new();
         let mut additions = 0;
         let mut deletions = 0;
-        for change in reported_changes(interaction) {
+        let record = |change: &ProviderFileChange| {
             let mut workspace_paths = change_paths(change)
                 .filter(|path| !crate::plan::is_authoring_path(path))
                 .peekable();
             if workspace_paths.peek().is_none() {
-                continue;
+                return;
             }
             paths.extend(workspace_paths);
             for hunk in operation_hunk_list(change.kind, &change.diff) {
@@ -34,6 +34,15 @@ impl ProviderChangeIndex {
                     deletions += usize::from(line.starts_with('-'));
                 }
             }
+        };
+        if section.is_split() {
+            section.tools()
+                .filter(|(_, tool)| successful_file_change(tool))
+                .flat_map(|(_, tool)| &tool.change.file)
+                .chain(section.host_file_changes().flat_map(|effect| &effect.changes.file))
+                .for_each(record);
+        } else {
+            reported_changes(section.exchange).for_each(record);
         }
         forge_diff::patch::PatchStats {
             file_count: paths.len(),

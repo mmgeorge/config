@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use serde::Serialize;
 
 use super::TimelineEntry;
-use crate::exchange::{Exchange, ExchangeClock, ExchangeMetrics, ExchangeState};
+use crate::exchange::{Exchange, ExchangeClock, ExchangeState, ToolTiming};
 
 /// One unfinished child exchange as the status area renders it.
 #[derive(Clone, Debug, Serialize)]
@@ -28,7 +28,7 @@ pub struct StatusAgent {
     /// The child exchange's active execution clock.
     pub(crate) clock: ExchangeClock,
     /// The child exchange's tool interval accounting.
-    pub(crate) metrics: ExchangeMetrics,
+    pub(crate) tool_timing: ToolTiming,
     /// Successfully completed tool calls in the child exchange.
     pub tool_completed: usize,
     /// Tool calls a permission decision refused before they ran.
@@ -54,7 +54,26 @@ impl StatusAgent {
 
     /// Return the union of the child's tool execution intervals at `now_ms`.
     pub fn tool_ms(&self, now_ms: i64) -> Option<u64> {
-        self.metrics.tool_ms(self.elapsed_ms(now_ms))
+        self.tool_timing.elapsed(self.elapsed_ms(now_ms))
+    }
+
+    /// Refresh the activity owned by this child exchange.
+    pub(super) fn refresh_exchange(&mut self, exchange: &Exchange, status_thoughts: bool) {
+        self.starting = exchange.state() == ExchangeState::Queued;
+        self.clock = exchange.clock;
+        self.refresh_tools(exchange);
+        self.reasoning_summary = status_thoughts
+            .then(|| exchange.latest_reasoning_summary().map(str::to_owned))
+            .flatten();
+    }
+
+    pub(super) fn refresh_tools(&mut self, exchange: &Exchange) -> bool {
+        let before = (self.tool_timing, self.tool_completed, self.tool_denied, self.tool_total);
+        self.tool_timing = exchange.metrics.tool_timing();
+        self.tool_completed = exchange.tool_counter.completed;
+        self.tool_denied = exchange.tool_counter.denied;
+        self.tool_total = exchange.tool_counter.total;
+        before != (self.tool_timing, self.tool_completed, self.tool_denied, self.tool_total)
     }
 }
 
@@ -139,7 +158,8 @@ fn in_creation_order<'source>(
     ordered
 }
 
-fn snapshot(
+/// Project one active or queued child exchange for the session status.
+pub(super) fn snapshot(
     run: &crate::agent::Agent,
     exchange: &Exchange,
     depth: usize,
@@ -151,8 +171,8 @@ fn snapshot(
         label: run.label().to_owned(),
         selection_label: crate::buffer::projection::agent_selection_label(run),
         starting: exchange.state() == ExchangeState::Queued,
-        clock: exchange.clock.clone(),
-        metrics: exchange.metrics.clone(),
+        clock: exchange.clock,
+        tool_timing: exchange.metrics.tool_timing(),
         tool_completed: exchange.tool_counter.completed,
         tool_denied: exchange.tool_counter.denied,
         tool_total: exchange.tool_counter.total,

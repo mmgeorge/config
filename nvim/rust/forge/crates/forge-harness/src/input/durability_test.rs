@@ -34,6 +34,94 @@ fn submission_store(root: &std::path::Path) -> Result<Arc<SubmissionStore>> {
     SubmissionStore::open(root, Arc::new(crate::trace::TraceStore::open(root)?))
 }
 
+/// Adoption preserves the retained owner and declines a stale durable predecessor before transfer.
+#[test]
+fn parked_steering_adoption_matches_reopen_and_declines_stale_source() -> Result<()> {
+    use crate::session::SessionStore;
+    use crate::session::state_machine::SessionPhase;
+    use crate::timeline::TimelineEntry;
+    use crate::timeline::stream::{TimelineOperation, TimelineStream};
+
+    let root = tempfile::tempdir()?;
+    let mut store = crate::storage::SqliteStore::open(root.path())?;
+    store.save_session(&crate::storage::test::session("session", "."))?;
+    let mut exchange = crate::storage::test::running_exchange("original");
+    let address = crate::turn::test_support::address(&exchange, "turn");
+    exchange.start_turn(address.clone(), 30)?;
+    exchange.pause_for_restart(31)?;
+    store.save_exchange(&exchange)?;
+    let submissions = submission_store(root.path())?;
+    let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
+    let selected = ["one", "two"]
+        .map(crate::exchange::command::InputId::new)
+        .into_iter().collect::<Result<Vec<_>, _>>()?;
+    for id in &selected {
+        let mut operation = queued_operation(id.as_str());
+        if let InputAction::Submit { message } = &mut operation.action {
+            message.intent = InputIntent::Auto;
+            message.config = None;
+            message.attachments.clear();
+        }
+        queue.apply(operation)?;
+    }
+    let initialize = |exchange: crate::exchange::Exchange| -> Result<TimelineStream> {
+        let mut stream = TimelineStream::new(exchange.session_id.clone());
+        stream.initialize(vec![
+            TimelineEntry::Exchange {
+                id: exchange.id.clone(),
+                created_at_ms: exchange.created_at_ms,
+                exchange: Box::new(exchange),
+                agent_by_id: Default::default(),
+            },
+            TimelineEntry::Status {
+                id: "session:status".into(),
+                created_at_ms: 0,
+                status: SessionPhase::Idle,
+                status_thoughts: false,
+                agents: Vec::new(),
+                checks: None,
+            },
+        ])?;
+        Ok(stream)
+    };
+    let mut stale = initialize(store.load_exchange("original")?.context("parked exchange")?)?;
+    let prior_revision = stale.revision();
+    exchange.append_input(
+        crate::exchange::InputIntent::user_text("committed while projection was stale".into()),
+        "committed while projection was stale".into(),
+        32,
+    )?;
+    store.save_exchange(&exchange)?;
+
+    let commit = |exchange: &mut crate::exchange::Exchange| -> Result<_> {
+        if !store.parked_steering_predecessor_matches(exchange)? {
+            return Ok(None);
+        }
+        let update = queue.transfer_restart_steering("interrupt", exchange, &selected)?;
+        Ok(Some((update, SessionPhase::Idle)))
+    };
+    assert!(stale.commit_parked_steering(&address.scope, false, commit)?.is_none());
+    assert_eq!(stale.revision(), prior_revision);
+    assert_eq!(queue.snapshot()?.messages.len(), selected.len());
+
+    let mut current = initialize(store.load_exchange("original")?.context("current exchange")?)?;
+    let original = current.projected_exchange(0, "original").context("retained parked exchange")?;
+    let retained_prompt = original.prompt.as_ptr();
+    let (update, patch) = current.commit_parked_steering(&address.scope, false, commit)?
+        .context("compatible parked adoption")?;
+    assert_eq!(update.removed, ["one", "two"]);
+    let [TimelineOperation::Replace { index: 0, entry }] = patch.operation.as_slice() else {
+        anyhow::bail!("adoption should replace just its original root slot");
+    };
+    assert_eq!(entry.adopted_inputs, ["one", "two"]);
+    assert!(serde_json::to_value(entry)?.get("adopted_inputs").is_none());
+    let retained = current.projected_exchange(0, "original").context("updated parked exchange")?;
+    assert_eq!(retained.prompt.as_ptr(), retained_prompt);
+    let reopened = store.load_exchange("original")?.context("reopened adopted exchange")?;
+    assert_eq!(crate::codec::to_value(retained)?, crate::codec::to_value(&reopened)?);
+    Ok(())
+}
+
 /// Reopening the queue after adoption must not make the steer independently deliverable.
 #[test]
 fn restart_steering_transfer_survives_reopen() -> Result<()> {
@@ -48,27 +136,72 @@ fn restart_steering_transfer_survives_reopen() -> Result<()> {
     let open =
         || SessionInputQueue::open(root.path(), "session", &submissions, &Default::default());
     let queue = open()?;
-    let mut operation = queued_operation("clarification");
-    if let InputAction::Submit { message } = &mut operation.action {
-        message.intent = InputIntent::Auto;
-        message.config = None;
-        message.attachments.clear();
+    for id in ["before", "clarification", "between", "follow-up", "after"] {
+        let mut operation = queued_operation(id);
+        if let InputAction::Submit { message } = &mut operation.action {
+            message.intent = InputIntent::Auto;
+            message.config = None;
+            message.attachments.clear();
+        }
+        queue.apply(operation)?;
     }
-    queue.apply(operation)?;
-    assert_eq!(queue.snapshot()?.messages.len(), 1);
-    queue.transfer_restart_steering(
-        "interrupt",
-        &mut exchange,
-        &[crate::exchange::command::InputId::new("clarification")?],
+    let original_queue = serde_json::to_value(queue.snapshot()?)?;
+    let original_exchange = crate::codec::to_value(&exchange)?;
+    let original_prompt = exchange.prompt.as_ptr();
+    let selected = [
+        crate::exchange::command::InputId::new("follow-up")?,
+        crate::exchange::command::InputId::new("clarification")?,
+    ];
+    let database = crate::storage::test::raw_connection(root.path())?;
+    let queue_payload: String = database.query_row(
+        "SELECT payload FROM input_session WHERE session_id='session'", [],
+        |row| row.get(0),
     )?;
+    let position = queue.snapshot()?.messages.iter().position(|message| message.id == "follow-up")
+        .context("queued follow-up")?;
+    database.execute(
+        "UPDATE input_session SET payload=json_set(payload,?1,'conflicting original') WHERE session_id='session'",
+        [format!("$.messages[{position}].text")],
+    )?;
+    let error = queue.transfer_restart_steering("interrupt", &mut exchange, &selected)
+        .err().context("a changed selected row should fail even at the same queue revision")?;
+    assert!(format!("{error:#}").contains("steering queue changed before transfer"));
+    assert_eq!(serde_json::to_value(queue.snapshot()?)?, original_queue);
+    assert_eq!(crate::codec::to_value(&exchange)?, original_exchange);
+    database.execute(
+        "UPDATE input_session SET payload=?1 WHERE session_id='session'",
+        [queue_payload],
+    )?;
+    database.execute_batch(
+        "CREATE TRIGGER refuse_steering_transfer BEFORE INSERT ON exchange_source_node
+         BEGIN SELECT RAISE(ABORT,'steering transfer refused'); END;
+         CREATE TRIGGER forbid_exchange_rewrite BEFORE UPDATE ON exchange_record
+         BEGIN SELECT RAISE(ABORT,'steering transferred through a full exchange write'); END;",
+    )?;
+    let error = queue.transfer_restart_steering("interrupt", &mut exchange, &selected)
+        .err().context("steering transfer should fail at the exchange write")?;
+    assert!(format!("{error:#}").contains("steering transfer refused"));
+    assert_eq!(serde_json::to_value(queue.snapshot()?)?, original_queue);
+    assert_eq!(crate::codec::to_value(&exchange)?, original_exchange);
+    assert!(exchange.input_node("clarification").is_none());
+    assert!(exchange.input_nodes().next().is_none());
+    database.execute_batch("DROP TRIGGER refuse_steering_transfer;")?;
+    queue.transfer_restart_steering("interrupt", &mut exchange, &selected)?;
+    assert_eq!(exchange.prompt.as_ptr(), original_prompt);
     drop(queue);
     let recovered = open()?.snapshot()?;
-    assert!(recovered.messages.is_empty());
+    assert_eq!(
+        recovered.messages.iter().map(|message| message.id.as_str()).collect::<Vec<_>>(),
+        ["before", "between", "after"],
+    );
     let saved = store
         .load_exchange("original")?
         .context("missing interrupted exchange")?;
     assert!(saved.is_parked());
-    assert_eq!(saved.node_list.iter().filter(|row| matches!(row, crate::exchange::ExchangeNode::ExchangeInput { prompt } if prompt.id == "clarification" && prompt.submission_id.is_none())).count(), 1);
+    assert_eq!(
+        saved.input_nodes().map(|input| (input.id.as_str(), input.submission_id.is_none())).collect::<Vec<_>>(),
+        [("follow-up", true), ("clarification", true)]
+    );
     Ok(())
 }
 
