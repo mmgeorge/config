@@ -412,7 +412,7 @@ pub struct AgentTask {
 pub struct AgentMessage {
     /// Path of the sending agent.
     pub from: String,
-    pub text: String,
+    pub text: std::sync::Arc<String>,
 }
 
 /// A message another session sent this one.
@@ -501,15 +501,28 @@ impl TurnInput {
 
     /// Refresh open decisions without changing the message's purpose or continuation rules.
     pub fn with_open_questions(mut self, questions: PendingQuestions) -> Self {
-        self.open_questions = (!questions.questions.is_empty()).then_some(questions);
+        self.set_open_questions(questions);
         self
     }
 
+    /// Get the open decisions attached to the current input.
+    pub fn open_questions(&self) -> Option<&PendingQuestions> {
+        self.open_questions.as_ref()
+    }
+
+    /// Refresh or clear the input's open decisions without replacing its message.
+    pub fn set_open_questions(&mut self, questions: PendingQuestions) {
+        self.open_questions = (!questions.questions.is_empty()).then_some(questions);
+    }
+
     /// Reclassify ordinary user input without dropping restart steering or other turn context.
-    pub fn retype_user_message(&mut self, kind: impl FnOnce(PromptInput) -> TurnKind) {
-        if let TurnKind::UserMessage { input } = self.kind.as_ref() {
-            *self.kind = kind(input.clone());
+    pub fn retype_user_message(mut self, kind: impl FnOnce(PromptInput) -> TurnKind) -> Self {
+        let mut source = self.kind;
+        if let TurnKind::UserMessage { input } = *source {
+            *source = kind(input);
         }
+        self.kind = source;
+        self
     }
 
     /// Get the side conditions this turn carries.
@@ -641,24 +654,8 @@ impl TurnInput {
             | TurnKind::StatusDiff { input, .. }
             | TurnKind::Background { input } => input.display_text(),
             TurnKind::QuestionsResolved { .. } => "Questions resolved".into(),
-            TurnKind::QuestionBatch { responses } => responses
-                .iter()
-                .map(|response| match &response.response {
-                    QuestionReplyResponse::Answer { answer, .. }
-                    | QuestionReplyResponse::Correction { answer, .. } => {
-                        format!("{}: {}", response.question, answer)
-                    }
-                    QuestionReplyResponse::Clarification { text, .. } => {
-                        format!("{}: {}", response.question, text)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n\n"),
-            TurnKind::QuestionResponse { response } => match &response.response {
-                QuestionReplyResponse::Answer { answer, .. }
-                | QuestionReplyResponse::Correction { answer, .. } => answer.clone(),
-                QuestionReplyResponse::Clarification { text, .. } => text.clone(),
-            },
+            TurnKind::QuestionBatch { responses } => Self::question_batch_label(responses.iter()),
+            TurnKind::QuestionResponse { response } => reply_text(response).to_owned(),
             TurnKind::PlanFeedback { .. } => "Planning answers recorded".into(),
             TurnKind::WorkflowAnswers { .. } => "Questions resolved".into(),
             TurnKind::PlanReview {
@@ -668,16 +665,11 @@ impl TurnInput {
                 review: PlanReview::ChangesRequested { .. },
             } => "Revision requested".into(),
             TurnKind::CheckRepair { .. } => "Automatic check repair".into(),
-            TurnKind::CheckResult { result } => {
-                if self.additional_check_results.is_empty() {
-                    format!("Check {} {}", result.run_id, result.state.as_str())
-                } else {
-                    format!(
-                        "{} check runs finished",
-                        self.additional_check_results.len() + 1
-                    )
-                }
-            }
+            TurnKind::CheckResult { result } => Self::check_result_label(
+                &result.run_id,
+                result.state,
+                self.additional_check_results.len() + 1,
+            ),
             TurnKind::ChildResults => "Child results".into(),
             TurnKind::AgentTask { task } => task.text.clone(),
             TurnKind::SessionMessage { message } => format!(
@@ -702,6 +694,31 @@ impl TurnInput {
             }
             .into(),
         }
+    }
+
+    /// Describe one check result or the total number of results delivered together.
+    pub fn check_result_label(run_id: &str, state: super::CheckResultState, count: usize) -> String {
+        if count == 1 {
+            format!("Check {run_id} {}", state.as_str())
+        } else {
+            format!("{count} check runs finished")
+        }
+    }
+
+    /// Describe an ordered batch using its question headings and reply text.
+    pub fn question_batch_label<'reply>(
+        replies: impl IntoIterator<Item = &'reply QuestionReply>,
+    ) -> String {
+        let mut label = String::new();
+        for (index, reply) in replies.into_iter().enumerate() {
+            if index != 0 {
+                label.push_str("\n\n");
+            }
+            label.push_str(&reply.question);
+            label.push_str(": ");
+            label.push_str(reply_text(reply));
+        }
+        label
     }
 
     /// Write the elements that carry instruction authority: `<instructions>` only.
@@ -1043,6 +1060,14 @@ impl SessionMessage {
 }
 
 /// Write one `<question_response>`.
+fn reply_text(reply: &QuestionReply) -> &str {
+    match &reply.response {
+        QuestionReplyResponse::Answer { answer, .. }
+        | QuestionReplyResponse::Correction { answer, .. } => answer,
+        QuestionReplyResponse::Clarification { text, .. } => text,
+    }
+}
+
 fn write_question_response(reply: &QuestionReply, writer: &mut Writer) {
     let kind = match &reply.response {
         QuestionReplyResponse::Answer { .. } => "answer",

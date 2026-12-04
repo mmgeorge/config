@@ -276,7 +276,7 @@ fn prompt_request(
         ),
         recovered_inputs: Vec::new(),
         context: Default::default(),
-        attachments: Vec::new(),
+        attachments: Default::default(),
         receipt,
         permissions: Arc::new(FixedPermissions(permission)),
         provider_tools: Arc::new(NoTools),
@@ -330,7 +330,7 @@ fn steering_request(
         input: forge_provider_api::forge::TurnInput::user(
             forge_provider_api::input::PromptInput::Text(text.into()),
         ),
-        attachments: Vec::new(),
+        attachments: Default::default(),
         delivery: forge_provider_api::session::SteeringDelivery::Context,
     }
 }
@@ -445,17 +445,23 @@ async fn prompt_streams_text_and_completes_with_a_response() {
     let launcher = PeerLauncher::new(|| answering_peer(&["hel", "lo"]));
     let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
     let receipt = receipt("first");
+    let mut request = prompt_request(
+        &opened.binding.id,
+        "turn-1",
+        receipt.clone(),
+        forge_provider_api::permissions::PermissionResponse::Allow,
+    );
+    request.attachments = Arc::from([forge_provider_api::input::FileAttachment {
+        path: directory.path().join("image.png"),
+        label: "image.png".into(),
+        media_type: "image/png".into(),
+        contents: forge_provider_api::input::AttachmentContents::InlineImage(Arc::new(
+            vec![1_u8, 2, 3],
+        )),
+        context: "image context".into(),
+    }]);
     provider
-        .turn_start(
-            operation_context(),
-            &opened.binding.id,
-            prompt_request(
-                &opened.binding.id,
-                "turn-1",
-                receipt.clone(),
-                forge_provider_api::permissions::PermissionResponse::Allow,
-            ),
-        )
+        .turn_start(operation_context(), &opened.binding.id, request)
         .await
         .unwrap();
     let (events, completed) = until_completed(&mut opened.events).await;
@@ -472,6 +478,10 @@ async fn prompt_streams_text_and_completes_with_a_response() {
     let prompt = &launcher.frames("user")[0];
     assert_eq!(prompt["client_composed"], true);
     assert!(prompt["uuid"].is_string());
+    assert_eq!(
+        prompt["message"]["content"][1],
+        json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"AQID"}}),
+    );
     provider.shutdown(operation_context()).await.unwrap();
 }
 
@@ -3627,7 +3637,7 @@ fn consumption_trace(events: &[forge_provider_api::ProviderEvent]) -> Vec<String
                 )),
                 ItemEvent::Completed(ItemCompletion::UserMessage(_)) => Some("user done".into()),
                 ItemEvent::Started(ItemStart::AgentMessage(start)) if !start.text.is_empty() => {
-                    Some(start.text.clone())
+                    Some(start.text.as_ref().clone())
                 }
                 ItemEvent::Message {
                     event: MessageItemEvent::Delta(text),

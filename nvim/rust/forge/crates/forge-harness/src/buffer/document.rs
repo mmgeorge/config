@@ -1,11 +1,12 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
 use anyhow::{Context, Result, ensure};
-use forge_buffer::block::BufferBlock;
+use forge_buffer::block::{BlockAnchor, BufferBlock, TextPosition};
 use forge_buffer::document::BufferDocument;
 use forge_buffer::identity::{BlockId, DocumentId};
 use forge_buffer::patch::{BufferPatch, BufferSnapshot};
+use forge_buffer::sequence::SequenceEdit;
 use forge_buffer::view::DocumentViews;
 
 pub struct TranscriptEntry {
@@ -91,6 +92,36 @@ pub(super) struct BodyChange {
     pub inserted: Vec<BlockId>,
 }
 
+/// Replace a captured diff body while retaining its heading.
+pub(super) struct DiffSubtreeEdit {
+    pub heading: BlockId,
+    pub previous_end: BlockId,
+    pub block: Vec<BufferBlock>,
+}
+
+/// Identify a committed diff branch for the loaded section projection.
+pub(super) struct DiffSubtreeChange {
+    pub owner: String,
+    pub heading: BlockId,
+    pub removed: Vec<BlockId>,
+    pub retired_sections: Vec<String>,
+    inserted: Vec<BlockId>,
+}
+
+/// Identifies changed entry membership for the loaded transcript projection.
+pub(super) enum EntryOrderChange {
+    Edited(HashSet<String>),
+    Scope,
+}
+
+impl EntryOrderChange {
+    fn mark(&mut self, owner: &str) {
+        if let Self::Edited(owners) = self {
+            owners.insert(owner.to_owned());
+        }
+    }
+}
+
 enum TrackingChange {
     Block(BlockId),
     AppendBlock { owner: String, block: BlockId },
@@ -162,7 +193,7 @@ pub struct TranscriptDocument {
     pub(super) replaced_fold_leaf: Vec<FoldLeafReplacement>,
     pub(super) checklist_dirty: Vec<ChecklistChange>,
     pub(super) body_dirty: Vec<BodyChange>,
-    pub(super) structure_dirty: bool,
+    pub(super) entry_order: EntryOrderChange,
     block_owner: HashMap<BlockId, String>,
     pub views: DocumentViews,
 }
@@ -207,7 +238,7 @@ impl TranscriptDocument {
             replaced_fold_leaf: Vec::new(),
             checklist_dirty: Vec::new(),
             body_dirty: Vec::new(),
-            structure_dirty: true,
+            entry_order: EntryOrderChange::Scope,
             document: BufferDocument::new(document_id, block)?,
             session_id,
             timeline_revision,
@@ -254,8 +285,17 @@ impl TranscriptDocument {
         Some((end.checked_sub(start)?.checked_add(1)?, last.clone()))
     }
 
-    pub(super) fn entry_ids(&self) -> Vec<String> {
-        self.entry.iter().map(|entry| entry.id.clone()).collect()
+    /// Iterate entry identities in document order without taking ownership.
+    pub(super) fn entry_ids(&self) -> impl Iterator<Item = &str> {
+        self.entry.iter().map(|entry| entry.id.as_str())
+    }
+
+    /// Clear membership changes after projecting the current source revision.
+    pub(super) fn clear_entry_order(&mut self) {
+        match &mut self.entry_order {
+            EntryOrderChange::Edited(owners) => owners.clear(),
+            EntryOrderChange::Scope => self.entry_order = EntryOrderChange::Edited(HashSet::new()),
+        }
     }
 
     pub(super) fn source_entry(&self, id: &str) -> Result<TranscriptSource<'_>> {
@@ -418,7 +458,9 @@ impl TranscriptDocument {
                 inserted,
                 structural,
             } => {
-                self.structure_dirty |= structural;
+                if structural {
+                    self.entry_order.mark(&owner);
+                }
                 self.dirty.insert(owner.clone());
                 for id in removed {
                     self.block_owner.remove(&id);
@@ -428,7 +470,7 @@ impl TranscriptDocument {
                 }
             }
             TrackingChange::Remove { owner, removed } => {
-                self.structure_dirty = true;
+                self.entry_order.mark(&owner);
                 self.dirty.remove(&owner);
                 for id in removed {
                     self.block_owner.remove(&id);
@@ -494,6 +536,119 @@ impl TranscriptDocument {
         Ok(patch)
     }
 
+    /// Publish captured diff subtrees and their enclosing endpoints as one canonical edit.
+    pub(super) fn replace_diff_subtrees(
+        &mut self,
+        edits: Vec<DiffSubtreeEdit>,
+    ) -> Result<Vec<DiffSubtreeChange>> {
+        ensure!(self.synchronized, "transcript requires a new canonical snapshot");
+        // Certify each body against its retained heading and entry before preparing metadata.
+        let mut owners = BTreeMap::<usize, Vec<(Range<usize>, DiffSubtreeEdit)>>::new();
+        for edit in edits {
+            let owner = self.block_owner(&edit.heading).and_then(|id| self.entry_position(id))
+                .context("timeline diff entry is missing")?;
+            let start = self.document.block_index(&edit.heading).context("timeline diff heading is missing")?;
+            let end = self.document.block_index(&edit.previous_end).context("timeline diff boundary disappeared")?;
+            let entry = self.entry_range(owner)?;
+            ensure!(entry.contains(&start) && entry.contains(&end) && end >= start,
+                "timeline diff boundary exceeds its entry");
+            owners.entry(owner).or_default().push((start + 1..end + 1, edit));
+        }
+
+        let mut document_edits = Vec::new();
+        let mut changes = Vec::new();
+        let mut block_counts = Vec::with_capacity(owners.len());
+        for (owner, mut bodies) in owners {
+            bodies.sort_unstable_by_key(|(range, _)| range.start);
+            ensure!(
+                bodies.windows(2).all(|pair| pair[0].0.end < pair[1].0.start),
+                "timeline diff bodies overlap",
+            );
+            let entry = &self.entry[owner];
+            let mut block_count = entry.blocks;
+            let mut endpoints = HashMap::new();
+            let mut headings = HashMap::new();
+            for (range, edit) in &bodies {
+                let boundary = edit.block.last().context("timeline diff replacement has no boundary")?.id.clone();
+                headings.insert(edit.heading.clone(), boundary.clone());
+                let mut removed = Vec::with_capacity(range.len());
+                let mut retired_sections = Vec::new();
+                for block in self.document.blocks(self.document.revision(), range.clone())? {
+                    removed.push(block.id.clone());
+                    if let Some(node) = &block.metadata.node {
+                        retired_sections.push(node.id.0.clone());
+                    }
+                    retired_sections.extend(block.metadata.fold.iter().map(|fold| fold.id.0.clone()));
+                    endpoints.insert(block.id.clone(), boundary.clone());
+                }
+                block_count = block_count - range.len() + edit.block.len();
+                changes.push(DiffSubtreeChange {
+                    owner: entry.id.clone(),
+                    heading: edit.heading.clone(),
+                    removed,
+                    retired_sections,
+                    inserted: edit.block.iter().map(|block| block.id.clone()).collect(),
+                });
+            }
+            block_counts.push((owner, block_count));
+
+            // Borrow the gaps between bodies and copy only blocks whose fold endpoints move.
+            let entry_range = self.entry_range(owner)?;
+            let mut cursor = entry_range.start;
+            for (index, gap_end) in bodies.iter().map(|(range, _)| range.start)
+                .chain(std::iter::once(entry_range.end))
+                .enumerate()
+            {
+                for (offset, block) in self.document.blocks(self.document.revision(), cursor..gap_end)?.enumerate() {
+                    let boundary = |fold: &forge_buffer::block::FoldRange| {
+                        headings.get(&block.id).filter(|_| fold.id.0 == block.id.0)
+                            .or_else(|| endpoints.get(&fold.end.block))
+                            .filter(|boundary| {
+                                *boundary != &fold.end.block
+                                    || fold.end.position.row != 0
+                                    || fold.end.position.column != 0
+                            })
+                    };
+                    if !block.metadata.fold.iter().any(|fold| boundary(fold).is_some()) {
+                        continue;
+                    }
+                    let mut replacement = block.clone();
+                    for fold in &mut replacement.metadata.fold {
+                        if let Some(boundary) = boundary(fold) {
+                            fold.end = BlockAnchor {
+                                block: boundary.clone(),
+                                position: TextPosition { row: 0, column: 0 },
+                            };
+                        }
+                    }
+                    let position = cursor + offset;
+                    document_edits.push(SequenceEdit { range: position..position + 1, block: vec![replacement] });
+                }
+                if let Some((body, _)) = bodies.get(index) {
+                    cursor = body.end;
+                }
+            }
+            document_edits.extend(bodies.into_iter().map(|(range, edit)| SequenceEdit { range, block: edit.block }));
+        }
+
+        // Commit all source ranges before advancing the owner and node indexes.
+        self.document.edit_many(document_edits)?;
+        for change in &changes {
+            for id in &change.removed {
+                self.block_owner.remove(id);
+            }
+        }
+        for change in &changes {
+            for id in &change.inserted {
+                self.block_owner.insert(id.clone(), change.owner.clone());
+            }
+        }
+        for (owner, count) in block_counts {
+            self.entry[owner].blocks = count;
+        }
+        Ok(changes)
+    }
+
     pub fn replace_scope(
         &mut self,
         entry: Vec<TranscriptEntry>,
@@ -522,7 +677,7 @@ impl TranscriptDocument {
                 start += entry.blocks;
             }
             let patch = self.document.edit(0..self.document.block_count(), block)?;
-            self.structure_dirty = true;
+            self.entry_order = EntryOrderChange::Scope;
             self.dirty = position.iter().map(|entry| entry.id.clone()).collect();
             self.block_owner = block_owner;
             self.entry = position;
@@ -701,8 +856,7 @@ impl TranscriptDocument {
             TranscriptChange::Insert { index, entry } => {
                 validate_entry(&entry)?;
                 ensure!(
-                    index <= self.entry.len()
-                        && !self.entry.iter().any(|existing| existing.id == entry.id),
+                    index <= self.entry.len() && !self.entry_index.contains_key(&entry.id),
                     "invalid transcript insertion"
                 );
                 let start = if index == self.entry.len() {
@@ -716,10 +870,9 @@ impl TranscriptDocument {
                     blocks: entry.block.len(),
                 };
                 let patch = self.document.edit(start..start, entry.block)?;
+                self.entry_index.insert(position.id.clone(), index);
                 self.entry.insert(index, position);
-                for (index, entry) in self.entry.iter().enumerate().skip(index) {
-                    self.entry_index.insert(entry.id.clone(), index);
-                }
+                self.reindex_suffix(index + 1);
                 Ok(patch)
             }
             TranscriptChange::Replace { index, entry } => {
@@ -777,15 +930,19 @@ impl TranscriptDocument {
                 let patch = self.document.edit(range, Vec::new())?;
                 self.entry.remove(index);
                 self.entry_index.remove(&id);
-                for (index, entry) in self.entry.iter().enumerate().skip(index) {
-                    self.entry_index.insert(entry.id.clone(), index);
-                }
+                self.reindex_suffix(index);
                 Ok(patch)
             }
         };
         let patch = patch?;
         self.commit_tracking(tracking);
         Ok(patch)
+    }
+
+    fn reindex_suffix(&mut self, start: usize) {
+        for (offset, entry) in self.entry[start..].iter().enumerate() {
+            *self.entry_index.get_mut(&entry.id).expect("indexed entry") = start + offset;
+        }
     }
 
     /// Shorten the activity fold at its last child before promoting that child's block.

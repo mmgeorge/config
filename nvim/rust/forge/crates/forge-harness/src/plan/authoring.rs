@@ -3,6 +3,7 @@
 use super::{DeclarationFile, PlanArtifact, PlanDocument, PlanFileStore};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -657,12 +658,10 @@ impl PlanFileStore {
             file.sync_all()?;
         }
         let mut ledger = self.authoring_ledger(session_id, plan_id)?;
-        ledger
-            .baseline
-            .insert(journal.path.clone(), journal.baseline.clone());
         let baseline = checked_destination(&directory.join("baseline"), &journal.path)?;
         fs::create_dir_all(baseline.parent().context("baseline has no parent")?)?;
         super::write_text_atomically(&baseline, &journal.baseline.editable_text)?;
+        ledger.baseline.insert(journal.path, journal.baseline);
         super::write_json_atomically(&directory.join("capture-ledger.json"), &ledger)?;
         fs::remove_file(journal_path)?;
         Ok(())
@@ -692,66 +691,85 @@ impl PlanFileStore {
             "an interrupted capture must recover before the planning directory can be submitted"
         );
         let directory = self.authoring_directory(session_id, &original.plan_id);
-        let inventory = directory_contents(&directory)?;
+        let mut inventory = directory_contents(&directory)?;
         let ledger = self.authoring_ledger(session_id, &original.plan_id)?;
-        let mut document = original.clone();
-        let design = document
+        let previous = original
             .design
-            .as_mut()
+            .as_ref()
             .context("planning requires a declaration design")?;
-        design.baseline = ledger.baseline;
-        design.baseline_calls.clear();
-        design.moved.clear();
-        design.proposed_source.clear();
-        design.artifact_text.clear();
-        design.parsed = None;
+        let fingerprint = authoring_fingerprint(&inventory, &ledger.baseline)?;
+        let unchanged = previous.authoring_fingerprint.as_ref() == Some(&fingerprint);
+        let mut design = super::DeclarationDesign {
+            submission_warnings: previous.submission_warnings.clone(),
+            authoring_fingerprint: Some(fingerprint),
+            check_preview: previous.check_preview.clone(),
+            check_preview_source: previous.check_preview_source.clone(),
+            check_configuration: previous.check_configuration.clone(),
+            cargo_lock: previous.cargo_lock.clone(),
+            document: previous.document.clone(),
+            artifact_text: BTreeMap::new(),
+            line_width: previous.line_width,
+            baseline: ledger.baseline,
+            moved: BTreeMap::new(),
+            baseline_calls: BTreeMap::new(),
+            proposed_source: BTreeMap::new(),
+            parsed: None,
+        };
+
+        // Transfer the exact authored inputs after fingerprinting their original inventory.
         for artifact in PlanArtifact::AUTHORED {
+            super::resolution_deadline::ResolutionDeadline::check()?;
             let relative = artifact_file(artifact)?;
             if artifact == PlanArtifact::Walkthrough && !inventory.contains_key(&relative) {
                 design.document.walkthrough.clear();
                 continue;
             }
-            let text = inventory.get(&relative).with_context(|| {
+            let text = inventory.remove(&relative).with_context(|| {
                 format!(
                     "{}: required planning artifact is missing",
                     directory.join(&relative).display()
                 )
             })?;
-            design.artifact_text.insert(
-                artifact.path().into(),
-                super::design_artifact::lf_line_endings(text),
-            );
-        }
-        for (path, text) in &inventory {
-            super::resolution_deadline::ResolutionDeadline::check()?;
-            if let Some(path) = path.strip_prefix("files/") {
-                super::design::validate_path(path)?;
-                design.proposed_source.insert(path.into(), text.clone());
+            let text = if text.contains('\r') {
+                super::design_artifact::lf_line_endings(&text)
             } else {
-                ensure!(
-                    PlanArtifact::AUTHORED
-                        .into_iter()
-                        .any(|artifact| artifact_file(artifact)
-                            .is_ok_and(|relative| &relative == path)),
-                    "{path}: only authored docs and proposed files belong in the planning directory"
-                );
-            }
+                text
+            };
+            design.artifact_text.insert(artifact.path().into(), text);
         }
-        if let Some(title) = super::design_artifact::overview_title(
+        for (path, text) in inventory {
+            super::resolution_deadline::ResolutionDeadline::check()?;
+            let relative = path.strip_prefix("files/").with_context(|| {
+                format!("{path}: only authored docs and proposed files belong in the planning directory")
+            })?;
+            super::design::validate_path(relative)?;
+            design.proposed_source.insert(relative.into(), text);
+        }
+        let title = super::design_artifact::overview_title(
             &design.artifact_text[PlanArtifact::Overview.path()],
-        ) {
-            document.title = title.into();
-        }
-        let fingerprint = authoring_fingerprint(&inventory, &design.baseline)?;
-        let unchanged = design.authoring_fingerprint.as_ref() == Some(&fingerprint);
-        design.authoring_fingerprint = Some(fingerprint);
-        if !unchanged {
-            document.version = original
-                .version
-                .checked_add(1)
-                .context("plan version exhausted")?;
-        }
-        Ok(document)
+        )
+        .unwrap_or(&original.title)
+        .to_owned();
+        let version = if unchanged {
+            original.version
+        } else {
+            original.version.checked_add(1).context("plan version exhausted")?
+        };
+        Ok(PlanDocument {
+            schema_version: original.schema_version,
+            version,
+            plan_id: original.plan_id.clone(),
+            title,
+            prompt: original.prompt.clone(),
+            overview: original.overview.clone(),
+            design: Some(design),
+            usage: original.usage.clone(),
+            entity_changes: original.entity_changes.clone(),
+            dependencies: original.dependencies.clone(),
+            flows: original.flows.clone(),
+            stages: original.stages.clone(),
+            assumptions: original.assumptions.clone(),
+        })
     }
 
     /// Preserve exact validated authored inputs in a host-owned immutable snapshot.
@@ -960,7 +978,14 @@ fn authoring_fingerprint(
 ) -> Result<String> {
     let authored = inventory
         .iter()
-        .map(|(path, text)| (path, super::design_artifact::lf_line_endings(text)))
+        .map(|(path, text)| {
+            let text = if text.contains('\r') {
+                Cow::Owned(super::design_artifact::lf_line_endings(text))
+            } else {
+                Cow::Borrowed(text.as_str())
+            };
+            (path, text)
+        })
         .collect::<BTreeMap<_, _>>();
     Ok(super::digest(&super::codec::to_vec(&(
         &authored, baseline,

@@ -58,13 +58,7 @@ impl HarnessBroker {
         mode: PromptMode,
     ) -> Result<ProviderRequest> {
         let input = if self.session.background.is_none() {
-            ProviderInput::new(
-                input
-                    .turn()
-                    .clone()
-                    .with_open_questions(self.questions.snapshot()?.prompt_questions()),
-            )
-            .with_attachments(input.attachments().to_vec())
+            input.with_open_questions(self.questions.snapshot()?.prompt_questions())
         } else {
             input
         };
@@ -93,7 +87,7 @@ impl HarnessBroker {
                 .transpose()?,
             submission: None,
             acknowledged_child_reports: Vec::new(),
-            recovered_input: Vec::new(),
+            recovered_input: Default::default(),
             control_context: None,
             child_agent: None,
         })

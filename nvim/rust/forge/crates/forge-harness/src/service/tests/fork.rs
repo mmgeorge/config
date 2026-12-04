@@ -20,12 +20,13 @@ async fn interrupted_fork(
     source_session_id: &str,
     source_is_executing: bool,
 ) -> Result<(Arc<SessionController>, String)> {
-    let capability = registry.runtime.provider_handle().descriptor().capability;
+    let provider = registry.runtime.provider_handle();
+    let capability = &provider.descriptor().capability;
     let preparation = crate::broker::prepare_provider_fork(
         std::path::Path::new(&registry.initialize.data_root),
         &registry.initialize.client_id,
         registry.initialize.provider.kind.as_str(),
-        &capability,
+        capability,
         source_session_id,
         &json!({}),
         crate::broker::ForkOptions {

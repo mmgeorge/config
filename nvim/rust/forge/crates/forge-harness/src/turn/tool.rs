@@ -6,6 +6,7 @@ use forge_provider_api::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// Preserve native tool lifecycle independently of display text.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -272,14 +273,14 @@ pub(crate) enum ToolLifecycle {
 #[derive(Debug)]
 pub(crate) enum ToolMetadataChange {
     Descriptor {
-        descriptor: ToolDescriptor,
+        descriptor: Arc<ToolDescriptor>,
         title: String,
         shell: Option<String>,
     },
-    Title { title: String, descriptor_title: String },
+    Title { title: String, descriptor: Arc<ToolDescriptor> },
     InputAppended { bytes: usize },
     InputReplaced(String),
-    Arguments(forge_provider_api::InspectableArguments),
+    Arguments(Arc<ToolDescriptor>),
     Changes(ProviderChangeSet),
 }
 
@@ -290,13 +291,14 @@ impl ToolMetadataChange {
         Some(match event {
             ToolItemEvent::DescriptorUpdated(_) => Self::descriptor(tool, execution),
             ToolItemEvent::TitleChanged(_) => Self::Title {
-                title: tool.title.clone(), descriptor_title: execution.descriptor.title.clone(),
+                title: tool.title.clone(),
+                descriptor: Arc::clone(&execution.descriptor),
             },
             ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append(_))) => {
                 Self::InputAppended { bytes: execution.input.len() }
             }
             ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Replace(_))) => Self::InputReplaced(execution.input.clone()),
-            ToolItemEvent::Input(ToolInputUpdate::Arguments(_)) => Self::Arguments(execution.descriptor.arguments.clone()),
+            ToolItemEvent::Input(ToolInputUpdate::Arguments(_)) => Self::Arguments(Arc::clone(&execution.descriptor)),
             ToolItemEvent::Changes(_) => Self::Changes(tool.change.clone()),
             ToolItemEvent::ExecutionStarted | ToolItemEvent::Backgrounded | ToolItemEvent::Output(_) => return None,
         })
@@ -316,10 +318,10 @@ impl ToolMetadataChange {
             Self::Descriptor { descriptor, title, shell } => {
                 execution.descriptor == *descriptor && tool.title == *title && tool.command_shell == *shell
             }
-            Self::Title { title, descriptor_title } => tool.title == *title && execution.descriptor.title == *descriptor_title,
+            Self::Title { title, descriptor } => tool.title == *title && execution.descriptor.title == descriptor.title,
             Self::InputAppended { bytes } => execution.input.len() == *bytes,
             Self::InputReplaced(input) => execution.input == *input,
-            Self::Arguments(arguments) => execution.descriptor.arguments == *arguments,
+            Self::Arguments(descriptor) => execution.descriptor.arguments == descriptor.arguments,
             Self::Changes(changes) => tool.change == *changes,
         }
     }
@@ -449,12 +451,12 @@ enum ToolExecutionLifetime {
 pub struct ToolExecution {
     pub address: TurnAddress,
     pub item_id: ItemId,
-    pub descriptor: ToolDescriptor,
+    pub descriptor: Arc<ToolDescriptor>,
     pub input: String,
     pub outcome: Option<ToolOutcome>,
     kind: ToolKind,
-    initial_descriptor: ToolDescriptor,
-    final_snapshot: Option<ToolCompletion>,
+    initial_descriptor: Arc<ToolDescriptor>,
+    final_snapshot: Option<Arc<ToolCompletion>>,
     lifetime: ToolExecutionLifetime,
 }
 
@@ -610,12 +612,12 @@ impl ToolTurnFinish {
 struct ToolExecutionWire {
     address: TurnAddress,
     item_id: ItemId,
-    descriptor: ToolDescriptor,
+    descriptor: Arc<ToolDescriptor>,
     input: String,
     outcome: Option<ToolOutcome>,
     kind: ToolKind,
-    initial_descriptor: ToolDescriptor,
-    final_snapshot: Option<ToolCompletion>,
+    initial_descriptor: Arc<ToolDescriptor>,
+    final_snapshot: Option<Arc<ToolCompletion>>,
     lifetime: ToolExecutionLifetime,
 }
 
@@ -648,6 +650,11 @@ impl TryFrom<ToolExecutionWire> for ToolExecution {
         {
             return Err(ToolStoreLoadError::FinalSnapshot);
         }
+        let descriptor = if descriptor == initial_descriptor {
+            Arc::clone(&initial_descriptor)
+        } else {
+            descriptor
+        };
         Ok(Self {
             address,
             item_id,
@@ -720,13 +727,27 @@ impl ToolStore {
                 tool.command_shell.clone_from(&source.command_shell);
                 execution.descriptor.clone_from(&evidence.descriptor);
             }
-            ToolMetadataChange::Title { .. } => {
+            ToolMetadataChange::Title { descriptor, .. } => {
                 tool.title.clone_from(&source.title);
-                execution.descriptor.title.clone_from(&evidence.descriptor.title);
+                if Arc::ptr_eq(&execution.descriptor, descriptor) {
+                    execution.descriptor.clone_from(&evidence.descriptor);
+                } else if execution.descriptor.title != evidence.descriptor.title {
+                    Arc::make_mut(&mut execution.descriptor)
+                        .title
+                        .clone_from(&evidence.descriptor.title);
+                }
             }
             ToolMetadataChange::InputAppended { bytes } => execution.input.push_str(&evidence.input[*bytes..]),
             ToolMetadataChange::InputReplaced(_) => execution.input.clone_from(&evidence.input),
-            ToolMetadataChange::Arguments(_) => execution.descriptor.arguments.clone_from(&evidence.descriptor.arguments),
+            ToolMetadataChange::Arguments(descriptor) => {
+                if Arc::ptr_eq(&execution.descriptor, descriptor) {
+                    execution.descriptor.clone_from(&evidence.descriptor);
+                } else if execution.descriptor.arguments != evidence.descriptor.arguments {
+                    Arc::make_mut(&mut execution.descriptor)
+                        .arguments
+                        .clone_from(&evidence.descriptor.arguments);
+                }
+            }
             ToolMetadataChange::Changes(_) => tool.change.clone_from(&source.change),
         }
         tool.checklist_item_id.clone_from(&source.checklist_item_id);
@@ -742,13 +763,13 @@ impl ToolStore {
                 tool.command_shell.clone_from(shell);
                 execution.descriptor.clone_from(descriptor);
             }
-            ToolMetadataChange::Title { title, descriptor_title } => {
+            ToolMetadataChange::Title { title, descriptor } => {
                 tool.title.clone_from(title);
-                execution.descriptor.title.clone_from(descriptor_title);
+                execution.descriptor.clone_from(descriptor);
             }
             ToolMetadataChange::InputAppended { bytes } => execution.input.truncate(*bytes),
             ToolMetadataChange::InputReplaced(input) => execution.input.clone_from(input),
-            ToolMetadataChange::Arguments(arguments) => execution.descriptor.arguments.clone_from(arguments),
+            ToolMetadataChange::Arguments(descriptor) => execution.descriptor.clone_from(descriptor),
             ToolMetadataChange::Changes(changes) => tool.change.clone_from(changes),
         }
     }
@@ -962,14 +983,15 @@ impl ToolStore {
                     return Err(protocol());
                 };
                 let (kind, descriptor) = start_tool(start).ok_or_else(protocol)?;
+                let descriptor = Arc::new(descriptor.clone());
                 let execution = ToolExecution {
                     address: address.clone(),
                     item_id: item_id.clone(),
-                    descriptor: descriptor.clone(),
+                    descriptor: Arc::clone(&descriptor),
                     input: String::new(),
                     outcome: None,
                     kind,
-                    initial_descriptor: descriptor.clone(),
+                    initial_descriptor: Arc::clone(&descriptor),
                     final_snapshot: None,
                     lifetime: ToolExecutionLifetime::Foreground,
                 };
@@ -982,7 +1004,7 @@ impl ToolStore {
                     id: item_id.to_string(),
                     kind: kind_label(kind).into(),
                     title: descriptor.title.clone(),
-                    command_shell: command_shell(descriptor),
+                    command_shell: command_shell(&descriptor),
                     output: Default::default(),
                     status: "running".into(),
                     failed: false,
@@ -1070,7 +1092,7 @@ impl ToolExecution {
         start: &ItemStart,
     ) -> Result<(), crate::provider::ProviderError> {
         let (kind, descriptor) = start_tool(start).ok_or_else(protocol)?;
-        if kind != self.kind || *descriptor != self.initial_descriptor {
+        if kind != self.kind || descriptor != self.initial_descriptor.as_ref() {
             return Err(protocol());
         }
         Ok(())
@@ -1142,18 +1164,24 @@ impl ToolExecution {
             }
             ItemEvent::Tool { event } => match event {
                 ToolItemEvent::DescriptorUpdated(descriptor) => {
-                    self.descriptor = descriptor.clone();
+                    self.retain_descriptor(descriptor);
                     tool.title.clone_from(&descriptor.title);
                     tool.command_shell = command_shell(descriptor);
                 }
                 ToolItemEvent::TitleChanged(title) => {
                     tool.title.clone_from(title);
-                    self.descriptor.title.clone_from(title);
+                    if self.descriptor.title != *title {
+                        Arc::make_mut(&mut self.descriptor).title.clone_from(title);
+                    }
                 }
                 ToolItemEvent::Input(update) => match update {
                     ToolInputUpdate::Text(TextUpdate::Append(text)) => self.input.push_str(text),
                     ToolInputUpdate::Text(TextUpdate::Replace(text)) => self.input.clone_from(text),
-                    ToolInputUpdate::Arguments(arguments) => self.descriptor.arguments = arguments.clone(),
+                    ToolInputUpdate::Arguments(arguments) => {
+                        if self.descriptor.arguments != *arguments {
+                            Arc::make_mut(&mut self.descriptor).arguments = arguments.clone();
+                        }
+                    }
                 },
                 ToolItemEvent::ExecutionStarted => {
                     if tool.state != ToolState::Running {
@@ -1203,7 +1231,7 @@ impl ToolExecution {
             return Err(protocol());
         }
         if let Some(previous) = &self.final_snapshot {
-            if previous != completion {
+            if previous.as_ref() != completion {
                 return Err(protocol());
             }
             return Ok(false);
@@ -1212,7 +1240,7 @@ impl ToolExecution {
             return Err(protocol());
         }
         if let Some(descriptor) = &completion.descriptor {
-            self.descriptor = descriptor.clone();
+            self.retain_descriptor(descriptor);
             tool.title.clone_from(&descriptor.title);
             tool.command_shell = command_shell(descriptor);
         }
@@ -1223,8 +1251,18 @@ impl ToolExecution {
             tool.change.clone_from(&completion.changes);
         }
         settle(tool, self, completion.outcome.clone(), now);
-        self.final_snapshot = Some(completion.clone());
+        self.final_snapshot = Some(Arc::new(completion.clone()));
         Ok(true)
+    }
+
+    fn retain_descriptor(&mut self, descriptor: &ToolDescriptor) {
+        if self.descriptor.as_ref() != descriptor {
+            self.descriptor = if self.initial_descriptor.as_ref() == descriptor {
+                Arc::clone(&self.initial_descriptor)
+            } else {
+                Arc::new(descriptor.clone())
+            };
+        }
     }
 
     /// Whether native completion supplied an authoritative replacement for streamed output.

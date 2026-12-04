@@ -171,15 +171,18 @@ impl Message {
                     MessageOutcome::Completed => MessageState::Completed,
                     MessageOutcome::Interrupted => MessageState::Interrupted,
                 };
+                let text_changed = self.text != completed.text.as_str();
                 if self.state != MessageState::Streaming {
-                    return if self.state == state && self.text == completed.text {
+                    return if self.state == state && !text_changed {
                         Ok(false)
                     } else {
                         Err(protocol())
                     };
                 }
                 self.state = state;
-                self.text.clone_from(&completed.text);
+                if text_changed {
+                    self.text.clone_from(&completed.text);
+                }
                 self.has_visible_text = !completed.text.trim().is_empty();
             }
             ItemEvent::Started(_)

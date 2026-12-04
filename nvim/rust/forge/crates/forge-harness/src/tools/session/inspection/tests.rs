@@ -61,13 +61,14 @@ impl Fixture {
     }
 
     fn invoke(&self, name: &str, args: Value) -> Result<Value> {
+        let arguments = Arc::new(args);
         crate::tools::validate_arguments(&crate::tools::ControlToolInvocation {
             call_id: None,
             task_permit: None,
             name: name.into(),
-            arguments: args.clone(),
+            arguments: Arc::clone(&arguments),
         })?;
-        crate::codec::from_str(&self.scope.read(name, args)?).map_err(Into::into)
+        crate::codec::from_str(&self.scope.read(name, &arguments)?).map_err(Into::into)
     }
 }
 

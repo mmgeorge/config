@@ -10,7 +10,7 @@ use forge_provider_api::ItemId;
 
 use super::super::{decode, encode};
 use super::activity::Activity;
-use super::{ledger, read_count, source};
+use super::{ledger, read_count, source, turn_header};
 
 pub(super) struct TurnOwner {
     pub(super) id: String,
@@ -188,6 +188,32 @@ pub(super) fn next_ordinal(connection: &Connection, key: &ObservedAgentKey) -> R
         .context("observed exchange ordinal exhausted")
 }
 
+/// Freeze moving display clocks at the last native publication without loading exchanges.
+pub(super) fn freeze_clocks(
+    connection: &Connection,
+    key: &ObservedAgentKey,
+    boundary_ms: i64,
+) -> Result<()> {
+    let mut statement = connection.prepare(
+        "SELECT id,clock FROM observed_exchange_record WHERE binding_id=?1 AND agent_id=?2
+           AND json_extract(clock,'$.clock.execution_started_at_ms') IS NOT NULL",
+    )?;
+    let clocks = statement.query_map(
+        params![key.binding_id().as_str(), key.agent_id().as_str()],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, prior) in clocks {
+        let mut clock: ToolClock = decode(&prior)?;
+        clock.clock.pause(boundary_ms);
+        let changed = connection.execute(
+            "UPDATE observed_exchange_record SET clock=?3 WHERE id=?1 AND clock=?2",
+            params![id, prior, encode(&clock)?],
+        )?;
+        ensure!(changed == 1, "observed exchange clock lost its durable predecessor");
+    }
+    Ok(())
+}
+
 /// Choose which native item records the structural reduction changed.
 #[derive(Clone, Copy)]
 pub(super) enum Items<'item> {
@@ -208,41 +234,13 @@ pub(super) fn write(
         .filter(|_| exchange.turn.len() == 1)
         .context("observed exchange must own one native turn")?;
     let address = turn.provider();
-    let mut header: Value = crate::codec::to_value(exchange)?;
-    {
-        let turn = header["turn"][0]
-            .as_object_mut()
-            .context("observed turn header is not an object")?;
-        turn.remove("item");
-        turn.remove("message");
-        ledger::strip_turn(turn);
-        let metrics = header["metrics"]
-            .as_object_mut()
-            .context("observed metrics are not an object")?;
-        Activity::split_from_header(metrics)?;
-        ledger::strip_metrics(metrics);
-        let object = header
-            .as_object_mut()
-            .context("observed exchange header is not an object")?;
-        object.remove("duration_ms");
-        object.remove("execution_started_at_ms");
-        object.remove("node_list");
-    }
-    let entries = header["entry"]
-        .as_array_mut()
-        .context("observed exchange has no entry order")?;
-    entries.retain_mut(|entry| {
-        if entry["kind"] == "commentary"
-            && entry["commentary"]["check"]
-                .as_array()
-                .is_some_and(|check| !check.is_empty())
-        {
-            entry["commentary"]["tool"] = json!([]);
-            true
-        } else {
-            false
-        }
-    });
+    let mut header = crate::codec::to_value(&exchange.history_header())?;
+    header["turn"] = Value::Array(vec![turn_header::encode_turn_header(turn)?]);
+    let metrics = header["metrics"]
+        .as_object_mut()
+        .context("observed metrics are not an object")?;
+    Activity::split_from_header(metrics)?;
+    ledger::strip_metrics(metrics);
     let item_count = turn.items().len();
     let message_count = turn
         .items()

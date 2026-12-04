@@ -8,7 +8,7 @@ use std::time::Instant;
 /// Correlates review-edit latency without recording plan or comment contents.
 pub(crate) struct PlanEditTrace {
     store: Arc<TraceStore>,
-    session: String,
+    session: Arc<str>,
     identity: Value,
     enabled: bool,
 }
@@ -29,14 +29,19 @@ impl PlanEditTrace {
 
     /// Records an unfinished stage even when its caller returns early or is cancelled.
     pub(crate) fn stage(&self, phase: &str) -> PlanEditStage {
-        let mut payload = self.identity.clone();
-        payload["phase"] = json!(phase);
-        payload["status"] = json!("started");
-        if self.enabled {
+        let payload = if self.enabled {
+            let mut payload = self.identity.clone();
+            payload["phase"] = json!(phase);
+            payload["status"] = json!("started");
             self.store.record_ref(&self.session, "plan.edit", &payload);
-        }
+            payload
+        } else {
+            Value::Null
+        };
         PlanEditStage {
-            trace: self.clone(),
+            store: Arc::clone(&self.store),
+            session: Arc::clone(&self.session),
+            enabled: self.enabled,
             payload,
             started: Instant::now(),
             completed: false,
@@ -61,7 +66,9 @@ pub(crate) fn measure<T>(
 
 /// Emits elapsed time when a synchronous or asynchronous review-edit stage ends.
 pub(crate) struct PlanEditStage {
-    trace: PlanEditTrace,
+    store: Arc<TraceStore>,
+    session: Arc<str>,
+    enabled: bool,
     payload: Value,
     started: Instant,
     completed: bool,
@@ -70,12 +77,15 @@ pub(crate) struct PlanEditStage {
 impl PlanEditStage {
     /// Adds bounded counts and marks the stage complete before its final record.
     pub(crate) fn complete(mut self, details: Value) {
+        if !self.enabled {
+            return;
+        }
         self.payload["status"] = json!("completed");
-        if let Some(details) = details.as_object() {
+        if let Value::Object(details) = details {
             self.payload
                 .as_object_mut()
                 .unwrap()
-                .extend(details.clone());
+                .extend(details);
         }
         self.completed = true;
     }
@@ -83,15 +93,14 @@ impl PlanEditStage {
 
 impl Drop for PlanEditStage {
     fn drop(&mut self) {
-        if !self.trace.enabled {
+        if !self.enabled {
             return;
         }
         if !self.completed {
             self.payload["status"] = json!("interrupted");
         }
         self.payload["duration_ms"] = json!(self.started.elapsed().as_secs_f64() * 1000.0);
-        self.trace
-            .store
-            .record_ref(&self.trace.session, "plan.edit", &self.payload);
+        self.store
+            .record_ref(&self.session, "plan.edit", &self.payload);
     }
 }

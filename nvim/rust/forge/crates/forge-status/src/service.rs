@@ -1279,7 +1279,7 @@ impl StatusService {
                         selected: if selected.whole {
                             captured[&id].hunks().iter().map(|hunk| hunk.id).collect()
                         } else {
-                            selected.hunk.into_keys().collect()
+                            selected.hunk.keys().copied().collect()
                         },
                     },
                 });

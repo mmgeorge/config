@@ -704,20 +704,20 @@ impl AcpProvider {
             let (started, start) = tokio::sync::oneshot::channel();
             let (accepted, acceptance) = tokio::sync::oneshot::channel();
             let scope = request.scope.clone();
-            let driver = Arc::new(AcpTurnDriver {
-                session: session.clone(),
-                scope: scope.clone(),
-                invocation: Mutex::new(Some(PromptInvocation {
-                    request: request.clone(),
-                    accepted,
-                    admission: start,
-                })),
-            });
             let address = forge_provider_api::TurnAddress {
                 scope: scope.clone(),
                 thread_id: request.thread_id.clone(),
                 turn_id: request.turn_id.clone(),
             };
+            let driver = Arc::new(AcpTurnDriver {
+                session: session.clone(),
+                scope: scope.clone(),
+                invocation: Mutex::new(Some(PromptInvocation {
+                    request,
+                    accepted,
+                    admission: start,
+                })),
+            });
             let task = Arc::new(crate::turn_runner::RetainedTurn::spawn(
                 driver,
                 session.sink.invocation_sink(&scope)?,
@@ -1236,7 +1236,7 @@ impl AcpProvider {
             .conversation
             .submit(
                 super::submission::AcpSubmission::Steer,
-                serde_json::json!({"sessionId":session.conversation.id(),"prompt":prompt}),
+                super::attachments::prompt_parameters(session.conversation.id(), prompt),
                 receipt,
                 request.dispatch.as_ref(),
                 Some(&cancellation),
@@ -1674,6 +1674,10 @@ impl AcpProvider {
 
 #[async_trait]
 impl forge_provider_api::provider::Provider for AcpProvider {
+    fn image_attachment_delivery(&self) -> forge_provider_api::input::ImageAttachmentDelivery {
+        forge_provider_api::input::ImageAttachmentDelivery::Inline
+    }
+
     async fn thread_open(
         &self,
         context: OperationContext,
@@ -2503,7 +2507,7 @@ async fn run_prompt(
             .conversation
             .submit(
                 super::submission::AcpSubmission::Prompt,
-                serde_json::json!({"sessionId":session.conversation.id(),"prompt":prompt}),
+                super::attachments::prompt_parameters(session.conversation.id(), prompt),
                 Some(request.receipt.clone()),
                 Some(&request.dispatch),
                 Some(&cancellation),

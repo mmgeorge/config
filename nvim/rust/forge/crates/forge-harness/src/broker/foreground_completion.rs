@@ -50,7 +50,7 @@ impl HarnessBroker {
                     } = node
                         && question.id == elicitation.question_set.id
                     {
-                        *answer = Some(feedback.clone());
+                        *answer = Some(feedback.as_str().into());
                     }
                 });
                 candidate.append_question_input(
@@ -237,7 +237,7 @@ impl HarnessBroker {
             .clone()
             .or(request.provider_session_id);
         request.submission = None;
-        request.recovered_input.clear();
+        request.recovered_input = Default::default();
         Ok(request)
     }
 
@@ -424,7 +424,7 @@ impl HarnessBroker {
         output.dispatched_execution_id = transaction.dispatched_execution_id.clone();
         output.dispatched_entry_id = transaction.dispatched_entry_id.clone();
         for task in &transaction.attached_results {
-            self.acknowledge_agent_result(task.clone())?;
+            self.acknowledge_agent_result(task)?;
         }
         transaction.attached_results.clear();
         // Native readiness follows the drained observations. Those reductions have already
@@ -476,32 +476,19 @@ impl HarnessBroker {
             let active = self
                 .agent_coordinator
                 .has_active_task(&transaction.state.interaction.id);
-            let pending = self
-                .agent_coordinator
-                .pending_result(&transaction.state.interaction.id);
             // A child the parent's model interrupted reports beside its siblings but never starts
             // a continuation alone; a child the user cancelled does, even when the user cancelled
             // every child, so the parent never settles waiting for reports that cannot come.
-            let reportable = pending
-                .iter()
-                .any(crate::agent::AgentTask::starts_parent_continuation);
+            let reportable = !stopped_child
+                && self
+                    .agent_coordinator
+                    .has_continuation_result(&transaction.state.interaction.id);
             // A stopped child leaves its report unreported until user authorization, so only
             // still-running children keep this exchange waiting.
-            let waiting_for_children = if stopped_child {
-                active
-            } else {
-                active || reportable
-            };
-            let results = if stopped_child {
-                Vec::new()
-            } else if transaction.steering.deferred.is_empty() {
-                pending
-            } else {
-                self.deliverable_child_results(&transaction.state.interaction.id)?
-            };
+            let waiting_for_children = active || reportable;
             let resume_input = !stopped_child && !transaction.steering.deferred.is_empty();
             let child_continuation =
-                !stopped_child && transaction.steering.deferred.is_empty() && !active && reportable;
+                transaction.steering.deferred.is_empty() && !active && reportable;
             if (resume_input || child_continuation || !waiting_for_children)
                 && self
                     .active_wait_projection
@@ -516,6 +503,15 @@ impl HarnessBroker {
                 )));
             }
             if resume_input || child_continuation {
+                let exchange_id = &transaction.state.interaction.id;
+                let results = if resume_input {
+                    self.deliverable_child_results(exchange_id)?
+                } else {
+                    self.agent_coordinator.unreported_results(|task| {
+                        task.source == crate::agent::AgentSource::Model
+                            && task.parent_exchange_id == exchange_id.as_str()
+                    })
+                };
                 let reports = results
                     .iter()
                     .map(|task| self.agent_result(task))
@@ -550,7 +546,7 @@ impl HarnessBroker {
                 };
                 transaction.request.input = input;
                 transaction.request.submission = submission;
-                transaction.request.recovered_input.clear();
+                transaction.request.recovered_input = Default::default();
                 let provider = ProviderSubmission {
                     request: transaction.request.clone(),
                     engine: transaction.engine.clone(),

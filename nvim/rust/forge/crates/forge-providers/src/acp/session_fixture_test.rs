@@ -34,6 +34,17 @@ async fn activate(
     Arc<FixturePermissions>,
     events::ProviderEventStream,
 ) {
+    activate_with_sink(kind, |sink| sink).await
+}
+
+async fn activate_with_sink(
+    kind: AcpKind,
+    configure: impl FnOnce(events::ProviderEventSink) -> events::ProviderEventSink,
+) -> (
+    Arc<AcpSessionState>,
+    Arc<FixturePermissions>,
+    events::ProviderEventStream,
+) {
     let state = Arc::new(AcpSessionState::new_native(kind, String::new()));
     let permission = Arc::new(FixturePermissions::default());
     let scope = InvocationScope::new(
@@ -43,10 +54,41 @@ async fn activate(
     let binding = forge_provider_api::BindingId::new("fixture-binding").unwrap();
     let (sink, stream) = events::channel(binding, scope.clone());
     state
-        .begin_native("root", sink, permission.clone())
+        .begin_native("root", configure(sink), permission.clone())
         .await
         .unwrap();
     (state, permission, stream)
+}
+
+/// Retain the message allocations seen by the sink before transport encoding.
+#[derive(Default)]
+struct MessageObserver {
+    bodies: Mutex<Vec<(forge_provider_api::ItemId, Arc<String>)>>,
+}
+
+impl events::EventObserver for MessageObserver {
+    fn before_delivery(
+        &self,
+        event: &forge_provider_api::ProviderEvent,
+    ) -> Result<(), events::EventDeliveryError> {
+        use forge_provider_api::{ItemCompletion, ItemEvent, ItemStart, ProviderEvent};
+        if let ProviderEvent::Item { item_id, event, .. } = event {
+            let body = match event {
+                ItemEvent::Started(ItemStart::AgentMessage(start)) => Some(&start.text),
+                ItemEvent::Completed(ItemCompletion::AgentMessage(completion)) => {
+                    Some(&completion.text)
+                }
+                _ => None,
+            };
+            if let Some(body) = body {
+                self.bodies
+                    .lock()
+                    .unwrap()
+                    .push((item_id.clone(), Arc::clone(body)));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn drain(stream: &mut events::ProviderEventStream) -> Vec<forge_provider_api::ProviderEvent> {
@@ -175,7 +217,7 @@ async fn tool_content_replacement_clears_output_and_file_changes() {
         "content":[{"type":"diff","path":"D:/config/new.txt","newText":"new\n"},{"type":"content","content":{"type":"text","text":"working"}}]})).await;
     assert!(drain(&mut stream).iter().any(|event| matches!(event,
         ProviderEvent::Item { event: ItemEvent::Tool { event: ToolItemEvent::Changes(changes) }, .. }
-        if changes.file.iter().any(|change| change.kind == ProviderChangeKind::Add && change.path == "D:/config/new.txt"))));
+        if changes.files().iter().any(|change| change.kind == ProviderChangeKind::Add && change.path == "D:/config/new.txt"))));
 
     tool_update(&state, json!({"sessionUpdate":"tool_call_update","toolCallId":"call","status":"completed","content":[]})).await;
     let events = drain(&mut stream);
@@ -265,10 +307,10 @@ async fn native_message_and_tool_updates_publish_normalized_addresses_and_outcom
 
     assert!(events.iter().any(|event| matches!(event,
         forge_provider_api::ProviderEvent::Item { event: forge_provider_api::ItemEvent::Completed(forge_provider_api::ItemCompletion::AgentMessage(forge_provider_api::MessageCompletion { text, .. })), .. }
-            if text == "wire answer")));
+            if text.as_str() == "wire answer")));
     assert!(events.iter().any(|event| matches!(event,
         forge_provider_api::ProviderEvent::Item { event: forge_provider_api::ItemEvent::Tool { event: forge_provider_api::ToolItemEvent::Changes(changes) }, .. }
-            if changes.file.iter().any(|change| change.path == "src/main.rs"))));
+            if changes.files().iter().any(|change| change.path == "src/main.rs"))));
 }
 
 /// Collect the classification each assistant message received, keyed by its completed text.
@@ -287,7 +329,7 @@ fn message_classifications(
         match event {
             forge_provider_api::ItemEvent::Started(
                 forge_provider_api::ItemStart::AgentMessage(start),
-            ) => message_list.push((item_id.clone(), start.text.clone(), Vec::new())),
+            ) => message_list.push((item_id.clone(), start.text.as_ref().clone(), Vec::new())),
             forge_provider_api::ItemEvent::Message {
                 event: forge_provider_api::MessageItemEvent::Classified(classification),
             } => {
@@ -405,7 +447,7 @@ async fn interrupted_turn_classifies_its_last_prose_as_the_response() {
     );
     assert!(events.iter().any(|event| matches!(event,
         forge_provider_api::ProviderEvent::Item { event: forge_provider_api::ItemEvent::Completed(forge_provider_api::ItemCompletion::AgentMessage(forge_provider_api::MessageCompletion { text, outcome })), .. }
-            if text == "partial answer" && *outcome == forge_provider_api::MessageOutcome::Interrupted)));
+            if text.as_str() == "partial answer" && *outcome == forge_provider_api::MessageOutcome::Interrupted)));
 }
 
 #[tokio::test]
@@ -528,7 +570,10 @@ async fn native_transcript_splits_only_exact_anonymous_replies() {
             vec![("first\n\nstill first\nsecond", Interrupted)],
         ),
     ] {
-        let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
+        let observed = Arc::new(MessageObserver::default());
+        let (state, _, mut stream) =
+            activate_with_sink(AcpKind::Antigravity, |sink| sink.with_observer(observed.clone()))
+                .await;
         let directory = tempfile::tempdir().unwrap();
         let session_id = "35b67ea7-0c3f-4fcb-b3c0-8932fa0a064e";
         let logs = directory
@@ -605,18 +650,53 @@ async fn native_transcript_splits_only_exact_anonymous_replies() {
         let events = drain(&mut stream);
         let completed = events
             .iter()
-            .filter_map(|event| match event {
+            .enumerate()
+            .filter_map(|(index, event)| match event {
                 forge_provider_api::ProviderEvent::Item {
+                    item_id,
                     event:
                         forge_provider_api::ItemEvent::Completed(
                             forge_provider_api::ItemCompletion::AgentMessage(message),
                         ),
                     ..
-                } => Some((message.text.as_str(), message.outcome)),
+                } => Some((index, item_id, message)),
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(completed, expected);
+        assert_eq!(
+            completed
+                .iter()
+                .map(|(_, _, message)| (message.text.as_str(), message.outcome))
+                .collect::<Vec<_>>(),
+            expected,
+        );
+        let observed = observed.bodies.lock().unwrap();
+        for &(index, completed_id, completion) in completed.iter().skip(1) {
+            let start = events[..index]
+                .iter()
+                .find_map(|event| match event {
+                    forge_provider_api::ProviderEvent::Item {
+                        item_id,
+                        event:
+                            forge_provider_api::ItemEvent::Started(
+                                forge_provider_api::ItemStart::AgentMessage(start),
+                            ),
+                        ..
+                    } if item_id == completed_id => Some(start),
+                    _ => None,
+                })
+                .expect("recovered reply starts before it completes");
+            assert_eq!(start.text, completion.text);
+            let original = observed
+                .iter()
+                .filter(|(item_id, _)| item_id == completed_id)
+                .map(|(_, text)| text)
+                .collect::<Vec<_>>();
+            let [started, completed] = original.as_slice() else {
+                panic!("recovered reply produces one start and one completion");
+            };
+            assert!(Arc::ptr_eq(started, completed));
+        }
     }
 }
 

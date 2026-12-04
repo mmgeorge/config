@@ -68,9 +68,9 @@ pub(super) fn validate_command(name: &str, command: &[String]) -> Result<(), Ada
 
 /// Identify an adapter-owned test item without exposing ID syntax to Harness.
 #[derive(
-    Clone, Debug, Deserialize, Eq, Hash, JsonSchema, Ord, PartialEq, PartialOrd, Serialize,
+    Clone, Debug, Deserialize, Eq, Hash, JsonSchema, Ord, PartialEq, PartialOrd,
 )]
-#[serde(try_from = "String", into = "String")]
+#[serde(try_from = "String")]
 pub struct TestItemId(String);
 
 impl TestItemId {
@@ -98,6 +98,12 @@ impl From<TestItemId> for String {
     /// Transfer an identifier into its transport representation.
     fn from(value: TestItemId) -> Self {
         value.0
+    }
+}
+
+impl Serialize for TestItemId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
     }
 }
 

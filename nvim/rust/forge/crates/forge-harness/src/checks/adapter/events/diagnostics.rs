@@ -600,15 +600,16 @@ impl DiagnosticSink {
                     "diagnostic target limit exceeded".into(),
                 ));
             }
+            self.targets.insert(
+                id.clone(),
+                TargetResult {
+                    id: id.clone(),
+                    status: None,
+                    duration_ms: None,
+                },
+            );
         }
-        Ok(self
-            .targets
-            .entry(id.clone())
-            .or_insert_with(|| TargetResult {
-                id: id.clone(),
-                status: None,
-                duration_ms: None,
-            }))
+        Ok(self.targets.get_mut(id).expect("validated diagnostic target"))
     }
 }
 

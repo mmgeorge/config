@@ -6,7 +6,7 @@ use forge_buffer::{
     input::DocumentInput,
     patch::BufferPatch,
     sequence::SequenceEdit,
-    view::DocumentViews,
+    view::DocumentViewChange,
     width::WidthProfile,
 };
 use serde::Serialize;
@@ -21,7 +21,7 @@ pub struct IssueEffect {
 }
 
 pub(crate) struct IssueViewCapture {
-    views: DocumentViews,
+    change: DocumentViewChange,
     view: ViewId,
     close: bool,
     source_generation: u64,
@@ -36,24 +36,22 @@ impl IssueDocument {
         view: ViewId,
         width: WidthProfile,
     ) -> Result<Option<IssueViewCapture>> {
-        let mut candidate = self.views.clone();
-        candidate.open(view.clone(), width)?;
-        self.capture_view(candidate, view, false)
+        let change = self.views.prepare_open(view.clone(), width)?;
+        self.capture_view(change, view, false)
     }
     pub(crate) fn prepare_close_view(&mut self, view: &ViewId) -> Result<Option<IssueViewCapture>> {
-        let mut candidate = self.views.clone();
-        candidate.close(view);
-        self.capture_view(candidate, view.clone(), true)
+        let change = self.views.prepare_close(view);
+        self.capture_view(change, view.clone(), true)
     }
     fn capture_view(
         &mut self,
-        views: DocumentViews,
+        change: DocumentViewChange,
         view: ViewId,
         close: bool,
     ) -> Result<Option<IssueViewCapture>> {
-        let width = views.profile().cloned();
-        if width.as_ref().is_none_or(|width| width == &self.width) {
-            self.views = views;
+        let width = self.views.profile_after(&change);
+        if width.is_none_or(|width| width == &self.width) {
+            self.views.apply(change)?;
             if close {
                 self.input.remove(&view);
             } else {
@@ -61,15 +59,16 @@ impl IssueDocument {
             }
             return Ok(None);
         }
+        let width = width.expect("changed profile").clone();
         let fields = ISSUE_FIELD
             .iter()
             .map(|name| field_block(&self.edits, name))
             .collect::<Result<Vec<_>>>()?;
         Ok(Some(IssueViewCapture {
-            views,
+            change,
             view,
             close,
-            width: width.expect("changed profile"),
+            width,
             source_generation: self.source_generation,
             detail: self.detail.clone(),
             fields,
@@ -81,7 +80,8 @@ impl IssueDocument {
         projection: crate::issue_presentation::IssueProjection,
     ) -> Result<Option<BufferPatch>> {
         ensure!(
-            self.source_generation == capture.source_generation,
+            self.source_generation == capture.source_generation
+                && self.views.profile_after(&capture.change) == Some(&capture.width),
             "issue source changed during view analysis"
         );
         let mut changes = Vec::new();
@@ -119,7 +119,7 @@ impl IssueDocument {
         };
         self.target = projection.target;
         self.width = capture.width;
-        self.views = capture.views;
+        self.views.apply(capture.change)?;
         if capture.close {
             self.input.remove(&capture.view);
         } else {

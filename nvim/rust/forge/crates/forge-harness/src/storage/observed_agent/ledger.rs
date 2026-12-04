@@ -269,11 +269,6 @@ pub(super) fn hydrate(
     Ok(())
 }
 
-pub(super) fn strip_turn(turn: &mut Map<String, Value>) {
-    turn.remove("usage_reports");
-    turn.remove("usage");
-}
-
 pub(super) fn strip_metrics(metrics: &mut Map<String, Value>) {
     for key in [
         "reports",

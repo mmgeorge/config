@@ -300,7 +300,7 @@ mod test {
         let invocation = || ControlToolInvocation {
             call_id: None,
             name: "goal_complete".into(),
-            arguments: serde_json::json!({"summary":"Finish the old goal"}),
+            arguments: serde_json::json!({"summary":"Finish the old goal"}).into(),
             task_permit: None,
         };
         let mut running = Box::pin(executor.execute(invocation()));

@@ -76,7 +76,8 @@ impl AgentToolScope {
         self.coordinator.profile_schema()
     }
 
-    pub async fn invoke(&self, name: &str, arguments: Value) -> Result<String> {
+    pub async fn invoke(&self, name: &str, arguments: impl std::borrow::Borrow<Value>) -> Result<String> {
+        let arguments = arguments.borrow();
         if let Some(authority) = self
             .task
             .read()
@@ -100,10 +101,10 @@ impl AgentToolScope {
                 .with_context(|| format!("{name} requires nonempty {field}"))
         };
         let operation = match name {
-            "agent_spawn" => AgentOperation::Spawn(serde_json::from_value(arguments)?),
+            "agent_spawn" => AgentOperation::Spawn(serde::Deserialize::deserialize(arguments)?),
             "agent_send" => AgentOperation::Message {
                 target: text("target")?,
-                message: text("message")?,
+                message: text("message")?.into(),
             },
             "agent_followup" => AgentOperation::Followup {
                 target: text("target")?,

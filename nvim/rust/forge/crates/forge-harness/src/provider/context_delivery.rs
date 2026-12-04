@@ -6,7 +6,9 @@
 //! from the model's view, such as compaction, rewind, or retraction, clears the record so the next
 //! turn delivers every section again.
 
-use forge_provider_api::forge::{Aside, ChildAgent, Permissions, Task, TurnContext};
+use forge_provider_api::forge::{
+    Aside, ChildAgent, ExecuteTask, GoalTask, PausedTask, Permissions, Task, TurnContext,
+};
 
 /// Delivery state for one native binding's standing sections.
 #[derive(Debug)]
@@ -25,13 +27,47 @@ pub(super) struct ContextDelivery {
 
 /// Current standing sections for one turn, before delivery filtering.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct StandingSections {
+pub(crate) struct StandingSections<'request> {
     pub(crate) permissions: Option<Permissions>,
     /// Present only in an aside session.
     pub(crate) aside: Option<Aside>,
     /// Present only in a child agent's conversation.
-    pub(crate) agent: Option<ChildAgent>,
-    pub(crate) task: Option<Task>,
+    pub(crate) agent: Option<&'request ChildAgent>,
+    pub(crate) task: Option<StandingTask<'request>>,
+}
+
+/// Resolve a task section while borrowing the instructions already owned by the request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum StandingTask<'request> {
+    /// Keep a section newly constructed from the request's mode.
+    Owned(Task),
+    /// Borrow instructions for active plan execution.
+    Execute(&'request ExecuteTask),
+    /// Borrow instructions for the active goal.
+    Goal(&'request GoalTask),
+    /// Borrow the objective and kind of the paused task.
+    Paused(&'request PausedTask),
+}
+
+impl StandingTask<'_> {
+    /// Capture the section only when it differs from the last accepted task.
+    pub(crate) fn pending(self, delivered: Option<&Task>) -> Option<Task> {
+        match self {
+            Self::Owned(task) => (delivered != Some(&task)).then_some(task),
+            Self::Execute(task) => {
+                (!matches!(delivered, Some(Task::Execute(previous)) if previous == task))
+                    .then(|| Task::Execute(task.clone()))
+            }
+            Self::Goal(task) => {
+                (!matches!(delivered, Some(Task::Goal(previous)) if previous == task))
+                    .then(|| Task::Goal(task.clone()))
+            }
+            Self::Paused(task) => {
+                (!matches!(delivered, Some(Task::Paused(previous)) if previous == task))
+                    .then(|| Task::Paused(task.clone()))
+            }
+        }
+    }
 }
 
 impl ContextDelivery {
@@ -49,7 +85,7 @@ impl ContextDelivery {
     }
 
     /// Select the sections whose value the conversation has not accepted yet.
-    pub(super) fn pending(&self, sections: StandingSections) -> TurnContext {
+    pub(super) fn pending(&self, sections: StandingSections<'_>) -> TurnContext {
         TurnContext {
             record: self.record.clone(),
             permissions: sections
@@ -60,15 +96,16 @@ impl ContextDelivery {
                 .filter(|aside| self.aside.as_ref() != Some(aside)),
             agent: sections
                 .agent
-                .filter(|agent| self.agent.as_ref() != Some(agent)),
+                .filter(|agent| self.agent.as_ref() != Some(*agent))
+                .cloned(),
             task: sections
                 .task
-                .filter(|task| self.task.as_ref() != Some(task)),
+                .and_then(|task| task.pending(self.task.as_ref())),
         }
     }
 
     /// Select every section when the provider can discard history without reporting it.
-    pub(super) fn all(&self, sections: StandingSections) -> TurnContext {
+    pub(super) fn all(&self, sections: StandingSections<'_>) -> TurnContext {
         let StandingSections {
             permissions,
             aside,
@@ -79,8 +116,8 @@ impl ContextDelivery {
             record: self.record.clone(),
             permissions,
             aside,
-            agent,
-            task,
+            agent: agent.cloned(),
+            task: task.and_then(|task| task.pending(None)),
         }
     }
 
@@ -117,7 +154,7 @@ mod tests {
     use forge_provider_api::approval::ApprovalMode;
     use forge_provider_api::forge::{GoalTask, ReadAccess, WriteAccess};
 
-    fn sections(objective: &str, approval: ApprovalMode) -> StandingSections {
+    fn sections(objective: &str, approval: ApprovalMode) -> StandingSections<'static> {
         StandingSections {
             permissions: Some(Permissions {
                 approval,
@@ -127,9 +164,9 @@ mod tests {
             }),
             aside: None,
             agent: None,
-            task: Some(Task::Goal(GoalTask {
+            task: Some(StandingTask::Owned(Task::Goal(GoalTask {
                 objective: objective.into(),
-            })),
+            }))),
         }
     }
 
@@ -218,32 +255,74 @@ mod tests {
     /// Deliver a child's identity and profile once, and again after compaction may have lost them.
     #[test]
     fn child_agent_is_delivered_once_until_cleared() {
-        let agent_sections = |profile: &str| StandingSections {
-            agent: Some(ChildAgent {
-                path: "/root/explore-1".into(),
-                parent: "/root".into(),
-                profile_instructions: profile.into(),
-            }),
-            ..sections("ship", ApprovalMode::Ask)
+        fn agent_sections(agent: &ChildAgent) -> StandingSections<'_> {
+            StandingSections {
+                agent: Some(agent),
+                ..sections("ship", ApprovalMode::Ask)
+            }
+        }
+        let agent = ChildAgent {
+            path: "/root/explore-1".into(),
+            parent: "/root".into(),
+            profile_instructions: "Read only.".into(),
+        };
+        let updated = ChildAgent {
+            profile_instructions: "Edit freely.".into(),
+            ..agent.clone()
         };
         let mut delivery = ContextDelivery::new();
-        let first = delivery.pending(agent_sections("Read only."));
+        let first = delivery.pending(agent_sections(&agent));
         assert!(first.agent.is_some());
         delivery.commit(&first);
-        assert!(delivery.pending(agent_sections("Read only.")).is_empty());
+        assert!(delivery.pending(agent_sections(&agent)).is_empty());
         assert!(
             delivery
-                .pending(agent_sections("Edit freely."))
+                .pending(agent_sections(&updated))
                 .agent
                 .is_some()
         );
         delivery.clear();
         assert!(
             delivery
-                .pending(agent_sections("Read only."))
+                .pending(agent_sections(&agent))
                 .agent
                 .is_some()
         );
+    }
+
+    #[test]
+    fn paused_task_is_delivered_on_kind_or_objective_change_and_reset() {
+        use forge_provider_api::forge::PausedTaskKind;
+
+        fn sections(task: &PausedTask) -> StandingSections<'_> {
+            StandingSections {
+                task: Some(StandingTask::Paused(task)),
+                ..Default::default()
+            }
+        }
+
+        let paused = PausedTask {
+            kind: PausedTaskKind::Goal,
+            objective: "ship".into(),
+        };
+        let mut delivery = ContextDelivery::new();
+        let first = delivery.pending(sections(&paused));
+        assert_eq!(first.task, Some(Task::Paused(paused.clone())));
+        delivery.commit(&first);
+        assert!(delivery.pending(sections(&paused)).is_empty());
+
+        let changed_kind = PausedTask {
+            kind: PausedTaskKind::Plan,
+            ..paused.clone()
+        };
+        let changed_objective = PausedTask {
+            objective: "test".into(),
+            ..paused.clone()
+        };
+        assert!(delivery.pending(sections(&changed_kind)).task.is_some());
+        assert!(delivery.pending(sections(&changed_objective)).task.is_some());
+        delivery.clear();
+        assert!(delivery.pending(sections(&paused)).task.is_some());
     }
 
     /// Ignore context selected by another record.

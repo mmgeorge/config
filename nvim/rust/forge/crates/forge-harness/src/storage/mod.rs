@@ -1,5 +1,6 @@
 use crate::provider::ScopeOwner;
 pub(crate) mod admission;
+mod agent_message;
 mod agent_policy;
 mod archive;
 pub(crate) mod configuration;
@@ -121,9 +122,9 @@ pub fn distinct_cause_message(error: &anyhow::Error) -> String {
 
 /// Stores one session with the exact durable format that produced it.
 #[derive(Deserialize, Serialize)]
-struct SessionEnvelope {
+struct SessionEnvelope<Session> {
     format_version: u32,
-    session: HarnessSession,
+    session: Session,
 }
 
 /// Owns SQLite metadata and content-addressed objects for the Harness broker.
@@ -713,7 +714,7 @@ impl SqliteStore {
         );
         let written = transaction.execute(
             "INSERT INTO agent_run_record(id,session_id,payload) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload WHERE agent_run_record.session_id=excluded.session_id",
-            params![agent.id, agent.session_id, encode(agent)?])?;
+            params![agent.id, agent.session_id, agent_message::encode_header(agent)?])?;
         anyhow::ensure!(written == 1, "agent cannot change its owning session");
         if let Some(delegation) = history_order::append_delegation(&transaction, parent, task)? {
             Self::write_delegated_exchange(&transaction, parent, delegation)?;
@@ -794,10 +795,13 @@ impl SqliteStore {
                 Self::write_exchange(&transaction, exchange)?;
             }
             Self::write_agent_task(&transaction, task)?;
+            if exchange.turn.is_empty() {
+                agent_message::return_attachment(&transaction, &agent.id, &task.id)?;
+            }
         }
         let written = transaction.execute(
             "UPDATE agent_run_record SET payload=?1 WHERE id=?2 AND session_id=?3",
-            params![encode(agent)?, agent.id, agent.session_id],
+            params![agent_message::encode_header(agent)?, agent.id, agent.session_id],
         )?;
         anyhow::ensure!(written == 1, "child completion has no admitted identity");
         transaction.commit()?;
@@ -1259,7 +1263,7 @@ impl SqliteStore {
         )?;
         transaction.execute(
             "INSERT INTO agent_run_record(id, session_id, payload) VALUES(?1, ?2, ?3)",
-            params![primary.id, primary.session_id, encode(&primary)?],
+            params![primary.id, primary.session_id, agent_message::encode_header(&primary)?],
         )?;
         for (ordinal, entry) in payload.iter().enumerate() {
             transaction.execute(
@@ -1559,7 +1563,14 @@ impl SqliteStore {
 
     /// Write one concrete child-agent run into its owning Harness session.
     pub fn save_agent_run(&mut self, run: &Agent) -> Result<()> {
-        self.save_scoped_payload("agent_run_record", &run.id, &run.session_id, run)
+        let written = self.connection.execute(
+            "INSERT INTO agent_run_record(id,session_id,payload) VALUES(?1,?2,?3)
+             ON CONFLICT(id) DO UPDATE SET payload=excluded.payload
+             WHERE agent_run_record.session_id=excluded.session_id",
+            params![run.id, run.session_id, agent_message::encode_header(run)?],
+        )?;
+        anyhow::ensure!(written == 1, "agent cannot change its owning session");
+        Ok(())
     }
 
     /// Load child-agent runs in creation order for one Harness session.
@@ -1573,12 +1584,13 @@ impl SqliteStore {
             })?
             .map(|row| {
                 let (id, payload) = row?;
-                let agent: Agent = decode(&payload)?;
+                let mut agent: Agent = decode(&payload)?;
                 anyhow::ensure!(
                     agent.id == id && agent.session_id == session_id,
                     "stored child identity changes its persisted owner"
                 );
                 agent_policy::validate(&self.connection, &agent)?;
+                agent.inbox = agent_message::load(&self.connection, &agent.id)?;
                 Ok(agent)
             })
             .collect()
@@ -1677,7 +1689,7 @@ impl SessionStore for SqliteStore {
         )?;
         transaction.execute(
             "INSERT INTO agent_run_record(id, session_id, payload) VALUES(?1, ?2, ?3) ON CONFLICT(id) DO NOTHING",
-            params![primary.id, primary.session_id, encode(&primary)?],
+            params![primary.id, primary.session_id, agent_message::encode_header(&primary)?],
         )?;
         transaction.commit()?;
         self.publish_admission(&session.id)
@@ -1745,7 +1757,7 @@ fn validate_session_task_artifacts(
 fn encode_session(session: &HarnessSession) -> Result<String> {
     encode(&SessionEnvelope {
         format_version: SESSION_FORMAT_VERSION,
-        session: session.clone(),
+        session,
     })
 }
 
@@ -1757,7 +1769,7 @@ fn decode_current_session(value: &str) -> Result<Option<HarnessSession>> {
     if format_version != Some(u64::from(SESSION_FORMAT_VERSION)) {
         return Ok(None);
     }
-    let envelope: SessionEnvelope =
+    let envelope: SessionEnvelope<HarnessSession> =
         serde_json::from_value(payload).context("decode current Harness session payload")?;
     Ok(Some(envelope.session))
 }

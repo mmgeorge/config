@@ -105,7 +105,7 @@ async fn waiting_question_owner_publishes_before_barrier_and_allows_revision_and
     let broker = controller.broker.lock().await;
     let (barrier, published) = tokio::sync::oneshot::channel();
     let mut waiting = Box::pin(executor.execute_with_barrier(crate::tools::ControlToolInvocation { call_id: None,
-        task_permit: None, name: "question_ask".into(), arguments: json!({"wait":true,"questions":[{"header":"Scope","question":"Which scope?","options":[]}]}),
+        task_permit: None, name: "question_ask".into(), arguments: json!({"wait":true,"questions":[{"header":"Scope","question":"Which scope?","options":[]}]}).into(),
     }, Some(barrier)));
     async {
         tokio::select! {
@@ -121,7 +121,7 @@ async fn waiting_question_owner_publishes_before_barrier_and_allows_revision_and
     );
     {
         let revised = executor.execute(crate::tools::ControlToolInvocation { call_id: None,
-            task_permit: None, name: "question_revise".into(), arguments: json!({"question_id":question.id,"revision":1,"draft":{"header":"Scope","question":"Which project scope?","options":[]}}),
+            task_permit: None, name: "question_revise".into(), arguments: json!({"question_id":question.id,"revision":1,"draft":{"header":"Scope","question":"Which project scope?","options":[]}}).into(),
         }).await?;
         assert!(revised.result.is_ok());
     }

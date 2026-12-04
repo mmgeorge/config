@@ -223,7 +223,7 @@ impl ToolOutputView {
         if self.check_log {
             return self.load_check_log();
         }
-        if let Some(mut source) = self.database.clone() {
+        if let Some(source) = &self.database {
             let store = crate::storage::HistoryReader::current(&source.root)?;
             let wanted = (limit as u64).saturating_sub(source.loaded);
             if wanted == 0 {
@@ -252,10 +252,12 @@ impl ToolOutputView {
                 }
                 Err(error) => return Err(error).context("stored tool output is not UTF-8"),
             };
+            let loaded = source.loaded + length as u64;
             self.append(std::str::from_utf8(&bytes[..length])?)?;
+            // Appending leaves the storage address in place.
+            let source = self.database.as_mut().expect("retained database source");
             source.total = Some(total);
-            source.loaded += length as u64;
-            self.database = Some(source);
+            source.loaded = loaded;
             return Ok(());
         }
         let Some((path, total, loaded)) = self.file.clone() else {

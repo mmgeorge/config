@@ -349,7 +349,7 @@ async fn interrupted_child_retains_conversation_and_all_children_guard_workspace
             .context("fixture child has a selection")?
             .instructions
     );
-    assert_eq!(request.standing_sections().agent.as_ref(), Some(section));
+    assert_eq!(request.standing_sections().agent, Some(section));
     broker
         .store
         .interrupt_detached_execution(&broker.session.id)?;
@@ -502,7 +502,7 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
                 source: crate::agent::AgentSource::User,
                 operation: crate::agent::AgentOperation::Message {
                     target: first.agent.id.clone(),
-                    message: "Retain after rejected steering".into(),
+                    message: String::from("Retain after rejected steering").into(),
                 },
             },
             None,
@@ -511,7 +511,7 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
         .await?;
     assert_eq!(message["delivery"], "queued");
     assert_eq!(
-        broker.agent_coordinator.resolve(&first.agent.id)?.inbox[0].message,
+        broker.agent_coordinator.resolve(&first.agent.id)?.inbox[0].message.as_str(),
         "Retain after rejected steering"
     );
     update = child_message(
@@ -2875,7 +2875,7 @@ async fn managed_child_content_publishes_item_patches() -> Result<()> {
                 item(
                     "prose",
                     ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                        text: "prefix".into(),
+                        text: "prefix".to_owned().into(),
                         classification: MessageClassification::Known(AgentMessageRole::Commentary),
                     })),
                 )?,

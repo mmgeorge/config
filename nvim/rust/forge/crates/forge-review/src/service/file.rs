@@ -3,6 +3,7 @@ use std::{path::PathBuf, sync::Arc, time::Instant};
 use anyhow::{Context, Result, ensure};
 use forge_buffer::{
     block::{BlockMetadata, BufferBlock, TargetRange, TextPosition, TextRange},
+    document::BufferDocument,
     identity::{BlockId, DocumentId, TargetId},
     text::BufferText,
 };
@@ -79,11 +80,62 @@ pub(crate) struct RetainedFile {
     pub diff: AnalysisHandle,
     pub old_syntax: Option<SyntaxHandle>,
     pub new_syntax: Option<SyntaxHandle>,
-    pub block: Vec<BufferBlock>,
-    pub target: std::collections::BTreeMap<TargetId, super::thread_projection::ReviewTarget>,
-    pub source_projection: Option<forge_diff::source_projection::SourceDiffProjection>,
+    pub(super) rows: ReviewRows,
+    pub(super) target: Arc<std::collections::BTreeMap<TargetId, super::thread_projection::ReviewTarget>>,
+    pub(super) source_anchor: Arc<Vec<forge_buffer::block::SourceAnchor>>,
+    pub source_projection: Option<Arc<forge_diff::source_projection::SourceDiffProjection>>,
     pub view_revision: u64,
-    pub projected_blocks: usize,
+}
+
+/// Track the canonical block range and hold pending rows until the layout can publish them.
+#[derive(Clone, Default)]
+pub(super) struct ReviewRows {
+    pending: Option<Arc<Vec<BufferBlock>>>,
+    pub(super) published_count: usize,
+}
+
+impl ReviewRows {
+    /// Keep newly rendered rows until the canonical document accepts them.
+    pub(super) fn prepare(&mut self, rows: Vec<BufferBlock>) {
+        self.pending = Some(Arc::new(rows));
+    }
+
+    /// Move a prepared body into the canonical document's splice.
+    pub(super) fn take_pending(&mut self) -> Option<Vec<BufferBlock>> {
+        self.pending.take().map(Arc::unwrap_or_clone)
+    }
+
+    /// Keep a body available when its heading no longer exists in the document.
+    pub(super) fn detach(&mut self, rows: Vec<BufferBlock>) {
+        self.published_count = 0;
+        self.prepare(rows);
+    }
+
+    /// Record the newly published range and release any independent preparation rows.
+    pub(super) fn publish(&mut self, count: usize) {
+        self.pending = None;
+        self.published_count = count;
+    }
+
+    /// Copy just this body into a separate full-reflow capture.
+    pub(super) fn capture(
+        &self,
+        document: Option<&BufferDocument>,
+        start: Option<usize>,
+    ) -> Result<Vec<BufferBlock>> {
+        if let Some(rows) = &self.pending {
+            return Ok((**rows).clone());
+        }
+        if self.published_count == 0 {
+            return Ok(Vec::new());
+        }
+        let document = document.context("published review body lost its document")?;
+        let start = start.context("published review body lost its anchor")?;
+        Ok(document
+            .blocks(document.revision(), start..start + self.published_count)?
+            .cloned()
+            .collect())
+    }
 }
 
 pub(super) enum FileViewChange {
@@ -110,10 +162,10 @@ pub(super) async fn prepare_file_view(
                     project_next(&mut file)?;
                 }
                 FileViewChange::Declaration { identity, expanded } => {
-                    file.source_projection
+                    let projection = file.source_projection
                         .as_mut()
-                        .context("source projection is missing")?
-                        .declaration(
+                        .context("source projection is missing")?;
+                    Arc::make_mut(projection).declaration(
                             &identity,
                             expanded,
                             forge_diff::display::ChunkLimits {
@@ -135,7 +187,7 @@ pub(super) async fn prepare_file_view(
                             ..Default::default()
                         })?;
                     }
-                    file.source_projection = Some(projection);
+                    file.source_projection = Some(Arc::new(projection));
                     project_current(&mut file)?;
                 }
             }
@@ -157,30 +209,18 @@ pub(super) fn publish_file(
         "PR comparison changed during source projection"
     );
     let path = file.summary.path.clone();
-    let previous = document
-        .file
-        .get(&path)
-        .map_or(0, |file| file.projected_blocks);
+    let next = document
+        .section_revision
+        .checked_add(1)
+        .context("review section revision exhausted")?;
+    let previous = document.file.get(&path).map_or(0, |file| file.rows.published_count);
     let patch = match document.projection.as_mut() {
         Some(projection) => file_patch(projection, &mut file, previous)?,
         None => None,
     };
-    if let Some(previous) = document.file.get(&path) {
-        for target in previous.target.keys() {
-            document.projection_target.remove(target);
-        }
-    }
-    document.projection_target.extend(
-        file.target
-            .iter()
-            .map(|(id, target)| (id.clone(), target.clone())),
-    );
     let summary = file.summary.clone();
-    document.file.insert(path, file);
-    document.section_revision = document
-        .section_revision
-        .checked_add(1)
-        .context("review section revision exhausted")?;
+    publish_file_targets(document, file);
+    document.section_revision = next;
     Ok(ReviewFileDelivery {
         timing: None,
         file: summary,
@@ -188,23 +228,42 @@ pub(super) fn publish_file(
     })
 }
 
+/// Replace the file owner and its action entries following successful publication.
+pub(super) fn publish_file_targets(document: &mut crate::review::ReviewDocument, file: RetainedFile) {
+    let path = file.summary.path.clone();
+    if let Some(previous) = document.file.insert(path.clone(), file) {
+        for target in previous.target.keys() {
+            document.projection_target.remove(target);
+        }
+    }
+    document.projection_target.extend(
+        document.file[&path].target
+            .iter()
+            .map(|(id, target)| (id.clone(), target.clone())),
+    );
+}
+
 pub(super) fn file_patch(
     projection: &mut forge_buffer::document::BufferDocument,
     file: &mut RetainedFile,
     previous: usize,
 ) -> Result<Option<forge_buffer::patch::BufferPatch>> {
-    file.projected_blocks = 0;
     let path = &file.summary.path;
-    let Some(anchor) = projection.block_index(&BlockId(format!("{}:title", section_prefix(path))))
+    let Some(anchor) = projection.block_index(&file_anchor(path))
     else {
+        file.rows.published_count = 0;
         return Ok(None);
     };
-    let mut changed = file.block.clone();
-    if file.summary.more {
-        changed.push(continuation_block(path)?);
-    }
-    file.projected_blocks = changed.len();
-    Ok(projection.splice(anchor + 1..anchor + 1 + previous, changed)?)
+    let changed = file.rows.take_pending().context("review file body was not prepared")?;
+    let count = changed.len();
+    let patch = projection.splice(anchor + 1..anchor + 1 + previous, changed)?;
+    file.rows.publish(count);
+    Ok(patch)
+}
+
+/// Identify the heading whose following blocks contain the retained file body.
+pub(super) fn file_anchor(path: &str) -> BlockId {
+    BlockId(format!("{}:title", section_prefix(path)))
 }
 
 impl ReviewService {
@@ -530,11 +589,11 @@ pub(super) async fn analyze_file(
         diff: analysis,
         old_syntax: None,
         new_syntax: None,
-        block: Vec::new(),
-        target: std::collections::BTreeMap::new(),
+        rows: ReviewRows::default(),
+        target: Arc::default(),
+        source_anchor: Arc::default(),
         source_projection: None,
         view_revision: 0,
-        projected_blocks: 0,
     };
     let syntax_started = Instant::now();
     if let Some(language) = SyntaxLanguage::for_path(&path) {
@@ -611,17 +670,17 @@ pub(crate) fn continuation_block(path: &str) -> Result<BufferBlock> {
 
 fn project_next(file: &mut RetainedFile) -> Result<()> {
     if file.source_projection.is_none() {
-        file.source_projection = Some(forge_diff::source_projection::SourceDiffProjection::new(
+        file.source_projection = Some(Arc::new(forge_diff::source_projection::SourceDiffProjection::new(
             file.diff.clone(),
             file.old_syntax.clone(),
             file.new_syntax.clone(),
             Default::default(),
-        ));
+        )));
     }
-    file.source_projection
+    let projection = file.source_projection
         .as_mut()
-        .expect("initialized source projection")
-        .demand(forge_diff::display::ChunkLimits {
+        .expect("initialized source projection");
+    Arc::make_mut(projection).demand(forge_diff::display::ChunkLimits {
             rows: 128,
             ..Default::default()
         })?;
@@ -641,7 +700,7 @@ pub(super) fn project_current(file: &mut RetainedFile) -> Result<()> {
         None => source_prefix(&path),
     };
     let mut target = std::collections::BTreeMap::new();
-    let block = projection.render(&prefix, |element, block| {
+    let mut block = projection.render(&prefix, |element, block| {
         let action = match element {
             SourceDiffElement::Hunk(_) => None,
             SourceDiffElement::Row(display) => file
@@ -684,6 +743,7 @@ pub(super) fn project_current(file: &mut RetainedFile) -> Result<()> {
     })?;
     file.summary.more = projection.more();
     if file.summary.more && file.commit.is_none() {
+        block.push(continuation_block(&path)?);
         target.insert(
             TargetId(format!("{}:more", section_prefix(&path))),
             super::thread_projection::ReviewTarget::FileMore { path },
@@ -693,8 +753,11 @@ pub(super) fn project_current(file: &mut RetainedFile) -> Result<()> {
         .view_revision
         .checked_add(1)
         .context("review source presentation revision exhausted")?;
-    file.block = block;
-    file.target = target;
+    if file.commit.is_none() {
+        file.source_anchor = Arc::new(block.iter().filter_map(|block| block.metadata.source_anchor.clone()).collect());
+    }
+    file.rows.prepare(block);
+    file.target = Arc::new(target);
     Ok(())
 }
 

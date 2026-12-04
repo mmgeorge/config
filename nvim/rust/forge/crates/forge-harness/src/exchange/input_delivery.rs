@@ -617,7 +617,8 @@ impl InputDeliveryRun {
                     .expect("input preparation owns its generation")
                     .provider()
                     .descriptor()
-                    .kind;
+                    .kind
+                    .clone();
                 let input = match &self.message.purpose {
                     crate::input::InputPurpose::Question {
                         reply,
@@ -638,14 +639,13 @@ impl InputDeliveryRun {
                             .with_attachments(attachments.clone())
                     }
                 };
-                let purpose = self.message.purpose.clone();
                 let request = broker
                     .input_submission_request(input, crate::provider::PromptMode::Chat)
                     .map_err(OperationFailure::Domain)?;
-                let origin = match purpose {
+                let origin = match &self.message.purpose {
                     crate::input::InputPurpose::TaskEntry { id, .. }
                     | crate::input::InputPurpose::TaskContinuation { id, .. } => {
-                        SubmissionOrigin::TaskInput(id)
+                        SubmissionOrigin::TaskInput(id.clone())
                     }
                     crate::input::InputPurpose::Clarification { .. }
                     | crate::input::InputPurpose::User

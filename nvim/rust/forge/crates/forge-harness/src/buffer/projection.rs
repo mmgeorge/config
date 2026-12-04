@@ -10,7 +10,7 @@ use forge_buffer::block::{
 use forge_buffer::identity::{BlockId, FoldId, TargetId};
 use forge_buffer::markdown::MarkdownLinkKind;
 use forge_buffer::node::{NodeDisplay, NodeKind, NodeLifecycle, NodeState};
-use forge_buffer::width::WidthProfile;
+use forge_buffer::width::{LayoutWidth, WidthProfile};
 use serde::Serialize;
 
 use crate::exchange::{
@@ -176,7 +176,7 @@ struct TimelineRenderer<'profile> {
     excerpts: &'profile super::source_excerpt::ExcerptCache,
     workspace_error: Option<String>,
     display: super::identity::DisplayProjection<'profile>,
-    width: &'profile WidthProfile,
+    width: LayoutWidth<'profile>,
     margin: RenderMargin,
     now_ms: i64,
     block: Vec<RenderBlock>,
@@ -457,12 +457,14 @@ impl ToolGroupSummary {
     }
 }
 
-pub(super) fn heading_width(width: &WidthProfile, previous: &BufferBlock) -> WidthProfile {
-    let mut profile = width.clone();
-    profile.columns = profile.columns.saturating_sub(
+/// Borrow the viewport rules at the width of a retained heading.
+pub(super) fn heading_width<'profile>(
+    width: &'profile WidthProfile,
+    previous: &BufferBlock,
+) -> LayoutWidth<'profile> {
+    LayoutWidth::from(width).inset(
         previous.metadata.layout.as_ref().map_or(0, |layout| layout.indent.saturating_sub(2)),
-    ).max(1);
-    profile
+    )
 }
 
 /// Project the same file-change leaf or diff subtree as the complete activity renderer.
@@ -476,7 +478,7 @@ pub(super) fn file_change_blocks(
     use crate::turn::ToolState;
 
     let profile = heading_width(width, previous);
-    let renderer = TranscriptRenderer::new(&profile)?;
+    let renderer = TranscriptRenderer::new(profile)?;
     let mut tree = match tool.state() {
         ToolState::Running => {
             let mut block = renderer.literal(previous.id.clone(), &format!("◇ {}", changing_files_label(tool)), 2)?;
@@ -525,7 +527,7 @@ fn refresh_tool_group_heading(
     label: &str,
 ) -> Result<BufferBlock> {
     let profile = heading_width(width, previous);
-    let mut block = TranscriptRenderer::new(&profile)?.literal(previous.id.clone(), label, 2)?;
+    let mut block = TranscriptRenderer::new(profile)?.literal(previous.id.clone(), label, 2)?;
     block.metadata = previous.metadata.clone();
     for span in &mut block.metadata.decoration {
         if span.range.end.row == previous.text.row_count() {
@@ -695,7 +697,7 @@ pub(super) fn timing_blocks<'projection>(
             );
             heading.state = super::tool_outcome::heading_state(timed.exchange, turn, tool);
             blocks.push(
-                TranscriptRenderer::new(&heading_width(width, previous))?
+                TranscriptRenderer::new(heading_width(width, previous))?
                     .refresh_tool_heading(previous, heading)?,
             );
         }
@@ -994,7 +996,7 @@ pub(super) fn tool_append_blocks(
         excerpts: &excerpts,
         workspace_error: None,
         display: display.project(owner.to_owned()),
-        width: &profile,
+        width: profile,
         margin: RenderMargin::default(),
         now_ms,
         block: Vec::new(),
@@ -1060,14 +1062,14 @@ pub(super) fn first_tool_group(
     let commentary = matches!(&placement, FirstToolGroup::Commentary(_));
     let indent = previous.metadata.layout.as_ref().map_or(2, |layout| layout.indent);
     if commentary {
-        profile.columns = profile.columns.saturating_sub(2).max(1);
+        profile = profile.inset(2);
     }
     let excerpts = super::source_excerpt::ExcerptCache::default();
     let mut renderer = TimelineRenderer {
         excerpts: &excerpts,
         workspace_error: None,
         display: display.project(owner.to_owned()),
-        width: &profile,
+        width: profile,
         margin: RenderMargin::default(),
         now_ms,
         block: Vec::new(),
@@ -1156,7 +1158,7 @@ pub(super) fn checklist_blocks(
         excerpts: &excerpts,
         workspace_error: None,
         display: display.project(section.exchange.id.clone()),
-        width,
+        width: width.into(),
         margin: RenderMargin::default(),
         now_ms: 0,
         block: Vec::new(),
@@ -1202,17 +1204,13 @@ fn render_message(
     width: &WidthProfile,
     excerpts: &super::source_excerpt::ExcerptCache,
 ) -> Result<ProjectedMessage> {
-    let mut content_width = width.clone();
-    content_width.columns = content_width
-        .columns
-        .saturating_sub(indent.saturating_sub(2))
-        .max(1);
+    let content_width = LayoutWidth::from(width).inset(indent.saturating_sub(2));
     let mut display = crate::buffer::identity::DisplayRegistry::default();
     let mut renderer = TimelineRenderer {
         excerpts,
         workspace_error: None,
         display: display.project(id.0.clone()),
-        width: &content_width,
+        width: content_width,
         margin: RenderMargin::default(),
         now_ms: 0,
         block: Vec::new(),
@@ -1234,7 +1232,7 @@ fn render_message(
     let block = if let Some(role) = role {
         renderer.markdown_block(&id.0, text, role)?
     } else {
-        TranscriptRenderer::new(&renderer.content_width())?.prompt(id.clone(), text)?
+        TranscriptRenderer::new(renderer.content_width())?.prompt(id.clone(), text)?
     };
     Ok(ProjectedMessage {
         message_tail: renderer.message_tail.remove(&block.id),
@@ -1276,7 +1274,7 @@ pub(super) fn project_with_options(
         excerpts: options.excerpts,
         workspace_error: None,
         display: display.project(entry.id()),
-        width,
+        width: width.into(),
         margin: RenderMargin::default(),
         now_ms,
         block: Vec::new(),
@@ -1383,7 +1381,7 @@ pub(super) fn project_with_options(
     })
 }
 
-impl TimelineRenderer<'_> {
+impl<'profile> TimelineRenderer<'profile> {
     fn entry(&mut self, entry: &TimelineEntry, depth: usize) -> Result<()> {
         stacker::maybe_grow(64 * 1024, 1024 * 1024, || self.entry_content(entry, depth))
     }
@@ -2127,7 +2125,7 @@ impl TimelineRenderer<'_> {
             } else {
                 let text = content.label();
                 if !text.is_empty() {
-                    let mut prompt = TranscriptRenderer::new(&self.content_width())?
+                    let mut prompt = TranscriptRenderer::new(self.content_width())?
                         .prompt(BlockId(prompt_id), &text)?;
                     prompt.metadata.prompt_input_id = section.input_id().map(str::to_owned);
                     self.prompt.push(prompt.id.clone());
@@ -2284,7 +2282,7 @@ impl TimelineRenderer<'_> {
         let heading = facts.render(
             ExchangeHeadingFrame::for_section(section, &id),
             self.now_ms,
-            &self.content_width(),
+            self.content_width(),
             self.show_token_usage,
         )?;
         self.exchange_headings.insert(id.to_string(), facts);
@@ -2528,7 +2526,7 @@ impl TimelineRenderer<'_> {
                 let file = self.begin_section(2);
                 for (index, change) in changes.iter().enumerate() {
                     let tree = super::changes::ChangeTree::declaration(
-                        &TranscriptRenderer::new(&self.content_width())?,
+                        &TranscriptRenderer::new(self.content_width())?,
                         &format!("{file_id}:{index}"),
                         &change.name,
                         &change.diff,
@@ -2897,7 +2895,7 @@ Action",
                         prompt.text.clone()
                     };
                     let width = self.content_width();
-                    let renderer = TranscriptRenderer::new(&width)?;
+                    let renderer = TranscriptRenderer::new(width)?;
                     let id = BlockId(format!("{}:prompt", prompt.id));
                     let text = match label {
                         Some(label) => format!("{label}: {text}"),
@@ -3412,7 +3410,7 @@ Action",
                 } else {
                     "You answered"
                 };
-                let mut block = TranscriptRenderer::new(&self.content_width())?.literal(
+                let mut block = TranscriptRenderer::new(self.content_width())?.literal(
                     BlockId(format!("{id}:answer")),
                     &format!("● {label}: {answer}"),
                     2,
@@ -3457,7 +3455,7 @@ Action",
         closed: bool,
     ) -> Result<()> {
         let id = format!("{}:prompt", clarification.prompt.id);
-        let block = TranscriptRenderer::new(&self.content_width())?.prompt(
+        let block = TranscriptRenderer::new(self.content_width())?.prompt(
             BlockId(id.clone()),
             &format!("You asked: {}", clarification.prompt.text),
         )?;
@@ -3585,7 +3583,7 @@ Action",
             return Ok(());
         }
         let mut tree = super::changes::ChangeTree::render(
-            &TranscriptRenderer::new(&self.content_width())?,
+            &TranscriptRenderer::new(self.content_width())?,
             identity,
             "Edits",
             suffix,
@@ -3680,7 +3678,7 @@ Action",
                 && call.tool.state() != ToolState::Running
                 && (call.tool.failed
                     || call.tool.state() != ToolState::Completed
-                    || call.tool.change.file.is_empty())
+                    || call.tool.change.is_empty())
             {
                 let tool_start = self.block.len();
                 let (call_id, _) = self.tool(
@@ -3777,7 +3775,7 @@ Action",
         action: Option<TranscriptAction>,
     ) -> Result<()> {
         let heading = format!("◇ {heading}");
-        let heading_rows = TranscriptRenderer::new(&self.content_width())?
+        let heading_rows = TranscriptRenderer::new(self.content_width())?
             .literal(BlockId(identity.into()), &heading, 2)?
             .text
             .row_count();
@@ -3859,7 +3857,7 @@ Action",
         let id = format!("{call_id}:tool");
         let target = TargetId(id.clone());
         let width = self.content_width();
-        let renderer = TranscriptRenderer::new(&width)?;
+        let renderer = TranscriptRenderer::new(width)?;
         let choice = self.expansion.get(&format!("{call_id}:tool")).copied();
         let expanded = !group.is_empty() && choice == Some(true);
         let mut heading = crate::buffer::transcript::ToolHeading::of(
@@ -3931,7 +3929,7 @@ Action",
             return Ok(());
         }
         let tree = super::changes::ChangeTree::render(
-            &TranscriptRenderer::new(&self.content_width())?,
+            &TranscriptRenderer::new(self.content_width())?,
             id,
             label,
             suffix,
@@ -3954,7 +3952,7 @@ Action",
     /// Render positive native user content with the same sender treatment as submitted prompts.
     fn native_user_message(&mut self, id: &str, text: &str) -> Result<()> {
         let block =
-            TranscriptRenderer::new(&self.content_width())?.prompt(BlockId(id.into()), text)?;
+            TranscriptRenderer::new(self.content_width())?.prompt(BlockId(id.into()), text)?;
         self.prompt.push(block.id.clone());
         self.push(block)
     }
@@ -3963,26 +3961,26 @@ Action",
         let mut width = self.content_width();
         let comment = matches!(role, MarkdownRole::Comment);
         if comment {
-            width.columns = width.columns.saturating_sub(2).max(1);
+            width = width.inset(2);
         }
         let mut rendered = match role {
             MarkdownRole::Response => {
-                TranscriptRenderer::new(&width)?.response(BlockId(id.into()), text)?
+                TranscriptRenderer::new(width)?.response(BlockId(id.into()), text)?
             }
             MarkdownRole::Commentary => {
-                TranscriptRenderer::new(&width)?.commentary(BlockId(id.into()), text)?
+                TranscriptRenderer::new(width)?.commentary(BlockId(id.into()), text)?
             }
             MarkdownRole::Message => {
                 let mut rendered = forge_buffer::markdown::MarkdownRenderer::link_labels(
                     BlockId(id.into()),
                     text,
-                    &width,
+                    width,
                 )?;
                 rendered.block.metadata.markdown = true;
                 rendered
             }
             MarkdownRole::Detail | MarkdownRole::Comment => {
-                forge_buffer::markdown::MarkdownRenderer::render(BlockId(id.into()), text, &width)?
+                forge_buffer::markdown::MarkdownRenderer::render(BlockId(id.into()), text, width)?
             }
         };
         super::source_excerpt::project(&mut rendered, self.excerpts)?;
@@ -4105,7 +4103,7 @@ Action",
 
     fn literal(&mut self, id: &str, text: &str, action: Option<TranscriptAction>) -> Result<()> {
         let mut block =
-            TranscriptRenderer::new(&self.content_width())?.literal(BlockId(id.into()), text, 2)?;
+            TranscriptRenderer::new(self.content_width())?.literal(BlockId(id.into()), text, 2)?;
         TranscriptRenderer::heading_marker(&mut block, "Normal");
         if let Some(action) = action {
             let target = TargetId(id.into());
@@ -4135,10 +4133,8 @@ Action",
         }
     }
 
-    fn content_width(&self) -> WidthProfile {
-        let mut width = self.width.clone();
-        width.columns = width.columns.saturating_sub(self.margin.0.get()).max(1);
-        width
+    fn content_width(&self) -> LayoutWidth<'profile> {
+        self.width.inset(self.margin.0.get())
     }
 
     fn begin_section(&mut self, child_indent: usize) -> Section {
@@ -4580,7 +4576,7 @@ impl ExchangeHeading {
         &self,
         frame: ExchangeHeadingFrame<'_>,
         now_ms: i64,
-        width: &WidthProfile,
+        width: LayoutWidth<'_>,
         show_token_usage: bool,
     ) -> Result<BufferBlock> {
         render_exchange_activity_heading(self, frame, now_ms, width, show_token_usage)
@@ -4712,7 +4708,7 @@ impl ExchangeHeading {
         let mut block = self.render(
             frame,
             now_ms,
-            &heading_width(width, previous),
+            heading_width(width, previous),
             show_token_usage,
         )?;
         let decoration = std::mem::take(&mut block.metadata.decoration);
@@ -4728,7 +4724,7 @@ fn file_change_group_label(count: usize) -> String {
 }
 
 fn changing_files_label(tool: &crate::turn::ToolCall) -> String {
-    let count = tool.change.file.len();
+    let count = tool.change.files().len();
     if count == 0 {
         "Changing files".into()
     } else {
@@ -4799,7 +4795,7 @@ fn exchange_activity_heading(
     ExchangeHeading::new(interaction).render(
         ExchangeHeadingFrame::for_section(ConversationSection::whole(interaction), &interaction.id),
         now_ms,
-        width,
+        width.into(),
         show_token_usage,
     )
 }
@@ -4808,7 +4804,7 @@ fn render_exchange_activity_heading(
     facts: &ExchangeHeading,
     frame: ExchangeHeadingFrame<'_>,
     now_ms: i64,
-    width: &WidthProfile,
+    width: LayoutWidth<'_>,
     show_token_usage: bool,
 ) -> Result<BufferBlock> {
     let duration = facts.compaction.map_or_else(
@@ -4874,7 +4870,7 @@ fn render_exchange_activity_heading(
     });
     if !count_spans.is_empty() {
         // Plain wrapping retains source bytes and inserts only the continuation indentation.
-        let continuation_indent = 2.min(width.columns - 1);
+        let continuation_indent = 2.min(width.columns() - 1);
         let mut offset = 0;
         for (row, text) in block.text.wire_rows().iter().enumerate() {
             let indent = if row == 0 { 0 } else { continuation_indent };
@@ -5236,14 +5232,12 @@ pub(crate) mod tests {
                         event: ToolItemEvent::ExecutionStarted,
                     },
                     ItemEvent::Tool {
-                        event: ToolItemEvent::Changes(crate::provider::ProviderChangeSet {
-                            file: vec![crate::provider::ProviderFileChange {
-                                path: path.display().to_string(),
-                                move_path: None,
-                                kind: crate::provider::ProviderChangeKind::Update,
-                                diff: "@@ -1 +1,2 @@\n-old\n+new\n+extra\n".into(),
-                            }],
-                        }),
+                        event: ToolItemEvent::Changes(crate::provider::ProviderChangeSet::from(vec![crate::provider::ProviderFileChange {
+                            path: path.display().to_string(),
+                            move_path: None,
+                            kind: crate::provider::ProviderChangeKind::Update,
+                            diff: "@@ -1 +1,2 @@\n-old\n+new\n+extra\n".into(),
+                        }])),
                     },
                     ItemEvent::Completed(ItemCompletion::FileChange(ToolCompletion {
                         outcome: forge_provider_api::ToolOutcome::Succeeded,
@@ -6136,7 +6130,7 @@ pub(crate) mod tests {
             forge_provider_api::ItemEvent::Completed(
                 forge_provider_api::ItemCompletion::UserMessage(
                     forge_provider_api::MessageCompletion {
-                        text: "What is this repo?".into(),
+                        text: "What is this repo?".to_owned().into(),
                         outcome: forge_provider_api::MessageOutcome::Completed,
                     },
                 ),

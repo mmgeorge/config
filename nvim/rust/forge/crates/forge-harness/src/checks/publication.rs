@@ -22,8 +22,8 @@ impl CheckPublication {
     /// barriers report their own write errors; `finish` reports the final snapshot's error. A
     /// transient error, such as a Windows sharing violation on one rename, cannot turn a run
     /// whose terminal record was saved into an execution error.
-    pub(super) fn new(path: PathBuf, run: &CheckRun) -> Self {
-        let (update, mut pending) = watch::channel(Arc::new(run.clone()));
+    pub(super) fn new(path: PathBuf, run: Arc<CheckRun>) -> Self {
+        let (update, mut pending) = watch::channel(run);
         let (barrier, mut barriers) = mpsc::channel::<oneshot::Sender<Result<()>>>(1);
         let worker = tokio::spawn(async move {
             loop {
@@ -78,12 +78,12 @@ impl CheckPublication {
     }
 
     /// Replaces pending progress while a prior snapshot is being written.
-    pub(super) fn update(&self, run: &CheckRun) {
-        self.update.send_replace(Arc::new(run.clone()));
+    pub(super) fn update(&self, run: Arc<CheckRun>) {
+        self.update.send_replace(run);
     }
 
     /// Commit this snapshot before allowing an operation that can mutate source.
-    pub(super) async fn persist(&self, run: &CheckRun) -> Result<()> {
+    pub(super) async fn persist(&self, run: Arc<CheckRun>) -> Result<()> {
         self.update(run);
         let (reply, received) = oneshot::channel();
         self.barrier
@@ -96,7 +96,7 @@ impl CheckPublication {
     }
 
     /// Flushes the terminal snapshot and returns any persistence failure.
-    pub(super) async fn finish(self, run: &CheckRun) -> Result<()> {
+    pub(super) async fn finish(self, run: Arc<CheckRun>) -> Result<()> {
         self.update(run);
         drop(self.update);
         self.worker.await.context("check persistence task failed")?
@@ -229,15 +229,15 @@ mod tests {
         let root = tempfile::tempdir()?;
         let path = root.path().join("run/record.json");
         let mut run = run();
-        let publication = CheckPublication::new(path.clone(), &run);
+        let publication = CheckPublication::new(path.clone(), Arc::new(run.clone()));
         run.revision = 1;
-        publication.update(&run);
+        publication.update(Arc::new(run.clone()));
         run.revision = 2;
-        publication.persist(&run).await?;
+        publication.persist(Arc::new(run.clone())).await?;
         let recorded: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
         assert_eq!(recorded["run"]["revision"], 2);
         run.revision = 3;
-        publication.finish(&run).await?;
+        publication.finish(Arc::new(run)).await?;
         let recorded: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
         assert_eq!(recorded["run"]["revision"], 3);
         Ok(())
@@ -250,14 +250,14 @@ mod tests {
         let parent = root.path().join("blocked");
         std::fs::write(&parent, "not a directory")?;
         let path = parent.join("record.json");
-        let run = run();
-        let publication = CheckPublication::new(path.clone(), &run);
-        let error = publication.persist(&run).await.unwrap_err();
+        let run = Arc::new(run());
+        let publication = CheckPublication::new(path.clone(), Arc::clone(&run));
+        let error = publication.persist(Arc::clone(&run)).await.unwrap_err();
         assert!(error.chain().any(|cause| cause.is::<std::io::Error>()));
         std::fs::remove_file(&parent)?;
-        publication.persist(&run).await?;
+        publication.persist(Arc::clone(&run)).await?;
         assert!(path.is_file());
-        publication.finish(&run).await?;
+        publication.finish(run).await?;
         Ok(())
     }
 }

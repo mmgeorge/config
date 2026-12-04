@@ -19,7 +19,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -179,19 +179,19 @@ impl HarnessInspectionScope {
         Ok(policy.evaluate(&self.policy, &mut request)?.decision == PermissionDecision::Allow)
     }
 
-    pub(crate) async fn invoke(self: &Arc<Self>, name: &str, arguments: Value) -> Result<String> {
+    pub(crate) async fn invoke(self: &Arc<Self>, name: &str, arguments: Arc<Value>) -> Result<String> {
         self.check(name)?;
         let scope = self.clone();
         let task_name = name.to_owned();
         let response =
-            tokio::task::spawn_blocking(move || scope.read(&task_name, arguments)).await??;
+            tokio::task::spawn_blocking(move || scope.read(&task_name, &arguments)).await??;
         self.check(name)?;
         Ok(response)
     }
 
-    fn read(&self, name: &str, mut arguments: Value) -> Result<String> {
+    fn read(&self, name: &str, arguments: &Value) -> Result<String> {
         self.check(name)?;
-        let input: Inspection = serde_json::from_value(arguments.clone())?;
+        let input = Inspection::deserialize(arguments)?;
         ensure!(
             name == "harness_session_log" || input.limit.is_none(),
             "limit is only supported for session logs"
@@ -210,11 +210,13 @@ impl HarnessInspectionScope {
                 "search query must not be empty"
             );
         }
-        arguments
-            .as_object_mut()
+        let query = arguments
+            .as_object()
             .context("arguments must be an object")?
-            .remove("cursor");
-        let identity = format!("{name}:{}", serde_json::to_string(&arguments)?);
+            .iter()
+            .filter(|(field, _)| *field != "cursor")
+            .collect::<BTreeMap<_, _>>();
+        let identity = format!("{name}:{}", serde_json::to_string(&query)?);
         if let Some(cursor) = &input.cursor {
             let (id, offset) = cursor
                 .rsplit_once(':')

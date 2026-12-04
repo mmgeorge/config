@@ -201,60 +201,127 @@ impl TryFrom<BTreeMap<String, Check>> for CheckConfig {
     }
 }
 
-impl From<CheckConfig> for BTreeMap<String, Check> {
-    fn from(config: CheckConfig) -> Self {
-        config
+impl Serialize for CheckConfig {
+    /// Project borrowed definitions into the stable keyed configuration.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let definitions: BTreeMap<_, _> = self
             .definitions
-            .into_iter()
-            .map(|definition| {
-                let operation = definition.runner.command();
-                let command = operation.map(|operation| match &operation.args {
-                    Some(args) => Command::Arguments(
-                        std::iter::once(operation.command.clone())
-                            .chain(args.iter().cloned())
-                            .collect(),
-                    ),
-                    None => Command::Shell(operation.command.clone()),
-                });
-                let adapter = match &definition.runner {
-                    CheckRunner::Adapter(adapter) => Some(adapter.clone()),
-                    CheckRunner::Command(_) => None,
-                };
-                let (paths, exclude) = match definition.trigger {
-                    CheckTrigger::Paths { include, exclude }
-                    | CheckTrigger::FilesChanged { include, exclude } => (include, exclude),
-                    _ => (Vec::new(), Vec::new()),
-                };
-                (
-                    definition.id.clone(),
-                    Check {
-                        enabled: definition.enabled,
-                        trigger: Trigger {
-                            auto: definition.auto,
-                            paths,
-                            exclude,
-                        },
-                        action: Action {
-                            command,
-                            adapter,
-                            inputs: operation.and_then(|operation| operation.inputs.clone()),
-                            directory: definition.directory,
-                            label: (definition.name != definition.id).then_some(definition.name),
-                            category: Some(definition.category),
-                            prepare: operation.is_some_and(|operation| operation.prepare),
-                            input: false,
-                            after: definition.depends_on,
-                        },
-                    },
-                )
-            })
-            .collect()
+            .iter()
+            .map(|definition| (definition.id.as_str(), definition))
+            .collect();
+        serializer.collect_map(definitions.into_iter().map(|(id, definition)| {
+            (id, CheckRef::from(definition))
+        }))
+    }
+}
+
+#[derive(Serialize)]
+struct CheckRef<'definition> {
+    #[serde(skip_serializing_if = "is_enabled")]
+    enabled: bool,
+    trigger: TriggerRef<'definition>,
+    action: ActionRef<'definition>,
+}
+
+#[derive(Serialize)]
+struct TriggerRef<'definition> {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    auto: bool,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    paths: &'definition [String],
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    exclude: &'definition [String],
+}
+
+#[derive(Serialize)]
+struct ActionRef<'definition> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<CommandRef<'definition>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adapter: Option<&'definition super::adapter::AdapterConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inputs: Option<&'definition CheckInputMap>,
+    #[serde(skip_serializing_if = "is_root")]
+    directory: &'definition str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<&'definition str>,
+    category: CheckCategory,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    prepare: bool,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    after: &'definition [String],
+}
+
+struct CommandRef<'definition>(&'definition CheckOperation);
+
+impl<'definition> From<&'definition CheckDefinition> for CheckRef<'definition> {
+    fn from(definition: &'definition CheckDefinition) -> Self {
+        let (operation, adapter) = match &definition.runner {
+            CheckRunner::Command(operation) => (Some(operation), None),
+            CheckRunner::Adapter(adapter) => (None, Some(adapter)),
+        };
+        let (paths, exclude): (&[String], &[String]) = match &definition.trigger {
+            CheckTrigger::Paths { include, exclude }
+            | CheckTrigger::FilesChanged { include, exclude } => (include, exclude),
+            _ => (&[], &[]),
+        };
+        Self {
+            enabled: definition.enabled,
+            trigger: TriggerRef {
+                auto: definition.auto,
+                paths,
+                exclude,
+            },
+            action: ActionRef {
+                command: operation.map(CommandRef),
+                adapter,
+                inputs: operation.and_then(|operation| operation.inputs.as_ref()),
+                directory: &definition.directory,
+                label: (definition.name != definition.id).then_some(definition.name.as_str()),
+                category: definition.category,
+                prepare: operation.is_some_and(|operation| operation.prepare),
+                after: &definition.depends_on,
+            },
+        }
+    }
+}
+
+impl Serialize for CommandRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.0.args {
+            Some(args) => serializer.collect_seq(
+                std::iter::once(self.0.command.as_str()).chain(args.iter().map(String::as_str)),
+            ),
+            None => serializer.serialize_str(&self.0.command),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_configuration_preserves_sorted_keys_and_authored_wire_fields() -> Result<()> {
+        let authored: BTreeMap<String, Check> = serde_json::from_value(serde_json::json!({
+            "shell": {
+                "enabled": false,
+                "trigger": {"auto": true, "paths": ["src/**"], "exclude": ["src/fixtures/**"]},
+                "action": {"category": "custom", "command": "echo hello", "directory": "src",
+                    "label": "Shell", "after": ["adapter"], "prepare": true}
+            },
+            "direct": {"action": {"category": "custom", "command": ["unused", "two words"]}},
+            "adapter": {"action": {"category": "test", "adapter": {"script": {"command": ["nu", "unit.nu"]}}}}
+        }))?;
+        let mut config = CheckConfig::try_from(authored.clone())?;
+        config.definitions.reverse();
+
+        assert_eq!(
+            serde_json::to_string(&config)?,
+            serde_json::to_string(&authored)?,
+        );
+        Ok(())
+    }
 
     /// Preserve authored preparation policy inside the custom operation and reject obsolete records.
     #[test]

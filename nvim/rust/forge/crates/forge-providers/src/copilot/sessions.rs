@@ -379,7 +379,8 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
                 session.reconcile_skills(&skills).await?;
             }
             if let Some(mcp) = &prepared.mcp {
-                super::mcp::exclude_unselected(&session, mcp).await?;
+                super::mcp::exclude_unselected(&session, mcp.iter().map(|(name, _)| name.as_str()))
+                    .await?;
             }
             self.disconnect(&selection.execution_owner, &mut active)
                 .await?;

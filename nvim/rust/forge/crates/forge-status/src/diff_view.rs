@@ -41,7 +41,7 @@ struct SourcePreparation {
     new: Option<SyntaxHandle>,
     projection: Option<SourceDiffProjection>,
     body: BufferDocument,
-    raw_target: HashMap<RawHunkId, TargetId>,
+    raw_target: Arc<HashMap<RawHunkId, TargetId>>,
     group_target: HashMap<Vec<RawHunkId>, DisplayGroupTarget>,
     hunks_closed: bool,
 }
@@ -54,7 +54,7 @@ struct PreparedSource {
     body: BufferDocument,
     delivery: BodyDelivery,
     hunk: HashMap<TargetId, HunkTarget>,
-    raw_target: HashMap<RawHunkId, TargetId>,
+    raw_target: Arc<HashMap<RawHunkId, TargetId>>,
     group: HashMap<usize, DisplayGroupTarget>,
     source: HashMap<BlockId, Vec<Option<SourceCoordinate>>>,
     changed_row: HashMap<BlockId, (RawHunkId, SourceCoordinate)>,
@@ -227,7 +227,7 @@ impl StatusService {
                     let mut update = Vec::with_capacity(document.len());
                     for (index, (current, source)) in document.iter_mut().zip(prepared).enumerate()
                     {
-                        let before = current.snapshot();
+                        let before = current.diff_view.committed();
                         let version = SelectionVersion::capture(current);
                         let body = source
                             .into_iter()
@@ -237,12 +237,17 @@ impl StatusService {
                             current.diff_view.commit(owner[index].request),
                             "validated diff request"
                         );
+                        // Body adoption leaves the inventory and its semantic file rows intact.
+                        let mut delta = current.empty_delta();
+                        delta.next = next[index];
+                        let options = current.diff_view.committed();
+                        delta.diff_view = (before != options).then_some(options);
                         current.revision = next[index];
                         remember(current, version);
                         update.push(StatusUpdate {
                             document: current.id.clone(),
                             published_at: Instant::now(),
-                            delta: crate::reconcile::delta(&before, &current.snapshot()),
+                            delta,
                             body,
                             operation_id: 0,
                             phase: "diff",
@@ -433,7 +438,7 @@ impl SourcePreparation {
             })
             .collect();
         Ok(Self {
-            raw_target: file.hunk.clone(),
+            raw_target: Arc::clone(&file.hunk),
             group_target,
             hunks_closed: document.local_path.is_some()
                 && file.section == crate::StatusSection::Staged,
@@ -468,7 +473,7 @@ impl SourcePreparation {
         };
         match change {
             SourceViewChange::Options(options) | SourceViewChange::Restore { options, .. } => {
-                projection = projection.reconfigure(options)?;
+                projection = projection.into_reconfigured(options)?;
                 if !projection.materialized() {
                     projection.demand(limits)?;
                 }
@@ -622,10 +627,13 @@ impl SourcePreparation {
                 let target = if scope.is_none()
                     && let Some(identity) = raw_identity
                 {
-                    raw_target
-                        .entry(identity)
-                        .or_insert_with(|| TargetId(format!("action:{}", block.id.0)))
-                        .clone()
+                    if let Some(target) = raw_target.get(&identity) {
+                        target.clone()
+                    } else {
+                        let target = TargetId(format!("action:{}", block.id.0));
+                        Arc::make_mut(&mut raw_target).insert(identity, target.clone());
+                        target
+                    }
                 } else if scope.is_none() && group_heading {
                     self.group_target.get(&raw).map_or_else(
                         || TargetId(format!("action:{}", block.id.0)),
@@ -789,7 +797,7 @@ impl PreparedSource {
         file.body = Some(self.body);
         file.source_view = Some(self.projection);
         file.source_row = self.source;
-        file.changed_row = self.changed_row;
+        file.changed_row = Arc::new(self.changed_row);
         file.hunk = self.raw_target;
         file.group = self.group;
         if let crate::document::SourceProjection::Loaded { complete, .. } = &mut file.projection {

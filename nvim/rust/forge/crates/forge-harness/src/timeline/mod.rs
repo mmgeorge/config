@@ -464,7 +464,7 @@ fn project_replacement(
     questions: Option<crate::question::QuestionRows>,
 ) -> Result<bool> {
     let replacement = crate::plan::event::replacement_exchange(current, incoming, questions)?;
-    if crate::codec::to_value(&*current)? == crate::codec::to_value(&replacement)? {
+    if current.projected_json_eq(&replacement)? {
         current.output_store = replacement.output_store;
         current.metrics.user_wait_resume = replacement.metrics.user_wait_resume;
         return Ok(false);

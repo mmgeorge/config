@@ -138,8 +138,8 @@ pub(crate) struct SelectedSource {
     pub(crate) body_revision: Option<DocumentRevision>,
     pub(crate) block: HashMap<BlockId, Vec<TargetRange>>,
     /// Canonical changed rows in the captured body revision.
-    pub(crate) changed_row: HashMap<BlockId, (RawHunkId, SourceCoordinate)>,
-    pub(crate) hunk: HashMap<RawHunkId, TargetId>,
+    pub(crate) changed_row: Arc<HashMap<BlockId, (RawHunkId, SourceCoordinate)>>,
+    pub(crate) hunk: Arc<HashMap<RawHunkId, TargetId>>,
     pub(crate) group: Vec<(crate::document::DisplayGroupTarget, Vec<RawHunkId>)>,
 }
 
@@ -261,15 +261,14 @@ impl SelectedSource {
                 .body
                 .as_ref()
                 .map(|body| {
-                    body.snapshot()
-                        .block
-                        .into_iter()
-                        .map(|block| (block.id, block.metadata.target))
+                    body.blocks(body.revision(), 0..body.block_count())
+                        .expect("current body revision and range")
+                        .map(|block| (block.id.clone(), block.metadata.target.clone()))
                         .collect()
                 })
                 .unwrap_or_default(),
-            changed_row: file.changed_row.clone(),
-            hunk: file.hunk.clone(),
+            changed_row: Arc::clone(&file.changed_row),
+            hunk: Arc::clone(&file.hunk),
             group: file
                 .group
                 .values()

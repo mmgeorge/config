@@ -505,6 +505,24 @@ fn preserve_command_metadata(command: &mut SessionCommand, params: &Value) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn command_operation_id_resolves_from_the_original_request() -> Result<()> {
+        let mut request = Request {
+            id: 1,
+            method: "session.command.apply".into(),
+            params: json!({"action":"pause", "_command":{"id":"nested"}}),
+        };
+        let command = SessionCommand::parse_request(&request)?.unwrap();
+        assert_eq!(command.operation_id, "nested");
+        assert_eq!(command.metadata["_command"]["id"], "nested");
+        assert!(request.params.get("operation_id").is_none());
+
+        request.params["operation_id"] = json!("explicit");
+        let command = SessionCommand::parse_request(&request)?.unwrap();
+        assert_eq!(command.operation_id, "explicit");
+        Ok(())
+    }
+
     /// Keep automatic acceptance across submissions while honoring pause and explicit disable.
     #[test]
     fn approved_revision_requires_current_submission_and_preserves_execution_choices() -> Result<()>

@@ -199,7 +199,7 @@ async fn discover_owned(
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let operation = crate::checks::discovery::discover(
         supervisor,
-        inputs.clone(),
+        inputs,
         request,
         deadline.instant(),
         stopped,

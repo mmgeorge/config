@@ -202,6 +202,16 @@ impl TaskLifecycle {
         self.workflow().snapshot()
     }
 
+    /// Move the snapshot out of a task lifecycle owned by its caller.
+    pub(super) fn into_snapshot(self) -> TaskSnapshot {
+        match self {
+            Self::Active(workflow) => workflow,
+            Self::Suspended(task) => task.workflow,
+            Self::Finished(task) => task.workflow,
+        }
+        .into_snapshot()
+    }
+
     /// Get the lifecycle condition while preserving its workflow phase.
     pub fn status(&self) -> TaskStatus {
         match self {
@@ -264,6 +274,15 @@ impl WorkflowState {
             Self::Plan(PlanningState::Review(phase)) => &phase.snapshot,
             Self::Implement(task) => &task.snapshot,
             Self::Goal(GoalState::Work(phase)) => &phase.snapshot,
+        }
+    }
+
+    fn into_snapshot(self) -> TaskSnapshot {
+        match self {
+            Self::Plan(PlanningState::Draft(phase)) => phase.snapshot,
+            Self::Plan(PlanningState::Review(phase)) => phase.snapshot,
+            Self::Implement(task) => task.snapshot,
+            Self::Goal(GoalState::Work(phase)) => phase.snapshot,
         }
     }
 }

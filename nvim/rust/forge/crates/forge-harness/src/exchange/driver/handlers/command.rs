@@ -637,7 +637,7 @@ impl ExchangeDriver {
                         outcome: crate::exchange::core_log::CoreOutcome::Succeeded,
                     };
                     if let Err(error) =
-                        record_owner_core(&mut self.commands, &record, trace, session_id, step)
+                        record_owner_core(&mut self.commands, record, trace, session_id, step)
                     {
                         progress = Err(OperationFailure::Transition(error));
                     }

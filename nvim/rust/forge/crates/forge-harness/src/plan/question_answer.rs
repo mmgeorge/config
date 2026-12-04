@@ -107,7 +107,7 @@ pub(crate) struct PlanQuestionAnswerRequest {
 impl PlanQuestionAnswerRequest {
     /// Parse immutable target authority once while preserving existing request-receipt identity.
     pub(crate) fn parse(receipt: Value) -> Result<Self, PlanQuestionAnswerError> {
-        let request: RawPlanQuestionAnswer = serde_json::from_value(receipt.clone())
+        let request = RawPlanQuestionAnswer::deserialize(&receipt)
             .map_err(PlanQuestionAnswerError::InvalidRequest)?;
         if [
             request.operation_id.as_str(),

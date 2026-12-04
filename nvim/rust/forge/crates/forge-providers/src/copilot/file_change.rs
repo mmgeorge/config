@@ -270,7 +270,7 @@ fn from_output(output: &str, workspace: &str) -> Result<ProviderChangeSet> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(ProviderChangeSet { file })
+    Ok(ProviderChangeSet::from(file))
 }
 
 /// Report a changed path relative to the workspace when inside it, with `/` separators.
@@ -367,8 +367,8 @@ mod tests {
         let workspace = "C:/work/project";
         let output = "\ndiff --git a/C:/work/project/notes/wave.txt b/C:/work/project/notes/wave.txt\ncreate file mode 100644\nindex 0000000..0000000\n--- a/dev/null\n+++ b/C:/work/project/notes/wave.txt\n@@ -1,0 +1,4 @@\n+wave\n+\n+crest\n+\n\n";
         let changes = from_output(output, workspace)?;
-        assert_eq!(changes.file.len(), 1);
-        let created = &changes.file[0];
+        assert_eq!(changes.files().len(), 1);
+        let created = &changes.files()[0];
         assert_eq!(created.kind, ProviderChangeKind::Add);
         assert_eq!(created.path, "notes/wave.txt");
         assert_eq!(created.diff, "@@ -1,0 +1,3 @@\n+wave\n+\n+crest\n");
@@ -381,13 +381,13 @@ mod tests {
     fn final_empty_rows_outside_multirow_creations_are_preserved() -> Result<()> {
         let updated = "diff --git a/notes/wave.txt b/notes/wave.txt\n--- a/notes/wave.txt\n+++ b/notes/wave.txt\n@@ -1,1 +1,3 @@\n wave\n+crest\n+\n";
         let changes = from_output(updated, "")?;
-        assert_eq!(changes.file[0].kind, ProviderChangeKind::Update);
-        assert_eq!(changes.file[0].diff, "@@ -1,1 +1,3 @@\n wave\n+crest\n+\n");
+        assert_eq!(changes.files()[0].kind, ProviderChangeKind::Update);
+        assert_eq!(changes.files()[0].diff, "@@ -1,1 +1,3 @@\n wave\n+crest\n+\n");
 
         let empty = "diff --git a/notes/empty.txt b/notes/empty.txt\ncreate file mode 100644\n--- a/dev/null\n+++ b/notes/empty.txt\n@@ -1,0 +1,1 @@\n+\n";
         let changes = from_output(empty, "")?;
-        assert_eq!(changes.file[0].kind, ProviderChangeKind::Add);
-        assert_eq!(changes.file[0].diff, "@@ -1,0 +1,1 @@\n+\n");
+        assert_eq!(changes.files()[0].kind, ProviderChangeKind::Add);
+        assert_eq!(changes.files()[0].diff, "@@ -1,0 +1,1 @@\n+\n");
         Ok(())
     }
 }

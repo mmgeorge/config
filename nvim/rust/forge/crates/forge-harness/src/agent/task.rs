@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -42,7 +43,7 @@ pub struct AgentMessage {
     /// Preserves arrival order within one reusable agent inbox.
     pub ordinal: u64,
     /// Retains the caller's supplied information.
-    pub message: String,
+    pub message: Arc<String>,
     /// Reports the confirmed delivery boundary.
     pub delivery: MessageDelivery,
     /// Records the task that accepted this message, when applicable.

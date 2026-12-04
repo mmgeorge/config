@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 /// Identify a child run without exposing the provider's native identifier format.
@@ -77,17 +79,17 @@ impl std::error::Error for AgentIdError {}
 pub enum AgentLifecycleEvent {
     /// Register a new child with its initial active state.
     Started {
-        agent: AgentDescription,
+        agent: Arc<AgentDescription>,
         state: AgentActiveState,
     },
     /// Refine metadata or active state for a registered child.
     Updated {
-        agent: AgentDescription,
+        agent: Arc<AgentDescription>,
         state: AgentActiveState,
     },
     /// Preserve a terminal child outcome without inventing cleanup evidence.
     Finished {
-        agent: AgentDescription,
+        agent: Arc<AgentDescription>,
         outcome: AgentOutcome,
     },
 }

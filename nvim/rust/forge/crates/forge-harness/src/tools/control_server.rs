@@ -67,7 +67,7 @@ struct McpSession {
 
 struct McpCall {
     name: String,
-    arguments: Value,
+    arguments: Arc<Value>,
     reply: OnceCell<ControlReply>,
 }
 
@@ -428,7 +428,7 @@ async fn respond(
     let Some((identity, session)) = session else {
         return Ok(HttpResponse::empty("400 Bad Request"));
     };
-    let body = if let Value::Array(batch) = &payload {
+    let body = if let Value::Array(batch) = payload {
         if batch.is_empty() {
             crate::codec::to_vec(&Response::failure(
                 &Value::Null,
@@ -450,7 +450,7 @@ async fn respond(
         }
     } else {
         ensure!(!stopping.is_cancelled(), "control endpoint retired");
-        let Some(response) = dispatch(&payload, handler, identity, &session).await? else {
+        let Some(response) = dispatch(payload, handler, identity, &session).await? else {
             return Ok(HttpResponse::empty("202 Accepted"));
         };
         crate::codec::to_vec(&response)?
@@ -464,19 +464,19 @@ async fn respond(
 
 /// Dispatch one message from an established MCP session and encode its JSON-RPC response.
 async fn dispatch(
-    request: &Value,
+    request: Value,
     handler: &dyn ControlEndpoint,
     identity: uuid::Uuid,
     session: &McpSession,
 ) -> Result<Option<Value>> {
-    if !request.is_object() {
+    let Value::Object(mut request) = request else {
         return Ok(Some(serde_json::to_value(Response::failure(
             &Value::Null,
             -32600,
             "Invalid MCP request".into(),
         ))?));
-    }
-    let Some(id) = request.get("id") else {
+    };
+    let Some(id) = request.remove("id") else {
         return Ok(None);
     };
     if !id.is_string() && !id.is_number() {
@@ -486,32 +486,37 @@ async fn dispatch(
             "Invalid MCP request identity".into(),
         ))?));
     }
-    let result = match request["method"].as_str().unwrap_or_default() {
+    let result = match request.get("method").and_then(Value::as_str).unwrap_or_default() {
         "ping" => Payload::Empty(Empty {}),
         "tools/list" => Payload::Tools(ToolList {
             tools: handler.definitions().await,
         }),
-        "tools/call" => Payload::Call(tool_result(request, id, handler, identity, session).await?),
+        "tools/call" => Payload::Call(tool_result(
+            request.remove("params"), &id, handler, identity, session,
+        ).await?),
         _ => {
             return Ok(Some(serde_json::to_value(Response::failure(
-                id,
+                &id,
                 -32601,
                 "Unsupported MCP control method".into(),
             ))?));
         }
     };
-    Ok(Some(serde_json::to_value(Response::success(id, result))?))
+    Ok(Some(serde_json::to_value(Response::success(&id, result))?))
 }
 
 /// Keep the existing success payload and expose host tool failure as MCP `isError`.
 async fn tool_result(
-    request: &Value,
+    params: Option<Value>,
     id: &Value,
     handler: &dyn ControlEndpoint,
     identity: uuid::Uuid,
     session: &McpSession,
 ) -> Result<CallResult> {
-    let Some(name) = request["params"]["name"].as_str() else {
+    let Some(Value::Object(mut params)) = params else {
+        return Ok(CallResult::failure("Control tool name missing".into()));
+    };
+    let Some(Value::String(name)) = params.remove("name") else {
         return Ok(CallResult::failure("Control tool name missing".into()));
     };
     let reply = session
@@ -519,11 +524,11 @@ async fn tool_result(
             handler,
             ToolCall {
                 id: ToolCallId::new(format!("mcp:{identity}:{id}"))?,
-                name: name.into(),
-                arguments: request["params"]
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({})),
+                name,
+                arguments: params
+                    .remove("arguments")
+                    .unwrap_or_else(|| json!({}))
+                    .into(),
             },
         )
         .await;

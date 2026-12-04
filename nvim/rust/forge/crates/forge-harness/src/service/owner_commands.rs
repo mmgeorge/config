@@ -117,7 +117,7 @@ fn agent_operation(method: RuntimeMethod, request: &Request) -> Result<Option<Ag
         }
         RuntimeMethod::SessionAgentMessageSend => Some(AgentOperation::Message {
             target: text(&request.params, "target")?,
-            message: text(&request.params, "message")?,
+            message: text(&request.params, "message")?.into(),
         }),
         RuntimeMethod::SessionAgentFollowup => Some(AgentOperation::Followup {
             target: text(&request.params, "target")?,

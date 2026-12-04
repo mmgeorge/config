@@ -1014,10 +1014,10 @@ impl HarnessBroker {
             Some(submission) => submission,
             None => self.submission_store.prepare(
                 &self.provider_request(input.clone(), mode)?,
-                self.provider.descriptor().kind,
+                self.provider.descriptor().kind.clone(),
             )?,
         };
-        let user_admission = match admission {
+        let user_opening = match admission {
             Some(admission)
                 if matches!(
                     admission.opening,
@@ -1029,15 +1029,13 @@ impl HarnessBroker {
                     text,
                     &self.questions.snapshot()?,
                 )?;
-                let mut admission = admission.clone();
-                admission.opening = crate::exchange::ExchangeOpening::User { content };
-                Some(admission)
+                Some(crate::exchange::ExchangeOpening::User { content })
             }
             Some(_) | None => None,
         };
-        let admission = user_admission.as_ref().or(admission);
-        let (exchange, new_runtime, events, effects) =
-            self.stage_admit_interaction(text, mode, admission, selected, &input, &submission)?;
+        let (exchange, new_runtime, events, effects) = self.stage_admit_interaction(
+            text, mode, admission, user_opening, selected, &input, &submission,
+        )?;
         Ok(StagedInteraction {
             exchange,
             new_runtime,
@@ -2547,9 +2545,7 @@ impl HarnessBroker {
         self.trace.record(
             &self.session.id,
             "lua.rpc.received",
-            json!({
-                "request_id": request.id, "method": request.method, "params": request.params.clone(),
-            }),
+            json!({ "request_id": request.id, "method": request.method }),
         );
         self.record_plan_trace(
             "request_received",
@@ -2570,17 +2566,13 @@ impl HarnessBroker {
             self.trace.record(
                 &self.session.id,
                 "lua.rpc.failed",
-                json!({
-                    "request_id": id, "code": failure.code, "error": failure.message, "event": result.event,
-                }),
+                json!({ "request_id": id, "code": failure.code }),
             );
         } else {
             self.trace.record(
                 &self.session.id,
                 "lua.rpc.completed",
-                json!({
-                    "request_id": id, "response": result.response, "event": result.event,
-                }),
+                json!({ "request_id": id }),
             );
             self.record_plan_trace(
                 "request_succeeded",
@@ -2598,9 +2590,7 @@ impl HarnessBroker {
         self.trace.record(
             &self.session.id,
             "lua.rpc.failed",
-            json!({
-                "request_id": id, "code": code, "error": format!("{error:#}"), "event": [],
-            }),
+            json!({ "request_id": id, "code": code }),
         );
     }
 }
@@ -2976,7 +2966,7 @@ mod tests {
                 permissions: None,
                 aside: None,
                 agent: None,
-                task: sections.task,
+                task: sections.task.and_then(|task| task.pending(None)),
             },
             request.input.turn(),
             forge_provider_api::forge::ContextChannel::UserMessage,

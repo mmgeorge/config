@@ -638,7 +638,7 @@ impl GithubService {
                                 })?;
                             }
                         }
-                        Ok(journal.record().clone())
+                        Ok(journal.into_record())
                     })?
                     .await
                     .context("recovery resolution was not collected")??;
@@ -702,7 +702,7 @@ impl GithubService {
                         let record = service
                             .submit(move || {
                                 journal.settle(RecoveryPhase::Rejected { diagnostic })?;
-                                Ok(journal.record().clone())
+                                Ok(journal.into_record())
                             })?
                             .await
                             .context("preflight rejection was not collected")??;
@@ -723,10 +723,8 @@ impl GithubService {
                 };
                 let mut completion = RemoteCompletion::Confirmed;
                 let step_count = plan.len();
-                for (index, mutation) in plan.into_iter().enumerate() {
-                    let mut step = request.clone();
-                    step.mutation = mutation;
-                    if matches!(step.mutation, ReviewMutation::MilestoneAssignCreated) {
+                for (index, mut mutation) in plan.into_iter().enumerate() {
+                    if matches!(mutation, ReviewMutation::MilestoneAssignCreated) {
                         let milestone_number = journal
                             .record()
                             .confirmed_steps
@@ -735,10 +733,19 @@ impl GithubService {
                             .and_then(Value::as_u64)
                             .filter(|number| *number > 0)
                             .context("created milestone has no durable numeric identity")?;
-                        step.mutation = ReviewMutation::MilestoneAssign {
+                        mutation = ReviewMutation::MilestoneAssign {
                             milestone_number: Some(milestone_number),
                         };
                     }
+                    let step = ReviewMutationRequest {
+                        parent_node_id: request.parent_node_id.clone(),
+                        resource: request.resource.clone(),
+                        operation_id: request.operation_id.clone(),
+                        actor_node_id: request.actor_node_id.clone(),
+                        edit_sequence: request.edit_sequence,
+                        draft_target: request.draft_target.clone(),
+                        mutation,
+                    };
                     if index > 0 {
                         let checked = async {
                             let actor = remote.read_actor(step.resource.repository.clone()).await?;
@@ -760,14 +767,14 @@ impl GithubService {
                     match remote.mutate_review(step).await {
                         ReviewMutationOutcome::Confirmed(result) => {
                             if index + 1 < step_count {
-                                let receipt = result.clone();
                                 journal = service
                                     .submit(move || {
-                                        journal.confirmed_step(receipt)?;
+                                        journal.confirmed_step(result)?;
                                         Ok(journal)
                                     })?
                                     .await
                                     .context("confirmed mutation step was not collected")??;
+                                continue;
                             }
                             phase = RecoveryPhase::Confirmed { result };
                         }
@@ -789,7 +796,7 @@ impl GithubService {
                 let record = service
                     .submit(move || {
                         journal.settle(phase)?;
-                        Ok(journal.record().clone())
+                        Ok(journal.into_record())
                     })?
                     .await
                     .context("remote outcome publication was not collected")??;

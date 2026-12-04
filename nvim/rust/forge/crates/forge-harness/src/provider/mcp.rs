@@ -39,7 +39,7 @@ impl McpDiscovery {
             *self = Self::default();
             self.context = Some(context.clone());
         }
-        let integration = provider.descriptor().capability.integration;
+        let integration = &provider.descriptor().capability.integration;
         if !integration.mcp_runtime_status && !integration.mcp_tool_catalog {
             let servers = match configured {
                 Some(servers) => servers,

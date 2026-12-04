@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{Provider, ProviderRequest};
+use super::contract::SubmissionInvocation;
 use crate::trace::TraceStore;
 use forge_provider_api::{DeliveryAttemptId, RecoveryToken, SubmissionId};
 
@@ -326,7 +327,7 @@ impl SubmissionStore {
             store: self.clone(),
             id: id.into(),
             receipt_id: SubmissionId::try_from(id.to_owned())?,
-            record: Mutex::new(record),
+            record: Mutex::new(Arc::new(record)),
             acceptance: tokio::sync::watch::channel(accepted).0,
             input_presented: tokio::sync::watch::channel(false).0,
             steering_queued: tokio::sync::watch::channel(false).0,
@@ -404,7 +405,9 @@ impl SubmissionStore {
             .map_err(|error| anyhow::anyhow!("submission persistence worker failed: {error}"))?
     }
 
-    fn publish(&self, record: &SubmissionRecord) -> Result<()> {
+    /// Move a committed record into shared ownership before readers observe it.
+    fn publish(&self, record: SubmissionRecord) -> Result<Arc<SubmissionRecord>> {
+        let record = Arc::new(record);
         if let Some(submission) = self
             .live
             .lock()
@@ -415,9 +418,9 @@ impl SubmissionStore {
             *submission
                 .record
                 .lock()
-                .map_err(|_| anyhow::anyhow!("submission state lock poisoned"))? = record.clone();
+                .map_err(|_| anyhow::anyhow!("submission state lock poisoned"))? = Arc::clone(&record);
         }
-        Ok(())
+        Ok(record)
     }
 
     /// Saves the original input before host admission or provider preparation.
@@ -523,7 +526,7 @@ impl SubmissionStore {
                             params![id, serde_json::to_string(&existing)?],
                         )?;
                         transaction.commit()?;
-                        self.publish(&existing)?;
+                        self.publish(existing)?;
                     } else {
                         drop(transaction);
                     }
@@ -543,14 +546,14 @@ impl SubmissionStore {
         )?;
         transaction.commit()?;
         if let Some(superseded) = superseded {
-            self.publish(&superseded)?;
+            self.publish(superseded)?;
         }
         self.log(&record);
         let submission = Arc::new(Submission {
             store: self.clone(),
             id: record.id.clone(),
             receipt_id: SubmissionId::try_from(record.id.clone())?,
-            record: Mutex::new(record),
+            record: Mutex::new(Arc::new(record)),
             acceptance: tokio::sync::watch::channel(false).0,
             input_presented: tokio::sync::watch::channel(false).0,
             steering_queued: tokio::sync::watch::channel(false).0,
@@ -819,7 +822,7 @@ impl SubmissionStore {
             provider_session_id: catalog.provider_session_id.clone(),
             submission: None,
             acknowledged_child_reports: Vec::new(),
-            recovered_input: Vec::new(),
+            recovered_input: Default::default(),
             control_context: None,
             child_agent: None,
         }
@@ -883,7 +886,7 @@ pub struct Submission {
     store: Arc<SubmissionStore>,
     id: String,
     receipt_id: SubmissionId,
-    record: Mutex<SubmissionRecord>,
+    record: Mutex<Arc<SubmissionRecord>>,
     acceptance: tokio::sync::watch::Sender<bool>,
     input_presented: tokio::sync::watch::Sender<bool>,
     steering_queued: tokio::sync::watch::Sender<bool>,
@@ -979,13 +982,11 @@ impl Submission {
     /// Preserve the original input used for journal identity and never retain live capabilities.
     pub(crate) fn seal_request(
         &self,
-        request: ProviderRequest,
+        invocation: SubmissionInvocation,
     ) -> std::result::Result<(), super::ProviderError> {
         self.update(move |record| {
             ensure!(
-                record.request.owner()? == request.owner()?
-                    && record.request.harness_session_id == request.harness_session_id
-                    && record.request.workspace == request.workspace,
+                invocation.matches_request(&record.request)?,
                 super::ProviderError::Failure(forge_provider_api::ProviderFailure::new(
                     forge_provider_api::ProviderOperation::TurnStart,
                     forge_provider_api::ProviderFailureKind::Protocol,
@@ -1009,37 +1010,7 @@ impl Submission {
                     return Err(super::ProviderError::Cancelled.into());
                 }
             }
-            let ProviderRequest {
-                dispatch: _,
-                execution_owner,
-                harness_session_id: _,
-                workspace: _,
-                input: _,
-                mode,
-                model,
-                effort,
-                context_window,
-                service_tier,
-                access,
-                approval_mode,
-                provider_session_id,
-                submission: _,
-                recovered_input: _,
-                acknowledged_child_reports,
-                control_context: _,
-                child_agent,
-            } = request;
-            record.request.execution_owner = execution_owner;
-            record.request.child_agent = child_agent;
-            record.request.mode = mode;
-            record.request.model = model;
-            record.request.effort = effort;
-            record.request.context_window = context_window;
-            record.request.service_tier = service_tier;
-            record.request.access = access;
-            record.request.approval_mode = approval_mode;
-            record.request.provider_session_id = provider_session_id;
-            record.request.acknowledged_child_reports = acknowledged_child_reports;
+            invocation.apply_to(&mut record.request);
             Ok(())
         })
         .map_err(journal_failure)
@@ -1155,7 +1126,7 @@ impl Submission {
         let record = self.record()?;
         let evidence = if matches!(record.delivery, SubmissionState::Sending { .. }) {
             let request = record.request.clone();
-            let provider_kind = provider.descriptor().kind;
+            let provider_kind = provider.descriptor().kind.clone();
             let started = std::time::Instant::now();
             let report =
                 |stage: &str,
@@ -1282,6 +1253,7 @@ impl Submission {
             .record
             .lock()
             .map_err(|_| anyhow::anyhow!("submission state lock poisoned"))?
+            .as_ref()
             .clone())
     }
 
@@ -1486,7 +1458,7 @@ impl Submission {
             .revision
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("submission revision exhausted"))?;
-        let mut changed = vec![record.clone()];
+        let mut included = Vec::with_capacity(record.included.len());
         for id in &record.included {
             let payload: String = transaction.query_row(
                 "SELECT payload FROM submission WHERE id=?1",
@@ -1506,20 +1478,21 @@ impl Submission {
                 .revision
                 .checked_add(1)
                 .ok_or_else(|| anyhow::anyhow!("submission revision exhausted"))?;
-            changed.push(earlier);
+            included.push(earlier);
         }
-        for changed in &changed {
+        for changed in std::iter::once(&record).chain(&included) {
             transaction.execute(
                 "UPDATE submission SET payload=?2 WHERE id=?1",
                 params![changed.id, serde_json::to_string(changed)?],
             )?;
         }
         transaction.commit()?;
-        for record in &changed {
-            self.store.publish(record)?;
-        }
+        let published = std::iter::once(record)
+            .chain(included)
+            .map(|record| self.store.publish(record))
+            .collect::<Result<Vec<_>>>()?;
         drop(connection);
-        for changed in &changed {
+        for changed in &published {
             // The exchange that sent a Stop-retired input is already cancelled, so nothing
             // waits to act on its acceptance.
             if changed.retired_for_stop() {
@@ -1536,7 +1509,7 @@ impl Submission {
                 submission.notify_accepted();
             }
         }
-        for changed in &changed {
+        for changed in &published {
             self.store.log(changed);
         }
         Ok(())
@@ -1767,7 +1740,7 @@ impl Submission {
             params![self.id, serde_json::to_string(&record)?],
         )?;
         transaction.commit()?;
-        self.store.publish(&record)?;
+        let record = self.store.publish(record)?;
         drop(connection);
         self.store.log(&record);
         Ok(output)
@@ -1797,7 +1770,7 @@ impl Submission {
         request: &mut ProviderRequest,
         owner: Option<&super::session_execution::SessionExecution>,
     ) -> Result<()> {
-        let provider_kind = provider.descriptor().kind;
+        let provider_kind = provider.descriptor().kind.clone();
         for pending in self
             .store
             .pending(request, provider_kind.clone(), Some(&self.id))?
@@ -1839,17 +1812,15 @@ impl Submission {
         }
         let pending = self
             .store
-            .pending(request, provider.descriptor().kind, Some(&self.id))?;
-        let earlier = pending
+            .pending(request, provider.descriptor().kind.clone(), Some(&self.id))?;
+        let (included, recovered): (Vec<_>, Vec<_>) = pending
             .into_iter()
             .filter(|pending| pending.id != self.id && pending.input_message_id.is_none())
-            .collect::<Vec<_>>();
-        request.recovered_input = earlier
-            .iter()
-            .map(|pending| pending.request.input.clone())
-            .collect();
+            .map(|pending| (pending.id, pending.request.input))
+            .unzip();
+        request.recovered_input = recovered.into();
         self.update(|record| {
-            record.included = earlier.iter().map(|pending| pending.id.clone()).collect();
+            record.included = included;
             Ok(())
         })
     }
@@ -2252,10 +2223,45 @@ mod tests {
             provider_session_id: None,
             submission: None,
             acknowledged_child_reports: Vec::new(),
-            recovered_input: Vec::new(),
+            recovered_input: Default::default(),
             control_context: None,
             child_agent: None,
         }
+    }
+
+    #[test]
+    fn sealing_invocation_keeps_original_admitted_inputs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let trace = Arc::new(TraceStore::open(root.path())?);
+        let store = SubmissionStore::open(root.path(), trace.clone())?;
+        let mut admitted = request("admitted\n");
+        admitted.recovered_input = vec![ProviderInput::from_user_text("earlier\n")].into();
+        let receipt = store.prepare(&admitted, fixture_provider_id())?;
+        let id = receipt.id().to_owned();
+
+        let mut dispatch = request("decorated for native delivery");
+        dispatch.model = "selected-model".into();
+        receipt.seal_request(dispatch.submission_invocation())?;
+        let sealed = receipt.record()?;
+        assert!(std::ptr::eq(sealed.request.input.turn(), admitted.input.turn()));
+        assert!(Arc::ptr_eq(&sealed.request.recovered_input, &admitted.recovered_input));
+        assert_eq!(sealed.request.model, "selected-model");
+        drop(receipt);
+        drop(store);
+
+        let store = SubmissionStore::open(root.path(), trace)?;
+        let reopened = store.submission(&id)?.record()?;
+        let request = serde_json::to_value(&reopened.request)?;
+        assert_eq!(
+            request["input"],
+            json!({"turn":{"kind":{"kind":"user_message","input":{"text":"admitted\n"}}}}),
+        );
+        assert_eq!(
+            request["recovered_input"],
+            json!([{"turn":{"kind":{"kind":"user_message","input":{"text":"earlier\n"}}}}]),
+        );
+        assert_eq!(reopened.request.model, "selected-model");
+        Ok(())
     }
 
     #[tokio::test]

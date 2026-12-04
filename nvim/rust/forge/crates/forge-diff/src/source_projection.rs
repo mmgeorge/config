@@ -39,13 +39,13 @@ pub struct SourceDiffProjection {
     new_syntax: Option<SyntaxHandle>,
     comparison: Option<Arc<SourceComparison>>,
     options: DiffViewOptions,
-    presentation: PresentationOptions,
+    presentation: Arc<PresentationOptions>,
     full: Option<SourcePage>,
-    section: Vec<SourceSection>,
+    section: Arc<Vec<SourceSection>>,
     published: usize,
     fallback: Option<SourcePage>,
-    expanded: BTreeSet<String>,
-    expansion_quota: std::collections::BTreeMap<String, usize>,
+    expanded: Arc<BTreeSet<String>>,
+    expansion_quota: Arc<std::collections::BTreeMap<String, usize>>,
     semantic_prepared: bool,
     alternate: Option<SourceVisibilityCache>,
 }
@@ -53,7 +53,7 @@ pub struct SourceDiffProjection {
 /// Named expansion intent and previously delivered body rows, independent of source ownership.
 #[derive(Clone, Default)]
 pub struct SourceExpansionState {
-    declaration: std::collections::BTreeMap<String, usize>,
+    declaration: Arc<std::collections::BTreeMap<String, usize>>,
 }
 
 #[derive(Clone)]
@@ -66,7 +66,7 @@ struct SourceSection {
 #[derive(Clone)]
 struct SourcePage {
     cursor: SourceViewCursor,
-    row: Vec<Arc<DisplayRow>>,
+    row: Arc<Vec<Arc<DisplayRow>>>,
     more: bool,
     demanded: bool,
 }
@@ -74,7 +74,7 @@ struct SourcePage {
 #[derive(Clone)]
 struct SourceVisibilityCache {
     full: Option<SourcePage>,
-    section: Vec<SourceSection>,
+    section: Arc<Vec<SourceSection>>,
     published: usize,
     fallback: Option<SourcePage>,
     semantic_prepared: bool,
@@ -86,6 +86,15 @@ impl SourceDiffProjection {
         old_syntax: Option<SyntaxHandle>,
         new_syntax: Option<SyntaxHandle>,
         presentation: PresentationOptions,
+    ) -> Self {
+        Self::from_parts(diff, old_syntax, new_syntax, Arc::new(presentation))
+    }
+
+    fn from_parts(
+        diff: AnalysisHandle,
+        old_syntax: Option<SyntaxHandle>,
+        new_syntax: Option<SyntaxHandle>,
+        presentation: Arc<PresentationOptions>,
     ) -> Self {
         Self {
             full: Some(SourcePage::new(SourceViewCursor::full(
@@ -99,10 +108,10 @@ impl SourceDiffProjection {
             comparison: None,
             options: DiffViewOptions::default(),
             presentation,
-            section: Vec::new(),
+            section: Default::default(),
             published: 0,
             fallback: None,
-            expanded: BTreeSet::new(),
+            expanded: Default::default(),
             expansion_quota: Default::default(),
             semantic_prepared: false,
             alternate: None,
@@ -112,43 +121,59 @@ impl SourceDiffProjection {
     /// Prepare a successor without changing the currently usable projection or reacquiring source.
     /// Call on an analysis worker. The document owner validates its request before publication.
     pub fn reconfigure(&self, options: DiffViewOptions) -> Result<Self, ContractError> {
-        let mut next = self.clone();
-        if options.visibility != self.options.visibility {
-            let cached = next.alternate.take();
-            next.alternate = Some(SourceVisibilityCache {
-                full: next.full.take(),
-                section: std::mem::take(&mut next.section),
-                published: next.published,
-                fallback: next.fallback.take(),
-                semantic_prepared: next.semantic_prepared,
+        self.clone().into_reconfigured(options)
+    }
+
+    /// Prepare a successor by consuming a candidate held by the analysis worker.
+    /// If preparation fails, the candidate is discarded.
+    pub fn into_reconfigured(mut self, options: DiffViewOptions) -> Result<Self, ContractError> {
+        self.configure(options)?;
+        Ok(self)
+    }
+
+    /// Change options on a disposable candidate. Discard it if any step fails.
+    pub(crate) fn configure(&mut self, options: DiffViewOptions) -> Result<(), ContractError> {
+        if options == self.options {
+            return Ok(());
+        }
+        let previous_visibility = self.options.visibility;
+        if options.visibility != previous_visibility {
+            let cached = self.alternate.take();
+            self.alternate = Some(SourceVisibilityCache {
+                full: self.full.take(),
+                section: std::mem::take(&mut self.section),
+                published: self.published,
+                fallback: self.fallback.take(),
+                semantic_prepared: self.semantic_prepared,
             });
-            next.published = 0;
-            next.semantic_prepared = false;
+            self.published = 0;
+            self.semantic_prepared = false;
             if let Some(cached) = cached {
-                next.full = cached.full;
-                next.section = cached.section;
-                next.published = cached.published;
-                next.fallback = cached.fallback;
-                next.semantic_prepared = cached.semantic_prepared;
+                self.full = cached.full;
+                self.section = cached.section;
+                self.published = cached.published;
+                self.fallback = cached.fallback;
+                self.semantic_prepared = cached.semantic_prepared;
             }
         }
-        next.options = options;
+        self.options = options;
+        let mut prepared_semantic = false;
         if options != DiffViewOptions::default() {
-            if next.comparison.is_none() {
-                next.comparison = Some(Arc::new(
+            if self.comparison.is_none() {
+                self.comparison = Some(Arc::new(
                     SourceComparison::analyze(
-                        &next.diff,
-                        next.old_syntax.as_ref(),
-                        next.new_syntax.as_ref(),
+                        &self.diff,
+                        self.old_syntax.as_ref(),
+                        self.new_syntax.as_ref(),
                     )
                     .map_err(|_| ContractError("semantic analysis belongs to another source"))?,
                 ));
             }
-            let comparison = next.comparison.as_ref().expect("prepared comparison");
-            if next.full.is_none() {
-                next.full = Some(SourcePage::new(
+            let comparison = self.comparison.as_ref().expect("prepared comparison");
+            if self.full.is_none() {
+                self.full = Some(SourcePage::new(
                     SourceViewCursor::new(
-                        next.diff.clone(),
+                        self.diff.clone(),
                         comparison.clone(),
                         None,
                         options.visibility,
@@ -156,31 +181,36 @@ impl SourceDiffProjection {
                     .map_err(|_| ContractError("filtered source cursor is inconsistent"))?,
                 ));
             }
-            if options.presentation == DiffPresentation::Semantic && !next.semantic_prepared {
-                next.section = comparison
-                    .declaration_tree(options.visibility)
-                    .into_iter()
-                    .map(|node| SourceSection {
-                        node,
-                        signature: None,
-                        page: None,
-                    })
-                    .collect();
-                next.semantic_prepared = true;
+            if options.presentation == DiffPresentation::Semantic && !self.semantic_prepared {
+                self.section = Arc::new(
+                    comparison
+                        .declaration_tree(options.visibility)
+                        .into_iter()
+                        .map(|node| SourceSection {
+                            node,
+                            signature: None,
+                            page: None,
+                        })
+                        .collect(),
+                );
+                self.semantic_prepared = true;
+                prepared_semantic = true;
             }
-        } else if next.full.is_none() {
-            next.full = Some(SourcePage::new(SourceViewCursor::full(
-                next.diff.clone(),
-                next.old_syntax.as_ref(),
-                next.new_syntax.as_ref(),
+        } else if self.full.is_none() {
+            self.full = Some(SourcePage::new(SourceViewCursor::full(
+                self.diff.clone(),
+                self.old_syntax.as_ref(),
+                self.new_syntax.as_ref(),
             )));
         }
         if options.visibility == DiffVisibility::Public
-            && self.options.visibility == DiffVisibility::All
+            && (previous_visibility == DiffVisibility::All || prepared_semantic)
+            && !self.section.is_empty()
         {
             let page = self
-                .section
+                .alternate
                 .iter()
+                .flat_map(|cache| cache.section.iter())
                 .filter_map(|section| {
                     section
                         .page
@@ -188,8 +218,9 @@ impl SourceDiffProjection {
                         .map(|page| (section.node.change, page))
                 })
                 .collect::<std::collections::HashMap<_, _>>();
-            let comparison = next.comparison.as_ref().expect("filtered comparison");
-            for section in &mut next.section {
+            let comparison = self.comparison.as_ref().expect("filtered comparison");
+            let mut prepared = Vec::new();
+            for (index, section) in self.section.iter().enumerate() {
                 if let Some(page) = page.get(&section.node.change) {
                     let mut filtered = (*page).clone();
                     filtered.cursor = filtered
@@ -198,18 +229,22 @@ impl SourceDiffProjection {
                         .map_err(|_| {
                             ContractError("filtered declaration cursor is inconsistent")
                         })?;
-                    filtered
-                        .row
-                        .retain(|row| comparison.visible_row(row, options.visibility));
+                    filtered.retain_visible(comparison, options.visibility);
                     if section.page.as_ref().is_none_or(|page| {
                         filtered.row.len() > page.row.len() || !filtered.more && page.more
                     }) {
-                        section.page = Some(filtered);
+                        prepared.push((index, filtered));
                     }
                 }
             }
+            if !prepared.is_empty() {
+                let section = Arc::make_mut(&mut self.section);
+                for (index, page) in prepared {
+                    section[index].page = Some(page);
+                }
+            }
         }
-        Ok(next)
+        Ok(())
     }
 
     pub fn options(&self) -> DiffViewOptions {
@@ -240,7 +275,7 @@ impl SourceDiffProjection {
         old: Option<SyntaxHandle>,
         new: Option<SyntaxHandle>,
     ) -> Self {
-        let mut next = Self::new(diff, old, new, self.presentation.clone());
+        let mut next = Self::from_parts(diff, old, new, Arc::clone(&self.presentation));
         next.restore_expansion(self.expansion_state());
         next
     }
@@ -260,7 +295,7 @@ impl SourceDiffProjection {
         for section in self
             .section
             .iter()
-            .chain(self.alternate.iter().flat_map(|cache| &cache.section))
+            .chain(self.alternate.iter().flat_map(|cache| cache.section.iter()))
         {
             if let Some(signature) = &section.signature
                 && let Some(quota) = declaration.get_mut(&signature.identity)
@@ -268,12 +303,14 @@ impl SourceDiffProjection {
                 *quota = (*quota).max(section.page.as_ref().map_or(0, |page| page.row.len()));
             }
         }
-        SourceExpansionState { declaration }
+        SourceExpansionState {
+            declaration: Arc::new(declaration),
+        }
     }
 
     /// Restore named intent and demand each retained body quota when its signature is published.
     pub fn restore_expansion(&mut self, state: SourceExpansionState) {
-        self.expanded = state.declaration.keys().cloned().collect();
+        self.expanded = Arc::new(state.declaration.keys().cloned().collect());
         self.expansion_quota = state.declaration;
     }
 
@@ -375,10 +412,11 @@ impl SourceDiffProjection {
         }
         let comparison = self.comparison.as_ref().expect("semantic comparison");
         if self.published < self.section.len() {
+            let sections = Arc::make_mut(&mut self.section);
             let mut rows = 0;
             let mut bytes = 0;
-            while self.published < self.section.len() {
-                let section = &mut self.section[self.published];
+            while self.published < sections.len() {
+                let section = &mut sections[self.published];
                 let mut signature = comparison
                     .signature(section.node.change)
                     .map_err(|_| ContractError("semantic declaration is missing"))?;
@@ -423,7 +461,7 @@ impl SourceDiffProjection {
                     break;
                 }
             }
-            if self.published < self.section.len()
+            if self.published < sections.len()
                 || rows >= limits.rows
                 || bytes >= limits.text_bytes
             {
@@ -464,9 +502,9 @@ impl SourceDiffProjection {
             .comparison
             .as_ref()
             .ok_or(ContractError("semantic presentation is not active"))?;
-        let section = self.section[..self.published]
-            .iter_mut()
-            .find(|section| {
+        let index = self.section[..self.published]
+            .iter()
+            .position(|section| {
                 section
                     .signature
                     .as_ref()
@@ -474,30 +512,32 @@ impl SourceDiffProjection {
             })
             .ok_or(ContractError("semantic declaration is no longer published"))?;
         if !expanded {
-            self.expanded.remove(identity);
+            Arc::make_mut(&mut self.expanded).remove(identity);
             return Ok(());
         }
         let continuing = self.expanded.contains(identity);
-        let cached = section.page.is_some();
-        if !cached {
-            section.page = Some(SourcePage::new(
-                SourceViewCursor::new(
-                    self.diff.clone(),
-                    comparison.clone(),
-                    Some(section.node.change),
-                    self.options.visibility,
-                )
-                .map_err(|_| ContractError("declaration source cursor is inconsistent"))?,
-            ));
-        }
-        if continuing || !cached {
+        if continuing || self.section[index].page.is_none() {
+            let section = &mut Arc::make_mut(&mut self.section)[index];
+            if section.page.is_none() {
+                section.page = Some(SourcePage::new(
+                    SourceViewCursor::new(
+                        self.diff.clone(),
+                        comparison.clone(),
+                        Some(section.node.change),
+                        self.options.visibility,
+                    )
+                    .map_err(|_| ContractError("declaration source cursor is inconsistent"))?,
+                ));
+            }
             section
                 .page
                 .as_mut()
                 .expect("initialized declaration body")
                 .demand(limits);
         }
-        self.expanded.insert(identity.to_owned());
+        if !continuing {
+            Arc::make_mut(&mut self.expanded).insert(identity.to_owned());
+        }
         Ok(())
     }
 
@@ -525,6 +565,7 @@ impl SourceDiffProjection {
             return Ok(block);
         }
         let navigation_scope = self.navigation_scope(prefix);
+        let presenter = DiffPresenter::new(self.presentation.as_ref().clone());
         let mut block = Vec::new();
         let mut open = Vec::<(usize, usize, FoldId)>::new();
         for (index, section) in self.section[..self.published].iter().enumerate() {
@@ -538,7 +579,7 @@ impl SourceDiffProjection {
                 "{prefix}:declaration:{:x}",
                 Sha256::digest(signature.identity.as_bytes())
             ));
-            let mut heading = DiffPresenter::new(self.presentation.clone()).declaration_signature(
+            let mut heading = presenter.declaration_signature(
                 BlockId(id.0.clone()),
                 signature,
                 self.old_syntax.as_ref(),
@@ -619,7 +660,7 @@ impl SourceDiffProjection {
         owner: Option<&FoldId>,
         decorate: &mut impl FnMut(SourceDiffElement<'_>, &mut BufferBlock) -> Result<(), ContractError>,
     ) -> Result<Vec<BufferBlock>, ContractError> {
-        let mut presenter = DiffPresenter::new(self.presentation.clone());
+        let mut presenter = DiffPresenter::new(self.presentation.as_ref().clone());
         let navigation_scope = self.navigation_scope(prefix);
         let mut block = Vec::new();
         let mut opening = None;
@@ -766,7 +807,7 @@ impl SourcePage {
     fn new(cursor: SourceViewCursor) -> Self {
         Self {
             cursor,
-            row: Vec::new(),
+            row: Default::default(),
             more: true,
             demanded: false,
         }
@@ -778,6 +819,30 @@ impl SourcePage {
         self.demanded = true;
         let chunk = self.cursor.next_rows(limits);
         self.more = chunk.state == DisplayState::More;
-        self.row.extend(chunk.rows.into_iter().map(Arc::new));
+        if !chunk.rows.is_empty() {
+            Arc::make_mut(&mut self.row).extend(chunk.rows.into_iter().map(Arc::new));
+        }
+    }
+
+    fn retain_visible(&mut self, comparison: &SourceComparison, visibility: DiffVisibility) {
+        let Some(first_hidden) = self
+            .row
+            .iter()
+            .position(|row| !comparison.visible_row(row, visibility))
+        else {
+            return;
+        };
+        let (prefix, remainder) = self.row.split_at(first_hidden);
+        self.row = Arc::new(
+            prefix
+                .iter()
+                .chain(
+                    remainder[1..]
+                        .iter()
+                        .filter(|row| comparison.visible_row(row, visibility)),
+                )
+                .cloned()
+                .collect(),
+        );
     }
 }

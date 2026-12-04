@@ -155,8 +155,7 @@ pub(super) async fn execute(
         "Rename requires its original authenticated host call.",
     ))?;
     let name = invocation.name.clone();
-    let arguments = invocation.arguments;
-    let request = parse(&name, arguments.clone())?;
+    let request = parse(&name, std::sync::Arc::unwrap_or_clone(invocation.arguments))?;
     let policy = scope
         .mutation_policy
         .read()
@@ -250,9 +249,9 @@ pub(super) async fn execute(
         )
         .await?;
     if let Some(observed) = observed {
-        for change in &batch.completion.host_file_changes {
+        for change in batch.completion.host_file_changes {
             observed
-                .send_host_file_change(change.clone())
+                .send_host_file_change(change)
                 .map_err(|error| MutationError::Publication(error.into()))?;
         }
     } else if let Some(live) = live {

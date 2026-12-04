@@ -2,6 +2,7 @@ use crate::ProviderError;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
 
 /// Describe one host tool independently of its native provider transport.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -70,8 +71,8 @@ pub struct ToolCall {
     pub id: ToolCallId,
     /// Name of the advertised host tool.
     pub name: String,
-    /// Arguments supplied by the model, validated by the tool owner.
-    pub arguments: Value,
+    /// Arguments supplied by the model, shared with receipts and validated by the tool owner.
+    pub arguments: Arc<Value>,
 }
 
 /// Classify a completed host tool call for the provider's native result.
@@ -225,7 +226,7 @@ mod tests {
                 ToolCall {
                     id: ToolCallId::new("child-call").unwrap(),
                     name: "host_tool".into(),
-                    arguments: serde_json::json!({}),
+                    arguments: serde_json::json!({}).into(),
                 },
             )
             .await;

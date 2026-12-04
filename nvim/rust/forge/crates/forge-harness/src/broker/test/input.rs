@@ -361,7 +361,7 @@ async fn cancelled_terminal_releases_undispatched_steering_before_retention() ->
     let submission = broker.submission_store.prepare_input(
         &catalog,
         ProviderInput::from_user_text("Retain café 東京"),
-        broker.provider.descriptor().kind,
+        broker.provider.descriptor().kind.clone(),
         Some("cancelled-followup".into()),
     )?;
     let running = tokio::spawn(async move {
@@ -412,7 +412,7 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
         let provider = Arc::new(BoundarySteeringProvider::new());
         let session = crate::provider::test_support::ProviderTestSession::from_native(provider.fixture())?;
         broker.provider = session.provider_handle();
-        let provider_id = broker.provider.descriptor().kind;
+        let provider_id = broker.provider.descriptor().kind.clone();
         let lane = broker.parent_input.clone();
         let catalog = broker.provider_catalog_request()?;
         let journal = crate::provider::submission::SubmissionStore::open(data.path(), broker.trace.clone())?;
@@ -643,7 +643,7 @@ async fn steered_publications(
             forge_provider_api::ItemEvent::Completed(
                 forge_provider_api::ItemCompletion::UserMessage(
                     forge_provider_api::MessageCompletion {
-                        text: "prefer the short form".into(),
+                        text: "prefer the short form".to_owned().into(),
                         outcome: forge_provider_api::MessageOutcome::Completed,
                     },
                 ),
@@ -756,7 +756,7 @@ async fn steered_publications(
     });
     let session = crate::provider::test_support::ProviderTestSession::from_native(provider)?;
     broker.provider = session.provider_handle();
-    let provider_id = broker.provider.descriptor().kind;
+    let provider_id = broker.provider.descriptor().kind.clone();
     let lane = broker.parent_input.clone();
     let catalog = broker.provider_catalog_request()?;
     let journal =

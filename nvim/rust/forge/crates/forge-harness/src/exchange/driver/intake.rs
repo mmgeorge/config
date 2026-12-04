@@ -359,15 +359,14 @@ impl ExchangeDriver {
                     let view = broker.owner_control_view().map_err(InputOfferError::Queue)?;
                     publish_input_events(view.events, Some(&output), services, trace, session, &input, step);
                     let target = SteeringDispatchTarget::parent(parent, broker.execution_registry(), crate::provider::ThreadOwner::root(session));
-                    let Some(message) = store.claim(input.id.as_str(), input.revision, crate::input::InputRoute::Steering).map_err(InputOfferError::Queue)? else { return Ok(false); };
+                    let Some(claim) = store.claim(input.id.as_str(), input.revision, crate::input::InputRoute::Steering).map_err(InputOfferError::Queue)? else { return Ok(false); };
+                    let message = claim.message;
                     let claimed_revision = message.revision;
                     self.check_results.dispatched(session, &message, crate::input::InputRoute::Steering);
                     self.steering.insert(input.id.clone(), InputDeliveryRun::start_steering(message, control, order, target, output.clone(), services));
-                    let snapshot = services.input.snapshot().map_err(InputOfferError::Queue)?;
-                    publish_input_observation(crate::input::InputUpdate { revision: snapshot.revision, suspended: snapshot.suspended,
-                        control_revision: snapshot.control_revision, snapshot: Some(snapshot), operation_id: None,
-                        upsert: Vec::new(), removed: Vec::new(), error: None, error_code: None,
-                        prepend: false, retracted: None }, Some(&output), services, trace, session, step);
+                    if let Some(update) = claim.update {
+                        publish_input_observation(update, Some(&output), services, trace, session, step);
+                    }
                     trace.record(session, "exchange.event.applied", serde_json::json!({"source":"input_steering_offer","input_id":input.id.as_str(),"input_revision":input.revision,"claimed_revision":claimed_revision,"update_step":step}));
                     Ok(true)
                 }.await;
@@ -479,12 +478,12 @@ impl ExchangeDriver {
                                 return;
                             }
                         };
-                        let message = match store.claim(
+                        let claim = match store.claim(
                             input.id.as_str(),
                             input.revision,
                             crate::input::InputRoute::Turn,
                         ) {
-                            Ok(Some(message)) => message,
+                            Ok(Some(claim)) => claim,
                             Ok(None) => {
                                 drop(control);
                                 drop(execution);
@@ -505,21 +504,9 @@ impl ExchangeDriver {
                                 return;
                             }
                         };
-                        if let Ok(snapshot) = services.input.snapshot() {
+                        if let Some(update) = claim.update {
                             publish_input_observation(
-                                crate::input::InputUpdate {
-                                    revision: snapshot.revision,
-                                    suspended: snapshot.suspended,
-                                    control_revision: snapshot.control_revision,
-                                    snapshot: Some(snapshot),
-                                    operation_id: None,
-                                    upsert: Vec::new(),
-                                    removed: Vec::new(),
-                                    error: None,
-                                    error_code: None,
-                                    prepend: false,
-                                    retracted: None,
-                                },
+                                update,
                                 Some(&output),
                                 services,
                                 trace,
@@ -527,6 +514,7 @@ impl ExchangeDriver {
                                 step,
                             );
                         }
+                        let message = claim.message;
                         let claimed_revision = message.revision;
                         self.check_results.dispatched(
                             session,

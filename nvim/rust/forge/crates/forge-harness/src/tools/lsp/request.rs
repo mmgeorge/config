@@ -206,17 +206,22 @@ pub(super) struct Arguments {
 }
 
 impl Arguments {
-    pub fn parse(name: &str, mut value: Value) -> Result<Self> {
+    pub fn parse(name: &str, value: impl std::borrow::Borrow<Value>) -> Result<Self> {
         ensure!(super::catalog::is_tool(name), "unknown LSP tool");
         let object = value
-            .as_object_mut()
+            .borrow()
+            .as_object()
             .ok_or_else(|| anyhow::anyhow!("arguments must be an object"))?;
         ensure!(
             !object.contains_key("operation"),
             "operation is selected by the tool name"
         );
-        object.insert("operation".into(), json!(name.trim_start_matches("lsp_")));
-        let mut arguments: Self = serde_json::from_value(value)?;
+        let operation = json!(name.trim_start_matches("lsp_"));
+        let fields = std::iter::once(("operation", &operation))
+            .chain(object.iter().map(|(field, value)| (field.as_str(), value)));
+        let mut arguments = Self::deserialize(
+            serde::de::value::MapDeserializer::<_, serde_json::Error>::new(fields),
+        )?;
         arguments.validate()?;
         if arguments.path.is_none()
             && matches!(

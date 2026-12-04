@@ -53,6 +53,14 @@ pub(crate) struct CommandRecord {
     pub(crate) state: CommandState,
 }
 
+/// Identify an admitted command without copying its intent or outcome.
+pub(super) struct CommandAdmissionReceipt {
+    /// Durable FIFO sequence, shared by duplicate admissions.
+    pub(super) sequence: u64,
+    /// Whether a terminal result was already committed when admission ran.
+    pub(super) completed: bool,
+}
+
 impl CommandRecord {
     /// Read terminal progress without manufacturing a completion from admission.
     pub(crate) fn completion(&self) -> Option<Result<CommandResult, CommandFailure>> {
@@ -142,9 +150,8 @@ impl CommandJournal {
 
     /// Append required lifecycle evidence through this owner's existing durable connection.
     /// Failure is observable by the owner; no optional trace queue or filesystem writer is involved.
-    pub(crate) fn append_core(&mut self, record: &CoreRecord) -> Result<u64, CommandJournalError> {
+    pub(crate) fn append_core(&mut self, record: CoreRecord) -> Result<u64, CommandJournalError> {
         let session = self.session.clone();
-        let record = record.clone();
         // The record joins whatever batch the writer commits next, so a burst of lifecycle
         // events shares one sync. The caller still waits for that commit.
         self.writer
@@ -221,7 +228,7 @@ impl CommandJournal {
                     command: CommandId::new(id.clone())
                         .map_err(|_| CommandJournalError::IdentityConflict)?,
                     revision: *revision,
-                    outcome: CoreOutcome::command(outcome),
+                    outcome: CoreOutcome::command(outcome.as_ref()),
                 },
             )?;
             if was_active {
@@ -267,11 +274,11 @@ impl CommandJournal {
             .map(Option::flatten)
     }
 
-    /// Commit a FIFO admission or retrieve the identical already-admitted request.
-    pub(crate) fn admit(
+    /// Commit a FIFO admission or certify an identical already-admitted request.
+    pub(super) fn admit(
         &mut self,
         request: &CommandRequest,
-    ) -> Result<CommandRecord, CommandJournalError> {
+    ) -> Result<CommandAdmissionReceipt, CommandJournalError> {
         let mut connection = self.history()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         append_core_record(
@@ -298,7 +305,10 @@ impl CommandJournal {
                 return Err(CommandJournalError::IdentityConflict);
             }
             transaction.commit()?;
-            return Ok(previous);
+            return Ok(CommandAdmissionReceipt {
+                sequence: previous.sequence,
+                completed: matches!(previous.state, CommandState::Finished { .. }),
+            });
         }
         let previous: i64 = transaction.query_row(
             "SELECT COALESCE(MAX(sequence),0) FROM owner_command WHERE session_id=?1",
@@ -308,6 +318,11 @@ impl CommandJournal {
         let sequence = previous
             .checked_add(1)
             .ok_or(CommandJournalError::RevisionExhausted)?;
+        let receipt = CommandAdmissionReceipt {
+            sequence: u64::try_from(sequence)
+                .map_err(|_| CommandJournalError::RevisionExhausted)?,
+            completed: false,
+        };
         let state = CommandState::Queued { revision: 1 };
         transaction.execute("INSERT INTO owner_command(session_id,id,sequence,request,state) VALUES(?1,?2,?3,?4,?5)",
             params![self.session,request.id.as_str(),sequence,serde_json::to_string(request)?,serde_json::to_string(&state)?])?;
@@ -320,19 +335,35 @@ impl CommandJournal {
             },
         )?;
         transaction.commit()?;
-        Ok(CommandRecord {
-            request: request.clone(),
-            sequence: u64::try_from(sequence)
-                .map_err(|_| CommandJournalError::RevisionExhausted)?,
-            state,
-        })
+        Ok(receipt)
+    }
+
+    /// Read fresh progress for an immutable request already certified by admission.
+    pub(super) fn lookup_progress(
+        &self,
+        id: &CommandId,
+    ) -> Result<(u64, CommandState), CommandJournalError> {
+        let (sequence, state): (i64, String) = self
+            .history()?
+            .query_row(
+                "SELECT sequence,state FROM owner_command WHERE session_id=?1 AND id=?2",
+                params![self.session, id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or(CommandJournalError::NotActive)?;
+        Ok((
+            u64::try_from(sequence).map_err(|_| CommandJournalError::RevisionExhausted)?,
+            serde_json::from_str(&state)?,
+        ))
     }
 
     /// Commit active status before launching the command's first effect.
-    pub(crate) fn start(
+    /// Keep the queued record intact if persistence fails.
+    pub(super) fn start(
         &mut self,
-        record: &CommandRecord,
-    ) -> Result<CommandRecord, CommandJournalError> {
+        record: &mut CommandRecord,
+    ) -> Result<(), CommandJournalError> {
         let mut connection = self.history()?;
         if !matches!(record.state, CommandState::Queued { .. }) {
             return Err(CommandJournalError::NotActive);
@@ -342,8 +373,7 @@ impl CommandJournal {
             .revision()
             .checked_add(1)
             .ok_or(CommandJournalError::RevisionExhausted)?;
-        let mut next = record.clone();
-        next.state = CommandState::Active {
+        let state = CommandState::Active {
             revision,
             task_commit: None,
         };
@@ -353,7 +383,7 @@ impl CommandJournal {
             params![
                 self.session,
                 record.request.id.as_str(),
-                serde_json::to_string(&next.state)?
+                serde_json::to_string(&state)?
             ],
         )?;
         append_core_record(
@@ -365,7 +395,8 @@ impl CommandJournal {
             },
         )?;
         transaction.commit()?;
-        Ok(next)
+        record.state = state;
+        Ok(())
     }
 
     /// Commit a result for work whose domain effect was already durable or never started.
@@ -768,13 +799,14 @@ fn finish_record(
     let CommandState::Finished { revision, outcome } = &state else {
         unreachable!("command completion always constructs a finished state")
     };
+    let outcome = CoreOutcome::command(outcome.as_ref());
     append_core_record(
         transaction,
         session,
         &CoreRecord::CommandFinished {
             command: record.request.id.clone(),
             revision: *revision,
-            outcome: CoreOutcome::command(outcome),
+            outcome,
         },
     )?;
     if matches!(record.state, CommandState::Active { .. }) {
@@ -786,7 +818,7 @@ fn finish_record(
                     command: record.request.id.clone(),
                     kind: CoreCommandKind::from(&record.request.command),
                 },
-                outcome: CoreOutcome::command(outcome),
+                outcome,
             },
         )?;
     }
@@ -850,9 +882,13 @@ mod tests {
         journal
             .history()?
             .execute_batch("DROP TRIGGER reject_core")?;
-        let queued = journal.admit(&request)?;
+        let admission = journal.admit(&request)?;
+        assert!(!admission.completed);
+        let mut queued = journal.lookup(&request.id)?.unwrap();
+        assert_eq!(queued.sequence, admission.sequence);
         journal.history()?.execute_batch(reject)?;
-        assert!(journal.start(&queued).is_err());
+        assert!(journal.start(&mut queued).is_err());
+        assert!(matches!(queued.state, CommandState::Queued { revision: 1 }));
         assert!(matches!(
             journal.lookup(&request.id)?.unwrap().state,
             CommandState::Queued { revision: 1 }
@@ -861,7 +897,8 @@ mod tests {
         journal
             .history()?
             .execute_batch("DROP TRIGGER reject_core")?;
-        journal.start(&queued)?;
+        journal.start(&mut queued)?;
+        assert!(matches!(queued.state, CommandState::Active { revision: 2, .. }));
         journal.history()?.execute_batch(reject)?;
         assert!(
             journal
@@ -969,7 +1006,7 @@ mod tests {
         let request = CommandRequest::from_input(operation.clone())?;
         let admitted = journal.admit(&request)?;
         assert_eq!(admitted.sequence, 1);
-        assert!(admitted.completion().is_none());
+        assert!(!admitted.completed);
         let mut conflicting = request.clone();
         let Command::Input(super::super::command::InputCommand::Submit(submit)) =
             &mut conflicting.command
@@ -981,7 +1018,8 @@ mod tests {
             journal.admit(&conflicting),
             Err(CommandJournalError::IdentityConflict)
         ));
-        journal.start(&admitted)?;
+        let mut queued = journal.lookup(&request.id)?.unwrap();
+        journal.start(&mut queued)?;
         input.apply(operation)?;
         let record = journal.lookup(&request.id)?.unwrap();
         let completed = record.completion().unwrap().unwrap();
@@ -995,7 +1033,9 @@ mod tests {
             }
         ));
         assert_eq!(completed.revision, 3);
-        assert_eq!(journal.admit(&request)?.sequence, admitted.sequence);
+        let replay = journal.admit(&request)?;
+        assert_eq!(replay.sequence, admitted.sequence);
+        assert!(replay.completed);
         Ok(())
     }
 
@@ -1007,8 +1047,9 @@ mod tests {
         let request = CommandRequest::from_input(operation())?;
         {
             let mut journal = CommandJournal::open(root.path(), "session")?;
-            let admitted = journal.admit(&request)?;
-            journal.start(&admitted)?;
+            journal.admit(&request)?;
+            let mut queued = journal.lookup(&request.id)?.unwrap();
+            journal.start(&mut queued)?;
         }
         let mut journal = CommandJournal::open(root.path(), "session")?;
         journal.recover()?;
@@ -1016,7 +1057,7 @@ mod tests {
             journal.lookup(&request.id)?.unwrap().completion(),
             Some(Err(CommandFailure::Interrupted))
         ));
-        assert!(journal.admit(&request)?.completion().is_some());
+        assert!(journal.admit(&request)?.completed);
         Ok(())
     }
 }

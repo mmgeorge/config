@@ -93,7 +93,7 @@ pub struct PromptRequestIdentity {
     dispatch: submission::DispatchIdentity,
     recovered_inputs: Vec<RecoveredInput>,
     context: crate::forge::TurnContext,
-    attachments: Vec<FileAttachment>,
+    attachments: Arc<[FileAttachment]>,
     receipt: AuthorityIdentity<dyn submission::InputReceipt>,
     permissions: AuthorityIdentity<dyn permissions::ProviderPermissions>,
     provider_tools: AuthorityIdentity<dyn control::ProviderTools>,
@@ -140,7 +140,7 @@ impl From<&PromptRequest> for PromptRequestIdentity {
             dispatch: dispatch.identity(),
             recovered_inputs: recovered_inputs.clone(),
             context: context.clone(),
-            attachments: attachments.clone(),
+            attachments: Arc::clone(attachments),
             receipt: AuthorityIdentity::new(receipt),
             permissions: AuthorityIdentity::new(permissions),
             provider_tools: AuthorityIdentity::new(provider_tools),
@@ -168,7 +168,7 @@ pub struct SteeringRequestIdentity {
     delivery: SteeringDeliveryIdentity,
     dispatch: Option<crate::submission::DispatchIdentity>,
     input: crate::forge::TurnInput,
-    attachments: Vec<FileAttachment>,
+    attachments: Arc<[FileAttachment]>,
 }
 impl From<&SteeringRequest> for SteeringRequestIdentity {
     /// Snapshot the exact target and input without extending the receipt's lifetime.
@@ -194,7 +194,41 @@ impl From<&SteeringRequest> for SteeringRequestIdentity {
                 .as_ref()
                 .map(crate::submission::DispatchReporter::identity),
             input: input.clone(),
-            attachments: attachments.clone(),
+            attachments: Arc::clone(attachments),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steering_identity_shares_attachments_and_compares_their_exact_order() {
+        let attachment = |label: &str, byte| FileAttachment {
+            path: format!("{label}.png").into(),
+            label: label.into(),
+            media_type: "image/png".into(),
+            context: label.into(),
+            contents: input::AttachmentContents::InlineImage(Arc::new(vec![byte])),
+        };
+        let scope = InvocationScope::new(crate::testing::root_thread("owner"), "exchange");
+        let request = |attachments| SteeringRequest {
+            scope: scope.clone(),
+            delivery: SteeringDelivery::Context,
+            dispatch: None,
+            input: crate::forge::TurnInput::user(PromptInput::Text("prompt".into())),
+            attachments,
+        };
+        let original = request(Arc::from([attachment("first", 1), attachment("second", 2)]));
+        let identity = original.identity();
+        let identical = request(Arc::from([attachment("first", 1), attachment("second", 2)]));
+        let reordered = request(Arc::from([attachment("second", 2), attachment("first", 1)]));
+        let changed = request(Arc::from([attachment("first", 3), attachment("second", 2)]));
+
+        assert!(Arc::ptr_eq(&identity.attachments, &original.attachments));
+        assert!(identity == identical.identity());
+        assert!(identity != reordered.identity());
+        assert!(identity != changed.identity());
     }
 }

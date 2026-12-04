@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Retain the host owner's published session defaults for resource preparation and UI reads.
 /// Native discovery receives an explicit workspace or binding context instead of this snapshot.
@@ -27,6 +28,43 @@ impl ProviderCatalogRequest {
     /// Resolve the exact host owner without changing the visible preference scope.
     pub fn owner(&self) -> Result<super::ThreadOwner, crate::provider::ThreadOwnerError> {
         super::ThreadOwner::resolve(&self.execution_owner, &self.harness_session_id)
+    }
+
+    /// Capture the validated owner for an asynchronous capability inspection.
+    pub(crate) fn inspection_owner(&self) -> Result<super::ThreadOwner, super::ProviderError> {
+        self.owner().map_err(|_| {
+            use forge_provider_api::error::{ProviderFailure, ProviderFailureKind, ProviderOperation};
+            super::ProviderError::Failure(ProviderFailure::new(
+                ProviderOperation::Inspect,
+                ProviderFailureKind::Rejected,
+            ))
+        })
+    }
+}
+
+/// Borrow the workspace and visible session that select the saved resource settings.
+pub(crate) struct ResourceCatalogScope<'request> {
+    /// Workspace whose settings and executable lookup apply.
+    pub(crate) workspace: &'request str,
+    /// Visible session whose settings override workspace defaults.
+    pub(crate) session_id: &'request str,
+}
+
+impl<'request> From<&'request ProviderCatalogRequest> for ResourceCatalogScope<'request> {
+    fn from(request: &'request ProviderCatalogRequest) -> Self {
+        Self {
+            workspace: &request.workspace,
+            session_id: &request.harness_session_id,
+        }
+    }
+}
+
+impl<'request> From<&'request super::ProviderRequest> for ResourceCatalogScope<'request> {
+    fn from(request: &'request super::ProviderRequest) -> Self {
+        Self {
+            workspace: &request.workspace,
+            session_id: &request.harness_session_id,
+        }
     }
 }
 
@@ -58,7 +96,11 @@ pub(crate) fn select_model_settings(
 /// [`forge_provider_api::forge::TurnInput`] decides which `<forge>` elements and instructions the
 /// turn carries; the user's own words exist only in the kinds where the user typed something.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ProviderInput {
+#[serde(transparent)]
+pub struct ProviderInput(Arc<ProviderInputContent>);
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct ProviderInputContent {
     turn: forge_provider_api::forge::TurnInput,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     /// Files explicitly admitted with this input, never discovered from its contents.
@@ -68,10 +110,10 @@ pub struct ProviderInput {
 impl ProviderInput {
     /// Build input for one typed turn.
     pub fn new(turn: forge_provider_api::forge::TurnInput) -> Self {
-        Self {
+        Self(Arc::new(ProviderInputContent {
             turn,
             attachments: Vec::new(),
-        }
+        }))
     }
 
     /// Build input for one turn kind.
@@ -118,13 +160,13 @@ impl ProviderInput {
         mut self,
         attachments: Vec<crate::attachment::InputAttachment>,
     ) -> Self {
-        self.attachments = attachments;
+        Arc::make_mut(&mut self.0).attachments = attachments;
         self
     }
 
     /// Return only the files already admitted alongside this input.
     pub(crate) fn attachments(&self) -> &[crate::attachment::InputAttachment] {
-        &self.attachments
+        &self.0.attachments
     }
 
     /// Parse a skill selector only when `$` starts the first non-whitespace token.
@@ -136,28 +178,42 @@ impl ProviderInput {
 
     /// Get the typed turn content.
     pub fn turn(&self) -> &forge_provider_api::forge::TurnInput {
-        &self.turn
+        &self.0.turn
     }
 
-    /// Re-type a user message, keeping the user's words, for example as plan discussion.
-    ///
-    /// Inputs of any other kind are returned unchanged.
-    pub(crate) fn retype_user_message(
+    /// Attach current question context to the input selected for delivery.
+    pub(crate) fn with_open_questions(
         mut self,
-        kind: impl FnOnce(forge_provider_api::PromptInput) -> forge_provider_api::forge::TurnKind,
+        questions: forge_provider_api::forge::PendingQuestions,
     ) -> Self {
-        self.turn.retype_user_message(kind);
+        if self.turn().open_questions() != (!questions.questions.is_empty()).then_some(&questions) {
+            Arc::make_mut(&mut self.0).turn.set_open_questions(questions);
+        }
         self
+    }
+
+    /// Reclassify user input as plan discussion and keep the admitted files and pending review.
+    pub(crate) fn plan_discussion(
+        self,
+        review: Option<forge_provider_api::forge::PendingPlanReview>,
+    ) -> Self {
+        let ProviderInputContent { turn, attachments } = Arc::unwrap_or_clone(self.0);
+        Self(Arc::new(ProviderInputContent {
+            turn: turn
+                .retype_user_message(|input| forge_provider_api::forge::TurnKind::PlanDiscussion { input })
+                .with_pending_review(review),
+            attachments,
+        }))
     }
 
     /// Add a side condition, such as an approval timeout, to this input.
     pub(crate) fn push_notice(&mut self, notice: forge_provider_api::forge::Notice) {
-        self.turn.push_notice(notice);
+        Arc::make_mut(&mut self.0).turn.push_notice(notice);
     }
 
     /// Carry outstanding user steers with the replacement request, not as new timeline inputs.
     pub(crate) fn set_restarted_steering(&mut self, messages: Vec<(String, String)>) {
-        self.turn.set_restarted_steering(messages);
+        Arc::make_mut(&mut self.0).turn.set_restarted_steering(messages);
     }
 
     /// Report settled child results with this input.
@@ -165,17 +221,17 @@ impl ProviderInput {
         &mut self,
         results: impl IntoIterator<Item = forge_provider_api::forge::AgentResult>,
     ) {
-        self.turn.push_child_results(results);
+        Arc::make_mut(&mut self.0).turn.push_child_results(results);
     }
 
     /// Describe this input for transcripts: the user's text, or a short label for Harness input.
     pub fn text(&self) -> String {
-        self.turn.label()
+        self.0.turn.label()
     }
 
     /// Supply the typed input without encoding any provider-specific envelope.
     pub(crate) fn normalized(&self) -> forge_provider_api::forge::TurnInput {
-        self.turn.clone()
+        self.0.turn.clone()
     }
 }
 

@@ -1,15 +1,22 @@
 //! Provider-neutral requests and identities for retained conversations.
 
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 use crate::{InvocationScope, ProviderSessionId, SubmissionId};
 
 /// Identify one adapter-issued live binding generation independently of durable history.
 /// Each open, including resume, allocates a fresh ID. Retired IDs never authorize work on
 /// replacements and cannot be used as a durable session ID or a resume credential.
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq)]
+#[serde(try_from = "String")]
 pub struct BindingId(String);
+
+impl Serialize for BindingId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
 
 impl BindingId {
     /// Create a validated nonempty opaque token without granting authority to any binding.
@@ -268,7 +275,7 @@ pub struct RecoveredInput {
     /// Earlier host input backed by positive proof that its prior attempt was not consumed.
     pub input: crate::forge::TurnInput,
     /// Files admitted with that exact earlier input.
-    pub attachments: Vec<crate::input::FileAttachment>,
+    pub attachments: Arc<[crate::input::FileAttachment]>,
 }
 
 impl RecoveredInput {
@@ -511,7 +518,7 @@ pub struct PromptRequest {
     /// [`Self::blocks`] renders them with the input's elements for the provider's channel.
     pub context: crate::forge::TurnContext,
     /// Carry files admitted and resolved by the host input owner.
-    pub attachments: Vec<crate::input::FileAttachment>,
+    pub attachments: Arc<[crate::input::FileAttachment]>,
     /// Commit native delivery transitions through the host-owned journal.
     pub receipt: std::sync::Arc<dyn crate::submission::InputReceipt>,
     /// Authorize callbacks against this invocation's immutable scope.
@@ -622,7 +629,7 @@ pub struct SteeringRequest {
     /// response, rendered with [`crate::forge::input_block`] and no standing context.
     pub input: crate::forge::TurnInput,
     /// Preserve files admitted with this independently journaled input.
-    pub attachments: Vec<crate::input::FileAttachment>,
+    pub attachments: Arc<[crate::input::FileAttachment]>,
 }
 
 impl SteeringRequest {
@@ -750,9 +757,15 @@ pub trait ProviderHostEffects: Send + Sync {
 /// Persist required evidence for post-binding recovery and return it only to its issuing adapter.
 /// A token is not replay permission, a continuation capability, or proof of successful retraction;
 /// its issuer determines whether the retained history still makes the evidence authoritative.
-#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "Vec<u8>", into = "Vec<u8>")]
+#[derive(Clone, Eq, PartialEq, Deserialize)]
+#[serde(try_from = "Vec<u8>")]
 pub struct RecoveryToken(Vec<u8>);
+
+impl Serialize for RecoveryToken {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
 
 impl std::fmt::Debug for RecoveryToken {
     /// Hide native recovery state from generic diagnostic formatting.

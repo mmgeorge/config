@@ -595,7 +595,7 @@ fn provider_request(root: &std::path::Path) -> ProviderRequest {
         provider_session_id: None,
         submission: None,
         acknowledged_child_reports: Vec::new(),
-        recovered_input: Vec::new(),
+        recovered_input: Default::default(),
         control_context: None,
         child_agent: None,
     }
@@ -659,7 +659,7 @@ async fn duplicate_binding_preserves_original_registry_and_quarantines_cleanup()
         let proof = {
             let mut registry = original.lock().unwrap();
             registry.resolve(&binding, &ProviderEvent::Agent { agent_id:agent_id.clone(), event:forge_provider_api::agent::AgentEvent::Lifecycle { event:forge_provider_api::agent::AgentLifecycleEvent::Started {
-                agent:forge_provider_api::agent::AgentDescription { parent_agent_id:Some(first_owner.agent_id().clone()),delegation:Some(forge_provider_api::agent::AgentDelegation {parent_thread_id:first_owner.thread_id(),parent_turn_id:original_scope.turn_id()?,parent_item_id:None}),thread_id:Some(child_address.thread_id.clone()),definition:None,nickname:None,task:None },
+                agent:forge_provider_api::agent::AgentDescription { parent_agent_id:Some(first_owner.agent_id().clone()),delegation:Some(forge_provider_api::agent::AgentDelegation {parent_thread_id:first_owner.thread_id(),parent_turn_id:original_scope.turn_id()?,parent_item_id:None}),thread_id:Some(child_address.thread_id.clone()),definition:None,nickname:None,task:None }.into(),
                 state:forge_provider_api::agent::AgentActiveState::Running,
             } } })?;
             registry.admit_observed(child_address.clone())?;
@@ -1068,7 +1068,7 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> any
         forge_provider_api::control::ToolCall {
             id: forge_provider_api::control::ToolCallId::new("mcp-denied")?,
             name: "harness_config".into(),
-            arguments: serde_json::json!({}),
+            arguments: serde_json::json!({}).into(),
         },
     )
     .await?;
@@ -1085,7 +1085,7 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> any
     let call = forge_provider_api::control::ToolCall {
         id: forge_provider_api::control::ToolCallId::new("mcp-live-goal")?,
         name: "goal_complete".into(),
-        arguments: serde_json::json!({"summary":"completed goal"}),
+        arguments: serde_json::json!({"summary":"completed goal"}).into(),
     };
     let mut pending = Box::pin(crate::tools::control_session::ControlEndpoint::call(
         endpoint.as_ref(),

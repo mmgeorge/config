@@ -28,6 +28,8 @@ PlanReview displays the ordered comments from `docs/walkthrough.json` in read-on
 
 PlanReview identifies file blocks that cross the Viewed Changes heading during publication. The shared buffer view restores positions on those blocks by editor row and byte column, just as Status does when staging removes a block from its section. Each window captures its own position and scroll state at the commit boundary.
 
+The first attached view owns the review width until it closes. A view change stages the affected view and borrows the resulting width while preparing the projection. Reflow reads editable region revisions and input sequences from the current document blocks so the projection retains the editor's existing edit anchors. The host applies the view change after the document accepts the patch.
+
 Every parser and projection splits plan text into rows on LF, and a decoration computed from text that kept a CR would extend one byte past its row. Authored artifact text therefore enters a plan with LF line endings: `design_artifact::lf_line_endings` converts CRLF and bare CR when `authoring_import` reads the planning directory, whose fingerprint still binds the raw bytes. Plans stored before that conversion still open, because the review renders the Flows section's Markdown from the same rows it displays.
 
 Declaration comparisons first match unique Tree-sitter callable owners, then run the histogram matcher on the gaps between them. This follows Git's [patience](https://github.com/git/git/blob/c51408889c3b372814bc20b9431c3b74d0d268eb/xdiff/xpatience.c) approach, with callable identities as anchors. Removed-row navigation opens the previous proposal, or the source baseline on the first submission, and never the current worktree.
@@ -50,11 +52,13 @@ Source-backed definitions use an already-running project language server on dema
 
 Inline-code identifiers in prose resolve against the complete proposed declaration index. Unique matches get their declaration-kind color, and ambiguous names open a chooser. An unmatched name may query `workspace/symbol` on at most four existing clients, with at most 256 results each and a five-second deadline. That query excludes captured files, so deleted declarations cannot reappear.
 
+Row styling borrows the saved navigation anchors. Projection assigns each visible target its rendered line and byte span when it adds the target to the review document, including the source location and label used by inline symbols.
+
 ## Review edits
 
 When a matched callable gains a behavior block, Plan Review compares its complete plain
 signature on both sides. An identical signature gets one modified row with both source
-line numbers. The host retains the baseline row and its canonical offset. The editor omits
+line numbers. The projection builds that row with its final gutters and emphasis. The host retains the baseline row and its canonical offset. The editor omits
 that row's text so the cursor skips it, and still renders comments anchored there.
 File and hunk counts describe the raw diff.
 
@@ -106,6 +110,8 @@ Opening an editable Plan Review starts one read-only standby fork per source ses
 The answer request publishes the fork's active execution clock and tool counts
 as it works. Plan Review uses the same progress formatter and clock as the
 [Status question card](status.md), while keeping the reply in its own annotation.
+The progress relay reads the final clock, tool counts, and reasoning summary
+from each timeline patch. It publishes one update when those values change.
 Both views remove inline link destinations before wrapping answer text and
 attach the destinations to the resulting label spans. The stored answer stays
 unchanged. The open action uses the same file navigation as the Harness

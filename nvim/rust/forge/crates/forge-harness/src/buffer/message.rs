@@ -1,5 +1,8 @@
 use anyhow::{Context, Result};
-use forge_buffer::block::{BlockAnchor, BufferBlock, FoldRange, TextPosition, TextRange};
+use forge_buffer::block::{
+    BlockAnchor, BlockMetadata, BufferBlock, Conceal, Decoration, FoldRange, TargetRange,
+    TextPosition, TextRange,
+};
 use forge_buffer::markdown::{
     MarkdownInlineProseTail, MarkdownReferenceTail, MarkdownReferenceUpdate, MarkdownSourceTail, MarkdownSuffixReplacement,
     MarkdownTableTail,
@@ -520,21 +523,106 @@ pub(super) fn project(
     node: &forge_buffer::node::NodeState,
     expanded: Option<bool>,
 ) -> Result<BufferBlock> {
-    let mut block = source.clone();
     let mut node = node.clone();
     node.resolve(expanded);
-    let preview = node.display != NodeDisplay::Full;
-    block.metadata.node = Some(node.clone());
-    let Some(fold) = block.metadata.fold.first().cloned() else {
-        return Ok(block);
+    let metadata = &source.metadata;
+    let (text, end) = match metadata.fold.first() {
+        Some(fold) if node.display != NodeDisplay::Full => {
+            let (text, end) = preview_text(source, fold.start)?;
+            node.loaded_rows = text.row_count();
+            node.loaded_bytes = text.byte_count();
+            node.more = true;
+            (text, Some(end))
+        }
+        _ => (source.text.clone(), None),
     };
-    if !preview {
-        for fold in &mut block.metadata.fold {
+
+    // Build the projected metadata once, after the visible range is known.
+    let mut fold = metadata.fold.clone();
+    if end.is_some() {
+        fold[0].start = TextPosition { row: 0, column: 0 };
+        fold[0].end.position = TextPosition {
+            row: text.row_count(),
+            column: 0,
+        };
+        fold[0].closed = true;
+        fold[0].heading_start = None;
+    } else if node.display == NodeDisplay::Full {
+        for fold in &mut fold {
             fold.closed = false;
         }
-        return Ok(block);
     }
-    let mut end = fold.start;
+    let clip = |range: &TextRange| match end {
+        Some(end) => {
+            let clipped_end = range.end.min(end);
+            (range.start < clipped_end).then_some(TextRange {
+                start: range.start,
+                end: clipped_end,
+            })
+        }
+        None => Some(range.clone()),
+    };
+    let decorations = |decoration: &[Decoration]| {
+        decoration
+            .iter()
+            .filter_map(|item| {
+                Some(Decoration {
+                    range: clip(&item.range)?,
+                    capture: item.capture.clone(),
+                    priority: item.priority,
+                })
+            })
+            .collect()
+    };
+    Ok(BufferBlock {
+        id: source.id.clone(),
+        text,
+        metadata: BlockMetadata {
+            prompt_input_id: metadata.prompt_input_id.clone(),
+            transcript_exchange: metadata.transcript_exchange.clone(),
+            diff_question_anchor: metadata.diff_question_anchor.clone(),
+            diff_question_file: metadata.diff_question_file.clone(),
+            source_anchor: metadata.source_anchor.clone(),
+            status: metadata.status.clone(),
+            steering_input_ids: metadata.steering_input_ids.clone(),
+            node: Some(node),
+            content_node: metadata.content_node.clone(),
+            section: metadata.section.clone(),
+            collapse: metadata.collapse.clone(),
+            layout: metadata.layout.clone(),
+            markdown: metadata.markdown,
+            target: metadata.target.iter().filter_map(|item| {
+                Some(TargetRange {
+                    range: clip(&item.range)?,
+                    id: item.id.clone(),
+                })
+            }).collect(),
+            decoration: decorations(&metadata.decoration),
+            visible_decoration: decorations(&metadata.visible_decoration),
+            source_highlight: decorations(&metadata.source_highlight),
+            conceal: metadata.conceal.iter().filter_map(|item| {
+                Some(Conceal {
+                    range: clip(&item.range)?,
+                    replacement: item.replacement.clone(),
+                    line: item.line,
+                    priority: item.priority,
+                })
+            }).collect(),
+            source_overlay: metadata.source_overlay.iter()
+                .filter(|item| end.is_none_or(|end| item.range.end <= end))
+                .cloned()
+                .collect(),
+            editable_region: metadata.editable_region.clone(),
+            fold,
+            gutter: metadata.gutter.iter()
+                .filter(|item| end.is_none_or(|end| item.position < end))
+                .cloned()
+                .collect(),
+        },
+    })
+}
+
+fn preview_text(source: &BufferBlock, mut end: TextPosition) -> Result<(BufferText, TextPosition)> {
     let mut rows = source.text.slice(0..end.row)?;
     let final_prefix = (end.column > 0)
         .then(|| {
@@ -560,43 +648,7 @@ pub(super) fn project(
             };
         }
     }
-    block.text = BufferText::from_rows(rows)?;
-    let clip = |range: &mut TextRange| {
-        range.end = range.end.min(end);
-        range.start < range.end
-    };
-    for decorations in [
-        &mut block.metadata.decoration,
-        &mut block.metadata.visible_decoration,
-        &mut block.metadata.source_highlight,
-    ] {
-        decorations.retain_mut(|decoration| clip(&mut decoration.range));
-    }
-    block
-        .metadata
-        .target
-        .retain_mut(|target| clip(&mut target.range));
-    block
-        .metadata
-        .conceal
-        .retain_mut(|conceal| clip(&mut conceal.range));
-    block
-        .metadata
-        .source_overlay
-        .retain(|overlay| overlay.range.end <= end);
-    block.metadata.gutter.retain(|gutter| gutter.position < end);
-    block.metadata.fold[0].start = TextPosition { row: 0, column: 0 };
-    block.metadata.fold[0].end.position = TextPosition {
-        row: block.text.row_count(),
-        column: 0,
-    };
-    block.metadata.fold[0].closed = true;
-    block.metadata.fold[0].heading_start = None;
-    node.loaded_rows = block.text.row_count();
-    node.loaded_bytes = block.text.byte_count();
-    node.more = true;
-    block.metadata.node = Some(node);
-    Ok(block)
+    Ok((BufferText::from_rows(rows)?, end))
 }
 
 #[cfg(test)]
@@ -1553,6 +1605,72 @@ mod tests {
             let expanded = project(&source, &node, Some(true))?;
             assert_eq!(expanded.text, source.text);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn message_preview_clips_annotations_and_retains_node_identity() -> Result<()> {
+        use forge_buffer::block::{Gutter, SourceOverlay, TextChunk};
+        use forge_buffer::identity::TargetId;
+
+        let width = WidthProfile::default();
+        let mut source = TranscriptRenderer::new(&width)?
+            .response(BlockId("annotation-preview".into()), "first\nsecond\nthird\nfourth")?
+            .block;
+        let id = FoldId("annotation-preview".into());
+        let mut node = NodeState::new(id.clone(), NodeKind::Message, NodeDisplay::Preview);
+        node.generation = 7;
+        source.metadata.node = Some(node.clone());
+        prepare(&mut source, &width)?;
+        let point = |row, column| TextPosition { row, column };
+        let crossing = TextRange { start: point(2, 0), end: point(3, 1) };
+        let hidden = TextRange { start: point(3, 0), end: point(3, 1) };
+        source.metadata.target = vec![
+            TargetRange { id: TargetId("crossing".into()), range: crossing.clone() },
+            TargetRange { id: TargetId("hidden".into()), range: hidden.clone() },
+        ];
+        source.metadata.visible_decoration = vec![
+            Decoration { range: crossing.clone(), capture: "Visible".into(), priority: 10 },
+            Decoration { range: hidden.clone(), capture: "Hidden".into(), priority: 10 },
+        ];
+        let overlay = |range| SourceOverlay {
+            range,
+            text: "hint".into(),
+            capture: "Hint".into(),
+            priority: 10,
+        };
+        source.metadata.source_overlay = vec![
+            overlay(TextRange { start: point(0, 0), end: point(0, 1) }),
+            overlay(hidden),
+        ];
+        let gutter = |position| Gutter {
+            position,
+            placement: Default::default(),
+            chunk: vec![TextChunk { text: "hint".into(), capture: "Hint".into() }],
+            priority: 10,
+        };
+        source.metadata.gutter = vec![gutter(point(1, 0)), gutter(point(3, 0))];
+
+        let preview = project(&source, &node, Some(false))?;
+        preview.validate()?;
+        assert_eq!(preview.metadata.target.len(), 1);
+        assert_eq!(preview.metadata.target[0].id, TargetId("crossing".into()));
+        assert_eq!(preview.metadata.target[0].range.end, point(3, 0));
+        assert_eq!(preview.metadata.visible_decoration.len(), 1);
+        assert_eq!(preview.metadata.visible_decoration[0].range.end, point(3, 0));
+        assert_eq!(preview.metadata.source_overlay, source.metadata.source_overlay[..1]);
+        assert_eq!(preview.metadata.gutter, source.metadata.gutter[..1]);
+        assert_eq!(preview.metadata.fold[0].end.position, point(3, 0));
+        let projected_node = preview.metadata.node.unwrap();
+        assert_eq!(projected_node.id, id);
+        assert_eq!(projected_node.generation, 7);
+        assert_eq!(projected_node.loaded_rows, 3);
+
+        let expanded = project(&source, &node, Some(true))?;
+        expanded.validate()?;
+        assert_eq!(expanded.metadata.target, source.metadata.target);
+        assert_eq!(expanded.metadata.source_overlay, source.metadata.source_overlay);
+        assert_eq!(source.metadata.target[0].range, crossing);
         Ok(())
     }
 

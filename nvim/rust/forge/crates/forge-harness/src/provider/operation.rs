@@ -294,7 +294,7 @@ pub(super) async fn observe_owned<T>(
     let start_failure = core
         .append(
             target.owner().session_id().as_str(),
-            &CoreRecord::OperationStarted {
+            CoreRecord::OperationStarted {
                 operation: identity.clone(),
             },
         )
@@ -379,7 +379,7 @@ pub(super) async fn observe_owned<T>(
     let completion_log_failure = core
         .append(
             observation.target.owner().session_id().as_str(),
-            &CoreRecord::OperationCompleted {
+            CoreRecord::OperationCompleted {
                 operation: identity,
                 outcome,
             },

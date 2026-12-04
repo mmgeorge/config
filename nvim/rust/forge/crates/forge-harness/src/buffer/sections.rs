@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use forge_buffer::block::{BlockAnchor, BlockMetadata, BufferBlock, DeferredSection, TextPosition};
@@ -9,7 +10,7 @@ use forge_buffer::width::WidthProfile;
 
 use super::document::{
     ActivityActivation, ActivityPromotion, ChecklistChange, FoldChildAppend, FoldLeafReplacement,
-    TranscriptChange, TranscriptDocument,
+    EntryOrderChange, TranscriptChange, TranscriptDocument,
     TranscriptEntry, TranscriptSource,
 };
 
@@ -54,13 +55,103 @@ mod tests {
         assert!(!view.complete.contains(&reply));
         Ok(())
     }
+
+    #[test]
+    fn structural_edits_address_the_inserted_removed_and_transferred_entries() -> Result<()> {
+        let mut source = TranscriptDocument::initialize(
+            DocumentId("source".into()),
+            "session".into(),
+            0,
+            vec![
+                text_entry("stable", &["stable-block"])?,
+                text_entry("former", &["former-block", "transferred-block"])?,
+                text_entry("deleted", &["deleted-block"])?,
+            ],
+        )?;
+        let mut view = SectionProjection::new(&mut source, DocumentId("view".into()))?;
+        let stable_id = BlockId("stable-block".into());
+        let mut stable = view.document.document.block(&stable_id)
+            .context("stable block is missing")?
+            .clone();
+        stable.text = BufferText::from_rows(["retained layout"])?;
+        view.document.document.replace_block(stable)?;
+
+        source.apply_event(
+            "session", 0, 1,
+            vec![
+                TranscriptChange::Replace { index: 1, entry: text_entry("former", &["former-block"])? },
+                TranscriptChange::Remove { index: 2, id: "deleted".into() },
+                TranscriptChange::Insert { index: 1, entry: text_entry("recipient", &["transferred-block"])? },
+                TranscriptChange::Insert { index: 3, entry: text_entry("tail", &["tail-block"])? },
+            ],
+        )?;
+        view.refresh(&mut source)?;
+
+        assert!(view.document.entry_ids().eq(["stable", "recipient", "former", "tail"]));
+        let transferred = BlockId("transferred-block".into());
+        assert_eq!(view.document.block_owner(&transferred), Some("recipient"));
+        assert!(view.complete.contains(&transferred));
+        assert!(!view.complete.contains(&BlockId("deleted-block".into())));
+        let stable = view.document.document.block(&stable_id)
+            .context("stable block is missing")?;
+        assert_eq!(stable.text.row(0), Some("retained layout"));
+        assert!(view.refresh(&mut source)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_a_scope_reorders_indexed_loaded_entries() -> Result<()> {
+        let mut source = TranscriptDocument::initialize(
+            DocumentId("source".into()),
+            "session".into(),
+            0,
+            vec![
+                text_entry("first", &["first-block"])?,
+                text_entry("removed", &["removed-block"])?,
+                text_entry("second", &["second-block"])?,
+            ],
+        )?;
+        let mut view = SectionProjection::new(&mut source, DocumentId("view".into()))?;
+
+        source.replace_scope(
+            vec![
+                text_entry("second", &["second-block"])?,
+                text_entry("inserted", &["inserted-block"])?,
+                text_entry("first", &["first-block"])?,
+            ],
+            1,
+        )?;
+        view.refresh(&mut source)?;
+
+        assert!(view.document.entry_ids().eq(["second", "inserted", "first"]));
+        assert_eq!(view.document.entry_position("first"), Some(2));
+        assert!(!view.complete.contains(&BlockId("removed-block".into())));
+        assert!(view.refresh(&mut source)?.is_empty());
+        Ok(())
+    }
+
+    fn text_entry(id: &str, blocks: &[&str]) -> Result<TranscriptEntry> {
+        Ok(TranscriptEntry {
+            id: id.to_owned(),
+            block: blocks
+                .iter()
+                .map(|&block| {
+                    Ok(BufferBlock {
+                        id: BlockId(block.to_owned()),
+                        text: BufferText::from_rows([block])?,
+                        metadata: Default::default(),
+                    })
+                })
+                .collect::<Result<_>>()?,
+        })
+    }
 }
 
-#[derive(Clone)]
-struct PageQuota {
+#[derive(Clone, Copy)]
+struct PageQuota<Width = Arc<WidthProfile>> {
     bytes: usize,
     rows: usize,
-    width: Option<WidthProfile>,
+    width: Option<Width>,
 }
 
 pub(super) struct SectionRequest<'request> {
@@ -81,7 +172,7 @@ struct SectionSource<'source> {
     position: &'source HashMap<&'source BlockId, usize>,
 }
 
-impl PageQuota {
+impl<Width> PageQuota<Width> {
     fn bytes(bytes: usize) -> Self {
         Self {
             bytes,
@@ -89,7 +180,19 @@ impl PageQuota {
             width: None,
         }
     }
+}
 
+impl PageQuota {
+    fn budget(&self) -> PageQuota<&WidthProfile> {
+        PageQuota {
+            bytes: self.bytes,
+            rows: self.rows,
+            width: self.width.as_deref(),
+        }
+    }
+}
+
+impl PageQuota<&WidthProfile> {
     fn consume(&mut self, blocks: &[BufferBlock]) -> Result<()> {
         for block in blocks {
             self.bytes = self.bytes.saturating_sub(block.text.byte_count());
@@ -142,8 +245,8 @@ impl SectionProjection {
         let mut nodes = super::nodes::NodeMap::default();
         let mut complete = HashSet::new();
         for identity in source.entry_ids() {
-            let original = source.source_entry(&identity)?;
-            entry_sections.insert(identity, index(&original, &mut owner, &mut file));
+            let original = source.source_entry(identity)?;
+            entry_sections.insert(identity.to_owned(), index(&original, &mut owner, &mut file));
             for block in &original.block {
                 nodes.register(block)?;
             }
@@ -185,8 +288,47 @@ impl SectionProjection {
         source.checklist_dirty.clear();
         source.replaced_fold_leaf.clear();
         source.body_dirty.clear();
-        source.structure_dirty = false;
+        source.clear_entry_order();
         Ok(projection)
+    }
+
+    /// Register only the canonical diff branches whose materialized bodies changed.
+    pub(super) fn replace_diff_branches(
+        &mut self,
+        source: &mut TranscriptDocument,
+        changes: Vec<super::document::DiffSubtreeChange>,
+    ) -> Result<()> {
+        for change in changes {
+            if source.dirty.contains(&change.owner) {
+                continue;
+            }
+            if self.nodes.anchor(&change.heading.0).is_none() {
+                source.dirty.insert(change.owner);
+                continue;
+            }
+            let branch = Self::subtree(&self.nodes, source, &change.heading.0)?;
+            for block in &branch.block {
+                self.nodes.register(block)?;
+            }
+            let sections = index(&branch, &mut self.owner, &mut self.file);
+            let retained = self.entry_sections.entry(change.owner.clone()).or_default();
+            for id in change.retired_sections {
+                if !sections.contains(&id) && self.owner.get(&id) == Some(&change.owner) {
+                    retained.remove(&id);
+                    self.owner.remove(&id);
+                    self.file.remove(&id);
+                    self.quota.remove(&id);
+                    self.pending.remove(&id);
+                    self.nodes.retire(&id);
+                }
+            }
+            retained.extend(sections);
+            for id in change.removed {
+                self.complete.remove(&id);
+            }
+            self.pending.insert(change.heading.0);
+        }
+        Ok(())
     }
 
     pub fn refresh(&mut self, source: &mut TranscriptDocument) -> Result<Vec<BufferPatch>> {
@@ -423,7 +565,6 @@ impl SectionProjection {
             direct.push(block);
         }
         let dirty = source.dirty.clone();
-        let structural = source.structure_dirty;
         let mut projected = HashMap::new();
         let mut prepared_owner = HashMap::new();
         let mut prepared_file = HashMap::new();
@@ -475,17 +616,40 @@ impl SectionProjection {
                 self.nodes.project(block);
             }
         }
-        let displaced: HashSet<String> = projected
+        // Address transfer owners before writing a block into its new owner.
+        let mut removals: HashSet<_> = match &source.entry_order {
+            EntryOrderChange::Edited(owners) => owners.iter().map(String::as_str).collect(),
+            EntryOrderChange::Scope => self
+                .document
+                .entry_ids()
+                .filter(|id| source.entry_position(id).is_none())
+                .collect(),
+        };
+        removals.extend(projected
             .values()
             .flat_map(|entry| {
                 entry.block.iter().filter_map(|block| {
                     self.document
                         .block_owner(&block.id)
                         .filter(|owner| *owner != entry.id)
-                        .map(str::to_owned)
                 })
+            }));
+        let mut removals = removals
+            .into_iter()
+            .filter_map(|id| {
+                self.document
+                    .entry_position(id)
+                    .map(|position| (position, id.to_owned()))
             })
-            .collect();
+            .collect::<Vec<_>>();
+        removals.sort_unstable_by_key(|(position, _)| std::cmp::Reverse(*position));
+        for (_, id) in &removals {
+            ensure!(
+                source.entry_position(id).is_none() || projected.contains_key(id),
+                "transferred section owner was not updated: {id}"
+            );
+        }
+
         patch.extend(self.document.tool_layout(appended)?);
         for change in splices {
             if !dirty.contains(&change.owner) {
@@ -511,88 +675,46 @@ impl SectionProjection {
                 }
             }
         }
-        for entry in projected.values() {
-            if let Ok(previous) = self.document.source_entry(&entry.id) {
-                for block in previous.block {
-                    self.complete.remove(&block.id);
+        for (index, id) in removals {
+            if source.entry_position(&id).is_none()
+                && let Some(sections) = self.entry_sections.remove(&id)
+            {
+                for section in sections {
+                    if self.owner.get(&section) == Some(&id) {
+                        self.owner.remove(&section);
+                        self.file.remove(&section);
+                        self.quota.remove(&section);
+                    }
                 }
             }
-            for block in &entry.block {
-                if source
-                    .document
-                    .block(&block.id)
-                    .is_some_and(|source| source.text == block.text)
-                {
-                    self.complete.insert(block.id.clone());
-                }
-            }
+            patch.extend(self.remove_entry(index, id)?);
         }
-        if structural || !displaced.is_empty() {
-            let desired = source.entry_ids();
-            let retained: HashSet<_> = desired.iter().collect();
-            let mut current = self.document.entry_ids();
-            for position in (0..current.len()).rev() {
-                if !retained.contains(&current[position]) || displaced.contains(&current[position])
-                {
-                    let id = current.remove(position);
-                    if !retained.contains(&id) {
-                        if let Some(sections) = self.entry_sections.remove(&id) {
-                            for section in sections {
-                                if self.owner.get(&section) == Some(&id) {
-                                    self.owner.remove(&section);
-                                    self.file.remove(&section);
-                                    self.quota.remove(&section);
-                                }
-                            }
-                        }
-                    } else if !projected.contains_key(&id) {
-                        anyhow::bail!("transferred section owner was not updated: {id}");
-                    }
-                    patch.extend(self.document.tool_layout(vec![TranscriptChange::Remove {
-                        index: position,
-                        id,
-                    }])?);
+
+        match &source.entry_order {
+            EntryOrderChange::Edited(_) => {
+                let mut entries = projected
+                    .into_values()
+                    .map(|entry| {
+                        let index = source.entry_position(&entry.id).context("section owner disappeared")?;
+                        Ok((index, entry))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                entries.sort_unstable_by_key(|(index, _)| *index);
+                for (index, entry) in entries {
+                    patch.extend(self.project_entry_at(source, index, entry)?);
                 }
             }
-            for (position, id) in desired.iter().enumerate() {
-                if current.get(position) == Some(id) {
-                    if let Some(entry) = projected.remove(id) {
-                        patch.extend(self.document.tool_layout(vec![
-                            TranscriptChange::Replace {
-                                index: position,
-                                entry,
-                            },
-                        ])?);
+            EntryOrderChange::Scope => {
+                for (index, id) in source.entry_ids().enumerate() {
+                    if let Some(previous) = self.document.entry_position(id)
+                        && previous != index
+                    {
+                        ensure!(projected.contains_key(id), "moved section source is missing: {id}");
+                        patch.extend(self.remove_entry(previous, id.to_owned())?);
                     }
-                } else {
-                    if let Some(previous) = current.iter().position(|existing| existing == id) {
-                        let moved = current.remove(previous);
-                        patch.extend(self.document.tool_layout(vec![
-                            TranscriptChange::Remove {
-                                index: previous,
-                                id: moved,
-                            },
-                        ])?);
-                    }
-                    let entry = projected
-                        .remove(id)
-                        .context("inserted section source is missing")?;
-                    patch.extend(self.document.tool_layout(vec![TranscriptChange::Insert {
-                        index: position,
-                        entry,
-                    }])?);
-                    current.insert(position, id.clone());
+                    let entry = projected.remove(id).context("replacement section source is missing")?;
+                    patch.extend(self.project_entry_at(source, index, entry)?);
                 }
-            }
-        } else {
-            for (id, entry) in projected {
-                let position = source
-                    .entry_position(&id)
-                    .context("section owner disappeared")?;
-                patch.extend(self.document.tool_layout(vec![TranscriptChange::Replace {
-                    index: position,
-                    entry,
-                }])?);
             }
         }
         let mut pending = std::mem::take(&mut self.pending)
@@ -675,7 +797,7 @@ impl SectionProjection {
         for id in dirty {
             source.dirty.remove(&id);
         }
-        source.structure_dirty = false;
+        source.clear_entry_order();
         self.document.dirty.clear();
         self.document.block_dirty.clear();
         self.document.appended.clear();
@@ -685,7 +807,41 @@ impl SectionProjection {
         self.document.checklist_dirty.clear();
         self.document.replaced_fold_leaf.clear();
         self.document.body_dirty.clear();
+        self.document.clear_entry_order();
         Ok(patch)
+    }
+
+    fn remove_entry(&mut self, index: usize, id: String) -> Result<Vec<BufferPatch>> {
+        for block in self.document.source_entry(&id)?.block {
+            self.complete.remove(&block.id);
+        }
+        self.document.tool_layout(vec![TranscriptChange::Remove { index, id }])
+    }
+
+    fn project_entry_at(
+        &mut self,
+        source: &TranscriptDocument,
+        index: usize,
+        entry: TranscriptEntry,
+    ) -> Result<Vec<BufferPatch>> {
+        let previous = self.document.entry_position(&entry.id);
+        if let Some(previous) = previous {
+            ensure!(previous == index, "loaded section order differs from source");
+            for block in self.document.source_entry(&entry.id)?.block {
+                self.complete.remove(&block.id);
+            }
+        }
+        for block in &entry.block {
+            if source.document.block(&block.id).is_some_and(|source| source.text == block.text) {
+                self.complete.insert(block.id.clone());
+            }
+        }
+        let change = if previous.is_some() {
+            TranscriptChange::Replace { index, entry }
+        } else {
+            TranscriptChange::Insert { index, entry }
+        };
+        self.document.tool_layout(vec![change])
     }
 
     /// Keep the message identity while projecting it beyond the activity's loaded fold.
@@ -1080,7 +1236,7 @@ impl SectionProjection {
             width.validate()?;
         }
         let resized = page.as_ref().is_some_and(|(_, width)| {
-            self.quota.get(id).and_then(|quota| quota.width.as_ref()) != Some(width)
+            self.quota.get(id).and_then(|quota| quota.width.as_deref()) != Some(width)
         });
         let loaded_rows = if more && paged && resized {
             if let Some((_, width)) = &page {
@@ -1129,27 +1285,29 @@ impl SectionProjection {
         let prepared = (|| -> Result<TranscriptEntry> {
             let next_quota = &mut self.quota;
             if expanded {
-                let quota = next_quota.entry(id.into()).or_insert_with(|| {
-                    if paged {
-                        let (rows, width) = page.clone().unwrap_or((48, WidthProfile::default()));
+                let entry = next_quota.entry(id.into());
+                let page = (paged && (more || matches!(&entry, std::collections::hash_map::Entry::Vacant(_))))
+                    .then(|| {
+                        let (rows, width) = page.unwrap_or_else(|| (48, WidthProfile::default()));
+                        (rows, Arc::new(width))
+                    });
+                let quota = entry.or_insert_with(|| {
+                    if let Some((rows, width)) = &page {
                         PageQuota {
                             bytes: PAGE_BYTES,
-                            rows,
-                            width: Some(width),
+                            rows: *rows,
+                            width: Some(Arc::clone(width)),
                         }
                     } else {
                         PageQuota::bytes(PAGE_BYTES)
                     }
                 });
                 if more {
-                    if paged && quota.width.is_some() {
-                        let (rows, width) = page.unwrap_or((48, WidthProfile::default()));
+                    if let Some((rows, width)) = page.filter(|_| quota.width.is_some()) {
                         quota.rows = quota.rows.max(loaded_rows).saturating_add(rows);
-                        quota.bytes = quota.bytes.saturating_add(PAGE_BYTES);
                         quota.width = Some(width);
-                    } else {
-                        quota.bytes = quota.bytes.saturating_add(PAGE_BYTES);
                     }
+                    quota.bytes = quota.bytes.saturating_add(PAGE_BYTES);
                 }
             }
             let candidate = project(
@@ -1322,7 +1480,7 @@ fn render(
     mut cursor: usize,
     end: usize,
     output: &mut Vec<BufferBlock>,
-    mut budget: PageQuota,
+    mut budget: PageQuota<&WidthProfile>,
     within_file: bool,
     parent_file: Option<&str>,
 ) -> Result<bool> {
@@ -1374,12 +1532,12 @@ fn render(
             let mut block = source_block.clone();
             block.metadata.fold.clear();
             output.push(block);
-            let mut remaining = budget.clone();
+            let mut remaining = budget;
             remaining.consume(&output[heading..])?;
             let child_budget = if within_file {
                 remaining
             } else {
-                quota.get(id).cloned().unwrap_or_else(|| {
+                quota.get(id).map(PageQuota::budget).unwrap_or_else(|| {
                     let mut budget = PageQuota::bytes(PAGE_BYTES);
                     if source_block
                         .metadata
@@ -1505,7 +1663,7 @@ fn render(
     Ok(false)
 }
 
-fn prefix(source: &BufferBlock, budget: &PageQuota) -> Result<BufferBlock> {
+fn prefix(source: &BufferBlock, budget: &PageQuota<&WidthProfile>) -> Result<BufferBlock> {
     if source.text.row_count() == 0 {
         return Ok(source.clone());
     }

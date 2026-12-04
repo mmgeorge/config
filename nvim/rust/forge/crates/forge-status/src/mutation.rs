@@ -1170,7 +1170,7 @@ impl StatusService {
                 ensure!(raw.whole, "selected hunk analysis expired");
                 None
             };
-            if let Some(selected) = &mut edit
+            if edit.is_some()
                 && let Some(projected) = state.projected.get(&source.observed.change.path)
                 && let Some(pair) =
                     projected
@@ -1183,13 +1183,14 @@ impl StatusService {
                                     new: pair.new,
                                 })
                         })
+                && let Some(selected) = edit.take()
             {
-                *selected = rebase(
+                edit = Some(rebase(
                     selected,
                     &pair.old,
                     &source.observed.change.path,
                     &state.transition,
-                )?;
+                )?);
             }
             let (head, _) = object_state(&source.observed.change);
             let after_exists = if stage {
@@ -1383,7 +1384,7 @@ impl StatusService {
                         .or_insert_with(|| candidate.clone());
                 }
             }
-            apply_prediction(prediction, selected)?;
+            IndexPrediction::from(&mut *prediction).apply(selected)?;
         }
         if let Some(prediction) = scratch {
             state.confirmed = prediction.confirmed;
@@ -2653,7 +2654,7 @@ fn preserve_identity(
         let Ok(selected) = EditSelection::capture(before, &[raw.id], direction) else {
             continue;
         };
-        let Ok(selected) = rebase(&selected, destination, &file.record.path, transition) else {
+        let Ok(selected) = rebase(selected, destination, &file.record.path, transition) else {
             continue;
         };
         if selected.is_empty() {
@@ -2665,7 +2666,7 @@ fn preserve_identity(
         {
             correspondence.insert(raw.id, *next);
             if let Some(target) = previous.hunk.get(&raw.id) {
-                file.hunk.insert(*next, target.clone());
+                Arc::make_mut(&mut file.hunk).insert(*next, target.clone());
                 file.published_targets.push(target.clone());
                 document.hunk.insert(
                     target.clone(),
@@ -2719,11 +2720,11 @@ fn reset_body(document: &mut StatusDocument, file: &mut FileTarget) -> Result<()
     file.body = None;
     file.source_view = None;
     file.source_statistics = None;
-    file.hunk.clear();
+    file.hunk = Arc::default();
     file.published_targets.clear();
     file.group.clear();
     file.source_row.clear();
-    file.changed_row.clear();
+    file.changed_row = Arc::default();
     file.projection = crate::document::SourceProjection::Deferred;
     file.notice_delivered = false;
     file.context_requested = false;
@@ -2759,7 +2760,16 @@ fn rejected(
 }
 
 fn replay_pending(state: &mut WorktreeJournal, pending: &mut PendingMutation) -> Result<()> {
-    let mut prediction = prediction_copy(state);
+    // Replay against committed sources and stage only the predictions that can change.
+    let mut projected = state.projected.clone();
+    let mut transition = state.transition.clone();
+    let mut prediction = IndexPrediction {
+        confirmed: &state.confirmed,
+        head_source: &state.head_source,
+        worktree_source: &state.worktree_source,
+        projected: &mut projected,
+        transition: &mut transition,
+    };
     let mut retained = Vec::new();
     let hash = state
         .repository
@@ -2780,37 +2790,36 @@ fn replay_pending(state: &mut WorktreeJournal, pending: &mut PendingMutation) ->
             target.observed.worktree = stamp;
             target.observed.change.staged_stats = staged_stats;
             target.observed.change.unstaged_stats = unstaged_stats;
-            if let Some(selection) = &target.edit {
+            if let Some(selection) = target.edit.take() {
                 let destination = prediction
                     .projected
                     .get(&path)
                     .and_then(|projected| match &projected.index {
-                        IndexSource::Captured(source) => Some(source.clone()),
-                        IndexSource::Head => projected.head.clone(),
-                        IndexSource::Worktree => projected.worktree.clone(),
+                        IndexSource::Captured(source) => Some(source),
+                        IndexSource::Head => projected.head.as_ref(),
+                        IndexSource::Worktree => projected.worktree.as_ref(),
                     })
-                    .or_else(|| prediction.confirmed_source.get(&path).cloned())
-                    .or_else(|| {
+                    .or_else(|| state.confirmed_source.get(&path));
+                let selection = if let Some(destination) = destination {
+                    rebase(selection, destination, &path, prediction.transition)?
+                } else {
+                    ensure!(
                         source_matches(
                             selection.before(),
                             &object_state(&target.observed.change).1,
                             hash,
-                        )
-                        .then(|| selection.before().clone())
-                    })
-                    .context("queued edit cannot reuse externally changed index content")?;
-                target.edit = Some(rebase(
-                    selection,
-                    &destination,
-                    &path,
-                    &prediction.transition,
-                )?);
-                if target.edit.as_ref().is_some_and(EditSelection::is_empty) {
+                        ),
+                        "queued edit cannot reuse externally changed index content"
+                    );
+                    selection
+                };
+                if selection.is_empty() {
                     return Ok(false);
                 }
+                target.edit = Some(selection);
             }
             write_action(std::slice::from_ref(&target))?;
-            apply_prediction(&mut prediction, &target)?;
+            prediction.apply(&target)?;
             Ok(true)
         })();
         match result {
@@ -2833,6 +2842,7 @@ fn replay_pending(state: &mut WorktreeJournal, pending: &mut PendingMutation) ->
     if pending.target.is_empty() {
         return Ok(());
     }
+    // Publish the staged predictions only after the queued intent accepts its new sources.
     let intent = pending
         .intent
         .as_mut()
@@ -2846,18 +2856,21 @@ fn replay_pending(state: &mut WorktreeJournal, pending: &mut PendingMutation) ->
             .map(|target| target.observed.clone())
             .collect::<Vec<_>>(),
     )?;
-    state.projected = prediction.projected;
-    state.transition = prediction.transition;
+    state.projected = projected;
+    state.transition = transition;
     Ok(())
 }
 
 fn rebase(
-    selection: &EditSelection,
+    selection: EditSelection,
     destination: &SourceVersion,
     path: &RepositoryPath,
     transition: &VecDeque<(RepositoryPath, AppliedEdit)>,
 ) -> Result<EditSelection> {
-    let mut pending = VecDeque::from([selection.clone()]);
+    if selection.before().identity() == destination.identity() {
+        return Ok(selection);
+    }
+    let mut pending = VecDeque::from([selection]);
     let mut visited = HashSet::new();
     while let Some(selection) = pending.pop_front() {
         if selection.before().identity() == destination.identity() {
@@ -2952,81 +2965,102 @@ fn write_action(target: &[MutationTarget]) -> Result<GitWriteAction> {
     })
 }
 
-fn apply_prediction(state: &mut WorktreeJournal, target: &MutationTarget) -> Result<()> {
-    let path = target.observed.change.path.clone();
-    let original = state
-        .confirmed
-        .get(&path)
-        .unwrap_or(&target.observed)
-        .clone();
-    let mut original = original;
-    original.change.staged_stats = target.observed.change.staged_stats;
-    original.change.unstaged_stats = target.observed.change.unstaged_stats;
-    let (head_state, index_state) = object_state(&original.change);
-    let previous = state.projected.get(&path);
-    let mut projection = ProjectedIndex {
-        original,
-        index: if target.stage {
-            IndexSource::Worktree
-        } else {
-            IndexSource::Head
-        },
-        mode: if target.stage {
-            target.observed.change.worktree_mode.unwrap_or({
-                if matches!(
-                    target.observed.change.state,
-                    PathState::Untracked | PathState::Ignored
-                ) {
-                    0o100644
-                } else {
-                    0
-                }
-            })
-        } else {
-            head_state.mode
-        },
-        worktree: previous
-            .and_then(|previous| previous.worktree.clone())
-            .or_else(|| state.worktree_source.get(&path).cloned()),
-        head: previous
-            .and_then(|previous| previous.head.clone())
-            .or_else(|| state.head_source.get(&path).cloned())
-            .or_else(|| (head_state.mode == 0).then(empty)),
-    };
-    if let Some(source) = &target.source {
-        if target.section == StatusSection::Staged {
-            projection.head = Some(source.old.clone());
-            if projection.worktree.is_none()
-                && target.observed.change.unstaged == ChangeKind::Unchanged
-            {
-                projection.worktree = Some(source.new.clone());
-            }
-        } else {
-            projection.worktree = Some(source.new.clone());
-            if projection.head.is_none() && head_state == index_state {
-                projection.head = Some(source.old.clone());
-            }
+struct IndexPrediction<'journal> {
+    confirmed: &'journal HashMap<RepositoryPath, ObservedPath>,
+    head_source: &'journal HashMap<RepositoryPath, SourceVersion>,
+    worktree_source: &'journal HashMap<RepositoryPath, SourceVersion>,
+    projected: &'journal mut HashMap<RepositoryPath, Arc<ProjectedIndex>>,
+    transition: &'journal mut VecDeque<(RepositoryPath, AppliedEdit)>,
+}
+
+impl<'journal> From<&'journal mut WorktreeJournal> for IndexPrediction<'journal> {
+    fn from(journal: &'journal mut WorktreeJournal) -> Self {
+        Self {
+            confirmed: &journal.confirmed,
+            head_source: &journal.head_source,
+            worktree_source: &journal.worktree_source,
+            projected: &mut journal.projected,
+            transition: &mut journal.transition,
         }
     }
-    if let Some(edit) = &target.edit {
-        let applied = edit.apply()?;
-        projection.index = IndexSource::Captured(applied.after().clone());
-        projection.mode = if !target.after_exists {
-            0
-        } else if index_state.mode != 0 {
-            index_state.mode
-        } else if target.stage {
-            target.observed.change.worktree_mode.unwrap_or(0o100644)
-        } else {
-            head_state.mode
+}
+
+impl IndexPrediction<'_> {
+    fn apply(&mut self, target: &MutationTarget) -> Result<()> {
+        let path = target.observed.change.path.clone();
+        let mut original = self
+            .confirmed
+            .get(&path)
+            .unwrap_or(&target.observed)
+            .clone();
+        original.change.staged_stats = target.observed.change.staged_stats;
+        original.change.unstaged_stats = target.observed.change.unstaged_stats;
+        let (head_state, index_state) = object_state(&original.change);
+        let previous = self.projected.get(&path);
+        let mut projection = ProjectedIndex {
+            original,
+            index: if target.stage {
+                IndexSource::Worktree
+            } else {
+                IndexSource::Head
+            },
+            mode: if target.stage {
+                target.observed.change.worktree_mode.unwrap_or({
+                    if matches!(
+                        target.observed.change.state,
+                        PathState::Untracked | PathState::Ignored
+                    ) {
+                        0o100644
+                    } else {
+                        0
+                    }
+                })
+            } else {
+                head_state.mode
+            },
+            worktree: previous
+                .and_then(|previous| previous.worktree.clone())
+                .or_else(|| self.worktree_source.get(&path).cloned()),
+            head: previous
+                .and_then(|previous| previous.head.clone())
+                .or_else(|| self.head_source.get(&path).cloned())
+                .or_else(|| (head_state.mode == 0).then(empty)),
         };
-        state.transition.push_back((path.clone(), applied));
-        while state.transition.len() > 128 {
-            state.transition.pop_front();
+        if let Some(source) = &target.source {
+            if target.section == StatusSection::Staged {
+                projection.head = Some(source.old.clone());
+                if projection.worktree.is_none()
+                    && target.observed.change.unstaged == ChangeKind::Unchanged
+                {
+                    projection.worktree = Some(source.new.clone());
+                }
+            } else {
+                projection.worktree = Some(source.new.clone());
+                if projection.head.is_none() && head_state == index_state {
+                    projection.head = Some(source.old.clone());
+                }
+            }
         }
+        if let Some(edit) = &target.edit {
+            let applied = edit.apply()?;
+            projection.index = IndexSource::Captured(applied.after().clone());
+            projection.mode = if !target.after_exists {
+                0
+            } else if index_state.mode != 0 {
+                index_state.mode
+            } else if target.stage {
+                target.observed.change.worktree_mode.unwrap_or(0o100644)
+            } else {
+                head_state.mode
+            };
+            self.transition.push_back((path.clone(), applied));
+            while self.transition.len() > 128 {
+                self.transition.pop_front();
+            }
+        }
+        self.projected.insert(path, Arc::new(projection));
+        Ok(())
     }
-    state.projected.insert(path, Arc::new(projection));
-    Ok(())
 }
 
 #[cfg(test)]

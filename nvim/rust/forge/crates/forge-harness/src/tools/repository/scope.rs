@@ -230,7 +230,7 @@ impl RepositoryToolScope {
         Ok(paths)
     }
 
-    pub(crate) async fn invoke(&self, name: &str, arguments: Value) -> Result<String> {
+    pub(crate) async fn invoke(&self, name: &str, arguments: impl std::borrow::Borrow<Value>) -> Result<String> {
         self.check()?;
         ensure!(
             matches!(
@@ -262,7 +262,7 @@ impl RepositoryToolScope {
                 == PermissionDecision::Allow,
             "active policy does not authorize repository inspection"
         );
-        let input: Inspection = serde_json::from_value(arguments)?;
+        let input = Inspection::deserialize(arguments.borrow())?;
         let selected_path = input
             .path_hex
             .as_deref()

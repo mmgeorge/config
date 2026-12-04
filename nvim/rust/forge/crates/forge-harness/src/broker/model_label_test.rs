@@ -29,7 +29,7 @@ fn preference_retains_selected_model_label() {
     ];
     let mut session = crate::storage::test::session("labeled", "workspace");
     session.select_model("opus".into(), catalog_model_label(&catalog, "opus"));
-    let preference = preference_for_session(&session, None);
+    let preference = preference_for_session(&session, None, true);
     assert_eq!(
         preference.model_setting["opus"].label.as_deref(),
         Some("Opus 5.5")
@@ -37,7 +37,7 @@ fn preference_retains_selected_model_label() {
 
     let mut unlabeled = crate::storage::test::session("unlabeled", "workspace");
     unlabeled.select_model("opus".into(), None);
-    let retained = preference_for_session(&unlabeled, Some(preference));
+    let retained = preference_for_session(&unlabeled, Some(preference), true);
     assert_eq!(
         retained.model_setting["opus"].label.as_deref(),
         Some("Opus 5.5")
@@ -49,4 +49,11 @@ fn preference_retains_selected_model_label() {
         catalog_model_label(&catalog, "default").as_deref(),
         Some("Default (recommended)")
     );
+
+    unlabeled.select_model("default".into(), catalog_model_label(&catalog, "default"));
+    let retained_model = retained.model.as_ptr();
+    let preserved = preference_for_session(&unlabeled, Some(retained), false);
+    assert_eq!(preserved.model, "opus");
+    assert_eq!(preserved.model.as_ptr(), retained_model);
+    assert_eq!(preserved.model_setting.len(), 1);
 }

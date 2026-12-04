@@ -624,7 +624,7 @@ impl BrokerObserver {
             status = status.paused();
         }
         if let Some(execution) = goal_execution.as_ref() {
-            HarnessBroker::execution_status(&mut status, execution);
+            status.apply_execution(execution);
         }
         let compaction_started_at = if opening.is_some() {
             store.latest_session_compaction_start(&source_session.id)?

@@ -1,4 +1,4 @@
-use super::{CheckRun, CommandCheck};
+use super::{CheckRun, CommandCheck, PreparedCheckRun, model::{CheckCommand, CheckRunContext}};
 use crate::checkpoint::CheckpointRecord;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -10,24 +10,49 @@ pub struct CheckEvidence {
     pub source_identity: String,
 }
 
-struct PreparedCheck<'run> {
-    run: &'run CheckRun,
-    command: &'run CommandCheck,
-    context: &'run super::model::CheckRunContext,
-    selected: &'run super::model::CheckCommand,
+/// Borrow the execution inputs used to identify check evidence.
+pub(super) struct CheckInputs<'run> {
+    command: &'run str,
+    context: &'run CheckRunContext,
+    selected: &'run CheckCommand,
     definition: &'run super::CheckDefinition,
+    shell: crate::session::CheckShell,
+    environment_digest: &'run str,
 }
 
-impl<'run> PreparedCheck<'run> {
-    fn new(run: &'run CheckRun, command: &'run CommandCheck) -> Result<Self> {
-        let context = run
-            .context
-            .as_ref()
-            .context("legacy check run has no execution context")?;
-        let selected = command
-            .context
-            .as_ref()
-            .context("legacy command has no execution context")?;
+impl<'run> CheckInputs<'run> {
+    /// Borrow a retained command's original execution inputs.
+    pub(super) fn retained(run: &'run CheckRun, command: &'run CommandCheck) -> Result<Self> {
+        Self::new(
+            run.context.as_ref().context("legacy check run has no execution context")?,
+            command.context.as_ref().context("legacy command has no execution context")?,
+            &command.command,
+            run.shell,
+            &run.environment_digest,
+        )
+    }
+
+    /// Borrow the inputs of an admitted command.
+    pub(super) fn admitted(
+        run: &'run PreparedCheckRun,
+        command: &'run CommandCheck<CheckCommand>,
+    ) -> Result<Self> {
+        Self::new(
+            &run.context,
+            &command.context,
+            &command.command,
+            run.shell,
+            &run.environment_digest,
+        )
+    }
+
+    fn new(
+        context: &'run CheckRunContext,
+        selected: &'run CheckCommand,
+        command: &'run str,
+        shell: crate::session::CheckShell,
+        environment_digest: &'run str,
+    ) -> Result<Self> {
         let definition = context
             .snapshot
             .config
@@ -36,16 +61,17 @@ impl<'run> PreparedCheck<'run> {
             .find(|definition| definition.id == selected.definition_id)
             .context("check evidence has no captured definition")?;
         Ok(Self {
-            run,
             command,
             context,
             selected,
             definition,
+            shell,
+            environment_digest,
         })
     }
 
     /// Preserve command reuse while adapters await a complete dependency identity.
-    fn reusable(&self) -> bool {
+    pub(super) fn reusable(&self) -> bool {
         match &self.definition.runner {
             super::CheckRunner::Command(_) => true,
             // Script argv does not identify tools launched from inside the script.
@@ -57,11 +83,12 @@ impl<'run> PreparedCheck<'run> {
         }
     }
 
-    fn signature(&self) -> Result<String> {
+    /// Hash the captured definition, invocation, and execution environment.
+    pub(super) fn signature(&self) -> Result<String> {
         Ok(crate::plan::digest(&serde_json::to_vec(&(
             self.definition,
             &self.context.snapshot.helper_digest,
-            &self.command.command,
+            self.command,
             self.selected.purpose,
             &self.selected.directory,
             &self.selected.selection,
@@ -69,53 +96,37 @@ impl<'run> PreparedCheck<'run> {
                 .invocation
                 .as_ref()
                 .map(|invocation| &invocation.inputs),
-            self.run.shell,
-            &self.run.environment_digest,
+            self.shell,
+            self.environment_digest,
         ))?))
     }
 }
 
 impl CheckEvidence {
+    /// Capture source and invocation evidence for the admitted check.
     pub(super) fn capture(
         objects: &crate::storage::objects::ObjectStore,
-        run: &CheckRun,
-        command: &CommandCheck,
+        inputs: &CheckInputs<'_>,
         before: CheckpointRecord,
         after: &CheckpointRecord,
-    ) -> Result<Option<Self>> {
-        let prepared = PreparedCheck::new(run, command)?;
-        let preparation = prepared.selected.purpose == super::CheckPurpose::Prepare;
+    ) -> Result<Self> {
+        let preparation = inputs.selected.purpose == super::CheckPurpose::Prepare;
         let checkpoint = if preparation { after.clone() } else { before };
         let source_identity = checkpoint.check_identity(objects, None, &[])?;
-        Ok(Some(Self {
+        Ok(Self {
             checkpoint,
-            signature: prepared.signature()?,
+            signature: inputs.signature()?,
             source_identity,
-        }))
-    }
-
-    pub(super) fn covers(
-        &self,
-        run: &CheckRun,
-        current: &CommandCheck,
-        checkpoint: &CheckpointRecord,
-    ) -> Result<bool> {
-        let prepared = PreparedCheck::new(run, current)?;
-        Ok(prepared.reusable() && self.matches_inputs(run, current, checkpoint)?)
+        })
     }
 
     /// Match the captured inputs for cancellation suppression, independently of result reuse.
     pub(super) fn matches_inputs(
         &self,
-        run: &CheckRun,
-        current: &CommandCheck,
+        signature: &str,
         checkpoint: &CheckpointRecord,
     ) -> Result<bool> {
-        Ok(self.signature == signature(run, current)?
+        Ok(self.signature == signature
             && self.checkpoint.changed_paths(checkpoint)?.is_empty())
     }
-}
-
-pub(super) fn signature(run: &CheckRun, command: &CommandCheck) -> Result<String> {
-    PreparedCheck::new(run, command)?.signature()
 }

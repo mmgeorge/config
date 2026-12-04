@@ -25,6 +25,67 @@ use super::*;
 use crate::provider::{ProviderCatalogRequest, TextGeneration};
 use bootstrap::{initialize, service};
 
+/// Forward a normalized batch through admission and replay the same owner result.
+#[tokio::test]
+async fn prepared_question_batch_keeps_the_original_owner_receipt() -> Result<()> {
+    use crate::question::{QuestionDraft, QuestionOrigin, QuestionRequirement};
+
+    let fixture = tempfile::tempdir()?;
+    let service = service();
+    let opened = service.open_session(1, initialize(&fixture, "mock")).await?;
+    let session_id = opened.result().context("session result missing")?["session"]["id"]
+        .as_str()
+        .context("session id missing")?;
+    let controller = service.registry().await?.resolve(session_id).await?;
+    let questions = controller.questions.ask(
+        "opened-questions",
+        "exchange",
+        QuestionOrigin::Discussion(None),
+        ["First", "Second"]
+            .into_iter()
+            .map(|header| QuestionDraft {
+                header: header.into(),
+                question: format!("Question {header}"),
+                requirement: QuestionRequirement::Optional,
+                options: Vec::new(),
+            })
+            .collect(),
+    )?;
+    let params = json!({
+        "operation_id": "dismiss-questions",
+        "answers": questions.iter().map(|id| {
+            json!({"question_id": id, "revision": 1, "action": {"kind": "dismiss"}})
+        }).collect::<Vec<_>>(),
+    });
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    let mut response = None;
+    for id in [2, 3] {
+        let mut request = Request {
+            id,
+            method: "session.question.answer_batch".into(),
+            params: params.clone(),
+        };
+        let prepared = service.normalize_request(Some(session_id), &mut request).await?;
+        assert!(prepared.is_some());
+        assert_eq!(request.method, "session.question.answer");
+        assert_eq!(request.params["batch"], params);
+        service
+            .dispatch_admitted(Some(session_id.into()), request, &sink, None, prepared)
+            .await?;
+        let received = response_for(&mut output, id).await?;
+        let snapshot = &received["result"];
+        assert_eq!(snapshot["questions"][0]["resolution"]["kind"], "dismissed", "{received}");
+        assert_eq!(snapshot["questions"][1]["resolution"]["kind"], "dismissed", "{received}");
+        if let Some(original) = &response {
+            assert_eq!(snapshot, original);
+        } else {
+            response = Some(snapshot.clone());
+        }
+    }
+    service.shutdown(Duration::from_secs(5)).await?;
+    Ok(())
+}
+
 /// Delete only the named check at the revision the editor confirmed.
 #[tokio::test]
 async fn check_deletion_preserves_other_definitions_and_rejects_stale_requests() -> Result<()> {

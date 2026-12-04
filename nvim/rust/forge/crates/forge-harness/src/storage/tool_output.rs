@@ -2137,7 +2137,7 @@ mod tests {
             &mut exchange,
             &message,
             ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                text: "initial".into(),
+                text: "initial".to_owned().into(),
                 classification: MessageClassification::Unclassified,
             })),
             32,

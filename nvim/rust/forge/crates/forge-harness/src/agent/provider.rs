@@ -79,7 +79,7 @@ impl AgentProviderFactory {
             .capability
             .resolve_access(request.access);
         let provider = self.build(provider)?;
-        let capability = provider.descriptor().capability;
+        let capability = provider.descriptor().capability.clone();
         let model = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             provider.model_list(forge_provider_api::QueryContext::Workspace(
@@ -258,7 +258,7 @@ impl AgentProviderFactory {
                 .transpose()?,
             submission: None,
             acknowledged_child_reports: Vec::new(),
-            recovered_input: Vec::new(),
+            recovered_input: Default::default(),
             control_context: None,
             child_agent: Some(forge_provider_api::forge::ChildAgent {
                 path: agent.task_path.clone(),

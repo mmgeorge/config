@@ -1,6 +1,7 @@
 //! Output admission bounds encoded storage before serialization starts.
 
 use std::io::{self, Write};
+use std::num::NonZeroU64;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -117,7 +118,19 @@ impl MessageSender {
     pub fn try_send_event(&self, event: &SessionEvent) -> io::Result<()> {
         crate::contract::validate("session", &event.event, &event.payload)
             .map_err(io::Error::other)?;
-        self.try_admit(Message::Event(event.clone()), false, false)
+        self.try_admit(event, false, false)
+    }
+
+    /// Offer a retained event with its durable sequence while borrowing the producer payload.
+    /// Saturation or an oversized frame leaves the event available to the outbox drain.
+    pub fn try_send_publication(
+        &self,
+        event: &SessionEvent,
+        sequence: NonZeroU64,
+    ) -> io::Result<()> {
+        crate::contract::validate("session", &event.event, &event.payload)
+            .map_err(io::Error::other)?;
+        self.try_admit(event.publication(sequence), false, false)
     }
 
     /// Records a response before transport can fail, without changing event delivery.
@@ -591,9 +604,64 @@ impl Write for LimitedWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     use std::cell::Cell;
     use std::future::{Future, poll_fn};
     use std::task::Poll;
+
+    /// Check the borrowed offer against the owned stamp used for full delivery.
+    #[test]
+    fn borrowed_publication_preserves_the_source_and_releases_an_oversized_offer() {
+        let (sender, mut receiver) = channel();
+        let sequence = NonZeroU64::new(42).unwrap();
+        let event = SessionEvent {
+            session_id: "session".into(),
+            event: "exchange_updated".into(),
+            payload: json!({"body":{"text":"reference"}, "_publication":{"sequence":17}}),
+        };
+        let oversized = SessionEvent {
+            session_id: "session".into(),
+            event: "exchange_updated".into(),
+            payload: json!({"body":"a".repeat(MAX_FRAME_BYTES)}),
+        };
+        assert!(sender.try_send_publication(&oversized, sequence).is_err());
+        assert!(
+            matches!(receiver.try_recv(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+
+        sender.try_send_event(&event).unwrap();
+        let plain = receiver.try_recv().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(plain.bytes()).unwrap(),
+            serde_json::to_value(&event).unwrap(),
+        );
+        drop(plain);
+
+        sender.try_send_publication(&event, sequence).unwrap();
+        let frame = receiver.try_recv().unwrap();
+        assert_eq!(event.payload["_publication"]["sequence"], 17);
+        let mut expected = event;
+        expected.stamp_publication(sequence);
+        let actual: Value = serde_json::from_slice(frame.bytes()).unwrap();
+        assert_eq!(actual["payload"]["_publication"], json!({"sequence":42}));
+        assert_eq!(actual, serde_json::to_value(&expected).unwrap());
+
+        assert!(
+            expected
+                .payload
+                .as_object_mut()
+                .unwrap()
+                .remove("_publication")
+                .is_some()
+        );
+        sender.try_send_publication(&expected, sequence).unwrap();
+        let frame = receiver.try_recv().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(frame.bytes()).unwrap(),
+            actual,
+        );
+        assert!(expected.payload.get("_publication").is_none());
+    }
 
     /// Encode nothing while waiting for capacity and publish the bytes of the first successful encoding.
     #[tokio::test]

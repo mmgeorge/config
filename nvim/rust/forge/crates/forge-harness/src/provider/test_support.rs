@@ -107,6 +107,7 @@ pub(crate) fn message(
     if text.is_empty() {
         return Vec::new();
     }
+    let text = Arc::new(text);
     use forge_provider_api::message::{
         AgentMessageRole, AgentMessageStart, ItemCompletion, ItemEvent, ItemStart,
         MessageCompletion, MessageOutcome, ReasoningStart,
@@ -115,19 +116,19 @@ pub(crate) fn message(
         forge_provider_api::ItemId::new(id.into()).expect("fixture item identity is nonempty");
     let start = match role {
         Some(TestMessageContent::Reasoning(kind)) => ItemStart::Reasoning(ReasoningStart {
-            text: text.clone(),
+            text: text.as_ref().clone(),
             kind,
         }),
         Some(TestMessageContent::Commentary) => ItemStart::AgentMessage(AgentMessageStart {
-            text: text.clone(),
+            text: Arc::clone(&text),
             classification: MessageClassification::Known(AgentMessageRole::Commentary),
         }),
         Some(TestMessageContent::Response) => ItemStart::AgentMessage(AgentMessageStart {
-            text: text.clone(),
+            text: Arc::clone(&text),
             classification: MessageClassification::Known(AgentMessageRole::Response),
         }),
         None => ItemStart::AgentMessage(AgentMessageStart {
-            text: text.clone(),
+            text: Arc::clone(&text),
             classification: MessageClassification::Unclassified,
         }),
     };

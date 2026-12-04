@@ -460,7 +460,7 @@ mod tests {
             &scope,
             &event(ItemEvent::Started(ItemStart::AgentMessage(
                 AgentMessageStart {
-                    text: "é".into(),
+                    text: "é".to_owned().into(),
                     classification: MessageClassification::Unclassified,
                 },
             ))),
@@ -523,7 +523,7 @@ mod tests {
             &event(ItemEvent::Completed(
                 forge_provider_api::ItemCompletion::AgentMessage(
                     forge_provider_api::MessageCompletion {
-                        text: String::new(),
+                        text: String::new().into(),
                         outcome: forge_provider_api::MessageOutcome::Completed,
                     },
                 ),
@@ -562,7 +562,7 @@ mod tests {
         let current = ItemId::new("current")?;
         let start = |text: &str| {
             ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                text: text.into(),
+                text: text.to_owned().into(),
                 classification: MessageClassification::Unclassified,
             }))
         };
@@ -635,7 +635,7 @@ mod tests {
             &mut exchange,
             &item,
             ItemEvent::Completed(ItemCompletion::AgentMessage(MessageCompletion {
-                text: "éω".into(),
+                text: "éω".to_owned().into(),
                 outcome: MessageOutcome::Completed,
             })),
             14,
@@ -664,7 +664,7 @@ mod tests {
             &mut exchange,
             &current,
             ItemEvent::Completed(ItemCompletion::AgentMessage(MessageCompletion {
-                text: "current".into(),
+                text: "current".to_owned().into(),
                 outcome: MessageOutcome::Completed,
             })),
             15,

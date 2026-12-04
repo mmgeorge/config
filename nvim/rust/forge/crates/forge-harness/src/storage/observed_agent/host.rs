@@ -2,10 +2,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
-use crate::agent::{
-    ObservedAgentError, ObservedAgentHistory, ObservedAgentKey, ObservedHostEvent,
-    apply_observed_host,
-};
+use crate::agent::{ObservedAgentKey, ObservedHostEvent, apply_observed_host};
 use crate::exchange::{
     ApprovalObservationEdit, CommittedObservedApproval, Exchange, ExchangeMetrics, ExchangeNode,
 };
@@ -15,7 +12,7 @@ use crate::tools::lsp::HostFileChange;
 use super::super::{CommittedReadRows, decode, encode};
 use super::activity::Activity;
 use super::exchange::{self, TurnOwner};
-use super::{ObservedAgentContent, ledger, read_count, source};
+use super::{ObservedAgentContent, ledger, pending, read_count, source};
 
 pub(super) fn append_event(
     connection: &Connection,
@@ -196,42 +193,54 @@ pub(super) fn policy(
     }
 }
 
-/// Commit file evidence only after its optional native tool owner has been admitted.
-pub(super) fn files(
+/// Check the addressed native tool before consuming its callback evidence.
+pub(super) fn admits_file(
     connection: &Connection,
     owner: &TurnOwner,
-    address: &TurnAddress,
-    history: &mut ObservedAgentHistory,
+    effect: &HostFileChange,
+) -> Result<bool> {
+    let Some(item) = &effect.native_item_id else { return Ok(true); };
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM observed_item_record WHERE exchange_id=?1 AND kind='tool' AND item_id=?2)",
+        params![owner.id, item.as_str()], |row| row.get(0),
+    )?)
+}
+
+/// Commit one callback after proving its exchange and optional native tool ownership.
+pub(super) fn file(
+    connection: &Connection,
+    owner: &TurnOwner,
+    effect: &HostFileChange,
 ) -> Result<ObservedAgentContent> {
-    let raw: String = connection.query_row(
-        "SELECT coalesce(payload -> '$.host_file_changes','[]') FROM observed_exchange_record WHERE id=?1",
-        [&owner.id], |row| row.get(0),
+    let (prior_count, position, previous): (usize, Option<usize>, Option<String>) = connection.query_row(
+        "SELECT json_array_length(exchange.payload,'$.host_file_changes'),record.key,record.value
+         FROM observed_exchange_record AS exchange
+         LEFT JOIN json_each(exchange.payload,'$.host_file_changes') AS record
+           ON record.value ->> '$.call_id'=?2
+           AND record.value ->> '$.scope.thread_id'=?3
+           AND record.value ->> '$.scope.exchange_id'=?4
+           AND record.value ->> '$.scope.turn_id'=?5
+         WHERE exchange.id=?1 AND json_type(exchange.payload,'$.host_file_changes')='array'",
+        params![owner.id, effect.call_id.as_str(), effect.scope.thread_id.as_str(),
+            effect.scope.exchange_id.as_str(), effect.scope.turn_id.as_str()],
+        |row| Ok((read_count(row, 0)?, row.get::<_, Option<i64>>(1)?.map(|position|
+            usize::try_from(position).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(1, position))).transpose()?, row.get(2)?)),
     )?;
-    let mut records: Vec<HostFileChange> = decode(&raw)?;
-    let prior_count = records.len();
-    let mut changes = Vec::new();
-    history.flush_file_changes(&address.scope, |effect| {
-        (|| -> Result<bool> {
-            if let Some(item) = &effect.native_item_id {
-                let admitted: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM observed_item_record WHERE exchange_id=?1 AND kind='tool' AND item_id=?2)",
-                    params![owner.id, item.as_str()], |row| row.get(0),
-                )?;
-                if !admitted { return Ok(false); }
-            }
-            if Exchange::stage_host_file_record(&mut records, effect)?.is_some() {
-                changes.push(effect.clone());
-            }
-            Ok(true)
-        })().map_err(ObservedAgentError::Exchange)
-    })?;
-    if changes.is_empty() {
-        return Ok(ObservedAgentContent::Heading);
-    }
+    let path = if let Some(position) = position {
+        let retained: HostFileChange = decode(previous.as_deref().context("missing observed callback")?)?;
+        let mut record = vec![retained];
+        if Exchange::stage_host_file_record(&mut record, effect)?.is_none() {
+            return Ok(ObservedAgentContent::Heading);
+        }
+        format!("$.host_file_changes[{position}]")
+    } else {
+        "$.host_file_changes[#]".to_owned()
+    };
     let changed = connection.execute(
-        "UPDATE observed_exchange_record SET payload=json_set(payload,'$.host_file_changes',json(?3))
-         WHERE id=?1 AND coalesce(payload -> '$.host_file_changes','[]')=?2",
-        params![owner.id, raw, encode(&records)?],
+        "UPDATE observed_exchange_record SET payload=json_set(payload,?3,json(?4))
+         WHERE id=?1 AND json_array_length(payload,'$.host_file_changes')=?2
+           AND json_extract(payload,?3) IS ?5",
+        params![owner.id, i64::try_from(prior_count)?, path, encode(effect)?, previous],
     )?;
     ensure!(
         changed == 1,
@@ -240,7 +249,7 @@ pub(super) fn files(
     Ok(ObservedAgentContent::FileChanges {
         exchange_id: owner.id.clone(),
         prior_count,
-        changes,
+        changes: vec![pending::retained(effect)],
     })
 }
 

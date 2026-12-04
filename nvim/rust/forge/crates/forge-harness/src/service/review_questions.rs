@@ -8,14 +8,16 @@ use crate::plan::review_answer::ReviewAnswerScope;
 use crate::session::state_machine::SessionPhase;
 use crate::timeline::stream::{EntryDetail, TimelineOperation, TimelinePatch};
 
-#[derive(Clone, Default, Eq, PartialEq)]
+#[derive(Default)]
 struct ReviewAnswerActivity {
     exchange: Option<CommentAnswerActivity>,
     reasoning_summary: Option<String>,
 }
 
 impl ReviewAnswerActivity {
-    fn observe(&mut self, patch: &TimelinePatch) {
+    fn observe(&mut self, patch: &TimelinePatch) -> bool {
+        let mut exchange = None;
+        let mut reasoning_summary = None;
         for operation in &patch.operation {
             let (TimelineOperation::Insert { entry, .. }
             | TimelineOperation::Replace { entry, .. }
@@ -29,7 +31,7 @@ impl ReviewAnswerActivity {
                 EntryDetail::Exchange {
                     state, activity, ..
                 } if matches!(state, ExchangeState::Running | ExchangeState::Finalizing) => {
-                    self.exchange = Some(activity.clone());
+                    exchange = Some(activity);
                 }
                 EntryDetail::Status {
                     status,
@@ -41,16 +43,30 @@ impl ReviewAnswerActivity {
                         ..
                     } = status.as_ref()
                     {
-                        self.reasoning_summary = Some(summary.clone());
+                        reasoning_summary = Some(Some(summary.as_str()));
                     }
                 }
                 EntryDetail::Status {
                     status_thoughts: false,
                     ..
-                } => self.reasoning_summary = None,
+                } => reasoning_summary = Some(None),
                 _ => {}
             }
         }
+        let mut changed = false;
+        if let Some(exchange) = exchange
+            && self.exchange.as_ref() != Some(exchange)
+        {
+            self.exchange = Some(exchange.clone());
+            changed = true;
+        }
+        if let Some(reasoning_summary) = reasoning_summary
+            && self.reasoning_summary.as_deref() != reasoning_summary
+        {
+            self.reasoning_summary = reasoning_summary.map(str::to_owned);
+            changed = true;
+        }
+        changed
     }
 }
 pub(super) async fn answer(
@@ -222,9 +238,7 @@ async fn observe_answer(
             } else if let Some(model) = &model
                 && let SessionUpdate::DocumentChanged { patch } = update
             {
-                let previous = activity.clone();
-                activity.observe(&patch);
-                if activity != previous {
+                if activity.observe(&patch) {
                     model.publish(
                         &sink,
                         request_id,
@@ -264,5 +278,50 @@ async fn observe_answer(
         (Err(error), Err(publication)) => {
             Err(error.context(format!("review publication also failed: {publication:#}")))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::state_machine::WorkflowActivity;
+    use crate::timeline::TimelineEntry;
+
+    #[test]
+    fn review_progress_suppresses_a_summary_restored_in_the_same_patch() {
+        let mut activity = ReviewAnswerActivity {
+            exchange: None,
+            reasoning_summary: Some("original".into()),
+        };
+        let status = |summary: &str, status_thoughts| {
+            let entry = TimelineEntry::Status {
+                id: "session:status".into(),
+                created_at_ms: 0,
+                status: SessionPhase::Working {
+                    duration_ms: 0,
+                    started_at_ms: None,
+                    activity: WorkflowActivity::Working,
+                    reasoning_summary: Some(summary.into()),
+                    running_tool: None,
+                    execution: None,
+                },
+                status_thoughts,
+                agents: Vec::new(),
+                checks: None,
+            };
+            TimelineOperation::Replace { index: 0, entry: (&entry).into() }
+        };
+        let patch = |operation| TimelinePatch {
+            session_id: "session".into(),
+            base_revision: 1,
+            revision: 2,
+            operation,
+        };
+        assert!(!activity.observe(&patch(vec![
+            status("intermediate", false),
+            status("original", true),
+        ])));
+        assert!(activity.observe(&patch(vec![status("hidden", false)])));
+        assert_eq!(activity.reasoning_summary, None);
     }
 }

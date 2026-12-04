@@ -58,7 +58,7 @@ impl ExchangeDriver {
                                 crate::exchange::core_log::CoreOutcome::ObservationLost
                             },
                         };
-                        if record_owner_core(&mut self.commands, &record, trace, session_id, step)
+                        if record_owner_core(&mut self.commands, record, trace, session_id, step)
                             .is_err()
                         {
                             self.execution_fail(services);

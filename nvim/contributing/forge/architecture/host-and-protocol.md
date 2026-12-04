@@ -16,6 +16,10 @@ Windows launches an immutable cached copy under `executables/<source>/<identity>
 
 Each host uses the `state/vN/` directory selected by its compiled `storage::state::VERSION` and retains that version's lease while using its files. New hosts can start while older hosts retain their own leased state. Persistent settings and permissions live outside those version directories.
 
+The Harness broker records RPC trace entries from the request ID, method,
+and failure code. The trace path borrows these fields at dispatch and leaves
+parameters, response bodies, and event payloads with their existing owners.
+
 ## Handshake and validation
 
 The client sends `protocol_version` during initialization, and the host requires the exact current `forge_protocol::WIRE_VERSION` before feature initialization. Any other value returns `protocol_mismatch` and exits, because no alternative decoder exists. Rebuilding and restarting is the only recovery. This handshake is separate from `session.initialize`, which lazily constructs Harness.
@@ -53,6 +57,12 @@ Irrecoverable transcript publication failures are classified as `invalid_state`.
 ## Flow control
 
 All host output passes through `forge-protocol::outbound`, which reserves storage before encoding. Ordinary frames are chunked to at most 512 KiB encoded and control records to 4 KiB. Queue admission allows 4096 frames, with 32 records reserved for control traffic and no aggregate byte ceiling. Serialization failure or a closed channel poisons the connection, and the first failure stays the diagnostic for every later sender. Saturation is not a failure: the non-waiting `send` returns `WouldBlock` and leaves the connection open, the waiting senders wait for frame capacity, and `send_progress` discards an advisory progress frame. Request tasks therefore send responses and lossless events through the waiting senders, so an editor that stops draining delays them rather than ending the host.
+
+A nonwaiting session event offer validates the event before reserving an
+ordinary frame and serializes it by reference after admission. A sequenced
+offer writes the durable publication stamp into the outgoing payload while
+borrowing the retained event. Saturation or an oversized frame leaves the
+event available for ordinary outbox delivery, which supports multipart frames.
 
 The request reader cannot wait for output, because it also reads the `host.transport.consumed` acknowledgements that let the writer drain. Failures the reader produces itself, such as undecodable requests, `busy`, and generation admission rejections, use the reserved control lane and queue in order while that lane is full; the reader admits them as capacity returns, and shutdown delivers the remainder before its terminal response. A request whose response cannot be delivered is logged and affects only that request, and a request task that panics is answered with a failure response instead of closing the connection.
 

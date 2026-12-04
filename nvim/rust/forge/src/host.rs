@@ -66,6 +66,8 @@ pub(crate) struct RoutedRequestEnvelope {
     pub(crate) generation_lease: Option<crate::runtime::commit_message::GenerationLease>,
     #[serde(skip)]
     pub(crate) harness_admission: Option<forge_harness::command::ExecutionPermit>,
+    #[serde(skip)]
+    pub(crate) harness_question: Option<forge_harness::service::PreparedQuestionRequest>,
     #[serde(default)]
     pub(crate) session_id: Option<String>,
     #[serde(flatten)]

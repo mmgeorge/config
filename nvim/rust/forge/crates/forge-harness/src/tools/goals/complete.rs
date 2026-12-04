@@ -42,7 +42,7 @@ pub(super) fn record(
     struct Input {
         summary: String,
     }
-    let input: Input = serde_json::from_value(invocation.arguments.clone())?;
+    let input = <Input as serde::Deserialize>::deserialize(invocation.arguments.as_ref())?;
     if let Some(permit) = &invocation.task_permit {
         output.goal_control = Some(crate::goal::GoalControl {
             request_id: format!(

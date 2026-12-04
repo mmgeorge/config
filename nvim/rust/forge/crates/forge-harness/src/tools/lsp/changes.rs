@@ -13,7 +13,7 @@ pub struct HostFileChange {
     pub(crate) call_id: forge_provider_api::control::ToolCallId,
     /// Attach a native item only after a positive adapter correlation exists.
     pub(crate) native_item_id: Option<forge_provider_api::ItemId>,
-    /// Preserve committed file operations without modifying native final snapshots.
+    /// Share the immutable file operations with the completion receipt and committed projection.
     pub(crate) changes: forge_provider_api::ProviderChangeSet,
 }
 
@@ -70,8 +70,16 @@ mod tests {
             ),
             call_id: forge_provider_api::control::ToolCallId::new("rename")?,
             native_item_id: None,
-            changes: Default::default(),
+            changes: forge_provider_api::ProviderChangeSet::from(vec![
+                forge_provider_api::ProviderFileChange {
+                    path: "renamed.txt".into(),
+                    move_path: None,
+                    kind: forge_provider_api::ProviderChangeKind::Update,
+                    diff: "@@ -1 +1 @@\n-before\n+after\n".into(),
+                },
+            ]),
         };
+        let operations = change.changes.clone();
         let slot = crate::provider::CompletionSlot::default();
         slot.publish(crate::provider::ProviderCompletion {
             host_file_changes: vec![change.clone()],
@@ -90,6 +98,7 @@ mod tests {
             .is_err()
         );
         let archived = slot.collected_file_changes();
+        assert!(std::ptr::eq(archived[0].changes.files(), operations.files()));
         archived[0].recorded()?;
         archived[0].recorded()?;
         assert!(

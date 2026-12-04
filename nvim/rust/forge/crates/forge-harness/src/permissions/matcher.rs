@@ -6,6 +6,8 @@ use super::document::{
     CATEGORY_WEBFETCH, PermissionDecision, PermissionDocument,
 };
 use super::shell::CommandShell;
+use forge_provider_api::access::DirectoryOperation;
+use std::borrow::Cow;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
@@ -43,8 +45,8 @@ pub struct PendingCommand {
     pub source_range: Range<usize>,
 }
 
-struct TargetEvaluation {
-    target: PermissionTarget,
+struct TargetEvaluation<'target> {
+    target: Cow<'target, PermissionTarget>,
     decision: PermissionDecision,
     matched_pattern: Option<String>,
     command: Option<PendingCommand>,
@@ -127,7 +129,7 @@ fn path_pattern_score(pattern: &str, target: &str, workspace: &Path) -> Option<u
     path_starts_with(&target, &root).then_some(score)
 }
 
-fn combine_decision(result_list: &[TargetEvaluation]) -> PermissionDecision {
+fn combine_decision(result_list: &[TargetEvaluation<'_>]) -> PermissionDecision {
     if result_list
         .iter()
         .any(|result| result.decision == PermissionDecision::Deny)
@@ -157,10 +159,11 @@ impl CompiledPermissionDocument {
 
     fn best_rule(
         &self,
+        workspace: &Path,
         category: &str,
         target: &str,
         invocation: Option<&CommandInvocation>,
-    ) -> (PermissionDecision, Option<String>) {
+    ) -> (PermissionDecision, Option<&str>) {
         self.document
             .permission
             .get(category)
@@ -170,11 +173,11 @@ impl CompiledPermissionDocument {
                 let score = if let Some(invocation) = invocation {
                     command_pattern_score(pattern, invocation)
                 } else if matches!(category, CATEGORY_READ | CATEGORY_EDIT) {
-                    path_pattern_score(pattern, target, &self.workspace)
+                    path_pattern_score(pattern, target, workspace)
                 } else {
                     qualified_pattern_score(pattern, target)
                 }?;
-                Some((*decision, pattern.clone(), score))
+                Some((*decision, pattern.as_str(), score))
             })
             .max_by_key(|(decision, pattern, score)| {
                 let explicit_deny = invocation.is_some() && *decision == PermissionDecision::Deny;
@@ -182,16 +185,30 @@ impl CompiledPermissionDocument {
                 (*score, explicit_deny, exact)
             })
             .map_or((PermissionDecision::Ask, None), |(decision, pattern, _)| {
-                (decision, Some(format!("{category}:{pattern}")))
+                (decision, Some(pattern))
             })
     }
 
-    fn evaluate_command(
+    /// Match one reported file path under the execution workspace's saved rules.
+    pub(super) fn file_rule(
+        &self,
+        workspace: &Path,
+        operation: DirectoryOperation,
+        path: &str,
+    ) -> (PermissionDecision, Option<&str>) {
+        let category = match operation {
+            DirectoryOperation::Read => CATEGORY_READ,
+            DirectoryOperation::Write => CATEGORY_EDIT,
+        };
+        self.best_rule(workspace, category, path, None)
+    }
+
+    fn evaluate_command<'target>(
         &self,
         command: &str,
         shell: Option<CommandShell>,
         allow_tui_test: bool,
-    ) -> Result<Vec<TargetEvaluation>, CommandAnalysisError> {
+    ) -> Result<Vec<TargetEvaluation<'target>>, CommandAnalysisError> {
         let CommandNormalization {
             invocation_list,
             failure,
@@ -215,7 +232,7 @@ impl CompiledPermissionDocument {
                         (PermissionDecision::Deny, None)
                     } else {
                         let (decision, pattern) =
-                            self.best_rule(CATEGORY_BASH, command, Some(invocation));
+                            self.best_rule(&self.workspace, CATEGORY_BASH, command, Some(invocation));
                         (
                             if decision != PermissionDecision::Deny
                                 && (invocation.structural
@@ -230,12 +247,12 @@ impl CompiledPermissionDocument {
                         )
                     };
                 TargetEvaluation {
-                    target: PermissionTarget::Command {
+                    target: Cow::Owned(PermissionTarget::Command {
                         command: invocation.source.clone(),
                         shell: Some(invocation.shell),
-                    },
+                    }),
                     decision,
-                    matched_pattern,
+                    matched_pattern: matched_pattern.map(|pattern| format!("{CATEGORY_BASH}:{pattern}")),
                     command: (decision == PermissionDecision::Ask).then(|| PendingCommand {
                         target: PermissionTarget::Command {
                             command: invocation.source.clone(),
@@ -264,64 +281,76 @@ impl CompiledPermissionDocument {
         request: &PermissionRequest,
         allow_tui_test: bool,
     ) -> Result<PermissionEvaluation, CommandAnalysisError> {
+        self.evaluate_targets(&self.workspace, &request.target_list, allow_tui_test)
+    }
+
+    /// Evaluate borrowed targets with saved rules interpreted from this execution workspace.
+    pub(super) fn evaluate_targets(
+        &self,
+        workspace: &Path,
+        targets: &[PermissionTarget],
+        allow_tui_test: bool,
+    ) -> Result<PermissionEvaluation, CommandAnalysisError> {
         let mut result_list = Vec::new();
-        for target in &request.target_list {
-            let (decision, matched_pattern) = match target {
-                PermissionTarget::Unknown => (PermissionDecision::Deny, None),
-                PermissionTarget::UnknownFile { .. } => (PermissionDecision::Ask, None),
+        for target in targets {
+            let rule = match target {
+                PermissionTarget::Unknown | PermissionTarget::UnknownFile { .. } => None,
                 PermissionTarget::Command { command, shell } => {
                     result_list.extend(self.evaluate_command(command, *shell, allow_tui_test)?);
                     continue;
                 }
-                PermissionTarget::Read { path } => self.best_rule(CATEGORY_READ, path, None),
-                PermissionTarget::Write { path } => self.best_rule(CATEGORY_EDIT, path, None),
-                PermissionTarget::Network { target } => {
-                    self.best_rule(CATEGORY_WEBFETCH, target, None)
-                }
-                PermissionTarget::Mcp { target } => self.best_rule(CATEGORY_MCP, target, None),
-                PermissionTarget::Elevate { target } => {
-                    self.best_rule(CATEGORY_ELEVATE, target, None)
-                }
-                PermissionTarget::Tool { target } => self.best_rule(CATEGORY_TOOL, target, None),
-                PermissionTarget::HostTool { name } => {
-                    let (decision, pattern) = self.best_rule(CATEGORY_TOOL, name, None);
-                    (
-                        if pattern.is_none() {
-                            PermissionDecision::Allow
-                        } else {
-                            decision
-                        },
-                        pattern,
-                    )
+                PermissionTarget::Read { path } => Some((CATEGORY_READ, path)),
+                PermissionTarget::Write { path } => Some((CATEGORY_EDIT, path)),
+                PermissionTarget::Network { target } => Some((CATEGORY_WEBFETCH, target)),
+                PermissionTarget::Mcp { target } => Some((CATEGORY_MCP, target)),
+                PermissionTarget::Elevate { target } => Some((CATEGORY_ELEVATE, target)),
+                PermissionTarget::Tool { target } | PermissionTarget::HostTool { name: target } => {
+                    Some((CATEGORY_TOOL, target))
                 }
             };
+            let (decision, matched_pattern) = if let Some((category, value)) = rule {
+                let (decision, pattern) = self.best_rule(workspace, category, value, None);
+                let decision = if matches!(target, PermissionTarget::HostTool { .. })
+                    && pattern.is_none()
+                {
+                    PermissionDecision::Allow
+                } else {
+                    decision
+                };
+                (decision, pattern.map(|pattern| format!("{category}:{pattern}")))
+            } else {
+                let decision = if matches!(target, PermissionTarget::Unknown) {
+                    PermissionDecision::Deny
+                } else {
+                    PermissionDecision::Ask
+                };
+                (decision, None)
+            };
             result_list.push(TargetEvaluation {
-                target: target.clone(),
+                target: Cow::Borrowed(target),
                 decision,
                 matched_pattern,
                 command: None,
             });
         }
+        let decision = combine_decision(&result_list);
         let mut pending_target_list = Vec::new();
-        for result in &result_list {
-            if result.decision == PermissionDecision::Ask
-                && !pending_target_list.contains(&result.target)
-            {
-                pending_target_list.push(result.target.clone());
+        let mut pending_command_list = Vec::new();
+        let mut matched_pattern_list = Vec::new();
+        for result in result_list {
+            if result.decision == PermissionDecision::Ask {
+                if !pending_target_list.contains(result.target.as_ref()) {
+                    pending_target_list.push(result.target.into_owned());
+                }
+                pending_command_list.extend(result.command);
             }
+            matched_pattern_list.extend(result.matched_pattern);
         }
         Ok(PermissionEvaluation {
-            decision: combine_decision(&result_list),
+            decision,
             pending_target_list,
-            pending_command_list: result_list
-                .iter()
-                .filter(|result| result.decision == PermissionDecision::Ask)
-                .filter_map(|result| result.command.clone())
-                .collect(),
-            matched_pattern_list: result_list
-                .into_iter()
-                .filter_map(|result| result.matched_pattern)
-                .collect(),
+            pending_command_list,
+            matched_pattern_list,
         })
     }
 }

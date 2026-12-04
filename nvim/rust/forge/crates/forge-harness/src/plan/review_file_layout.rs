@@ -10,6 +10,15 @@ pub(super) struct ReviewFile {
     pub proposed: String,
 }
 
+/// Borrow both names of a file while ordering it by dependencies.
+#[derive(Clone, Copy)]
+pub(super) struct ReviewFileRef<'path> {
+    pub(super) baseline: &'path str,
+    pub(super) proposed: &'path str,
+}
+
+type SourceText<'source> = BTreeMap<&'source str, &'source str>;
+
 #[derive(Clone, Debug)]
 struct Package {
     manifest: String,
@@ -46,42 +55,85 @@ pub(super) fn order(
     design: &DeclarationDesign,
     included: &HashSet<String>,
 ) -> anyhow::Result<Vec<ReviewFile>> {
-    let mut source = design.parsed()?.proposed.clone();
+    let mut source = design
+        .parsed()?
+        .proposed
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect::<SourceText<'_>>();
     for (path, file) in &design.baseline {
         if design.moved.contains_key(path) {
             continue;
         }
-        source
-            .entry(path.clone())
-            .or_insert_with(|| file.text.clone());
+        source.entry(path.as_str()).or_insert(file.text.as_str());
     }
-    let packages = discover_packages(&source);
-    let workspaces = discover_workspaces(&source);
+    let destination = design
+        .moved
+        .values()
+        .map(String::as_str)
+        .collect::<HashSet<_>>();
+    let files = design
+        .changed_path_refs()
+        .chain(included.iter().map(String::as_str))
+        .filter(|path| !destination.contains(*path))
+        .map(|path| ReviewFileRef {
+            baseline: path,
+            proposed: design.moved.get(path).map_or(path, String::as_str),
+        });
+    Ok(order_files(
+        &source,
+        files,
+        design
+            .document
+            .walkthrough
+            .iter()
+            .map(|step| step.path.as_str()),
+    )
+    .into_iter()
+    .map(|file| ReviewFile {
+        baseline: file.baseline.to_owned(),
+        proposed: file.proposed.to_owned(),
+    })
+    .collect())
+}
+
+/// Order file pairs against borrowed declarations and optional authored walkthrough paths.
+pub(super) fn order_files<'path>(
+    source: &BTreeMap<&'path str, &'path str>,
+    files: impl IntoIterator<Item = ReviewFileRef<'path>>,
+    walkthrough: impl IntoIterator<Item = &'path str>,
+) -> Vec<ReviewFileRef<'path>> {
+    let mut changed_identity = HashMap::new();
+    for file in files {
+        changed_identity.insert(file.proposed, file);
+        changed_identity.insert(file.baseline, file);
+    }
+    if changed_identity.is_empty() {
+        return Vec::new();
+    }
+
+    let packages = discover_packages(source);
+    let workspaces = discover_workspaces(source);
     let package_workspace = assign_workspaces(&packages, &workspaces);
-    let owner = assign_owners(&source, &packages);
+    let owner = assign_owners(source, &packages);
     let mut edge = HashMap::<String, Vec<Edge>>::new();
-    for (path, text) in &source {
+    for (&path, &text) in source {
         let mut outgoing = Vec::new();
         match extension(path) {
             "rs" | "ts" | "tsx" | "mts" | "cts" | "lua" => {
                 if let Ok(index) = DeclarationIndex::extract(path, text) {
                     match extension(path) {
-                        "rs" => rust_edges(path, &index, &source, &packages, &owner, &mut outgoing),
-                        "lua" => lua_edges(path, &index, &source, &mut outgoing),
-                        _ => typescript_edges(
-                            path,
-                            &index,
-                            &source,
-                            &packages,
-                            &owner,
-                            &mut outgoing,
-                        ),
+                        "rs" => rust_edges(path, &index, source, &packages, &owner, &mut outgoing),
+                        "lua" => lua_edges(path, &index, source, &mut outgoing),
+                        _ => {
+                            typescript_edges(path, &index, source, &packages, &owner, &mut outgoing)
+                        }
                     }
                 }
             }
             _ => {}
         }
-        outgoing.retain(|item| item.destination != *path);
+        outgoing.retain(|item| item.destination != path);
         outgoing.sort_by(|left, right| {
             (left.kind, left.position, &left.destination).cmp(&(
                 right.kind,
@@ -90,33 +142,10 @@ pub(super) fn order(
             ))
         });
         outgoing.dedup_by(|left, right| left.destination == right.destination);
-        edge.insert(path.clone(), outgoing);
+        edge.insert(path.to_owned(), outgoing);
     }
 
-    let changed = design
-        .changed_paths()
-        .into_iter()
-        .chain(included.iter().cloned());
-    let destination = design.moved.values().collect::<HashSet<_>>();
-    let mut changed_identity = HashMap::<String, ReviewFile>::new();
-    for path in changed {
-        if destination.contains(&path) {
-            continue;
-        }
-        let proposed = design
-            .moved
-            .get(&path)
-            .cloned()
-            .unwrap_or_else(|| path.clone());
-        let file = ReviewFile {
-            baseline: path.clone(),
-            proposed: proposed.clone(),
-        };
-        changed_identity.insert(proposed, file.clone());
-        changed_identity.insert(path, file);
-    }
-
-    let package_edge = package_edges(&packages, &owner, &edge, &source);
+    let package_edge = package_edges(&packages, &owner, &edge, source);
     let package_order = topological_groups(
         &packages.keys().cloned().collect::<Vec<_>>(),
         &package_edge,
@@ -126,10 +155,11 @@ pub(super) fn order(
     let mut visited = HashSet::new();
     let mut workspace_configuration = source
         .keys()
+        .copied()
         .filter(|path| {
             !owner.contains_key(*path) && parent(path).is_empty() && is_configuration(path)
         })
-        .cloned()
+        .map(str::to_owned)
         .collect::<Vec<_>>();
     workspace_configuration.extend(workspaces.keys().cloned());
     workspace_configuration.sort();
@@ -150,7 +180,7 @@ pub(super) fn order(
                 .map(|(path, _)| path.clone())
                 .collect::<Vec<_>>();
             let mut roots = vec![package.manifest.clone()];
-            let configuration = package_configuration(&package.directory, &source);
+            let configuration = package_configuration(&package.directory, source);
             files.extend(configuration.iter().cloned());
             roots.extend(configuration);
             let mut target = package.root.clone();
@@ -161,8 +191,9 @@ pub(super) fn order(
     }
     let loose = source
         .keys()
+        .copied()
         .filter(|path| !owner.contains_key(*path))
-        .cloned()
+        .map(str::to_owned)
         .collect::<Vec<_>>();
     let loose_roots = loose
         .iter()
@@ -173,31 +204,26 @@ pub(super) fn order(
     let mut emitted = HashSet::new();
     let mut result = Vec::new();
     for path in file_order {
-        if let Some(file) = changed_identity.get(&path)
-            && emitted.insert(file.baseline.clone())
+        if let Some(file) = changed_identity.get(path.as_str())
+            && emitted.insert(file.baseline)
         {
-            result.push(file.clone());
+            result.push(*file);
         }
     }
-    if !design.document.walkthrough.is_empty() {
-        let mut first_step = HashMap::new();
-        for (index, step) in design.document.walkthrough.iter().enumerate() {
-            first_step.entry(step.path.as_str()).or_insert(index);
-        }
+    let mut first_step = HashMap::new();
+    for (index, path) in walkthrough.into_iter().enumerate() {
+        first_step.entry(path).or_insert(index);
+    }
+    if !first_step.is_empty() {
         // A stable sort preserves the dependency order among uncommented files.
-        result.sort_by_key(|file| {
-            first_step
-                .get(file.proposed.as_str())
-                .copied()
-                .unwrap_or(usize::MAX)
-        });
+        result.sort_by_key(|file| first_step.get(file.proposed).copied().unwrap_or(usize::MAX));
     }
-    Ok(result)
+    result
 }
 
-fn discover_packages(source: &BTreeMap<String, String>) -> BTreeMap<String, Package> {
+fn discover_packages(source: &SourceText<'_>) -> BTreeMap<String, Package> {
     let mut result = BTreeMap::new();
-    for (path, text) in source {
+    for (&path, &text) in source {
         let directory = parent(path);
         if path.ends_with("Cargo.toml") {
             let Ok(manifest) = toml::from_str::<toml::Value>(text) else {
@@ -263,7 +289,7 @@ fn discover_packages(source: &BTreeMap<String, String>) -> BTreeMap<String, Pack
                             if candidate.matches('/').count() <= prefix.matches('/').count() + 1
                                 || candidate.ends_with("/main.rs")
                             {
-                                root.push((candidate.clone(), priority));
+                                root.push(((*candidate).to_owned(), priority));
                             }
                         }
                     }
@@ -275,9 +301,9 @@ fn discover_packages(source: &BTreeMap<String, String>) -> BTreeMap<String, Pack
                 add_root(&mut root, &directory, "build.rs", 0, source);
             }
             result.insert(
-                path.clone(),
+                path.to_owned(),
                 Package {
-                    manifest: path.clone(),
+                    manifest: path.to_owned(),
                     directory,
                     name,
                     language: Language::Rust,
@@ -308,9 +334,9 @@ fn discover_packages(source: &BTreeMap<String, String>) -> BTreeMap<String, Pack
                 }
             }
             result.insert(
-                path.clone(),
+                path.to_owned(),
                 Package {
-                    manifest: path.clone(),
+                    manifest: path.to_owned(),
                     directory,
                     name,
                     language: Language::Typescript,
@@ -322,9 +348,9 @@ fn discover_packages(source: &BTreeMap<String, String>) -> BTreeMap<String, Pack
     result
 }
 
-fn discover_workspaces(source: &BTreeMap<String, String>) -> BTreeMap<String, Workspace> {
+fn discover_workspaces(source: &SourceText<'_>) -> BTreeMap<String, Workspace> {
     let mut result = BTreeMap::new();
-    for (path, text) in source {
+    for (&path, &text) in source {
         let directory = parent(path);
         let (language, patterns, excludes) = if path.ends_with("Cargo.toml") {
             let Some(manifest) = toml::from_str::<toml::Value>(text).ok() else {
@@ -400,9 +426,9 @@ fn discover_workspaces(source: &BTreeMap<String, String>) -> BTreeMap<String, Wo
             continue;
         };
         result.insert(
-            path.clone(),
+            path.to_owned(),
             Workspace {
-                path: path.clone(),
+                path: path.to_owned(),
                 directory,
                 language,
                 member: patterns,
@@ -502,10 +528,10 @@ fn add_root(
     directory: &str,
     path: &str,
     priority: u8,
-    source: &BTreeMap<String, String>,
+    source: &SourceText<'_>,
 ) {
     if let Some(path) = normalized(&join(directory, path))
-        && source.contains_key(&path)
+        && source.contains_key(path.as_str())
     {
         root.push((path, priority));
     }
@@ -514,7 +540,7 @@ fn add_root(
 fn collect_json_roots(
     value: &serde_json::Value,
     directory: &str,
-    source: &BTreeMap<String, String>,
+    source: &SourceText<'_>,
     root: &mut Vec<(String, u8)>,
     priority: u8,
 ) {
@@ -537,11 +563,11 @@ fn collect_json_roots(
 }
 
 fn assign_owners(
-    source: &BTreeMap<String, String>,
+    source: &SourceText<'_>,
     packages: &BTreeMap<String, Package>,
 ) -> HashMap<String, String> {
     let mut result = HashMap::new();
-    for path in source.keys() {
+    for &path in source.keys() {
         let language = match extension(path) {
             "rs" => Some(Language::Rust),
             "ts" | "tsx" | "mts" | "cts" => Some(Language::Typescript),
@@ -573,7 +599,7 @@ fn assign_owners(
                 .filter(|(_, package)| package.directory.len() == longest)
                 .collect::<Vec<_>>();
             if owners.len() == 1 {
-                result.insert(path.clone(), owners[0].0.clone());
+                result.insert(path.to_owned(), owners[0].0.clone());
             }
         }
     }
@@ -586,7 +612,7 @@ fn assign_owners(
 fn rust_edges(
     path: &str,
     index: &DeclarationIndex,
-    source: &BTreeMap<String, String>,
+    source: &SourceText<'_>,
     packages: &BTreeMap<String, Package>,
     owner: &HashMap<String, String>,
     result: &mut Vec<Edge>,
@@ -622,7 +648,7 @@ fn rust_edges(
         };
         for candidate in bases {
             if let Some(destination) = normalized(&candidate)
-                && source.contains_key(&destination)
+                && source.contains_key(destination.as_str())
             {
                 result.push(Edge {
                     destination,
@@ -680,11 +706,7 @@ fn rust_edges(
     }
 }
 
-fn resolve_rust_module(
-    root: &str,
-    parts: &[String],
-    source: &BTreeMap<String, String>,
-) -> Option<String> {
+fn resolve_rust_module(root: &str, parts: &[String], source: &SourceText<'_>) -> Option<String> {
     if parts.is_empty() {
         return source.contains_key(root).then(|| root.to_owned());
     }
@@ -696,7 +718,7 @@ fn resolve_rust_module(
             format!("{}/mod.rs", segment.join("/")),
         ] {
             let candidate = normalized(&join(&directory, &suffix))?;
-            if source.contains_key(&candidate) {
+            if source.contains_key(candidate.as_str()) {
                 return Some(candidate);
             }
         }
@@ -708,7 +730,7 @@ fn resolve_rust_module(
 fn typescript_edges(
     path: &str,
     index: &DeclarationIndex,
-    source: &BTreeMap<String, String>,
+    source: &SourceText<'_>,
     packages: &BTreeMap<String, Package>,
     owner: &HashMap<String, String>,
     result: &mut Vec<Edge>,
@@ -742,7 +764,7 @@ fn typescript_edges(
     }
 }
 
-fn resolve_typescript(base: &str, source: &BTreeMap<String, String>) -> Option<String> {
+fn resolve_typescript(base: &str, source: &SourceText<'_>) -> Option<String> {
     let base = normalized(base)?;
     for (suffix, replacement) in [
         (".js", ".ts"),
@@ -752,7 +774,7 @@ fn resolve_typescript(base: &str, source: &BTreeMap<String, String>) -> Option<S
     ] {
         if let Some(stem) = base.strip_suffix(suffix) {
             let candidate = format!("{stem}{replacement}");
-            if source.contains_key(&candidate) {
+            if source.contains_key(candidate.as_str()) {
                 return Some(candidate);
             }
         }
@@ -769,7 +791,7 @@ fn resolve_typescript(base: &str, source: &BTreeMap<String, String>) -> Option<S
         "/index.cts",
     ] {
         let candidate = format!("{base}{suffix}");
-        if source.contains_key(&candidate) {
+        if source.contains_key(candidate.as_str()) {
             return Some(candidate);
         }
     }
@@ -779,7 +801,7 @@ fn resolve_typescript(base: &str, source: &BTreeMap<String, String>) -> Option<S
 fn resolve_package_import(
     origin: &str,
     path: &str,
-    source: &BTreeMap<String, String>,
+    source: &SourceText<'_>,
     packages: &BTreeMap<String, Package>,
     owner: &HashMap<String, String>,
 ) -> Option<String> {
@@ -809,15 +831,11 @@ fn resolve_package_import(
     None
 }
 
-fn resolve_typescript_alias(
-    origin: &str,
-    path: &str,
-    source: &BTreeMap<String, String>,
-) -> Option<String> {
+fn resolve_typescript_alias(origin: &str, path: &str, source: &SourceText<'_>) -> Option<String> {
     let mut config = parent(path);
     loop {
         let config_path = join(&config, "tsconfig.json");
-        if let Some(text) = source.get(&config_path)
+        if let Some(text) = source.get(config_path.as_str())
             && let Ok(config_value) = ConfigurationFormat::json_value(text)
         {
             let options = &config_value["compilerOptions"];
@@ -857,7 +875,7 @@ fn resolve_typescript_alias(
 fn lua_edges(
     path: &str,
     index: &DeclarationIndex,
-    source: &BTreeMap<String, String>,
+    source: &SourceText<'_>,
     result: &mut Vec<Edge>,
 ) {
     for import in &index.import {
@@ -873,7 +891,7 @@ fn lua_edges(
                     format!("{module_path}/init.lua"),
                 ] {
                     if let Some(destination) = normalized(&join(&base, &suffix))
-                        && source.contains_key(&destination)
+                        && source.contains_key(destination.as_str())
                     {
                         result.push(Edge {
                             destination,
@@ -892,11 +910,12 @@ fn lua_edges(
     }
 }
 
-fn package_configuration(directory: &str, source: &BTreeMap<String, String>) -> Vec<String> {
+fn package_configuration(directory: &str, source: &SourceText<'_>) -> Vec<String> {
     source
         .keys()
+        .copied()
         .filter(|path| parent(path) == directory && is_configuration(path))
-        .cloned()
+        .map(str::to_owned)
         .collect()
 }
 
@@ -918,7 +937,7 @@ fn package_edges(
     packages: &BTreeMap<String, Package>,
     owner: &HashMap<String, String>,
     edge: &HashMap<String, Vec<Edge>>,
-    source: &BTreeMap<String, String>,
+    source: &SourceText<'_>,
 ) -> HashMap<String, Vec<String>> {
     let mut result = HashMap::<String, Vec<String>>::new();
     for (path, outgoing) in edge {
@@ -937,7 +956,7 @@ fn package_edges(
         }
     }
     for (identity, package) in packages {
-        let Some(text) = source.get(identity) else {
+        let Some(text) = source.get(identity.as_str()) else {
             continue;
         };
         match package.language {

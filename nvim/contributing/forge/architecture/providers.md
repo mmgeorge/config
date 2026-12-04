@@ -27,6 +27,23 @@ continuations allocate a new turn ID even when they keep the same exchange.
 Callbacks, cancellation, and settlement use that ID with the original thread
 and exchange. Provider-native IDs stay in adapter correlation state.
 
+Staging and retry share the admitted input and the ordered bundle of recovered
+inputs across request snapshots. Dispatch trackers and receipt authority belong
+to each attempt. When a retained invocation supplies settings for a prepared
+receipt, the journal seals those settings independently of the stored input.
+A retry that continues after visible output creates new input and clears the
+recovered bundle. Codex shares one admitted request across its active turn
+and retained callback owners so each child callback keeps its original
+authority through a successor turn.
+
+Copilot shares one immutable callback registration across the invocation,
+observed native calls, and observed children. Each lookup keeps that
+registration's generation and tool allowlist after releasing the registry
+guard, so callback work can await permissions without holding the registry.
+Copilot moves each selected MCP configuration into its native start request.
+The startup task keeps the selected names for post-start verification and
+exclusion while the runtime owns the request data.
+
 The provider boundary spans three crates. `forge-provider-api` defines the object-safe `Provider` interface, normalized requests, events, errors, models, and capabilities. `forge-providers` owns native protocol decoding, process runtimes, SDK handles, resource profiles, and session state; its native modules are private behind the registry. `forge-harness::provider::ProviderBridge` prepares host resources and binds normalized callbacks to tools, permissions, task authority, and durable submissions. The API and native implementation crates do not depend on Harness, and the interface has no Harness-associated types.
 
 Providers address conversations only by `ThreadId`. `InvocationScope`, `EventScope`, `TurnAddress`, `SessionRequest`, `ForkTarget`, permission callbacks, and test controls carry the thread, never the Harness session and agent that own it. Harness defines `SessionId` and `ThreadOwner` in `provider/thread_owner.rs` and derives each root thread identity from its owner, keeping the persisted `thread:<session, agent>` form. An adapter mints an observed child's thread with `ThreadId::child`, which keeps the parent's host namespace and adds the child's `AgentId`; `register_observed_turn` rejects a child thread outside the binding's namespace. Harness therefore resolves the owner of any admitted thread through `ThreadOwner::from_thread_id` (exposed on scopes by `ScopeOwner::owner`) without a second table that could disagree with the adapter, and maps owners back to threads for cancellation, permissions, and per-owner event subscriptions. Adapter-private state keyed by owner, such as Copilot's trace correlation label and terminal inventory key, uses the thread identity.
@@ -51,6 +68,12 @@ Harness consumes that collected result before its own commit ticket applies reta
 
 `ProviderEvent` has five exhaustive families: `Provider`, `Thread`, `Turn`, `Item`, and `Agent`. Checked `ThreadId`, `TurnId`, `ItemId`, and `AgentId` values identify their registered objects; native session IDs remain separate opaque `ProviderSessionId` values. The binding registry resolves each event's original host owner before the host wraps it in a scoped `HarnessEvent::Native`. Late output never acquires the currently visible turn's ownership.
 
+The adapter writer converts activity into a normalized event before validating its scope. Early model metadata stays under the validated original turn until positive start. The host moves each observation through the foreground sink, which checks its scope and runs the applicable observers before enqueue. A closure before enqueue returns the unsent observation so the ordered delivery worker can pass it once to its idle observer with the same scope, binding, and sequence. A rejection ends delivery with its original error.
+
+When the registry authorizes a new scope, the event sink binds that scope
+directly. It retains the applicable observers and shares the existing
+channel and failure state when both capabilities deliver through that channel.
+
 A valid late `Turn.Error` may append diagnostic metadata to its exact retained original turn after `Turn.Completed`. Identical observations deduplicate across reload. This exception admits no foreground execution and cannot change the collected native outcome, retry decision, completion record, or ownership; a diagnostic is not a new completion signal.
 
 The first positive `ModelResolved` observation may likewise fill an unknown actual model on that original completed turn. It does not resolve a successor's model or change configured selection. Once the completed turn has a confirmed model, a conflicting late model change rejects; repeated confirmation remains idempotent.
@@ -58,6 +81,15 @@ The first positive `ModelResolved` observation may likewise fill an unknown actu
 Idle session presentation accepts that late confirmation only for the latest root exchange and turn under their original active binding. Historical and retired-binding observations remain in their original history and cannot replace a successor's displayed actual model.
 
 Adapter decoders receive an `AdapterActivityWriter`, which accepts metadata and item activity but cannot publish turn start, final completion, provider unavailability, or host-policy events. A `NativeTurnStart` handle reports positive start evidence; the retained runner owns terminal publication. Host approvals, directory grants, retry presentation, child waits, and verified skill attribution travel separately as `HarnessEvent::Host`. Production providers expose neither `prompt` nor `prompt_stream`; output-oriented fixtures collect above the public acceptance and event contracts.
+
+ACP merges tool patches into the retained native record and prepares the affected
+descriptor, output, or changes under the tool map lock. It releases the lock
+before publishing. Codex resolves sparse descriptor fields against the retained
+descriptor before owning an update. It forwards output in native order and
+shares change sets with the completion that retains them. Codex checks terminal
+replays against the original descriptor, outcome, output snapshot, and change
+set. Its dynamic tool callback resolves the original turn before moving the
+native parameters into the host call decoder.
 
 Native protocols keep adding notification types, while the normalized vocabulary stays closed, so a decoder that dropped every unrecognized type would hide lost content or lifecycle evidence behind an apparently healthy turn. Each decoder therefore admits an unmapped notification only through an explicit, tested policy. The Copilot decoder's `unmapped_disposition` names the SDK types that another retained observer consumes, such as idle, checklist, background-inventory, and permission events, and `session.snapshot_rewind`, which only echoes the history truncation that the adapter's own retraction request performed. It also names the types the pinned SDK defines as presentation, catalog, or configuration metadata. The ACP session decoder admits `current_mode_update` and `session_info_update`, plus an echoed `user_message_chunk` whose input Harness already retains. Every other type produces one `Provider.Warning` of kind `UnsupportedNativeEvent` per binding and type, scoped to the receiving thread; the warning changes no turn lifecycle or retry decision. Copilot builds a decoder for each turn, so the binding owns the reported types as `ReportedEventTypes` and lends them to every decoder; a decoder-owned set would repeat the warning on each turn. Codex child lifecycle decoding accepts only the exact `collabAgentToolCall` and `subAgentActivity` item shapes from `item/started` and `item/completed`. A malformed collaboration item is a protocol failure rather than an ignored observation.
 
@@ -243,7 +275,7 @@ context that the Forge transcript still shows.
 
 ## Turn context
 
-A model that acted on the permissions and task from conversation open would use stale settings. Harness supplies those values through typed standing sections built for each primary prompt. For providers that report history changes, Harness sends a section when its value changes or the conversation may have lost it. Bundled Antigravity can compact without notifying the client, so Harness supplies every applicable section on each primary prompt. [Antigravity compaction reports](https://github.com/google-antigravity/antigravity-cli/issues/1509)
+A model that acted on the permissions and task from conversation open would use stale settings. Harness supplies those values through typed standing sections selected for each primary prompt. For providers that report history changes, Harness sends a section when its value changes or the conversation may have lost it. It compares borrowed child-agent and task instructions with the last accepted sections before creating owned delivery data. Bundled Antigravity can compact without notifying the client, so Harness supplies every applicable section on each primary prompt. [Antigravity compaction reports](https://github.com/google-antigravity/antigravity-cli/issues/1509)
 
 | Section | Contents |
 | --- | --- |
@@ -270,6 +302,11 @@ Claude, Copilot, and ACP have no mid-conversation developer channel and keep the
 
 ## Messages
 
+Copilot shares interrupted message text between the decoder and the completion
+event. The decoder keeps the original item address and checks late snapshots
+against that same text. A child lifecycle event shares the description retained
+by the decoder, including its original delegation.
+
 Copilot reads `assistant.message_start` metadata before deltas and reconciles the matching `assistant.message` snapshot by message identity. Recognized phases are `commentary` and `final_answer`, and missing or unknown phases stay unclassified. If a successful invocation ends with commentary and no explicit final answer, the adapter emits that text again as a response with a new identity. An explicit empty final answer suppresses this, and failure or cancellation never produces a response. Root `assistant.idle` or `session.idle` supplies a terminal candidate. The former ends the main processing loop even when background terminals keep the native session busy. The candidate finishes execution only after in-flight sends settle and every accepted steering message is covered by native input observed before that idle boundary. An older idle cannot cover a later input, and a child idle cannot finish the root execution. Background terminal inventory remains observable after foreground completion.
 
 Copilot correlates each accepted message ID with a root-envelope `user.message`, its native turn, and the event ancestry leading to completion. Root inputs can carry `parentAgentTaskId`; that field does not identify a child subscription. Events with an `agentId` cannot supply root input coverage. Ephemeral streaming and idle events refer to durable ancestry without becoming the parent of subsequent durable events.
@@ -289,6 +326,10 @@ Codex keeps the phase from `item/started` for matching deltas and snapshots. ACP
 Tool descriptors, argument fragments, positive execution evidence, output, native file observations, and outcomes are typed item events under the original identity. `ToolItemEvent::DescriptorUpdated` preserves later validated metadata without creating another item. `ToolCompletion` retains its outcome and any final descriptor/output snapshots; an omitted snapshot preserves previously observed content. Conflicting type, owner, or final-snapshot replay fails atomically. Committed LSP edits are separate `HostFileChange` effects, identified by the original authenticated callback scope and host call ID. They never fabricate a native `Item.Tool.Changes` event or modify a native final snapshot. A native item is attached only after positive correlation. Each adapter also supplies `ToolSemantics`: a command with its shell and working directory, explicit read targets, or an unclassified operation. Skill attribution consumes that metadata and waits for successful completion. The broker and renderer never infer an operation from a native tool name or argument schema.
 
 When a successful Copilot file tool supplies a text diff instead of structured changes, the adapter parses it before publishing `ToolItemEvent::Changes`. Copilot can replace the end of that diff with a footer naming a temporary file. Forge gives each Copilot client its own temporary directory and reads only spill files directly in that directory. The file must contain the reported preview followed by the rest of the patch. If the file is unavailable or the full patch does not validate, Forge keeps the native output and successful outcome, but does not publish per-tool changes from the incomplete diff.
+
+Copilot normalizes a tool descriptor before admitting or updating the item.
+The retained descriptor and its event share the same inspectable argument
+snapshot. Duplicate requests compare against that retained descriptor.
 
 Codex classifies activity by top-level item type. Before titles enter durable state, the transport replaces values under credential-like keys, such as `token`, `api_key`, `password`, and `authorization`, with `[REDACTED]`. Shell headings summarize simple reads and searches after decoding the launcher, and the durable command never changes. ACP binds each tool identity to its first published item type and applies later native kind refinements to the same descriptor. It keeps the programmatic name, reported locations, and native arguments. Tool content replaces the prior output and changes, and structured diffs become `ProviderChangeSet` values without workspace reads. Terminal tool IDs remain owned across turns so duplicate updates cannot create successor items. Antigravity edits can complete without diff content, so `/capabilities` marks its file diffs as limited. A commentary's **Edits** section lists reported operations, and the exchange's **Edits** summary uses checkpoint comparisons.
 
@@ -319,7 +360,9 @@ Tool handlers return `ToolResult` with explicit `ToolError` variants and convers
 
 ## Attachments
 
-Attachments resolve against the Harness data root at admission and stay separate from prompt text. Images get each provider's native form: `localImage` items for Codex, the file attachment list for Copilot, and base64 content for ACP when the agent advertises `promptCapabilities.image`. Unsupported image input fails before the prompt activates. PDFs and other files are passed as retained-file context, never as silently extracted text.
+Attachments resolve against the Harness data root at admission and stay separate from prompt text. The submission receipt retains the state version that holds their files through native delivery. A prepared request and its replay identity share the immutable attachment list and compare its contents in delivery order. Codex and Copilot borrow the recovered lists in order, followed by the current list, and build their native path records directly. Codex receives retained paths in `localImage` items, and Copilot receives them in its file attachment list. Harness streams digest verification for path delivery, including PDFs and other files offered as context.
+
+For inline images, Harness moves the verified read buffer into a shared owner and adapters borrow it while encoding. ACP moves the encoded string and prompt into its SDK request. Claude writes the typed user input directly to its JSON line. ACP checks `promptCapabilities.image` before native publication. Recovered inputs keep their existing placement, including Claude's retained-file context for earlier inputs.
 
 ## Execution and cancellation
 
@@ -358,6 +401,19 @@ Claude Code and ACP implement `Provider::thread_terminate` through `ResourceClea
 
 ## Claude Code
 
+Claude's stream writer serializes control envelopes directly into the outgoing
+line. The decoder transfers the owned control payload to its callback or
+waiter. During a streamed answer it accumulates message text and passes each
+decoded delta's string to the event. A complete assistant frame supplies the
+authoritative text and emits any missing suffix when it extends the assembled
+message.
+
+Claude keeps model discovery on the conversation's initialization response.
+The session projects only the selected model and MCP server statuses for
+catalog queries. Instruction hooks and permission requests capture their
+admitted routing and release the turn lock before awaiting host work.
+An allowed tool receives the same input the CLI submitted for authorization.
+
 The Claude ACP adapter hid the CLI's command lifecycle, so Forge could not tell a folded steer from a lost one, and it could neither rewind nor fork at a checkpoint. `ClaudeProvider` in `forge-providers/src/claude/` therefore drives `claude -p` directly over its stream-json protocol, the protocol the Claude Agent SDKs use. `ClaudeTransport` owns one process: it writes newline-delimited user frames and control requests to stdin, decodes every stdout line into a typed `StdoutFrame`, delivers ordinary frames in order, and answers each inbound control request on its own task so a pending permission never blocks the stream. Unknown frame kinds decode to `Unknown` rather than failing, and `ClaudeSessionState` reports each kind once as `UnsupportedNativeEvent`.
 
 Launch arguments pin the CLI to Forge's authority. `--permission-prompt-tool=stdio` with a session-level `permissions.ask: ["*"]` setting routes every tool through a `can_use_tool` control request, which `ClaudeSessionState::authorize` resolves through the invocation's `ProviderPermissions`. `--setting-sources=project,local` keeps user-level settings from granting tools outside Harness, and `--strict-mcp-config` admits only the MCP servers Harness selected. Selected servers can carry credentials such as bearer headers, and any local process can read another process's command line, so `launch_spec` writes the server configuration to `forge-mcp-config.json` in the session's private profile and passes that path to `--mcp-config`. Harness control tools reach the CLI as an in-process SDK MCP server named `forge-harness-control`: the CLI sends `mcp_message` control requests, and `host_tools::handle` answers `initialize` and `tools/list` from the invocation's tool list and routes `tools/call` to `ProviderTools` with the CLI's tool-use ID. `--disallowedTools` removes native agents, background tasks, schedulers, worktrees, and questions, because Harness owns those workflows. Skills arrive through a per-session `--plugin-dir` profile.
@@ -388,6 +444,11 @@ The CLI writes a conversation to disk when its first turn runs, so the session i
 
 The bridge opens one private loopback MCP listener per binding, with at most 16 connections. The listener advertises the role’s stable catalog. At dispatch, a new tool call captures the invocation currently attached to the binding and uses that invocation’s allowlist through completion. An idle binding rejects new tool calls. The MCP session retains the outcome of an admitted call under its original request ID. A replay cannot acquire a successor's authority. MCP session deletion retires that replay state, and an unknown session ID receives HTTP 404. Binding retirement stops accepting sockets, cancels socket reads and writes, and waits for dispatched tool effects to settle. [MCP transport](https://modelcontextprotocol.io/specification/2025-03-26/basic/transports)
 
+Host callback receipts share the original argument value with tool execution.
+HTTP receipt lookup and native callback lookup compare complete arguments when
+a call ID repeats. Tools that attach host-owned arguments create a separate
+value so a replay can still compare the original submission.
+
 After a restart, Forge resumes the same native conversation. A resume failure leaves that history unavailable and reports the error. Advertised child sessions enter the shared agent registry, at most 256 per invocation. Forge interrupts remaining children when it settles the invocation after the primary prompt and its admitted steers. `AcpRuntime` resolves the configured command from the installed CLI.
 
 ACP v1 answers `session/prompt` only when the turn ends, so the adapter journals a root prompt as accepted at the session's first root-turn activity after the prompt is published, and a steer at its own reply. A stop that kills the agent after that activity therefore finds an accepted prompt, which stays in the cancelled exchange. [Provider submissions](../provider-submissions.md#acp) describes the evidence and what stays uncertain.
@@ -396,11 +457,21 @@ A failed open collects its private process, profile, and lease before releasing 
 
 The bundled CLI can stream adjacent replies without message IDs after steering. `AcpConversation` captures the current offset of `transcript_full.jsonl` before prompting. The CLI writes this file beside the abbreviated log reported by [Antigravity hooks](https://antigravity.google/docs/hooks#common-input-fields). After all admitted prompts settle, Forge uses transcript boundaries that exactly match the anonymous wire reply. On interruption, a recorded waiting input and the exact wire separator can also establish the end of a completed reply before a partial one. Forge reads the log through the existing binding and keeps its worker and MCP connections.
 
+The first recovered reply keeps the original wire item. Each following reply
+gets its own item and shares one immutable text allocation between its start
+and completion. ACP publishes the start before the completion and preserves
+the last reply's interrupted outcome when transcript evidence leaves it partial.
+
 An agent notice glued to the answer misreports a startup failure as model speech, so the handshake advertises `session.notices`, and `AcpSession::notice` publishes a `sessionUpdate: "notice"` title and description as a thread-scoped `NativeNotice` warning. The same session publishes `ModelResolved` when a turn's native execution first starts, reading the session's current model from `/models/currentModelId` or the `model` configuration option, because ACP turns carry no per-turn model evidence. An agent can re-send an unchanged notice, such as an MCP server startup failure, with every turn, so `AcpSession` remembers the notice text it has published and drops exact repeats for the session's lifetime.
 
 A tool update reports its execution start when the native status is `in_progress`, or when it reaches `completed` or `failed` without an `in_progress` update in between. An agent can report quick tools straight from `pending` to `completed`, and without a start the transcript rendered the row with an empty duration slot. A cancelled tool never ran and records no start.
 
 Antigravity reports MCP approval targets through `session/request_permission` as `mcp_<server>_<tool>`. Forge resolves the name against the launches sent when the binding opened. An unambiguous external name selects the `server/tool` permission rule. Unknown or ambiguous MCP names cancel the request. Disabled catalog entries have no effect on approval routing.
+
+A child permission request uses its retained child authority. The root path
+reads its invocation scope and authorization handles under the active-turn
+lock, then releases it before calling permission policy. Both paths recheck the
+original generation and revocation before answering the native request.
 
 An ACP request for the explicitly mounted Forge server permits delivery to its HTTP endpoint. A tool search limited to that server can discover its schemas the same way `tools/list` can. `ProviderTools::call_http_reply` applies the active invocation's current host-tool policy to the actual HTTP call, including explicit Ask and Deny rules. Retries share that call's permission decision and result. ACP and HTTP use independent request IDs, so the approval belongs to the invocation and does not identify an ACP tool item. Other native tools without file or command targets use their programmatic name or title as an askable `Tool` target. A nameless request stays `Unknown`, which Harness denies without opening a prompt.
 
@@ -438,6 +509,13 @@ The helper creates independent input and attempt identities with temporary recei
 `Turn.Usage` carries checked `UsageReportId` values and optional `ModelCallId` correlation. Complementary reports with one identity merge; conflicting measurements reject, and duplicate reports cannot charge tokens twice. Per-call counts and cumulative snapshots retain unavailable categories rather than treating them as zero. Context occupancy arrives separately as `Thread.ContextUsage`, including post-compaction changes, and never becomes a model-call charge. The provider reports `used`, `size`, and any `reserved` tokens the runtime withholds from the window, such as Codex's fixed reserve; Harness derives the remaining percentage from those facts. Reports retain explicit duration and independently available native call endpoints. A timing-only report is valid, but an empty report is rejected. The constructor never infers `reported_duration_ms`; host turn timestamps and provider collection time never replace missing native call evidence. Compaction decoding converts native fields and billing categories to normalized fields and labeled measurements with explicit units; presentation does not assume a billing currency.
 
 Native attachment encoders and resource-profile recipes live in `forge-providers`. Harness resolves retained objects into normalized file content and selects portable resources. `thread_configure` applies complete model, access, approval, and resource settings only to a settled binding. Private adapter replacement preserves the logical binding and event stream; results include effective capabilities and an event watermark the owner consumes before dependent work. Fork requests carry the target owner, workspace, configuration, resources, and system instructions; `thread_fork` returns persisted history without opening the target, and the host opens that history separately. Discovery uses explicit workspace or exact-binding contexts. `mcp_list(Configured)` supplies prompt definitions without starting servers; `mcp_list(Observed)` reads readiness and tools without changing live configuration. A retained picker observation keeps the fast initial rows usable while readiness resolves.
+
+Capability inspection captures the validated owner and releases the published
+catalog snapshot before reading the bridge's live binding state. Resource
+selection borrows the settings workspace and visible session identity. Fork
+preparation uses the target session identity for resource selection, then
+hands the adapter an owned target configuration alongside the original source
+binding or checkpoint.
 
 ### Event-driven terminal inventory
 

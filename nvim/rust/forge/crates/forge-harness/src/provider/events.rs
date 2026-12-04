@@ -77,20 +77,44 @@ enum HostSender {
         >,
     ),
 }
+
+/// Keep an observation available for idle delivery when its foreground delivery closes.
+pub(super) enum ObservationDeliveryError {
+    /// Original observation that never entered the foreground channel.
+    Closed(Box<OwnerObservation>),
+    /// Failure that disallows routing the observation to another sink.
+    Rejected(EventDeliveryError),
+}
+
+impl From<ObservationDeliveryError> for EventDeliveryError {
+    fn from(error: ObservationDeliveryError) -> Self {
+        match error {
+            ObservationDeliveryError::Closed(_) => Self::Closed,
+            ObservationDeliveryError::Rejected(error) => error,
+        }
+    }
+}
+
 impl HostSender {
     /// Forward owner observations through either the local channel or its original binding intake.
     fn send(
         &self,
         event: Result<OwnerObservation, EventDeliveryError>,
-    ) -> Result<(), EventDeliveryError> {
-        match self {
-            Self::Channel(sender) => sender.send(event).map_err(|_| EventDeliveryError::Closed),
+    ) -> Result<(), ObservationDeliveryError> {
+        let unsent = match self {
+            Self::Channel(sender) => sender.send(event).err().map(|error| error.0),
             Self::Binding(_, sender) => sender
                 .send(event.map(|event| super::bridge::ProviderObservation {
                     event,
                     native: None,
                 }))
-                .map_err(|_| EventDeliveryError::Closed),
+                .err()
+                .map(|error| error.0.map(|observation| observation.event)),
+        };
+        match unsent {
+            Some(Ok(observation)) => Err(ObservationDeliveryError::Closed(Box::new(observation))),
+            Some(Err(_)) => Err(ObservationDeliveryError::Rejected(EventDeliveryError::Closed)),
+            None => Ok(()),
         }
     }
 }
@@ -115,10 +139,7 @@ impl HarnessEventSink {
         {
             return Err(self.mismatch(scope));
         }
-        Ok(Self {
-            scope,
-            ..self.clone()
-        })
+        Ok(self.scoped(scope))
     }
     /// Route registry-validated native child observations through their original owner scope.
     /// The binding consumer must validate the native source and relationship before calling.
@@ -131,10 +152,7 @@ impl HarnessEventSink {
         {
             return Err(self.mismatch(scope.clone()));
         }
-        Ok(Self {
-            scope: scope.clone(),
-            ..self.clone()
-        })
+        Ok(self.scoped(scope.clone()))
     }
     /// Route host child policy publications only under a registry-proven original child invocation.
     pub(super) fn registered_observed_sink(
@@ -143,17 +161,13 @@ impl HarnessEventSink {
     ) -> Result<Self, EventDeliveryError> {
         let scope = association
             .turn()
-            .cloned()
             .ok_or(EventDeliveryError::InvalidTransportData)?;
         if !matches!(self.scope, EventScope::Binding { .. })
             || self.scope.owner().session_id() != scope.owner().session_id()
         {
-            return Err(self.mismatch(scope.into()));
+            return Err(self.mismatch(scope.clone().into()));
         }
-        Ok(Self {
-            scope: scope.into(),
-            ..self.clone()
-        })
+        Ok(self.scoped(scope.clone().into()))
     }
     /// Restrict binding authority to one admitted invocation.
     pub fn invocation_sink(&self, scope: &InvocationScope) -> Result<Self, EventDeliveryError> {
@@ -174,10 +188,7 @@ impl HarnessEventSink {
         {
             return Err(self.mismatch(invocation.clone().into()));
         }
-        Ok(Self {
-            scope: invocation.clone().into(),
-            ..self.clone()
-        })
+        Ok(self.scoped(invocation.clone().into()))
     }
     /// Bind a child scope only after the bridge proves its original native registration and delegation.
     pub(super) fn observed_invocation_sink(
@@ -199,9 +210,18 @@ impl HarnessEventSink {
         Ok(Self {
             scope: scope.clone().into(),
             sender: HostSender::Binding(binding, sender),
+            observers: self.observers.clone(),
             failure: Default::default(),
-            ..self.clone()
         })
+    }
+
+    fn scoped(&self, scope: EventScope) -> Self {
+        Self {
+            scope,
+            sender: self.sender.clone(),
+            observers: self.observers.clone(),
+            failure: self.failure.clone(),
+        }
     }
     /// Attach a host-only observer to this capability.
     pub fn with_observer(mut self, observer: std::sync::Arc<dyn EventObserver>) -> Self {
@@ -221,8 +241,38 @@ impl HarnessEventSink {
     }
     /// Publish only after validating the already resolved original owner.
     pub fn send(&self, event: HarnessEvent) -> Result<(), EventDeliveryError> {
-        if event.scope() != &self.scope {
-            return Err(self.mismatch(event.scope().clone()));
+        self.try_send_observation(OwnerObservation::Event(event))
+            .map_err(EventDeliveryError::from)
+    }
+
+    /// Publish a validated observation and preserve it if the sink closes before admission.
+    pub(super) fn try_send_observation(
+        &self,
+        observation: OwnerObservation,
+    ) -> Result<(), ObservationDeliveryError> {
+        match self.validate_observation(&observation) {
+            Ok(()) => self.sender.send(Ok(observation)),
+            Err(EventDeliveryError::Closed) => {
+                Err(ObservationDeliveryError::Closed(Box::new(observation)))
+            }
+            Err(error) => Err(ObservationDeliveryError::Rejected(error)),
+        }
+    }
+
+    fn validate_observation(&self, observation: &OwnerObservation) -> Result<(), EventDeliveryError> {
+        let same_scope = match observation {
+            OwnerObservation::Event(event) => event.scope() == &self.scope,
+            OwnerObservation::HostFileChange { scope, .. }
+            | OwnerObservation::InputAcceptance { scope, .. } => {
+                self.scope.invocation() == Some(scope)
+            }
+        };
+        if !same_scope {
+            return Err(self.mismatch(observation.scope()));
+        }
+        // Committed file effects still reach their binding after an earlier stream failure.
+        if matches!(observation, OwnerObservation::HostFileChange { .. }) {
+            return Ok(());
         }
         if let Some(error) = self
             .failure
@@ -232,12 +282,12 @@ impl HarnessEventSink {
         {
             return Err(error);
         }
-        for observer in &self.observers {
-            observer.before_delivery(&event)?;
+        if let OwnerObservation::Event(event) = observation {
+            for observer in &self.observers {
+                observer.before_delivery(event)?;
+            }
         }
-        self.sender
-            .send(Ok(OwnerObservation::Event(event)))
-            .map_err(|_| EventDeliveryError::Closed)
+        Ok(())
     }
     /// Publish a resolved event and retain the existing asynchronous call contract.
     pub async fn send_wait(&self, event: HarnessEvent) -> Result<(), EventDeliveryError> {
@@ -248,28 +298,8 @@ impl HarnessEventSink {
         &self,
         observation: OwnerObservation,
     ) -> Result<(), EventDeliveryError> {
-        match observation {
-            OwnerObservation::Event(event) => self.send(event),
-            OwnerObservation::HostFileChange {
-                scope,
-                binding_id,
-                change,
-            } => {
-                if self.scope != EventScope::from(scope.clone()) {
-                    return Err(self.mismatch(scope.into()));
-                }
-                self.sender.send(Ok(OwnerObservation::HostFileChange {
-                    scope,
-                    binding_id,
-                    change,
-                }))
-            }
-            OwnerObservation::InputAcceptance {
-                scope,
-                receipt,
-                presentation,
-            } => self.send_acceptance(scope, receipt, presentation).await,
-        }
+        self.try_send_observation(observation)
+            .map_err(EventDeliveryError::from)
     }
     /// Publish a committed physical change under its checked original child generation.
     pub(crate) fn send_host_file_change(
@@ -283,11 +313,13 @@ impl HarnessEventSink {
         if &change.scope != scope {
             return Err(self.mismatch(change.scope.clone().into()));
         }
-        self.sender.send(Ok(OwnerObservation::HostFileChange {
-            scope: scope.clone(),
-            binding_id: binding_id.clone(),
-            change,
-        }))
+        self.sender
+            .send(Ok(OwnerObservation::HostFileChange {
+                scope: scope.clone(),
+                binding_id: binding_id.clone(),
+                change,
+            }))
+            .map_err(EventDeliveryError::from)
     }
     /// Publish durable native acceptance directly to the session input owner.
     pub(crate) async fn send_acceptance(
@@ -296,24 +328,12 @@ impl HarnessEventSink {
         receipt: std::sync::Arc<super::submission::Submission>,
         presentation: InputPresentation,
     ) -> Result<(), EventDeliveryError> {
-        if self.scope != EventScope::from(scope.clone()) {
-            return Err(self.mismatch(scope.into()));
-        }
-        if let Some(error) = self
-            .failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        {
-            return Err(error);
-        }
-        self.sender
-            .send(Ok(OwnerObservation::InputAcceptance {
-                scope,
-                receipt,
-                presentation,
-            }))
-            .map_err(|_| EventDeliveryError::Closed)
+        self.send_observation(OwnerObservation::InputAcceptance {
+            scope,
+            receipt,
+            presentation,
+        })
+        .await
     }
     /// Publish a host effect under this capability's immutable owner.
     pub async fn send_host(&self, event: HostEvent) -> Result<(), EventDeliveryError> {

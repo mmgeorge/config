@@ -1,5 +1,6 @@
 use super::*;
 use crate::edit::{FieldRestoration, SaveRestoration};
+use serde::Deserialize;
 
 #[derive(Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,14 +66,14 @@ impl ReviewDocument {
                     == Some(self.target.number),
             "stored PR draft belongs to another resource"
         );
-        let fields: Vec<ReviewField> = serde_json::from_value(fields.clone())?;
+        let fields = Vec::<ReviewField>::deserialize(fields)?;
         ensure!(
             (2..=3).contains(&fields.len()),
             "stored PR field set is incomplete"
         );
         let pending: Vec<PendingPrField> = draft
             .get("pr_pending")
-            .map(|pending| serde_json::from_value(pending.clone()))
+            .map(Vec::<PendingPrField>::deserialize)
             .transpose()?
             .unwrap_or_default();
         ensure!(pending.len() <= 2, "stored PR pending field limit exceeded");
@@ -157,7 +158,7 @@ impl ReviewDocument {
             );
             return Ok(());
         };
-        let stored: BatchedDraft = serde_json::from_value(stored.clone())?;
+        let stored = BatchedDraft::deserialize(stored)?;
         ensure!(
             stored.mode == ReviewMode::Batched,
             "stored review mode is invalid"
@@ -198,7 +199,7 @@ impl ReviewDocument {
                 !operation.is_empty() && operation.bytes().all(|byte| byte.is_ascii_graphic()),
                 "stored review submission operation is invalid"
             );
-            let capture: ReviewMutation = serde_json::from_value(capture.clone())?;
+            let capture = ReviewMutation::deserialize(capture)?;
             ensure!(
                 matches!(capture, ReviewMutation::ReviewSubmit { .. }),
                 "stored review capture is not a submission"

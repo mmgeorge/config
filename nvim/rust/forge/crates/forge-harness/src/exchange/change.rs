@@ -38,8 +38,8 @@ impl ProviderChangeIndex {
         if section.is_split() {
             section.tools()
                 .filter(|(_, tool)| successful_file_change(tool))
-                .flat_map(|(_, tool)| &tool.change.file)
-                .chain(section.host_file_changes().flat_map(|effect| &effect.changes.file))
+                .flat_map(|(_, tool)| tool.change.files())
+                .chain(section.host_file_changes().flat_map(|effect| effect.changes.files()))
                 .for_each(record);
         } else {
             reported_changes(section.exchange).for_each(record);
@@ -66,12 +66,12 @@ fn reported_changes(interaction: &Exchange) -> impl Iterator<Item = &ProviderFil
     interaction
         .tools()
         .filter(|(_, tool)| successful_file_change(tool))
-        .flat_map(|(_, tool)| &tool.change.file)
+        .flat_map(|(_, tool)| tool.change.files())
         .chain(
             interaction
                 .host_file_changes
                 .iter()
-                .flat_map(|effect| &effect.changes.file),
+                .flat_map(|effect| effect.changes.files()),
         )
 }
 
@@ -105,7 +105,7 @@ impl ProviderDiffBuilder {
     /// Render actual committed host operations separately from native tool snapshots.
     pub(crate) fn build_changes(changes: &crate::provider::ProviderChangeSet) -> Option<String> {
         let mut builder = Self::default();
-        for change in &changes.file {
+        for change in changes.files() {
             merge_change(&mut builder.projection, change);
         }
         builder.finish()
@@ -123,7 +123,7 @@ impl ProviderDiffBuilder {
             if !successful_file_change(tool) {
                 continue;
             }
-            for change in &tool.change.file {
+            for change in tool.change.files() {
                 merge_change(&mut self.projection, change);
             }
         }

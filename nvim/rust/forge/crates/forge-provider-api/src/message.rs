@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -109,8 +111,8 @@ pub struct UserMessageStart {
 /// Start assistant prose without guessing a missing native phase.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AgentMessageStart {
-    /// Preserve initial observed text.
-    pub text: String,
+    /// Preserve initial observed text, sharing its allocation with a matching completion.
+    pub text: Arc<String>,
     /// Preserve the positively observed prose role, if any.
     pub classification: MessageClassification,
 }
@@ -128,7 +130,7 @@ pub struct ReasoningStart {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct MessageCompletion {
     /// Replace previously accumulated text with this final snapshot.
-    pub text: String,
+    pub text: Arc<String>,
     /// Preserve whether the snapshot is authoritative final content.
     pub outcome: MessageOutcome,
 }

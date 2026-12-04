@@ -563,28 +563,29 @@ fn reproject(document: &mut NotificationDocument) -> Result<Option<BufferPatch>>
         ],
     )?);
     let local = document.local.lock().expect("notification local store");
-    let mut records: Vec<_> = document.record.clone();
-    let mut seen: HashSet<_> = records.iter().map(|record| record.id.clone()).collect();
+    let mut records: Vec<_> = document.record.iter().collect();
+    let mut seen: HashSet<_> = records.iter().map(|record| record.id.as_str()).collect();
+    let done: HashSet<_> = local.done.iter().map(|record| record.id.as_str()).collect();
     for record in local.saved.values().chain(local.done.iter()) {
-        if seen.insert(record.id.clone()) {
-            records.push(record.clone());
+        if seen.insert(record.id.as_str()) {
+            records.push(record);
         }
     }
     for category in ["Unread", "Saved", "Done"] {
         let category_id = format!("notifications:{category}");
         block.push(plain(&category_id, [format!("{category}:")])?);
-        let ordered: Vec<_> = if category == "Done" {
-            local.done.iter().collect()
+        let (primary, completed) = if category == "Done" {
+            (&[][..], Some(&local.done))
         } else {
-            records.iter().collect()
+            (records.as_slice(), None)
         };
+        let ordered = primary.iter().copied().chain(completed.into_iter().flatten());
         let mut category_count = 0;
         for record in ordered {
             let saved = local.saved.contains_key(&record.id);
-            let done = local.done.iter().any(|previous| previous.id == record.id);
             let group = if saved {
                 "Saved"
-            } else if done {
+            } else if done.contains(record.id.as_str()) {
                 "Done"
             } else if record.unread || local.unread.contains(&record.id) {
                 "Unread"
@@ -607,10 +608,8 @@ fn reproject(document: &mut NotificationDocument) -> Result<Option<BufferPatch>>
                 .and_then(|detail| detail.comments)
                 .map(|count| count.to_string())
                 .unwrap_or_else(|| "...".into());
-            let number = record
-                .number
-                .map(|number| format!("#{number}"))
-                .unwrap_or_else(|| record.kind.clone());
+            let number = record.number.map(|number| format!("#{number}"));
+            let number = number.as_deref().unwrap_or(&record.kind);
             let text = format!("{number} {} ({count})", record.title,);
             let mut header = BufferBlock {
                 id: BlockId(format!("notification:{}", record.id)),
@@ -699,6 +698,10 @@ fn reproject(document: &mut NotificationDocument) -> Result<Option<BufferPatch>>
             block.push(plain(&format!("{category_id}:separator"), [""])?);
         }
     }
+    document.identity.retain(|id, _| seen.contains(id.as_str()));
+    document.detail.retain(|id, _| seen.contains(id.as_str()));
+    document.diagnostic.retain(|id, _| seen.contains(id.as_str()));
+    document.expanded.retain(|id| seen.contains(id.as_str()));
     drop(local);
     if document.cursor.is_some() {
         let mut footer = plain("notifications:page", ["Load more notifications"])?;
@@ -714,10 +717,6 @@ fn reproject(document: &mut NotificationDocument) -> Result<Option<BufferPatch>>
         });
         block.push(footer);
     }
-    document.identity.retain(|id, _| seen.contains(id));
-    document.detail.retain(|id, _| seen.contains(id));
-    document.diagnostic.retain(|id, _| seen.contains(id));
-    document.expanded.retain(|id| seen.contains(id));
     let old: Vec<_> = document
         .buffer
         .blocks(document.buffer.revision(), 0..document.buffer.block_count())?

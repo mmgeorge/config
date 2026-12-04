@@ -11,9 +11,9 @@ use std::{path::Path, sync::Arc};
 pub(crate) fn capture(
     data_root: &Path,
     checkpoint: Option<&SavedCheckpoint>,
-    text: String,
+    text: impl Into<Arc<String>>,
 ) -> SavedDiffSource {
-    let text = Arc::new(text);
+    let text = text.into();
     let parsed = match UnifiedPatch::parse(&text) {
         Ok(parsed) => parsed,
         Err(failure) => {
@@ -127,13 +127,13 @@ mod tests {
             before: before.id.clone(),
             after: after.id.clone(),
         };
-        let source = capture(data.path(), Some(&checkpoint), patch.into());
+        let source = capture(data.path(), Some(&checkpoint), patch.to_owned());
         let source = source.file[0].source.as_ref().unwrap();
         assert_eq!(source.old.bytes(), before_text);
         assert_eq!(source.new.bytes(), after_text);
         let mut foreign = checkpoint.clone();
         foreign.session_id = "foreign-session".into();
-        let rejected = capture(data.path(), Some(&foreign), patch.into());
+        let rejected = capture(data.path(), Some(&foreign), patch.to_owned());
         assert!(
             rejected.file[0]
                 .source
@@ -143,7 +143,7 @@ mod tests {
         );
         let mut missing = checkpoint.clone();
         missing.after = "missing-checkpoint".into();
-        let rejected = capture(data.path(), Some(&missing), patch.into());
+        let rejected = capture(data.path(), Some(&missing), patch.to_owned());
         assert!(
             rejected.file[0]
                 .source
@@ -163,7 +163,7 @@ mod tests {
                 .unwrap_err()
                 .contains("captured source is unavailable")
         );
-        let unavailable = capture(data.path(), None, patch.into());
+        let unavailable = capture(data.path(), None, patch.to_owned());
         assert!(
             unavailable.file[0]
                 .source
@@ -171,7 +171,7 @@ mod tests {
                 .unwrap_err()
                 .contains("complete captured sources are unavailable")
         );
-        let malformed = capture(data.path(), Some(&checkpoint), "invalid saved patch".into());
+        let malformed = capture(data.path(), Some(&checkpoint), "invalid saved patch".to_owned());
         assert_eq!(malformed.text.as_str(), "invalid saved patch");
         assert!(malformed.file.is_empty() && malformed.diagnostic.is_some());
         Ok(())

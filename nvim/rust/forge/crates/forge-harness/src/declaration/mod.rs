@@ -174,10 +174,14 @@ impl std::error::Error for DeclarationValidationError {}
 impl DeclarationValidationError {
     /// Fail with every error diagnostic in file order, or succeed when there are none.
     pub(crate) fn ensure_empty(diagnostic: Vec<DeclarationDiagnostic>) -> Result<()> {
-        let mut diagnostic = diagnostic
+        let diagnostic = diagnostic
             .into_iter()
             .filter(|diagnostic| diagnostic.error)
             .collect::<Vec<_>>();
+        Self::ensure_no_errors(diagnostic)
+    }
+
+    fn ensure_no_errors(mut diagnostic: Vec<DeclarationDiagnostic>) -> Result<()> {
         if diagnostic.is_empty() {
             return Ok(());
         }
@@ -190,7 +194,13 @@ impl DeclarationValidationError {
 
 impl DeclarationValidation {
     pub fn ensure_valid(&self) -> Result<()> {
-        DeclarationValidationError::ensure_empty(self.diagnostic.clone())
+        let errors = self
+            .diagnostic
+            .iter()
+            .filter(|diagnostic| diagnostic.error)
+            .cloned()
+            .collect();
+        DeclarationValidationError::ensure_no_errors(errors)
     }
     pub fn warnings(&self) -> Vec<crate::plan::PlanViolation> {
         self.diagnostic
@@ -1257,7 +1267,7 @@ impl DeclarationResolver {
         {
             return result;
         }
-        let mut container = reference.clone();
+        let mut container = reference;
         let member = container.path.pop().unwrap();
         container.value_namespace = false;
         let DeclarationResolution::Resolved { destination } =

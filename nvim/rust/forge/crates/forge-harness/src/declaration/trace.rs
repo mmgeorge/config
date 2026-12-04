@@ -8,7 +8,7 @@ use std::time::Instant;
 /// Correlates opt-in declaration jump timings with one review input.
 pub(crate) struct DeclarationTrace {
     store: Arc<TraceStore>,
-    session: String,
+    session: Arc<str>,
     identity: Value,
 }
 
@@ -39,7 +39,8 @@ impl DeclarationTrace {
         self.store
             .record_ref(&self.session, "declaration.jump", &payload);
         DeclarationStage {
-            trace: self.clone(),
+            store: Arc::clone(&self.store),
+            session: Arc::clone(&self.session),
             payload,
             started: Instant::now(),
             completed: false,
@@ -49,7 +50,8 @@ impl DeclarationTrace {
 
 /// Retains an interrupted phase's elapsed time on errors or cancellation.
 pub(crate) struct DeclarationStage {
-    trace: DeclarationTrace,
+    store: Arc<TraceStore>,
+    session: Arc<str>,
     payload: Value,
     started: Instant,
     completed: bool,
@@ -58,11 +60,11 @@ pub(crate) struct DeclarationStage {
 impl DeclarationStage {
     /// Append bounded work counts and the outcome without recording source contents.
     pub(crate) fn complete(mut self, details: Value) {
-        if let Some(details) = details.as_object() {
+        if let Value::Object(details) = details {
             self.payload
                 .as_object_mut()
                 .unwrap()
-                .extend(details.clone());
+                .extend(details);
         }
         self.payload["status"] = json!("completed");
         self.completed = true;
@@ -75,8 +77,7 @@ impl Drop for DeclarationStage {
             self.payload["status"] = json!("interrupted");
         }
         self.payload["duration_ms"] = json!(self.started.elapsed().as_secs_f64() * 1000.0);
-        self.trace
-            .store
-            .record_ref(&self.trace.session, "declaration.jump", &self.payload);
+        self.store
+            .record_ref(&self.session, "declaration.jump", &self.payload);
     }
 }

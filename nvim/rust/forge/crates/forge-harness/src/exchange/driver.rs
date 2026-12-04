@@ -2701,7 +2701,7 @@ fn notify(
 /// Retain required lifecycle evidence before publication or dependent owner transitions.
 fn record_owner_core(
     queue: &mut super::queue::CommandQueue,
-    record: &super::core_log::CoreRecord,
+    record: super::core_log::CoreRecord,
     trace: &crate::trace::TraceStore,
     session: &str,
     step: u64,

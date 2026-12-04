@@ -134,14 +134,15 @@ pub struct PresentationOpen {
     pub activity_due_in_ms: Option<u64>,
 }
 
+/// Borrow a contiguous set of retained patches until the sync handler serializes it.
 #[derive(Serialize)]
-pub struct PresentationSync {
+pub struct PresentationSync<'presentation> {
     /// Current exchange throughput, absent until the provider reports complete timing.
     pub exchange_speed: Option<String>,
     pub diff_view: forge_diff::view::DiffViewOptions,
     pub status: BufferSnapshot,
     pub syntax_pending: bool,
-    pub patch: Vec<BufferPatch>,
+    pub patch: Vec<&'presentation BufferPatch>,
     pub snapshot: Option<BufferSnapshot>,
     /// Milliseconds until a running elapsed label changes, absent while no clock runs. The
     /// editor synchronizes again after this delay, so a silent turn still counts every second.
@@ -1478,11 +1479,12 @@ impl SessionPresentation {
         Ok(opened)
     }
 
+    /// Get the retained patch chain or a replacement transcript when its revision is missing.
     pub fn sync(
         &mut self,
         document: &DocumentId,
         revision: DocumentRevision,
-    ) -> Result<PresentationSync> {
+    ) -> Result<PresentationSync<'_>> {
         if let Some(failure) = &self.document(document)?.failure {
             return Err(super::TranscriptProjectionFailure::new(failure.clone()).into());
         }
@@ -1525,29 +1527,23 @@ impl SessionPresentation {
                 break;
             }
             cursor = candidate.next;
-            patch.push(candidate.clone());
+            patch.push(candidate);
         }
-        if cursor == current {
-            Ok(PresentationSync {
-                exchange_speed,
-                diff_view: open.diff.view.committed(),
-                status: open.status.snapshot(),
-                syntax_pending: syntax_pending(open),
-                patch,
-                snapshot: None,
-                activity_due_in_ms,
-            })
+        let snapshot = if cursor == current {
+            None
         } else {
-            Ok(PresentationSync {
-                exchange_speed,
-                diff_view: open.diff.view.committed(),
-                status: open.status.snapshot(),
-                syntax_pending: syntax_pending(open),
-                patch: Vec::new(),
-                snapshot: Some(open.sections.document.snapshot()?),
-                activity_due_in_ms,
-            })
-        }
+            patch.clear();
+            Some(open.sections.document.snapshot()?)
+        };
+        Ok(PresentationSync {
+            exchange_speed,
+            diff_view: open.diff.view.committed(),
+            status: open.status.snapshot(),
+            syntax_pending: syntax_pending(open),
+            patch,
+            snapshot,
+            activity_due_in_ms,
+        })
     }
 
     fn set_staging(
@@ -2364,21 +2360,14 @@ fn render_inline_output(
         .as_ref()
         .is_some_and(|node| node.expansion == Some(true));
     let layout = previous_heading.metadata.layout.clone();
-    let mut width = open
+    let width = open
         .transcript
         .views
         .profile()
-        .unwrap_or(&open.last_width)
-        .clone();
-    width.columns = width
-        .columns
-        .saturating_sub(
-            layout
-                .as_ref()
-                .map_or(0, |layout| layout.indent.saturating_sub(2)),
-        )
-        .max(1);
-    let renderer = super::transcript::TranscriptRenderer::new(&width)?;
+        .unwrap_or(&open.last_width);
+    let renderer = super::transcript::TranscriptRenderer::new(
+        super::projection::heading_width(width, previous_heading),
+    )?;
     let mut tool_heading = crate::buffer::transcript::ToolHeading::of(
         call,
         crate::turn::ToolInstant {
@@ -2582,7 +2571,7 @@ fn reflow(
         if open.entry.contains_key(&entry.entry.id) {
             entry.require_workspace_preview()?;
         }
-        open.diff.overlay(&mut entry)?;
+        open.diff.overlay(&open.transcript, &mut entry)?;
         if !unsettled.contains(&entry.entry.id) {
             settle_responses(&mut entry);
         }
@@ -2896,7 +2885,7 @@ fn apply_projection<'operation>(
             if open.entry.contains_key(&entry.entry.id) {
                 entry.require_workspace_preview()?;
             }
-            open.diff.overlay(&mut entry)?;
+            open.diff.overlay(&open.transcript, &mut entry)?;
             if !open.unsettled_exchange.contains(&entry.entry.id) {
                 settle_responses(&mut entry);
             }
@@ -3115,18 +3104,9 @@ fn apply_projection<'operation>(
                     layout.marker = None;
                     layout
                 });
-                let mut content_width = width.clone();
-                content_width.columns = content_width
-                    .columns
-                    .saturating_sub(
-                        previous
-                            .metadata
-                            .layout
-                            .as_ref()
-                            .map_or(0, |layout| layout.indent.saturating_sub(2)),
-                    )
-                    .max(1);
-                let renderer = super::transcript::TranscriptRenderer::new(&content_width)?;
+                let renderer = super::transcript::TranscriptRenderer::new(
+                    super::projection::heading_width(&width, previous),
+                )?;
                 let owner = if open.agent_scope.is_some() {
                     exchange_id
                 } else {
@@ -3904,12 +3884,9 @@ fn refresh_observed_user_prompt(
         return Ok(None);
     }
     // The retained indent includes the prompt's two marker cells and each enclosing margin.
-    let mut content_width = width.clone();
-    content_width.columns = content_width
-        .columns
-        .saturating_sub(layout.indent.saturating_sub(2))
-        .max(1);
-    let mut replacement = super::transcript::TranscriptRenderer::new(&content_width)?
+    let mut replacement = super::transcript::TranscriptRenderer::new(
+        super::projection::heading_width(width, previous),
+    )?
         .prompt(block_id, message.text())?;
     let Some(prompt_layout) = replacement.metadata.layout.as_mut() else {
         return Ok(None);
@@ -4150,7 +4127,7 @@ fn refresh_tool_lifecycle(
         heading.state = state;
     }
     let profile = super::projection::heading_width(width, previous_tool);
-    let mut tool = TranscriptRenderer::new(&profile)?.refresh_tool_heading(previous_tool, heading)?;
+    let mut tool = TranscriptRenderer::new(profile)?.refresh_tool_heading(previous_tool, heading)?;
     if let Some(node) = &mut tool.metadata.node {
         node.lifecycle = if after.state() == ToolState::Running {
             NodeLifecycle::Live
@@ -4560,6 +4537,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn transcript_sync_borrows_retained_patches_and_returns_a_snapshot_for_a_gap() -> Result<()> {
+        let mut owner = SessionPresentation::new("session".into());
+        owner.initialize(vec![interaction_entry("first")])?;
+        let document = DocumentId("retained-patches".into());
+        let opened = owner.open(
+            document.clone(),
+            ViewId("retained-patches".into()),
+            WidthProfile::default(),
+        )?;
+        owner.reconcile(vec![interaction_entry("first"), interaction_entry("second")])?;
+        owner.reconcile(vec![
+            interaction_entry("first"),
+            interaction_entry("second"),
+            interaction_entry("third"),
+        ])?;
+
+        let open = owner.document(&document)?;
+        let first = std::ptr::from_ref(&open.pending.front().context("retained patch")?.0);
+        let current = open.sections.document.document.revision();
+        let response = owner.sync(&document, opened.transcript.revision)?;
+        assert!(response.snapshot.is_none());
+        assert!(std::ptr::eq(response.patch[0], first));
+        let replica = response.patch.into_iter().try_fold(
+            opened.transcript,
+            |replica, patch| forge_buffer::patch::apply_snapshot_reference(&replica, patch),
+        )?;
+        assert_eq!(replica.revision, current);
+
+        // Leave the earlier retained patch in place while the caller misses a later revision.
+        let open = owner.open.as_mut().context("open transcript")?;
+        let (_, bytes) = open.pending.pop_back().context("last retained patch")?;
+        open.pending_bytes -= bytes;
+        let earlier = open.pending.front().context("retained prefix")?.0.base;
+        let response = owner.sync(&document, earlier)?;
+        assert!(response.patch.is_empty());
+        assert_eq!(response.snapshot.context("gap snapshot")?.revision, current);
+        Ok(())
+    }
+
+    #[test]
     fn live_read_rows_reach_only_their_retained_document_owner() -> Result<()> {
         use crate::agent::Agent;
         use crate::exchange::{ExchangeNode, ExchangePhase};
@@ -4722,7 +4739,7 @@ mod tests {
         let mut previous = ObservedAgentHead::registered(&association, 1)?;
         assert!(previous.observe_agent(&association, &source(1), &AgentEvent::Lifecycle {
             event: AgentLifecycleEvent::Started {
-                agent: description.clone(),
+                agent: description.clone().into(),
                 state: AgentActiveState::Running,
             },
         }, 1)?);
@@ -4749,7 +4766,7 @@ mod tests {
             }
         }
         let waiting = AgentEvent::Lifecycle {
-            event: AgentLifecycleEvent::Updated { agent: description, state: AgentActiveState::Waiting },
+            event: AgentLifecycleEvent::Updated { agent: description.into(), state: AgentActiveState::Waiting },
         };
         let mut head = previous.clone();
         assert!(head.observe_agent(&association, &source(2), &waiting, 2)?);
@@ -4873,7 +4890,7 @@ mod tests {
             }
             if matches!(activity, ObservedActivityFixture::Prose) {
                 apply(&mut store, 11, item(&item_id, ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                    text: String::new(), classification: MessageClassification::Unclassified,
+                    text: String::new().into(), classification: MessageClassification::Unclassified,
                 }))))?;
             }
             if user_prompt {
@@ -4928,7 +4945,7 @@ mod tests {
                     event: MessageItemEvent::Delta("Inspect [the guide](docs.md) λ.".into()),
                 },
                 ObservedActivityFixture::Commentary => ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                    text: "Inspect [the guide](docs.md) λ.".into(),
+                    text: "Inspect [the guide](docs.md) λ.".to_owned().into(),
                     classification: MessageClassification::Known(AgentMessageRole::Commentary),
                 })),
                 ObservedActivityFixture::Tool | ObservedActivityFixture::AdjacentTool => command("Read another file"),
@@ -4936,7 +4953,7 @@ mod tests {
                     event: MessageItemEvent::Delta(" λ from another client".into()),
                 },
                 ObservedActivityFixture::UserComplete => ItemEvent::Completed(ItemCompletion::UserMessage(MessageCompletion {
-                    text: "Authoritative λ\nA second line".into(), outcome: MessageOutcome::Completed,
+                    text: "Authoritative λ\nA second line".to_owned().into(), outcome: MessageOutcome::Completed,
                 })),
             };
             let ObservedAgentCommit::Content { previous: old_head, head, change } = apply(&mut store, 12, item(&item_id, event))? else {
@@ -5184,7 +5201,7 @@ mod tests {
             for (id, text) in [("first", "One partial message."), ("second", "Another **partial** message.")] {
                 let hidden = apply(
                     &mut source, id, ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                        text: String::new(),
+                        text: String::new().into(),
                         classification: if commentary {
                             MessageClassification::Known(AgentMessageRole::Commentary)
                         } else {
@@ -5287,7 +5304,7 @@ mod tests {
             let width = WidthProfile::default();
             presentation.open(document.clone(), view.clone(), width.clone())?;
             let admitted = apply(&mut source, ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                text: "Inspect \\(λ\\) in [the guide](docs.md).\n\n".into(),
+                text: "Inspect \\(λ\\) in [the guide](docs.md).\n\n".to_owned().into(),
                 classification: MessageClassification::Unclassified,
             })))?.message.context("unclassified message")?;
             let patch = presentation.update_message(&source, &admitted)?.context("unclassified message publication")?;
@@ -5394,7 +5411,7 @@ mod tests {
                 )
             };
             let start = |text: &str| ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                text: text.into(), classification: MessageClassification::Unclassified,
+                text: text.to_owned().into(), classification: MessageClassification::Unclassified,
             }));
             let mut owner =
                 SessionPresentation::with_clock(source.session_id.clone(), Arc::new(FixtureClock));
@@ -5537,7 +5554,7 @@ mod tests {
         assert_eq!(summary.metadata.fold.first().map(|fold| &fold.end.block), Some(&heading));
 
         let update = apply(&mut source, ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-            text: "A short answer".into(),
+            text: "A short answer".to_owned().into(),
             classification: MessageClassification::Unclassified,
         })))?;
         let patch = owner.update_message(&source, &update)?.context("unclassified patch")?;
@@ -5694,7 +5711,7 @@ mod tests {
         let started = source.observe_provider_evidence(
             &scope,
             &event(ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                text: String::new(),
+                text: String::new().into(),
                 classification: MessageClassification::Known(AgentMessageRole::Response),
             }))),
             31,
@@ -6205,10 +6222,10 @@ mod tests {
                             ItemEvent::Tool { event: ToolItemEvent::ExecutionStarted },
                             ItemEvent::Completed(ItemCompletion::FileChange(ToolCompletion {
                                 outcome: ToolOutcome::Succeeded, descriptor: None, output: None,
-                                changes: ProviderChangeSet { file: vec![ProviderFileChange {
+                                changes: ProviderChangeSet::from(vec![ProviderFileChange {
                                     path: "src/lib.rs".into(), move_path: None, kind: ProviderChangeKind::Update,
                                     diff: "@@ -1,2 +1,2 @@\n-before\n previous\n+old\n".into(),
-                                }] },
+                                }]),
                             })),
                         ], 42,
                     )?;
@@ -6265,10 +6282,10 @@ mod tests {
             assert_eq!(open.transcript.document.revision(), canonical);
             assert_eq!(open.sections.document.document.revision(), visible);
             let update = apply(&mut exchange, ItemEvent::Tool {
-                event: ToolItemEvent::Changes(ProviderChangeSet { file: vec![ProviderFileChange {
+                event: ToolItemEvent::Changes(ProviderChangeSet::from(vec![ProviderFileChange {
                     path: "src/lib.rs".into(), move_path: None, kind: ProviderChangeKind::Update,
                     diff: "@@ -1 +1 @@\n-old\n+new\n".into(),
-                }] }),
+                }])),
             }, 50)?.tool_metadata.context("file change metadata")?;
             let patch = presentation.update_tool_metadata(&exchange, &update, false)?.context("file-change metadata patch")?;
             assert!(patch.operation.iter().any(|operation| matches!(operation, TimelineOperation::ToolLifecycle { .. })));
@@ -8239,8 +8256,9 @@ mod tests {
             .context("tail input placement")?.committed();
         let prompt = exchange.apply_prepared_input(prepared);
         assert!(prompt.consumption.is_consumed());
+        let prompt_id = prompt.id.clone();
         owner.publish_root_input_acceptance(
-            &exchange, &prompt.id, &address.scope, &placement, &SessionPhase::Idle, false,
+            &exchange, &prompt_id, &address.scope, &placement, &SessionPhase::Idle, false,
         )?
             .context("compatible dispatched acknowledgement")?;
         let snapshot = serde_json::to_string(&owner.snapshot(&document)?)?;

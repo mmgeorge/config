@@ -454,11 +454,21 @@ async fn prompt_terminal_response_commits_native_acceptance_and_normalizes_cance
         let fixture = WireFixture::start(mode).await.unwrap();
         fixture.ready().await.unwrap();
         let receipt = FixtureReceipt::new();
+        let image = forge_provider_api::input::FileAttachment {
+            path: fixture._directory.path().join("image.png"),
+            label: "image.png".into(),
+            media_type: "image/png".into(),
+            contents: forge_provider_api::input::AttachmentContents::InlineImage(Arc::new(
+                vec![1_u8, 2, 3],
+            )),
+            context: "image context".into(),
+        };
+        let prompt = super::attachments::input("prompt".into(), &[image], true).unwrap();
         let result = fixture
             .connection
             .submit(
                 AcpSubmission::Prompt,
-                json!({"sessionId":"fixture","prompt":[{"type":"text","text":"prompt"}]}),
+                super::attachments::prompt_parameters("fixture", prompt),
                 Some(receipt.clone()),
                 None,
                 None,
@@ -470,6 +480,19 @@ async fn prompt_terminal_response_commits_native_acceptance_and_normalizes_cance
             let state = receipt.state.lock().unwrap();
             assert!(state.sending && state.accepted && !state.rejected && !state.failed);
         }
+        let requests = fixture.peer.requests();
+        let request = requests
+            .iter()
+            .find(|request| request["method"] == "session/prompt")
+            .unwrap();
+        assert_eq!(
+            request["params"]["prompt"],
+            json!([
+                {"type":"text","text":"image context"},
+                {"type":"image","mimeType":"image/png","data":"AQID"},
+                {"type":"text","text":"prompt"}
+            ]),
+        );
         fixture.connection.shutdown().await.unwrap();
     }
 }
@@ -914,7 +937,7 @@ fn fixture_prompt_with_receipt(
             task: Some(forge_provider_api::forge::Task::None),
             ..Default::default()
         },
-        attachments: Vec::new(),
+        attachments: Default::default(),
         receipt,
         permissions: host.clone(),
         provider_tools: host.clone(),
@@ -1187,7 +1210,7 @@ async fn activity_after_a_steer_does_not_accept_the_steer() {
             input: forge_provider_api::forge::TurnInput::user(
                 forge_provider_api::input::PromptInput::Text("steer".into()),
             ),
-            attachments: Vec::new(),
+            attachments: Default::default(),
         },
     ));
     // The peer streams a second answer chunk when it receives the steer, then holds it.
@@ -1284,9 +1307,11 @@ async fn unsupported_attachment_does_not_poison_a_running_prompt() {
                     path: fixture._directory.path().join("image.png"),
                     label: "image.png".into(),
                     media_type: "image/png".into(),
-                    contents: Arc::from([1_u8]),
+                    contents: forge_provider_api::input::AttachmentContents::InlineImage(Arc::new(
+                        vec![1_u8],
+                    )),
                     context: "image context".into(),
-                }],
+                }].into(),
             },
         )
         .await;
@@ -1312,7 +1337,7 @@ async fn unsupported_attachment_does_not_poison_a_running_prompt() {
                 input: forge_provider_api::forge::TurnInput::user(
                     forge_provider_api::input::PromptInput::Text("finish".into()),
                 ),
-                attachments: Vec::new(),
+                attachments: Default::default(),
             },
         )
         .await

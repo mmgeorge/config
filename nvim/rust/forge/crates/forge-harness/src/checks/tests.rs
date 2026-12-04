@@ -377,18 +377,19 @@ fn script_evidence_does_not_reuse_an_undeclared_tool_identity() -> Result<()> {
         excluded: Default::default(),
         created_at_ms: 0,
     };
+    let inputs = evidence::CheckInputs::retained(&run, &run.commands[0])?;
     let evidence = evidence::CheckEvidence {
         checkpoint: checkpoint.clone(),
-        signature: evidence::signature(&run, &run.commands[0])?,
+        signature: inputs.signature()?,
         source_identity: "same source snapshot".into(),
     };
     std::fs::write(tool, "replacement tool reporting the same version")?;
     assert_eq!(
         evidence.signature,
-        evidence::signature(&run, &run.commands[0])?
+        inputs.signature()?
     );
-    assert!(!evidence.covers(&run, &run.commands[0], &checkpoint)?);
-    assert!(evidence.matches_inputs(&run, &run.commands[0], &checkpoint)?);
+    assert!(!inputs.reusable());
+    assert!(evidence.matches_inputs(&inputs.signature()?, &checkpoint)?);
     assert_eq!(run.commands[0].state, CheckState::Passed);
 
     // Invocation purpose, rather than the shared definition, owns evidence semantics.
@@ -397,25 +398,22 @@ fn script_evidence_does_not_reuse_an_undeclared_tool_identity() -> Result<()> {
     after.id = "after-preparation".into();
     let verified = evidence::CheckEvidence::capture(
         &crate::storage::objects::ObjectStore::open(data.path())?,
-        &run,
-        &run.commands[0],
+        &inputs,
         before.clone(),
         &after,
-    )?
-    .expect("valid verification inputs produce evidence");
+    )?;
     assert_eq!(verified.checkpoint.id, before.id);
     run.commands[0].context.as_mut().unwrap().purpose = CheckPurpose::Prepare;
+    let inputs = evidence::CheckInputs::retained(&run, &run.commands[0])?;
     let prepared = evidence::CheckEvidence::capture(
         &crate::storage::objects::ObjectStore::open(data.path())?,
-        &run,
-        &run.commands[0],
+        &inputs,
         before,
         &after,
-    )?
-    .expect("valid preparation inputs produce evidence");
+    )?;
     assert_eq!(prepared.checkpoint.id, after.id);
     assert_ne!(verified.signature, prepared.signature);
-    assert!(!evidence.matches_inputs(&run, &run.commands[0], &checkpoint)?);
+    assert!(!evidence.matches_inputs(&inputs.signature()?, &checkpoint)?);
     let restored: CheckRun = serde_json::from_slice(&serde_json::to_vec(&run)?)?;
     assert_eq!(
         restored.commands[0].context.as_ref().unwrap().purpose,
@@ -428,7 +426,7 @@ fn script_evidence_does_not_reuse_an_undeclared_tool_identity() -> Result<()> {
         .config
         .definitions
         .clear();
-    assert!(evidence::signature(&run, &run.commands[0]).is_err());
+    assert!(evidence::CheckInputs::retained(&run, &run.commands[0]).is_err());
     Ok(())
 }
 

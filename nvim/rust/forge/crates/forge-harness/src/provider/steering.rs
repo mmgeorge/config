@@ -23,6 +23,8 @@ pub enum SteeringInput {
     },
     /// Adds an attributed child result while its transcript remains under the child.
     AgentResult(forge_provider_api::forge::AgentResult),
+    /// Shares one informational delivery attempt with the managed child's durable inbox.
+    AgentMessage(Arc<String>),
 }
 
 impl SteeringInput {
@@ -31,6 +33,7 @@ impl SteeringInput {
         match self {
             Self::User { text, .. } | Self::TaskEntry { text, .. } => text,
             Self::AgentResult(_) => "",
+            Self::AgentMessage(message) => message,
         }
     }
 
@@ -38,7 +41,7 @@ impl SteeringInput {
     pub(crate) fn agent_result(&self) -> Option<&forge_provider_api::forge::AgentResult> {
         match self {
             Self::AgentResult(result) => Some(result),
-            Self::User { .. } | Self::TaskEntry { .. } => None,
+            Self::User { .. } | Self::TaskEntry { .. } | Self::AgentMessage(_) => None,
         }
     }
 
@@ -46,7 +49,7 @@ impl SteeringInput {
     pub(crate) fn attachments(&self) -> &[crate::attachment::InputAttachment] {
         match self {
             Self::User { attachments, .. } => attachments,
-            Self::TaskEntry { .. } | Self::AgentResult(_) => &[],
+            Self::TaskEntry { .. } | Self::AgentResult(_) | Self::AgentMessage(_) => &[],
         }
     }
 
@@ -54,7 +57,7 @@ impl SteeringInput {
         match self {
             Self::User { submission, .. } => submission.clone(),
             Self::TaskEntry { submission, .. } => Some(submission.clone()),
-            Self::AgentResult(_) => None,
+            Self::AgentResult(_) | Self::AgentMessage(_) => None,
         }
     }
 

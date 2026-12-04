@@ -36,7 +36,7 @@ use std::{
 #[derive(Clone)]
 pub struct SavedDiffProjection {
     text: Arc<String>,
-    file: Vec<SavedFileProjection>,
+    file: Vec<Arc<SavedFileProjection>>,
     options: DiffViewOptions,
 }
 
@@ -51,7 +51,7 @@ struct SavedFileProjection {
     expanded: bool,
     expansion: Option<SourceExpansionState>,
     restore_rows: usize,
-    content: SavedFileContent,
+    content: Arc<SavedFileContent>,
 }
 
 #[derive(Clone)]
@@ -214,7 +214,7 @@ impl SavedDiffProjection {
                     row: Vec::new(),
                 },
             };
-            file.push(SavedFileProjection {
+            file.push(Arc::new(SavedFileProjection {
                 key,
                 display_path: match (&patch.old_path, &patch.new_path) {
                     (Some(old), Some(new)) if old != new => format!("{old} \u{2192} {new}"),
@@ -227,8 +227,8 @@ impl SavedDiffProjection {
                 expanded: true,
                 expansion: None,
                 restore_rows: 0,
-                content,
-            });
+                content: Arc::new(content),
+            }));
         }
         Ok(Self {
             text: source.text,
@@ -242,7 +242,7 @@ impl SavedDiffProjection {
         hash.update(self.text.as_bytes());
         for file in &self.file {
             hash.update(file.key.as_bytes());
-            match &file.content {
+            match file.content.as_ref() {
                 SavedFileContent::Source { source, .. } => {
                     for source in [&source.old, &source.new] {
                         let identity = source.identity();
@@ -263,8 +263,8 @@ impl SavedDiffProjection {
 
     /// Retain file headings without demanding bodies when embedded in a collapsed timeline tree.
     pub fn collapse_files(&mut self) {
-        for file in &mut self.file {
-            file.expanded = false;
+        for file in self.file.iter_mut().filter(|file| file.expanded) {
+            Arc::make_mut(file).expanded = false;
         }
     }
 
@@ -280,11 +280,12 @@ impl SavedDiffProjection {
                 .iter()
                 .find(|prior| prior.key == key)
                 .expect("matched saved file");
+            let file = Arc::make_mut(file);
             file.expanded = prior.expanded;
             if let SavedFileContent::Source {
                 projection: Some(projection),
                 ..
-            } = &prior.content
+            } = prior.content.as_ref()
             {
                 file.expansion = Some(projection.expansion_state());
                 file.restore_rows = projection.retained_source_rows();
@@ -317,7 +318,7 @@ impl SavedDiffProjection {
 
     /// Return immutable source input only until its native analysis has been installed.
     pub fn pending_source(&self, key: &str) -> Option<SourcePair> {
-        match &self.file.iter().find(|file| file.key == key)?.content {
+        match self.file.iter().find(|file| file.key == key)?.content.as_ref() {
             SavedFileContent::Source {
                 source,
                 projection: None,
@@ -400,11 +401,7 @@ impl SavedDiffProjection {
             .iter_mut()
             .find(|file| file.key == key)
             .ok_or(ContractError("saved source file disappeared"))?;
-        let SavedFileContent::Source {
-            source,
-            projection: current,
-            diagnostic: current_diagnostic,
-        } = &mut file.content
+        let SavedFileContent::Source { source, .. } = file.content.as_ref()
         else {
             return Err(ContractError("saved file has no complete sources"));
         };
@@ -416,11 +413,18 @@ impl SavedDiffProjection {
                 "saved analysis belongs to different captured sources",
             ));
         }
-        if let Some(expansion) = file.expansion.take() {
-            projection.restore_expansion(expansion);
+        if let Some(expansion) = &file.expansion {
+            projection.restore_expansion(expansion.clone());
         }
-        *current = Some(Box::new(projection.reconfigure(self.options)?));
-        *current_diagnostic = diagnostic;
+        let projection = projection.into_reconfigured(self.options)?;
+        let source = source.clone();
+        let file = Arc::make_mut(file);
+        file.expansion = None;
+        file.content = Arc::new(SavedFileContent::Source {
+            source,
+            projection: Some(Box::new(projection)),
+            diagnostic,
+        });
         Ok(())
     }
 
@@ -430,27 +434,48 @@ impl SavedDiffProjection {
         options: DiffViewOptions,
         limits: ChunkLimits,
     ) -> Result<Self, ContractError> {
-        let mut next = self.clone();
-        next.options = options;
-        for file in &mut next.file {
-            if file.expanded
-                && let SavedFileContent::Source {
-                    projection: Some(projection),
-                    ..
-                } = &mut file.content
-            {
-                let mut configured = projection.reconfigure(options)?;
-                if !configured.materialized() {
-                    configured.demand(limits)?;
-                }
-                while configured.more() && configured.retained_source_rows() < file.restore_rows {
-                    configured.demand(limits)?;
-                }
-                file.restore_rows = 0;
-                **projection = configured;
+        self.clone().into_reconfigured(options, limits)
+    }
+
+    /// Prepare an owned candidate while sharing unaffected files and their retained bodies.
+    /// A failed preparation discards the candidate without changing another projection.
+    pub fn into_reconfigured(
+        mut self,
+        options: DiffViewOptions,
+        limits: ChunkLimits,
+    ) -> Result<Self, ContractError> {
+        self.options = options;
+        for file in self.file.iter_mut().filter(|file| file.expanded) {
+            if !matches!(
+                file.content.as_ref(),
+                SavedFileContent::Source { projection: Some(projection), .. }
+                    if projection.options() != options
+                        || !projection.materialized()
+                        || file.restore_rows != 0
+            ) {
+                continue;
             }
+            let file = Arc::make_mut(file);
+            let SavedFileContent::Source {
+                projection: Some(projection),
+                ..
+            } = Arc::make_mut(&mut file.content)
+            else {
+                unreachable!("prepared saved source");
+            };
+            projection.configure(options)?;
+            if !projection.materialized() {
+                projection.demand(limits)?;
+            }
+            while file.restore_rows != 0
+                && projection.more()
+                && projection.retained_source_rows() < file.restore_rows
+            {
+                projection.demand(limits)?;
+            }
+            file.restore_rows = 0;
         }
-        Ok(next)
+        Ok(self)
     }
 
     pub fn demand(&mut self, key: &str, limits: ChunkLimits) -> Result<(), ContractError> {
@@ -459,8 +484,9 @@ impl SavedDiffProjection {
             .iter_mut()
             .find(|file| file.key == key)
             .ok_or(ContractError("saved source file disappeared"))?;
+        let file = Arc::make_mut(file);
         file.expanded = true;
-        match &mut file.content {
+        match Arc::make_mut(&mut file.content) {
             SavedFileContent::Source {
                 projection: Some(projection),
                 ..
@@ -469,7 +495,10 @@ impl SavedDiffProjection {
                     **projection = projection.reconfigure(self.options)?;
                 }
                 projection.demand(limits)?;
-                while projection.more() && projection.retained_source_rows() < file.restore_rows {
+                while file.restore_rows != 0
+                    && projection.more()
+                    && projection.retained_source_rows() < file.restore_rows
+                {
                     projection.demand(limits)?;
                 }
                 file.restore_rows = 0;
@@ -524,10 +553,11 @@ impl SavedDiffProjection {
                 .iter_mut()
                 .find(|file| file.key == target.file)
                 .ok_or(ContractError("saved source file disappeared"))?;
+            let file = Arc::make_mut(file);
             let SavedFileContent::Source {
                 projection: Some(projection),
                 ..
-            } = &mut file.content
+            } = Arc::make_mut(&mut file.content)
             else {
                 return Err(ContractError("saved declaration has no prepared sources"));
             };
@@ -539,7 +569,7 @@ impl SavedDiffProjection {
                 .find(|file| file.key == target.file)
                 .ok_or(ContractError("saved source file disappeared"))?;
             let cached = !file.expanded
-                && match &file.content {
+                && match file.content.as_ref() {
                     SavedFileContent::Source {
                         projection: Some(projection),
                         ..
@@ -552,18 +582,20 @@ impl SavedDiffProjection {
                         projection: None, ..
                     } => false,
                 };
-            file.expanded = true;
             if cached {
+                Arc::make_mut(file).expanded = true;
                 Ok(())
             } else {
                 self.demand(&target.file, limits)
             }
         } else {
-            self.file
+            let file = self.file
                 .iter_mut()
                 .find(|file| file.key == target.file)
-                .ok_or(ContractError("saved source file disappeared"))?
-                .expanded = false;
+                .ok_or(ContractError("saved source file disappeared"))?;
+            if file.expanded {
+                Arc::make_mut(file).expanded = false;
+            }
             Ok(())
         }
     }
@@ -575,7 +607,19 @@ impl SavedDiffProjection {
     pub async fn highlight_demanded_hunks(&mut self, engine: &Arc<SyntaxEngine>) {
         let deadline = Instant::now() + Duration::from_secs(10);
         for file in self.file.iter_mut().filter(|file| file.expanded) {
-            let SavedFileContent::Hunks { body, .. } = &mut file.content else {
+            let SavedFileContent::Hunks { body, .. } = file.content.as_ref() else {
+                continue;
+            };
+            if !body
+                .hunk
+                .iter()
+                .take_while(|hunk| hunk.visible_rows > 0)
+                .any(|hunk| matches!(hunk.syntax, SavedPatchSyntax::Pending(_)))
+            {
+                continue;
+            }
+            let file = Arc::make_mut(file);
+            let SavedFileContent::Hunks { body, .. } = Arc::make_mut(&mut file.content) else {
                 continue;
             };
             for hunk in body
@@ -628,7 +672,7 @@ impl SavedDiffProjection {
             );
             frame.block.push(header);
             if file.expanded {
-                if !matches!(file.content, SavedFileContent::Raw { .. })
+                if !matches!(file.content.as_ref(), SavedFileContent::Raw { .. })
                     && !file.metadata.is_empty()
                 {
                     frame.block.push(BufferBlock {
@@ -641,7 +685,7 @@ impl SavedDiffProjection {
                         metadata: BlockMetadata::default(),
                     });
                 }
-                match &file.content {
+                match file.content.as_ref() {
                     SavedFileContent::Source {
                         projection: Some(projection),
                         diagnostic,
@@ -759,7 +803,7 @@ impl SavedDiffProjection {
 
 impl SavedFileProjection {
     fn more(&self) -> bool {
-        match &self.content {
+        match self.content.as_ref() {
             SavedFileContent::Source { projection, .. } => projection
                 .as_ref()
                 .is_none_or(|projection| projection.more()),

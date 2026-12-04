@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use github_copilot_sdk::SessionEvent;
 use serde_json::Value;
@@ -35,7 +36,7 @@ impl ItemAddress {
         }
     }
     /// Freeze a message snapshot while preserving its immutable reasoning or prose type.
-    fn completion(&self, text: String, outcome: MessageOutcome) -> AdapterActivity {
+    fn completion(&self, text: Arc<String>, outcome: MessageOutcome) -> AdapterActivity {
         let completion = MessageCompletion { text, outcome };
         self.activity(ItemEvent::Completed(if self.reasoning {
             ItemCompletion::Reasoning(completion)
@@ -57,7 +58,8 @@ struct NativeTurn {
 
 struct NativeTool {
     address: ItemAddress,
-    invocation: NativeToolDescription,
+    kind: NativeToolKind,
+    descriptor: ToolDescriptor,
     started: bool,
     finished: bool,
     output_sequence: Option<u64>,
@@ -104,7 +106,7 @@ pub struct CopilotEventDecoder {
     /// Observed agent identity of each child thread this decoder minted.
     child_agents: HashMap<forge_provider_api::ThreadId, forge_provider_api::agent::AgentId>,
     /// Latest description of each child, republished when its active state changes.
-    child_descriptions: HashMap<forge_provider_api::ThreadId, forge_provider_api::AgentDescription>,
+    child_descriptions: HashMap<forge_provider_api::ThreadId, Arc<forge_provider_api::AgentDescription>>,
     /// Children Copilot runs in the background, which outlive the turn that started them.
     background_children: HashSet<InvocationScope>,
     /// Children whose terminal lifecycle this decoder has published.
@@ -351,7 +353,7 @@ impl CopilotEventDecoder {
         sink.send_wait(
             address.activity(ItemEvent::Completed(ItemCompletion::UserMessage(
                 MessageCompletion {
-                    text: text.into(),
+                    text: Arc::new(text.to_owned()),
                     outcome: MessageOutcome::Completed,
                 },
             ))),
@@ -1035,7 +1037,7 @@ impl CopilotEventDecoder {
                 writer
                     .send_wait(
                         tool.address
-                            .activity(tool_completion(&tool.invocation, ToolOutcome::Interrupted)),
+                            .activity(tool_completion(tool.kind, ToolOutcome::Interrupted)),
                     )
                     .await?;
                 tool.finished = true;
@@ -1195,7 +1197,7 @@ impl CopilotEventDecoder {
                     .ok_or_else(|| Self::protocol("invalid parent agent"))?,
             )
         };
-        let agent = forge_provider_api::AgentDescription {
+        let agent = Arc::new(forge_provider_api::AgentDescription {
             parent_agent_id,
             delegation: Some(forge_provider_api::AgentDelegation {
                 parent_thread_id: parent_scope.thread_id.clone(),
@@ -1211,7 +1213,7 @@ impl CopilotEventDecoder {
                 &["agentDisplayName", "displayName"],
             ),
             task: super::decode::string_field(&event.data, &["task", "prompt", "agentDescription"]),
-        };
+        });
         if event.event_type == "subagent.started"
             && super::decode::string_field(&event.data, &["executionMode"]).as_deref()
                 == Some("background")
@@ -1367,7 +1369,7 @@ impl CopilotEventDecoder {
                 }))
                 .await?;
             }
-            sink.send_wait(address.completion(text.into(), MessageOutcome::Completed))
+            sink.send_wait(address.completion(message.text.clone(), MessageOutcome::Completed))
                 .await?;
         }
         Ok(())
@@ -1429,7 +1431,7 @@ impl CopilotEventDecoder {
                 address
                     .clone()
                     .activity(ItemEvent::Started(ItemStart::Reasoning(ReasoningStart {
-                        text: message.text.clone(),
+                        text: message.text.as_ref().clone(),
                         // Creation, resume, and model changes request concise summaries.
                         kind: ReasoningKind::Summary,
                     }))),
@@ -1443,7 +1445,7 @@ impl CopilotEventDecoder {
             .await?;
         }
         if complete {
-            sink.send_wait(address.completion(text.into(), MessageOutcome::Completed))
+            sink.send_wait(address.completion(message.text.clone(), MessageOutcome::Completed))
                 .await?;
         }
         Ok(())
@@ -1475,7 +1477,13 @@ impl CopilotEventDecoder {
                     arguments.get("command").and_then(Value::as_str),
                     Some("str_replace" | "create" | "insert" | "undo_edit")
                 );
-        let invocation = crate::copilot::tool_semantics::normalize_invocation(
+        let NativeToolDescription {
+            name,
+            title,
+            semantics,
+            arguments,
+            kind,
+        } = crate::copilot::tool_semantics::normalize_invocation(
             NativeToolDescription {
                 semantics: Default::default(),
                 kind: if file_tool {
@@ -1490,20 +1498,24 @@ impl CopilotEventDecoder {
             },
             &self.workspace,
         );
+        let descriptor = ToolDescriptor {
+            name,
+            title,
+            semantics,
+            arguments: InspectableArguments::new(arguments),
+        };
         if let Some(existing) = self.tool.get_mut(&key) {
-            if existing.invocation.kind != invocation.kind
-                || existing.finished && existing.invocation != invocation
-            {
+            if existing.kind != kind || existing.finished && existing.descriptor != descriptor {
                 return Err(Self::protocol(
                     "tool replay conflicts with its immutable item",
                 ));
             }
-            if existing.invocation != invocation {
+            if existing.descriptor != descriptor {
                 sink.send_wait(existing.address.activity(ItemEvent::Tool {
-                    event: ToolItemEvent::DescriptorUpdated(descriptor(&invocation)),
+                    event: ToolItemEvent::DescriptorUpdated(descriptor.clone()),
                 }))
                 .await?;
-                existing.invocation = invocation;
+                existing.descriptor = descriptor;
             }
             return Ok(());
         }
@@ -1512,7 +1524,7 @@ impl CopilotEventDecoder {
             item_id: allocated_item_id(),
             reasoning: false,
         };
-        sink.send_wait(address.clone().activity(tool_start(&invocation)))
+        sink.send_wait(address.activity(tool_start(kind, descriptor.clone())))
             .await?;
         if let Some(callbacks) = &self.callbacks {
             callbacks
@@ -1532,7 +1544,8 @@ impl CopilotEventDecoder {
             key,
             NativeTool {
                 address,
-                invocation,
+                kind,
+                descriptor,
                 started: false,
                 finished: false,
                 output_sequence: None,
@@ -1667,7 +1680,7 @@ impl CopilotEventDecoder {
             && succeeded
             && changes.is_empty()
             && !tool.has_changes
-            && tool.invocation.kind == NativeToolKind::FileChange
+            && tool.kind == NativeToolKind::FileChange
         {
             match super::file_change::from_result(
                 text.as_deref().unwrap_or_default(),
@@ -1738,14 +1751,14 @@ impl CopilotEventDecoder {
             let activity = tool
                 .address
                 .clone()
-                .activity(tool_completion(&tool.invocation, outcome));
+                .activity(tool_completion(tool.kind, outcome));
             let reads = {
                 let mut tracker = self
                     .instructions
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 tracker.observe(
-                    &tool.address.clone().activity(tool_start(&tool.invocation)),
+                    &tool.address.activity(tool_start(tool.kind, tool.descriptor.clone())),
                     &self.workspace,
                 );
                 tracker.observe(&activity, &self.workspace)
@@ -1920,7 +1933,7 @@ impl CopilotEventDecoder {
             sink.send_wait(
                 tool.address
                     .clone()
-                    .activity(tool_completion(&tool.invocation, ToolOutcome::Interrupted)),
+                    .activity(tool_completion(tool.kind, ToolOutcome::Interrupted)),
             )
             .await?;
             tool.finished = true;
@@ -2001,20 +2014,9 @@ fn turn_activity(address: TurnAddress, event: TurnMetadataEvent) -> AdapterActiv
     }
 }
 
-/// Preserve the normalized operation meaning and inspectable arguments.
-fn descriptor(invocation: &NativeToolDescription) -> ToolDescriptor {
-    ToolDescriptor {
-        name: invocation.name.clone(),
-        title: invocation.title.clone(),
-        semantics: invocation.semantics.clone(),
-        arguments: InspectableArguments::new(invocation.arguments.clone()),
-    }
-}
-
 /// Admit a native operation with a stable item type.
-fn tool_start(invocation: &NativeToolDescription) -> ItemEvent {
-    let descriptor = descriptor(invocation);
-    ItemEvent::Started(match invocation.kind {
+fn tool_start(kind: NativeToolKind, descriptor: ToolDescriptor) -> ItemEvent {
+    ItemEvent::Started(match kind {
         NativeToolKind::Command => ItemStart::CommandExecution(descriptor),
         NativeToolKind::FileChange => ItemStart::FileChange(descriptor),
         NativeToolKind::ToolCall => ItemStart::ToolCall(descriptor),
@@ -2022,14 +2024,14 @@ fn tool_start(invocation: &NativeToolDescription) -> ItemEvent {
 }
 
 /// Complete the originally admitted operation type without inventing absent snapshots.
-fn tool_completion(invocation: &NativeToolDescription, outcome: ToolOutcome) -> ItemEvent {
+fn tool_completion(kind: NativeToolKind, outcome: ToolOutcome) -> ItemEvent {
     let completion = ToolCompletion {
         outcome,
         descriptor: None,
         output: None,
         changes: Default::default(),
     };
-    ItemEvent::Completed(match invocation.kind {
+    ItemEvent::Completed(match kind {
         NativeToolKind::Command => ItemCompletion::CommandExecution(completion),
         NativeToolKind::FileChange => ItemCompletion::FileChange(completion),
         NativeToolKind::ToolCall => ItemCompletion::ToolCall(completion),
@@ -2250,6 +2252,90 @@ mod native_agent_replay_tests {
             envelope["agentId"] = json!(agent);
         }
         serde_json::from_value(envelope).expect("fixture envelope is a session event")
+    }
+
+    #[tokio::test]
+    async fn descriptor_updates_share_normalized_arguments_with_retained_tool() -> anyhow::Result<()> {
+        use forge_provider_api::events::{EventDeliveryError, EventObserver};
+
+        #[derive(Default)]
+        struct DescriptorObserver(std::sync::Mutex<Option<InspectableArguments>>);
+
+        impl EventObserver for DescriptorObserver {
+            fn before_delivery(
+                &self,
+                event: &forge_provider_api::ProviderEvent,
+            ) -> Result<(), EventDeliveryError> {
+                if let forge_provider_api::ProviderEvent::Item {
+                    event: ItemEvent::Tool {
+                        event: ToolItemEvent::DescriptorUpdated(descriptor),
+                    },
+                    ..
+                } = event
+                {
+                    *self.0.lock().unwrap() = Some(descriptor.arguments.clone());
+                }
+                Ok(())
+            }
+        }
+
+        let scope = InvocationScope::new(
+            forge_provider_api::testing::root_thread("session"),
+            "exchange",
+        );
+        let (owner, mut stream) =
+            forge_provider_api::events::channel(BindingId::new("binding").unwrap(), scope.clone());
+        let observer = Arc::new(DescriptorObserver::default());
+        let owner = owner.with_observer(observer.clone());
+        let writer = owner.activity_writer();
+        let mut decoder = CopilotEventDecoder::new(scope, ".".into()).with_turn_owner(owner);
+        let mut output = forge_provider_api::completion::ProviderCompletion {
+            provider_session_id: Some("native".try_into()?),
+            ..Default::default()
+        };
+        let start = native(
+            "root-start",
+            "input",
+            "assistant.turn_start",
+            None,
+            json!({"turnId":"0"}),
+        );
+        decoder.decode(&start, &mut output, &writer).await?;
+        while stream.try_next()?.is_some() {}
+
+        let request = json!({"toolCallId":CALL,"name":"custom_tool"});
+        decoder.request_tool("native", &request, &writer).await?;
+        let started = stream.try_next()?.expect("tool start");
+        let forge_provider_api::ProviderEvent::Item {
+            item_id,
+            event: ItemEvent::Started(ItemStart::ToolCall(before)),
+            ..
+        } = started.event
+        else {
+            panic!("expected tool start");
+        };
+        assert!(before.arguments.value().is_null());
+
+        let request = json!({"toolCallId":CALL,"name":"custom_tool","arguments":"{\"query\":\"new\"}"});
+        decoder.request_tool("native", &request, &writer).await?;
+        let updated = stream.try_next()?.expect("descriptor update");
+        let forge_provider_api::ProviderEvent::Item {
+            item_id: updated_item,
+            event: ItemEvent::Tool { event: ToolItemEvent::DescriptorUpdated(descriptor) },
+            ..
+        } = updated.event
+        else {
+            panic!("expected descriptor update");
+        };
+        let retained = &decoder.tool[&("native".into(), CALL.into())].descriptor;
+        assert_eq!(updated_item, item_id);
+        assert_eq!(descriptor.arguments.value(), &json!({"query":"new"}));
+        let published = observer.0.lock().unwrap().take().expect("pre-encoding descriptor");
+        assert_eq!(descriptor.arguments, published);
+        assert!(std::ptr::eq(published.value(), retained.arguments.value()));
+        decoder.request_tool("native", &request, &writer).await?;
+        assert!(stream.try_next()?.is_none());
+        Ok(())
     }
 
     /// The order Copilot persisted for a built-in Search Subagent, with placeholder content.

@@ -34,14 +34,12 @@ async fn committed_child_file_change_survives_native_error() -> Result<()> {
                         call_id: forge_provider_api::control::ToolCallId::new("committed-call")
                             .unwrap(),
                         native_item_id: None,
-                        changes: forge_provider_api::ProviderChangeSet {
-                            file: vec![forge_provider_api::ProviderFileChange {
-                                path: path.to_string_lossy().into_owned(),
-                                move_path: None,
-                                kind: forge_provider_api::ProviderChangeKind::Update,
-                                diff: "@@ -1 +1 @@\n-old\n+new\n".into(),
-                            }],
-                        },
+                        changes: forge_provider_api::ProviderChangeSet::from(vec![forge_provider_api::ProviderFileChange {
+                            path: path.to_string_lossy().into_owned(),
+                            move_path: None,
+                            kind: forge_provider_api::ProviderChangeKind::Update,
+                            diff: "@@ -1 +1 @@\n-old\n+new\n".into(),
+                        }]),
                     });
                 slot.publish(completion)?;
                 Ok(crate::provider::test_support::native_result(
@@ -190,7 +188,7 @@ impl RuntimeFixture {
                 provider_session_id: None,
                 submission: None,
                 acknowledged_child_reports: Vec::new(),
-                recovered_input: Vec::new(),
+                recovered_input: Default::default(),
                 control_context: context,
                 child_agent: None,
             },

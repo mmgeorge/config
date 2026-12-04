@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
+    sync::Arc,
 };
 
 use crate::cache::AnalysisHandle;
@@ -160,7 +161,7 @@ pub struct DisplayChunk {
 #[derive(Clone)]
 pub struct DisplayCursor {
     diff: AnalysisHandle,
-    group: Vec<DisplayHunk>,
+    group: Arc<Vec<DisplayHunk>>,
     group_index: usize,
     raw_index: usize,
     old: SourcePosition,
@@ -169,7 +170,7 @@ pub struct DisplayCursor {
     terminal: Option<DisplayState>,
     emphasis: Option<(RawHunkId, IntralineResult)>,
     context: usize,
-    structural: Vec<StructuralContext>,
+    structural: Arc<Vec<StructuralContext>>,
     before_index: usize,
     after_index: usize,
     previous_group: Option<usize>,
@@ -318,7 +319,7 @@ impl DisplayCursor {
         let old_offset = source_offsets(self.diff.source().old.bytes());
         let new_offset = source_offsets(self.diff.source().new.bytes());
         let mut grouped: Vec<(DisplayHunk, ContextPlan)> = Vec::new();
-        for next in std::mem::take(&mut self.group) {
+        for next in Arc::unwrap_or_clone(std::mem::take(&mut self.group)) {
             let context = ContextPlan::collect(&self.diff, &next, &context_at);
             if let Some((previous, previous_context)) = grouped.last_mut()
                 && next.old_lines.start.saturating_sub(previous.old_lines.end)
@@ -337,7 +338,7 @@ impl DisplayCursor {
             }
         }
         let (group, mut plan): (Vec<_>, Vec<_>) = grouped.into_iter().unzip();
-        self.group = group;
+        self.group = Arc::new(group);
         let visible: Vec<_> = self
             .group
             .iter()
@@ -369,7 +370,7 @@ impl DisplayCursor {
                 }
             }
         }
-        self.structural = plan
+        let structural = plan
             .into_iter()
             .enumerate()
             .map(|(index, plan)| {
@@ -410,6 +411,7 @@ impl DisplayCursor {
                 context
             })
             .collect();
+        self.structural = Arc::new(structural);
         self
     }
 
@@ -422,7 +424,7 @@ impl DisplayCursor {
         let group = group_hunks(&diff, context);
         Self {
             diff,
-            group,
+            group: Arc::new(group),
             group_index: 0,
             raw_index: 0,
             old: SourcePosition::default(),
@@ -431,7 +433,7 @@ impl DisplayCursor {
             terminal: None,
             emphasis: None,
             context,
-            structural: Vec::new(),
+            structural: Default::default(),
             before_index: 0,
             after_index: 0,
             previous_group: None,
@@ -465,7 +467,7 @@ impl DisplayCursor {
                 }
             })
             .cloned();
-        cursor.group = selected.into_iter().collect();
+        cursor.group = Arc::new(selected.into_iter().collect());
         cursor
     }
 
@@ -478,7 +480,7 @@ impl DisplayCursor {
         new: Option<Range<usize>>,
     ) -> Self {
         let mut cursor = Self::new(diff, context);
-        cursor.group.retain(|group| {
+        Arc::make_mut(&mut cursor.group).retain(|group| {
             old.as_ref().is_some_and(|range| {
                 range.start < group.old_lines.end && group.old_lines.start < range.end
             }) || new.as_ref().is_some_and(|range| {

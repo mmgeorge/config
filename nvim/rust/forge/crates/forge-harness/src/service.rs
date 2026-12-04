@@ -113,6 +113,14 @@ fn background_compaction() -> crate::session::AutoCompaction {
     }
 }
 
+/// Carry the validated question payload until the session owner accepts it.
+pub struct PreparedQuestionRequest(QuestionPayload);
+
+enum QuestionPayload {
+    Command(crate::question::QuestionCommand),
+    Batch(crate::question::QuestionBatch),
+}
+
 /// Owns lazy Harness initialization and independently serialized session controllers.
 pub struct HarnessService {
     repositories: Arc<RepositoryStore>,
@@ -651,38 +659,38 @@ impl HarnessService {
         &self,
         _session_id: Option<&str>,
         request: &mut Request,
-    ) -> Result<()> {
+    ) -> Result<Option<PreparedQuestionRequest>> {
         use session_command::SessionCommand;
-        if RuntimeMethod::decode(&request.method)? == RuntimeMethod::SessionQuestionAnswerBatch {
+        use serde::Deserialize;
+        let method = RuntimeMethod::decode(&request.method)?;
+        if method == RuntimeMethod::SessionQuestionAnswerBatch {
             let batch: crate::question::QuestionBatch =
-                serde_json::from_value(request.params.clone())?;
+                serde_json::from_value(std::mem::take(&mut request.params))?;
             request.method = "session.question.answer".into();
-            request.params = json!({"batch": batch});
-            return Ok(());
+            request.params = json!({"batch": &batch});
+            return Ok(Some(PreparedQuestionRequest(QuestionPayload::Batch(batch))));
         }
         if matches!(
-            RuntimeMethod::decode(&request.method)?,
+            method,
             RuntimeMethod::SessionQuestionAnswer | RuntimeMethod::SessionQuestionSkip
-        ) && request.params.get("command").is_some()
+        ) && let Some(command) = request.params.get("command")
         {
-            let _: crate::question::QuestionCommand =
-                serde_json::from_value(request.params["command"].clone())?;
+            let command = crate::question::QuestionCommand::deserialize(command)?;
             request.method = "session.question.answer".into();
-            return Ok(());
+            return Ok(Some(PreparedQuestionRequest(QuestionPayload::Command(command))));
+        }
+        if matches!(
+            method,
+            RuntimeMethod::SessionQuestionAnswer | RuntimeMethod::SessionQuestionSkip
+        ) {
+            normalize_operation_id(&mut request.params);
+            return Ok(None);
         }
         let mut candidate = request.clone();
-        if candidate.params.get("operation_id").is_none()
-            && let Some(id) = candidate
-                .params
-                .pointer("/_command/id")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        {
-            candidate.params["operation_id"] = json!(id);
-        }
-        if RuntimeMethod::decode(&candidate.method)? == RuntimeMethod::SessionQuestionContinue {
+        normalize_operation_id(&mut candidate.params);
+        if method == RuntimeMethod::SessionQuestionContinue {
             request.params = candidate.params;
-            return Ok(());
+            return Ok(None);
         }
         let command = SessionCommand::parse_request(&candidate)?;
         if let Some(command) = command {
@@ -694,7 +702,7 @@ impl HarnessService {
         } else {
             request.params = candidate.params;
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Persist transition ordering before the admitted request begins execution.
@@ -724,7 +732,7 @@ impl HarnessService {
         request: Request,
         sink: &MessageSender,
     ) -> Result<()> {
-        self.dispatch_admitted(session_id, request, sink, None)
+        self.dispatch_admitted(session_id, request, sink, None, None)
             .await
     }
 
@@ -735,9 +743,14 @@ impl HarnessService {
         mut request: Request,
         sink: &MessageSender,
         admission: Option<ExecutionPermit>,
+        question: Option<PreparedQuestionRequest>,
     ) -> Result<()> {
-        self.normalize_request(session_id.as_deref(), &mut request)
-            .await?;
+        let question = match question {
+            Some(question) => Some(question),
+            None => self
+                .normalize_request(session_id.as_deref(), &mut request)
+                .await?,
+        };
         let identity = request
             .params
             .as_object_mut()
@@ -751,7 +764,8 @@ impl HarnessService {
             return command::respond_status(&controller, &request, sink).await;
         }
         let Some(identity) = identity else {
-            return Box::pin(self.dispatch_request(session_id, request, sink, admission)).await;
+            return Box::pin(self.dispatch_request(session_id, request, sink, admission, question))
+                .await;
         };
         let identity: CommandIdentity = serde_json::from_value(identity)?;
         if cancellation::handles(&request)
@@ -785,28 +799,24 @@ impl HarnessService {
                 .context("command parameters must be an object")?
                 .entry("operation_id")
                 .or_insert_with(|| json!(identity.id));
-            return Box::pin(self.dispatch_request(session_id, request, sink, admission)).await;
+            return Box::pin(self.dispatch_request(session_id, request, sink, admission, question))
+                .await;
         }
-        let lease =
-            match controller
-                .coordinator
-                .admit(&identity, &request.method, &request.params)?
-            {
-                CommandAdmission::Recorded(mut response) => {
-                    response.id = request.id;
-                    return Ok(sink.send_response(response).await?);
-                }
-                CommandAdmission::Pending => {
-                    return Ok(sink
-                        .send_response(Response::failure(
-                            request.id,
-                            "outcome_unknown",
-                            "The original command is still being reconciled",
-                        ))
-                        .await?);
-                }
-                CommandAdmission::Execute(lease) => lease,
-            };
+        let lease = match controller.coordinator.admit(&identity, &request)? {
+            CommandAdmission::Recorded(response) => {
+                return Ok(sink.send_response(response).await?);
+            }
+            CommandAdmission::Pending => {
+                return Ok(sink
+                    .send_response(Response::failure(
+                        request.id,
+                        "outcome_unknown",
+                        "The original command is still being reconciled",
+                    ))
+                    .await?);
+            }
+            CommandAdmission::Execute(lease) => lease,
+        };
         let coordinator = controller.coordinator.clone();
         let command_id = identity.id.clone();
         let publications = controller.publications.clone();
@@ -832,7 +842,7 @@ impl HarnessService {
             Ok(())
         });
         let result =
-            Box::pin(self.dispatch_request(session_id, request, &recorded, admission)).await;
+            Box::pin(self.dispatch_request(session_id, request, &recorded, admission, question)).await;
         if let Err(error) = &result {
             let code = if error.is::<crate::broker::RequestNotAdmitted>() {
                 "not_admitted"
@@ -863,6 +873,7 @@ impl HarnessService {
         mut request: Request,
         sink: &MessageSender,
         mut admission: Option<ExecutionPermit>,
+        question: Option<PreparedQuestionRequest>,
     ) -> Result<()> {
         let method = RuntimeMethod::decode(&request.method)?;
         if method == RuntimeMethod::HostShutdown {
@@ -1076,6 +1087,7 @@ impl HarnessService {
             &self.syntax,
             RequestAdmission {
                 execution: &mut admission,
+                question,
             },
         ))
         .await;
@@ -2589,7 +2601,7 @@ async fn generate_isolated_text(
     input: &str,
     cancellation: crate::background::CancellationToken,
 ) -> Result<String> {
-    let provider_label = provider.descriptor().label;
+    let provider_label = &provider.descriptor().label;
     let result = tokio::select! {
         biased;
         _ = cancellation.cancelled() => Err(crate::provider::ProviderError::Failure(
@@ -2751,12 +2763,13 @@ pub(crate) async fn analyze_review_side(
 
 struct RequestAdmission<'request> {
     execution: &'request mut Option<ExecutionPermit>,
+    question: Option<PreparedQuestionRequest>,
 }
 
 async fn route_request(
     registry: Arc<SessionControllerRegistry>,
     session_id: String,
-    request: Request,
+    mut request: Request,
     method: RuntimeMethod,
     message_sink: &MessageSender,
     syntax: &Arc<SyntaxEngine>,
@@ -2764,6 +2777,7 @@ async fn route_request(
 ) -> Result<()> {
     let RequestAdmission {
         execution: admission,
+        question,
     } = permits;
     registry.retain_client_sink(message_sink);
     if matches!(
@@ -2996,14 +3010,15 @@ async fn route_request(
     }
     if method == RuntimeMethod::SessionProviderCapabilitiesGet {
         let provider = controller.provider_handle();
+        let owner = controller.catalog_request.read().await.inspection_owner()?;
         let manifest = tokio::time::timeout(
             Duration::from_secs(30),
-            provider.capabilities(controller.catalog_request.read().await.clone()),
+            provider.capabilities(&owner),
         )
         .await
-        .context("capability discovery exceeded 30 seconds")??;
+        .context("capability discovery exceeded 30 seconds")?;
         let menu = crate::provider::capability_menu::CapabilityMenu::compose(
-            provider.descriptor().label,
+            provider.descriptor().label.clone(),
             manifest,
         );
         message_sink
@@ -3068,7 +3083,7 @@ async fn route_request(
                     provider_session_id: None,
                     submission: None,
                     acknowledged_child_reports: Vec::new(),
-                    recovered_input: Vec::new(),
+                    recovered_input: Default::default(),
                     control_context: None,
                     child_agent: None,
                 },
@@ -3168,7 +3183,7 @@ async fn route_request(
             .await?;
         return Ok(());
     }
-    if route_control_request(&controller, &request, method, message_sink).await? {
+    if route_control_request(&controller, &mut request, method, message_sink, question).await? {
         return Ok(());
     }
 
@@ -3345,7 +3360,8 @@ async fn start_session_fork(
     // A turn that ends while the fork waits for the history writer may not have saved its
     // finished exchange yet, so a source seen executing here stays executing for this fork.
     let held_turn_before_preparation = source_holds_turn();
-    let descriptor = registry.runtime.provider_handle().descriptor();
+    let provider = registry.runtime.provider_handle();
+    let descriptor = provider.descriptor();
     let preparation = prepare_provider_fork(
         PathBuf::from(&registry.initialize.data_root).as_path(),
         &registry.initialize.client_id,
@@ -3626,12 +3642,23 @@ async fn acquire_request_broker(
     Ok((broker, admission))
 }
 
+fn normalize_operation_id(params: &mut Value) {
+    if params.get("operation_id").is_none()
+        && let Some(id) = params.pointer("/_command/id").and_then(Value::as_str)
+    {
+        params["operation_id"] = json!(id);
+    }
+}
+
 async fn route_control_request(
     controller: &SessionController,
-    request: &Request,
+    request: &mut Request,
     method: RuntimeMethod,
     message_sink: &MessageSender,
+    question: Option<PreparedQuestionRequest>,
 ) -> Result<bool> {
+    use serde::Deserialize;
+
     if cancellation::handles(request) {
         cancellation::apply(controller, request, message_sink).await?;
         return Ok(true);
@@ -3639,7 +3666,10 @@ async fn route_control_request(
     if method == RuntimeMethod::SessionQuestionAnswer
         && let Some(batch) = request.params.get("batch")
     {
-        let batch: crate::question::QuestionBatch = serde_json::from_value(batch.clone())?;
+        let batch = match question {
+            Some(PreparedQuestionRequest(QuestionPayload::Batch(batch))) => batch,
+            _ => crate::question::QuestionBatch::deserialize(batch)?,
+        };
         let result = controller
             .exchange_owner
             .question_events()
@@ -3661,7 +3691,10 @@ async fn route_control_request(
         RuntimeMethod::SessionQuestionAnswer | RuntimeMethod::SessionQuestionSkip
     ) && let Some(command) = request.params.get("command")
     {
-        let command: crate::question::QuestionCommand = serde_json::from_value(command.clone())?;
+        let command = match question {
+            Some(PreparedQuestionRequest(QuestionPayload::Command(command))) => command,
+            _ => crate::question::QuestionCommand::deserialize(command)?,
+        };
         let result = match crate::exchange::QuestionChange::user(command) {
             Ok(change) => {
                 controller
@@ -3684,7 +3717,7 @@ async fn route_control_request(
         RuntimeMethod::SessionQuestionAnswer | RuntimeMethod::SessionQuestionSkip
     ) && request.params.get("target").is_some()
     {
-        let mut params = request.params.clone();
+        let mut params = std::mem::take(&mut request.params);
         if method == RuntimeMethod::SessionQuestionSkip {
             params["response"] = json!({"kind":"skipped"});
         }

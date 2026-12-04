@@ -23,24 +23,16 @@ impl UserInputContent {
             Self::CheckResult {
                 result,
                 additional_results,
-            } => {
-                let mut input = forge_provider_api::forge::TurnInput::new(
-                    forge_provider_api::forge::TurnKind::CheckResult {
-                        result: result.as_ref().clone(),
-                    },
-                );
-                input.push_check_results(additional_results.clone());
-                input.label()
+            } => forge_provider_api::forge::TurnInput::check_result_label(
+                &result.run_id,
+                result.state,
+                additional_results.len() + 1,
+            ),
+            Self::QuestionResponse { responses } => {
+                forge_provider_api::forge::TurnInput::question_batch_label(
+                    responses.iter().map(|response| &response.reply),
+                )
             }
-            Self::QuestionResponse { responses } => forge_provider_api::forge::TurnInput::new(
-                forge_provider_api::forge::TurnKind::QuestionBatch {
-                    responses: responses
-                        .iter()
-                        .map(|response| response.reply.clone())
-                        .collect(),
-                },
-            )
-            .label(),
         }
     }
 

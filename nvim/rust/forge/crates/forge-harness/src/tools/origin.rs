@@ -172,7 +172,7 @@ mod tests {
         let invocation = || ControlToolInvocation {
             call_id: None,
             name: NAME.into(),
-            arguments: json!({"message": "The cache key is wrong."}),
+            arguments: json!({"message": "The cache key is wrong."}).into(),
             task_permit: None,
         };
         let mut ordinary = crate::tools::runtime::ControlToolRuntime::new(

@@ -1,6 +1,7 @@
 use super::{BodyState, SourceDelivery, SourceDocument, SourceDocumentService, SourceOpen};
 use anyhow::{Context, Result, ensure};
 use forge_buffer::{
+    block::BufferBlock,
     document::BufferDocument,
     identity::{DocumentId, TargetId},
     input::DocumentInput,
@@ -37,7 +38,7 @@ enum SavedOpening {
     Prepared {
         original: SourceVersion,
         object: String,
-        prepared: Box<PreparedSaved>,
+        prepared: Box<(PreparedSaved, BufferDocument)>,
     },
     Raw {
         original: SourceVersion,
@@ -48,8 +49,7 @@ enum SavedOpening {
 struct PreparedSaved {
     model: SavedDiffProjection,
     target: BTreeMap<TargetId, SavedDiffTarget>,
-    buffer: BufferDocument,
-    patch: Option<BufferPatch>,
+    blocks: Vec<BufferBlock>,
 }
 
 impl SourceDocumentService {
@@ -92,24 +92,21 @@ impl SourceDocumentService {
                         });
                     }
                 };
-                let object = saved_worker(diff.analysis_pool(), 0, {
-                    let model = model.clone();
-                    move || Ok(model.identity())
-                })
-                .await?;
-                match prepare_saved(
-                    model,
-                    BufferDocument::new(document_id, Vec::new())?,
-                    SavedChange::Demand(None),
-                    diff,
-                    syntax,
-                )
-                .await
-                {
+                let (object, model) = saved_worker(diff.analysis_pool(), 0, move || {
+                    Ok((model.identity(), model))
+                }).await?;
+                let mut buffer = BufferDocument::new(document_id, Vec::new())?;
+                let prepared = prepare_saved(model, SavedChange::Demand(None), diff, syntax)
+                    .await
+                    .and_then(|mut prepared| {
+                        buffer.splice(0..0, std::mem::take(&mut prepared.blocks))?;
+                        Ok(prepared)
+                    });
+                match prepared {
                     Ok(prepared) => Ok::<_, anyhow::Error>(SavedOpening::Prepared {
                         original,
                         object,
-                        prepared: Box::new(prepared),
+                        prepared: Box::new((prepared, buffer)),
                     }),
                     Err(failure) => Ok(SavedOpening::Raw {
                         original,
@@ -121,12 +118,15 @@ impl SourceDocumentService {
             let _ = sender.send((admission, prepared));
         });
         let (admission, prepared) = receiver.await.context("saved source opening task ended")?;
-        let (original, object, prepared) = match prepared? {
+        let (original, object, prepared, buffer) = match prepared? {
             SavedOpening::Prepared {
                 original,
                 object,
                 prepared,
-            } => (original, object, *prepared),
+            } => {
+                let (prepared, buffer) = *prepared;
+                (original, object, prepared, buffer)
+            }
             SavedOpening::Raw {
                 original,
                 diagnostic,
@@ -160,7 +160,7 @@ impl SourceDocumentService {
                 DiffCapabilities::Source,
                 DiffVisibility::All,
             )),
-            buffer: prepared.buffer,
+            buffer,
             source: Some(original),
             syntax: None,
             offset: 0,
@@ -294,7 +294,7 @@ impl SourceDocumentService {
         tokio::spawn(async move {
             let _operation = operation.lock().await;
             let result = async {
-                let (model, buffer) = {
+                let (model, base) = {
                     let document = owner.lock().await;
                     document._admission.check()?;
                     if request.is_some_and(|request| {
@@ -318,11 +318,10 @@ impl SourceDocumentService {
                             .context("saved source projection disappeared")?
                             .model
                             .clone(),
-                        document.buffer.clone(),
+                        document.buffer.revision(),
                     )
                 };
-                let base = buffer.revision();
-                let prepared = prepare_saved(model, buffer, change, diff, syntax).await?;
+                let prepared = prepare_saved(model, change, diff, syntax).await?;
                 let mut document = owner.lock().await;
                 document._admission.check()?;
                 if request.is_some_and(|request| {
@@ -337,30 +336,26 @@ impl SourceDocumentService {
                     document.buffer.revision() == base,
                     "saved source changed during projection preparation"
                 );
+                ensure!(document.saved.is_some(), "saved source projection disappeared");
+                let count = document.buffer.block_count();
+                let patch = document.buffer.splice(0..count, prepared.blocks)?;
                 if let Some(request) = request {
-                    ensure!(
-                        document
-                            .diff_view
-                            .as_mut()
-                            .context("saved source controls disappeared")?
-                            .commit(request),
-                        "saved source control was superseded"
-                    );
+                    let view = document.diff_view.as_mut().expect("validated saved controls");
+                    assert!(view.commit(request), "validated saved diff request");
                 }
                 let saved = document
                     .saved
                     .as_mut()
-                    .context("saved source projection disappeared")?;
+                    .expect("validated saved projection");
                 saved.model = prepared.model;
                 saved.target = prepared.target;
                 let more = saved.model.more();
-                document.buffer = prepared.buffer;
                 document.state = if more {
                     BodyState::Partial
                 } else {
                     BodyState::Ready
                 };
-                Ok(saved_delivery(&document, prepared.patch))
+                Ok(saved_delivery(&document, patch))
             }
             .await;
             if result.is_err()
@@ -390,7 +385,6 @@ fn saved_delivery(document: &SourceDocument, patch: Option<BufferPatch>) -> Sour
 
 async fn prepare_saved(
     mut model: SavedDiffProjection,
-    mut buffer: BufferDocument,
     change: SavedChange,
     diff: Arc<DiffEngine>,
     syntax: Arc<SyntaxEngine>,
@@ -416,7 +410,7 @@ async fn prepare_saved(
             ..Default::default()
         };
         match change {
-            SavedChange::Options(options) => model = model.reconfigure(options, limits)?,
+            SavedChange::Options(options) => model = model.into_reconfigured(options, limits)?,
             SavedChange::Demand(_) => {
                 if let Some(key) = key {
                     model.demand(&key, limits)?;
@@ -425,12 +419,10 @@ async fn prepare_saved(
             SavedChange::Section(target, expanded) => model.section(&target, expanded, limits)?,
         }
         let frame = model.render("saved")?;
-        let patch = buffer.splice(0..buffer.block_count(), frame.block)?;
         Ok(PreparedSaved {
             model,
             target: frame.target,
-            buffer,
-            patch,
+            blocks: frame.block,
         })
     })
     .await

@@ -1,6 +1,9 @@
-use forge_buffer::block::{BlockMetadata, BufferBlock, TargetRange, TextPosition, TextRange};
+use forge_buffer::block::{
+    BlockAnchor, BlockMetadata, BufferBlock, Decoration, FoldRange, TargetRange, TextPosition,
+    TextRange,
+};
 use forge_buffer::document::BufferDocument;
-use forge_buffer::identity::{BlockId, DocumentId, DocumentRevision, TargetId};
+use forge_buffer::identity::{BlockId, DocumentId, DocumentRevision, FoldId, TargetId};
 use forge_buffer::patch::{apply_reference, apply_snapshot_reference};
 use forge_buffer::sequence::SequenceEdit;
 use forge_buffer::text::BufferText;
@@ -260,6 +263,59 @@ fn distant_block_changes_publish_separate_edits_without_the_rows_between_them() 
         apply_snapshot_reference(&before, &patch).unwrap(),
         document.snapshot()
     );
+}
+
+#[test]
+fn splice_moves_changed_blocks_and_rebases_the_enclosing_fold() {
+    let point = |row| TextPosition { row, column: 0 };
+    let mut heading = block(0, &["heading"]);
+    heading.metadata.fold.push(FoldRange {
+        id: FoldId("enclosing".into()),
+        start: point(0),
+        end: BlockAnchor {
+            block: BlockId("block-5".into()),
+            position: point(1),
+        },
+        closed: false,
+        heading_start: None,
+        collapsed_suffix: None,
+        collapse_children: false,
+        expand_children: false,
+        heading_marker: false,
+    });
+    let mut before = vec![heading];
+    before.extend((1..=5).map(|id| block(id, &["unchanged"])));
+    let mut document = BufferDocument::new(DocumentId("owned-splice".into()), before).unwrap();
+    let before = document.snapshot();
+    let mut changed = block(2, &["updated"]);
+    changed.metadata.decoration.push(Decoration {
+        range: TextRange { start: point(0), end: point(1) },
+        capture: "OwnedCapture".into(),
+        priority: 80,
+    });
+    let capture = changed.metadata.decoration[0].capture.as_ptr();
+    let patch = document
+        .splice(1..6, vec![
+            block(1, &["unchanged"]),
+            changed,
+            block(3, &["unchanged"]),
+            block(5, &["unchanged"]),
+            block(6, &["new", "tail"]),
+        ])
+        .unwrap()
+        .unwrap();
+    assert_eq!(patch.text_edit.len(), 3);
+    let after = document.snapshot();
+    assert_eq!(apply_snapshot_reference(&before, &patch).unwrap(), after);
+    assert_eq!(after.block[0].metadata.fold[0].end, BlockAnchor {
+        block: BlockId("block-6".into()),
+        position: point(2),
+    });
+    let changed = document.block(&BlockId("block-2".into())).unwrap();
+    assert_eq!(changed.metadata.decoration[0].capture.as_ptr(), capture);
+
+    assert!(document.splice(1..2, vec![block(0, &["duplicate anchor"])]).is_err());
+    assert_eq!(document.snapshot(), after);
 }
 
 #[test]

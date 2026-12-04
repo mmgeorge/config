@@ -45,20 +45,25 @@ impl DirectoryPolicy {
         request: &mut PermissionRequest,
         allow_tui_test: bool,
     ) -> Result<PermissionEvaluation> {
-        let compiled =
-            CompiledPermissionDocument::compile(compiled.document.clone(), &self.workspace);
-        let original_target_list = request.target_list.clone();
+        // Keep only the paths changed by resolution for the original-path rule check.
+        let mut original_paths = Vec::with_capacity(request.target_list.len());
         for target in &mut request.target_list {
-            if let PermissionTarget::Read { path } | PermissionTarget::Write { path } = target {
-                *path = resolve_path(Path::new(path), &self.workspace)?
-                    .to_string_lossy()
-                    .into_owned();
-            }
+            let original = match target {
+                PermissionTarget::Read { path } | PermissionTarget::Write { path } => {
+                    let resolved = resolve_path(Path::new(path), &self.workspace)?
+                        .to_string_lossy()
+                        .into_owned();
+                    (resolved != *path).then(|| std::mem::replace(path, resolved))
+                }
+                _ => None,
+            };
+            original_paths.push(original);
         }
         let access = self.effective_access()?;
-        let mut evaluation = compiled.evaluate_with_tui_test(request, allow_tui_test)?;
+        let mut evaluation =
+            compiled.evaluate_targets(&self.workspace, &request.target_list, allow_tui_test)?;
         let mut denied = evaluation.decision == PermissionDecision::Deny;
-        for (target, original) in request.target_list.iter().zip(original_target_list) {
+        for (target, original) in request.target_list.iter().zip(original_paths) {
             if let Some(roots) = &access.effective_write_roots {
                 let denied_write = match target {
                     PermissionTarget::Write { path } => !roots
@@ -77,9 +82,10 @@ impl DirectoryPolicy {
                     continue;
                 }
             }
-            let (path, full, directories) = match target {
+            let (path, operation, full, directories) = match target {
                 PermissionTarget::Read { path } => (
                     path,
+                    DirectoryOperation::Read,
                     access.read_access == DirectoryScope::Full,
                     &access.readable_directory,
                 ),
@@ -95,20 +101,18 @@ impl DirectoryPolicy {
                 }
                 PermissionTarget::Write { path } => (
                     path,
+                    DirectoryOperation::Write,
                     access.write_access == WriteScope::Full,
                     &access.writable_directory,
                 ),
                 _ => continue,
             };
-            let single = PermissionRequest {
-                target_list: vec![target.clone()],
-                ..request.clone()
-            };
-            let explicit = compiled.evaluate(&single)?;
-            let original = compiled.evaluate(&PermissionRequest {
-                target_list: vec![original],
-                ..request.clone()
-            })?;
+            let (resolved_decision, resolved_pattern) =
+                compiled.file_rule(&self.workspace, operation, path);
+            let (original_decision, original_pattern) = original.as_deref().map_or(
+                (resolved_decision, resolved_pattern),
+                |path| compiled.file_rule(&self.workspace, operation, path),
+            );
             let covered = match target {
                 PermissionTarget::Write { .. } => {
                     access.effective_write_roots.as_ref().is_some_and(|roots| {
@@ -133,19 +137,17 @@ impl DirectoryPolicy {
                 || directories
                     .iter()
                     .any(|directory| path_starts_with(Path::new(path), Path::new(directory)));
-            let specific_allow = explicit.decision == PermissionDecision::Allow
-                && explicit
-                    .matched_pattern_list
-                    .iter()
-                    .any(|pattern| !matches!(pattern.as_str(), "read:*" | "edit:*"));
-            let decision = if explicit.decision == PermissionDecision::Deny
-                || original.decision == PermissionDecision::Deny
+            let specific_allow = resolved_decision == PermissionDecision::Allow
+                && resolved_pattern.is_some_and(|pattern| pattern != "*");
+            let decision = if resolved_decision == PermissionDecision::Deny
+                || original_decision == PermissionDecision::Deny
             {
                 PermissionDecision::Deny
             } else if (!covered && !specific_allow)
-                || [&explicit, &original].into_iter().any(|evaluation| {
-                    evaluation.decision == PermissionDecision::Ask
-                        && !evaluation.matched_pattern_list.is_empty()
+                || [(resolved_decision, resolved_pattern), (original_decision, original_pattern)]
+                    .into_iter()
+                    .any(|(decision, pattern)| {
+                        decision == PermissionDecision::Ask && pattern.is_some()
                 })
             {
                 PermissionDecision::Ask

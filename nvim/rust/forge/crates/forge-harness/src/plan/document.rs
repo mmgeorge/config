@@ -287,8 +287,8 @@ pub struct PlanFlowReturnType {
 }
 
 /// Connects one flow participant to a concrete runtime receiver.
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(try_from = "PlanFlowEdgeWire", into = "PlanFlowEdgeWire")]
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq)]
+#[serde(try_from = "PlanFlowEdgeWire")]
 #[schemars(with = "PlanFlowEdgeWire")]
 pub struct PlanFlowEdge {
     pub operation: PlanFlowOperation,
@@ -315,7 +315,7 @@ pub struct PlanFlowCall {
     pub return_type: Option<PlanFlowReturnType>,
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct PlanFlowEdgeWire {
     pub relation: PlanFlowRelation,
@@ -384,29 +384,32 @@ impl PlanFlowEdgeWire {
     }
 }
 
-impl From<PlanFlowEdge> for PlanFlowEdgeWire {
-    fn from(edge: PlanFlowEdge) -> Self {
-        let relation = edge.relation();
-        let (callable, payload_type, return_type) = match edge.operation {
-            PlanFlowOperation::Construct => (None, None, None),
-            PlanFlowOperation::Call(call)
-            | PlanFlowOperation::Read(call)
-            | PlanFlowOperation::Write(call) => {
-                (Some(call.callable), call.payload_type, call.return_type)
-            }
-            PlanFlowOperation::Send(payload)
-            | PlanFlowOperation::Emit(payload)
-            | PlanFlowOperation::Return(payload) => (None, Some(payload), None),
-        };
-        Self {
-            relation,
-            target: edge.target,
-            callable,
-            payload_type,
-            return_type,
-            expansion: edge.expansion,
-            branches: edge.branches,
+impl Serialize for PlanFlowEdge {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        let callable = self.callable();
+        let payload_type = self.payload_type();
+        let return_type = self.return_type();
+        let field_count = 4
+            + usize::from(callable.is_some())
+            + usize::from(payload_type.is_some())
+            + usize::from(return_type.is_some());
+        let mut edge = serializer.serialize_struct("PlanFlowEdgeWire", field_count)?;
+        edge.serialize_field("relation", &self.relation())?;
+        edge.serialize_field("target", &self.target)?;
+        if let Some(callable) = callable {
+            edge.serialize_field("callable", callable)?;
         }
+        if let Some(payload_type) = payload_type {
+            edge.serialize_field("payload_type", payload_type)?;
+        }
+        if let Some(return_type) = return_type {
+            edge.serialize_field("return_type", return_type)?;
+        }
+        edge.serialize_field("expansion", &self.expansion)?;
+        edge.serialize_field("branches", &self.branches)?;
+        edge.end()
     }
 }
 
@@ -1096,6 +1099,35 @@ fn hide_derived_state(value: &mut serde_json::Value) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod flow_edge_tests {
+    use super::*;
+
+    #[test]
+    fn flow_edge_codec_preserves_nested_wire_fields_and_validates_relations() -> Result<()> {
+        let wire = concat!(
+            r#"{"relation":"call","target":{"kind":"planned_entity","entity":"Service"},"#,
+            r#""callable":{"kind":"method","name":"start"},"payload_type":"Request","#,
+            r#""return_type":{"value_type":"Response","error_type":"Failure"},"#,
+            r#""expansion":[{"relation":"send","target":{"kind":"planned_entity","entity":"Worker"},"#,
+            r#""payload_type":"Job","expansion":[],"branches":[]}],"#,
+            r#""branches":[{"condition":"ready","edges":[{"relation":"construct","#,
+            r#""target":{"kind":"planned_entity","entity":"Response"},"expansion":[],"branches":[]}]}]}"#,
+        );
+        let edge: PlanFlowEdge = serde_json::from_str(wire)?;
+        assert_eq!(serde_json::to_string(&edge)?, wire);
+
+        let invalid = wire.replace(r#""relation":"send""#, r#""relation":"construct""#);
+        let error = serde_json::from_str::<PlanFlowEdge>(&invalid).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("construction does not accept callable or payload fields")
+        );
+        Ok(())
     }
 }
 

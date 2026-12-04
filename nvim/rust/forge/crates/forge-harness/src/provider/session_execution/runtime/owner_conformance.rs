@@ -224,7 +224,7 @@ fn request(owner: &ThreadOwner, directory: &std::path::Path) -> ProviderRequest 
         provider_session_id: None,
         submission: None,
         acknowledged_child_reports: Vec::new(),
-        recovered_input: vec![],
+        recovered_input: Default::default(),
         control_context: None,
         child_agent: None,
     }
@@ -311,7 +311,7 @@ async fn foreground_backpressure_preserves_burst_cancel_and_successor_order() ->
                     event: forge_provider_api::message::ItemEvent::Started(
                         forge_provider_api::message::ItemStart::AgentMessage(
                             forge_provider_api::message::AgentMessageStart {
-                                text: String::new(),
+                                text: String::new().into(),
                                 classification:
                                     forge_provider_api::MessageClassification::Unclassified,
                             },

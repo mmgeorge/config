@@ -6,6 +6,7 @@ use crate::tools::error::ToolContext;
 use crate::tools::schema::strict_object_input_schema;
 use crate::tools::schema::string_schema;
 use serde_json::json;
+use std::sync::Arc;
 
 pub(super) const NAME: &str = "plan_submit";
 
@@ -97,7 +98,7 @@ async fn submit(
                 .context("an amendment requires a nonblank reason")?;
             let design = document
                 .design
-                .as_ref()
+                .take()
                 .context("amendment requires semantic structure")?;
             let validated = deadline
                 .wait(design.validated_revision(workspace, &document.title))
@@ -161,9 +162,10 @@ async fn submit(
         let snapshot = measure("tool.seal_snapshot", None, || {
             authoring.snapshot_save(&document)
         })?;
-        invocation.arguments["expected_version"] = json!(original.version);
-        invocation.arguments["authoring_snapshot"] = json!(snapshot);
-        invocation.arguments["resolution_remaining"] = json!(deadline.remaining()?);
+        let arguments = Arc::make_mut(&mut invocation.arguments);
+        arguments["expected_version"] = json!(original.version);
+        arguments["authoring_snapshot"] = json!(snapshot);
+        arguments["resolution_remaining"] = json!(deadline.remaining()?);
         runtime.plan_document = Some(document);
         runtime.context.plan_state = Some(PlanState::AwaitingReview);
         return Ok(crate::tools::ControlToolResult {
@@ -207,7 +209,8 @@ async fn submit(
     );
     // Harness owns the submitted version: the recorded invocation names the version this turn
     // validated, and the broker's compare-and-swap rejects a document that changed after it.
-    invocation.arguments["expected_version"] = json!(document.version);
+    let arguments = Arc::make_mut(&mut invocation.arguments);
+    arguments["expected_version"] = json!(document.version);
     if let Some(design) = &document.design {
         let workspace = runtime
             .context
@@ -221,7 +224,7 @@ async fn submit(
         let mut submitted = document.clone();
         submitted.design = Some(design.into_design());
         submitted.validate_for_submission()?;
-        invocation.arguments["resolution_remaining"] = json!(deadline.remaining()?);
+        arguments["resolution_remaining"] = json!(deadline.remaining()?);
         runtime.plan_document = Some(submitted);
         runtime.context.plan_state = Some(PlanState::AwaitingReview);
         let mut message = runtime.plan_version_message("Declaration design submitted for review");
@@ -244,7 +247,7 @@ async fn submit(
         .context("plan submission has no workspace root")?;
     validate_workspace_references(document, workspace_root)?;
     render_plan(document)?;
-    invocation.arguments["resolution_remaining"] = json!(deadline.remaining()?);
+    arguments["resolution_remaining"] = json!(deadline.remaining()?);
     runtime.plan_document = Some(document.clone());
     runtime.context.plan_state = Some(PlanState::AwaitingReview);
     Ok(crate::tools::ControlToolResult {

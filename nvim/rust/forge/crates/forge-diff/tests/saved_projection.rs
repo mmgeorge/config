@@ -202,7 +202,10 @@ async fn saved_semantics_retains_body_evidence_visibility_and_cached_full_rows()
         visibility: DiffVisibility::All,
         presentation: DiffPresentation::Semantic,
     };
-    model = model.reconfigure(options, ChunkLimits::default()).unwrap();
+    let retained_full = model.clone();
+    model = model
+        .into_reconfigured(options, ChunkLimits::default())
+        .unwrap();
     assert!(!rows(&model).contains("updated();"));
     let frame = model.render("test").unwrap();
     let heading = frame
@@ -231,6 +234,7 @@ async fn saved_semantics_retains_body_evidence_visibility_and_cached_full_rows()
         .section(&target, true, ChunkLimits::default())
         .unwrap();
     assert!(rows(&model).contains("updated();"));
+    assert_eq!(rows(&retained_full), full);
     model
         .section(&target, false, ChunkLimits::default())
         .unwrap();
@@ -240,12 +244,24 @@ async fn saved_semantics_retains_body_evidence_visibility_and_cached_full_rows()
         .unwrap();
     assert!(rows(&model).contains("updated();"));
     model = model
-        .reconfigure(
+        .into_reconfigured(
+            DiffViewOptions {
+                visibility: DiffVisibility::Public,
+                presentation: DiffPresentation::Full,
+            },
+            ChunkLimits::default(),
+        )
+        .unwrap();
+    model = model
+        .into_reconfigured(
             DiffViewOptions {
                 visibility: DiffVisibility::Public,
                 ..options
             },
-            ChunkLimits::default(),
+            ChunkLimits {
+                rows: 1,
+                ..ChunkLimits::default()
+            },
         )
         .unwrap();
     assert!(!rows(&model).contains("hidden"));

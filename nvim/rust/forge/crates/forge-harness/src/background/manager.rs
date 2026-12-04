@@ -963,6 +963,7 @@ impl BackgroundManager {
         }
         let plan_file = crate::plan::PlanFileStore::new(&query.data_root, &selected.workspace)?;
         let session_events = store.list_session_event(&selected.id)?;
+        let events = crate::codec::to_value(&session_events)?;
         let entries =
             crate::timeline::TimelineProjector::build(crate::timeline::TimelineProjection {
                 interaction_list: store.list_exchange(&selected.id)?,
@@ -974,7 +975,7 @@ impl BackgroundManager {
                 resolution_list: vec![],
                 agent_run_list: vec![],
                 agent_exchange_list: vec![],
-                session_event_list: session_events.clone(),
+                session_event_list: session_events,
                 plan_file: &plan_file,
             })?;
         let entries = store.with_fork_history(&selected.id, entries, &plan_file)?;
@@ -1031,9 +1032,10 @@ impl BackgroundManager {
         } else {
             None
         };
-        Ok(
-            json!({"sessions":sessions,"session":selected,"settings":snapshot,"events":session_events,"result":result}),
-        )
+        let mut response =
+            json!({"sessions":sessions,"session":selected,"settings":snapshot,"result":result});
+        response["events"] = events;
+        Ok(response)
     }
 }
 

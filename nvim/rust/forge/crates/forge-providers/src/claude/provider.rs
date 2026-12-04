@@ -784,20 +784,20 @@ impl ClaudeProvider {
             let (started, start) = tokio::sync::oneshot::channel();
             let (accepted, acceptance) = tokio::sync::oneshot::channel();
             let scope = request.scope.clone();
-            let driver = Arc::new(ClaudeTurnDriver {
-                session: session.clone(),
-                scope: scope.clone(),
-                invocation: Mutex::new(Some(PromptInvocation {
-                    request: request.clone(),
-                    accepted,
-                    admission: start,
-                })),
-            });
             let address = forge_provider_api::TurnAddress {
                 scope: scope.clone(),
                 thread_id: request.thread_id.clone(),
                 turn_id: request.turn_id.clone(),
             };
+            let driver = Arc::new(ClaudeTurnDriver {
+                session: session.clone(),
+                scope: scope.clone(),
+                invocation: Mutex::new(Some(PromptInvocation {
+                    request,
+                    accepted,
+                    admission: start,
+                })),
+            });
             let task = Arc::new(crate::turn_runner::RetainedTurn::spawn(
                 driver,
                 session.sink.invocation_sink(&scope)?,
@@ -1874,18 +1874,7 @@ impl ClaudeProvider {
         if !observed {
             return Ok(definitions);
         }
-        let catalog = session.state.catalog().await;
-        for definition in &mut definitions {
-            use forge_provider_api::catalog::McpStatus;
-            definition.status = match catalog.mcp_status.get(&definition.name).map(String::as_str) {
-                Some("connected") => McpStatus::Connected,
-                Some("disabled") => McpStatus::Disabled,
-                Some("needs-auth") => McpStatus::NeedsAuthentication,
-                Some("failed") => McpStatus::Failed,
-                Some("pending") => McpStatus::Loading,
-                _ => McpStatus::Unavailable,
-            };
-        }
+        session.state.apply_mcp_status(&mut definitions).await;
         Ok(definitions)
     }
 
@@ -2317,6 +2306,16 @@ async fn withdraw_unanswered_request(
 
 #[async_trait]
 impl forge_provider_api::provider::Provider for ClaudeProvider {
+    fn image_attachment_delivery(&self) -> forge_provider_api::input::ImageAttachmentDelivery {
+        forge_provider_api::input::ImageAttachmentDelivery::Inline
+    }
+
+    fn recovered_image_attachment_delivery(
+        &self,
+    ) -> forge_provider_api::input::ImageAttachmentDelivery {
+        forge_provider_api::input::ImageAttachmentDelivery::RetainedPath
+    }
+
     async fn thread_open(
         &self,
         context: OperationContext,
@@ -3699,7 +3698,7 @@ pub(super) fn prompt_texts(request: &PromptRequest) -> Vec<String> {
     let mut texts = vec![request.user_message_block()];
     for (index, recovered) in request.recovered_inputs.iter().enumerate() {
         texts.push(recovered.block(index + 1));
-        for attachment in &recovered.attachments {
+        for attachment in recovered.attachments.iter() {
             texts.push(attachment.context.clone());
         }
         texts.push(user_text(&recovered.input));

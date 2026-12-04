@@ -90,6 +90,7 @@ pub(crate) fn insert_events(exchange: &mut Exchange, mut events: Vec<Arc<Exchang
 /// The in-memory record holds neither planning events nor projected question rows. Keep plan
 /// events at their recorded anchors. Use authoritative question rows when supplied, otherwise
 /// carry each question after the source node it followed in the previous projection.
+/// Share retained question payloads and check evidence until replacement commits.
 pub(crate) fn replacement_exchange(
     current: &Exchange,
     mut replacement: Exchange,
@@ -314,5 +315,13 @@ mod tests {
             panic!("expected anchored session event");
         };
         assert!(Arc::ptr_eq(event, &earlier));
+        let (
+            ExchangeNode::QuestionPresented { question: previous, .. },
+            ExchangeNode::QuestionPresented { question: carried, .. },
+        ) = (&snapshot.node_list[0], &replaced.node_list[0])
+        else {
+            panic!("expected the carried leading question");
+        };
+        assert!(Arc::ptr_eq(previous, carried));
     }
 }

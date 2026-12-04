@@ -75,6 +75,7 @@ impl super::SqliteStore {
                 "child report receipt no longer matches the stopped task policy"
             );
             agent.authorize_continuation(&task_id)?;
+            agent.inbox = super::agent_message::load(&transaction, &agent.id)?;
             task.parent_reported = true;
             acknowledged.push((agent, task));
         }
@@ -82,7 +83,7 @@ impl super::SqliteStore {
             super::SqliteStore::write_agent_task(&transaction, task)?;
             transaction.execute(
                 "UPDATE agent_run_record SET payload=?1 WHERE id=?2 AND session_id=?3",
-                params![super::encode(agent)?, agent.id, agent.session_id],
+                params![super::agent_message::encode_header(agent)?, agent.id, agent.session_id],
             )?;
         }
         transaction.commit()?;

@@ -185,10 +185,17 @@ pub(super) fn decorate(
                 range: range.clone(),
             },
         );
-        let mut anchor = anchor.clone();
-        anchor.target = PlanReviewTarget::InlineSymbol { name: name.clone() };
-        anchor.label = name.clone();
-        target.insert(id, anchor);
+        target.insert(
+            id,
+            PlanNavigationAnchor {
+                line: anchor.line,
+                columns: anchor.columns,
+                target: PlanReviewTarget::InlineSymbol { name: name.clone() },
+                json_path: anchor.json_path.clone(),
+                path: anchor.path.clone(),
+                label: name.clone(),
+            },
+        );
         if let [symbol] = symbols.matching(name).as_slice() {
             block.metadata.decoration.push(Decoration {
                 range,

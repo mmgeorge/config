@@ -35,11 +35,10 @@ pub struct SourceViewCursor {
     comparison: Option<Arc<SourceComparison>>,
     extent: Option<[Option<Range<usize>>; 2]>,
     declaration: Option<usize>,
-    unclassified: Option<Box<UnclassifiedScope>>,
+    unclassified: Option<Arc<UnclassifiedScope>>,
     visibility: DiffVisibility,
 }
 
-#[derive(Clone)]
 struct UnclassifiedScope {
     all_hunk: HashSet<RawHunkId>,
     public_hunk: HashSet<RawHunkId>,
@@ -157,7 +156,7 @@ impl SourceViewCursor {
             }
             index += 1;
         }
-        cursor.unclassified = Some(Box::new(scope));
+        cursor.unclassified = Some(Arc::new(scope));
         Ok(cursor)
     }
 

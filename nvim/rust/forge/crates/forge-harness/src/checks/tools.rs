@@ -66,7 +66,6 @@ pub(crate) enum UserDefinitionChange {
 }
 
 /// Restricts provider check tools to one authenticated root interaction and captured task.
-#[derive(Clone)]
 pub(crate) struct CheckToolScope {
     runner: Arc<CheckSupervisor>,
     task_id: Option<String>,
@@ -180,9 +179,20 @@ impl CheckToolScope {
             "check invocation belongs to another interaction"
         );
         Ok(Arc::new(Self {
+            runner: Arc::clone(&self.runner),
+            task_id: self.task_id.clone(),
+            shell: self.shell,
+            mode: self.mode,
+            permission: self.permission,
+            permissions: Arc::clone(&self.permissions),
             scope,
+            editing: Arc::clone(&self.editing),
+            operations: self.operations,
+            agent: Arc::clone(&self.agent),
+            cancelled: self.cancelled.clone(),
             authorization,
-            ..self.clone()
+            delivery: Arc::clone(&self.delivery),
+            task_authority: self.task_authority.clone(),
         }))
     }
 
@@ -246,24 +256,24 @@ impl CheckToolScope {
         (Arc::clone(&scope), CheckToolLease(scope))
     }
 
-    pub(crate) async fn invoke(&self, name: &str, arguments: Value) -> Result<String> {
-        self.invoke_inner(name, arguments, None).await
+    pub(crate) async fn invoke(&self, name: &str, arguments: impl std::borrow::Borrow<Value>) -> Result<String> {
+        self.invoke_inner(name, arguments.borrow(), None).await
     }
 
     /// Preserve authenticated host tool identity when requesting owner-controlled check work.
     pub(crate) async fn invoke_with_identity(
         &self,
         name: &str,
-        arguments: Value,
+        arguments: impl std::borrow::Borrow<Value>,
         identity: forge_provider_api::control::ToolCallId,
     ) -> Result<String> {
-        self.invoke_inner(name, arguments, Some(identity)).await
+        self.invoke_inner(name, arguments.borrow(), Some(identity)).await
     }
 
     async fn invoke_inner(
         &self,
         name: &str,
-        arguments: Value,
+        arguments: &Value,
         identity: Option<forge_provider_api::control::ToolCallId>,
     ) -> Result<String> {
         if let Some(authority) = &self.task_authority {
@@ -320,7 +330,7 @@ impl CheckToolScope {
                     self.agent.active_count() == 0,
                     "check setup cannot race active agents"
                 );
-                let request: ConfigureChecks = serde_json::from_value(arguments)?;
+                let request = ConfigureChecks::deserialize(arguments)?;
                 let review = request.review(&self.runner.workspace)?;
                 let original = super::config::read_document(&self.runner.workspace)?;
                 let proposed = serde_json::to_value(&request.config)?;
@@ -403,7 +413,7 @@ impl CheckToolScope {
                 })
             }
             "check_run" => {
-                let invocation: super::explicit::Invocation = serde_json::from_value(arguments)?;
+                let invocation = super::explicit::Invocation::deserialize(arguments)?;
                 let definition = available()
                     .find(|definition| definition.name() == invocation.check)
                     .with_context(|| format!("unknown check: {}", invocation.check))?;
@@ -457,7 +467,7 @@ impl CheckToolScope {
             }
             "check_list" => self.runner.running_summaries()?,
             "check_detail" => {
-                let request: super::DetailRequest = serde_json::from_value(arguments)?;
+                let request = super::DetailRequest::deserialize(arguments)?;
                 let run = self.runner.status(&request.run_id, 0, false).await?;
                 tokio::task::spawn_blocking(move || super::response::detail(&run, &request))
                     .await
@@ -947,7 +957,7 @@ impl CheckSupervisor {
         };
         let mut helpers = Vec::new();
         let mut helper_path = std::collections::BTreeSet::new();
-        for helper in &captured_helpers {
+        for helper in captured_helpers {
             let relative = super::config::relative_path(&helper.path)?;
             ensure!(
                 helper.path.starts_with(".forge/checks/")
@@ -984,7 +994,7 @@ impl CheckSupervisor {
                 "helper changed since setup began: {}",
                 helper.path
             );
-            helpers.push((destination, previous, helper.source.as_bytes().to_vec()));
+            helpers.push((destination, previous, helper.source.into_bytes()));
         }
         let replacement = serde_json::to_vec_pretty(&document)?;
         ensure!(

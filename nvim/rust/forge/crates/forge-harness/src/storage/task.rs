@@ -369,8 +369,7 @@ impl SqliteStore {
                 TaskFence::Observation(permit) => permit.validate_observation(active.as_ref())?,
                 TaskFence::Revision(_) => {}
             }
-            let previous = active.clone();
-            active = prepared_active;
+            let previous = std::mem::replace(&mut active, prepared_active);
             if let Some(rollback) = &effects.rollback {
                 rollback.apply(&transaction)?;
             }
@@ -426,7 +425,9 @@ impl SqliteStore {
                     now_ms,
                 )?;
             }
-            if let Some(task) = &mut active {
+            if let Some(task) = &mut active
+                && matches!(&task.workflow, WorkflowSnapshot::Plan { .. })
+            {
                 task.edit(|draft| {
                     if let WorkflowSnapshot::Plan { plan } = &mut draft.workflow {
                         let mut payload = serde_json::to_value(&plan.artifact)?;

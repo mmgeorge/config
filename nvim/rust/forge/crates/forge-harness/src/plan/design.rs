@@ -258,7 +258,7 @@ impl ValidatedDesign {
 impl DeclarationDesign {
     /// Validate one submission using only captured declaration evidence.
     pub(crate) async fn validated(&self, workspace: &Path, title: &str) -> Result<ValidatedDesign> {
-        self.resolve_submission(workspace, title, true).await
+        self.clone().resolve_submission(workspace, title, true).await
     }
 
     /// Collect every rule the planning model must satisfy in authored declarations: comment
@@ -289,7 +289,7 @@ impl DeclarationDesign {
     /// does not parse reports its line together with the artifact problems, because reference
     /// rules need the complete structure.
     pub(crate) async fn validated_revision(
-        &self,
+        self,
         workspace: &Path,
         title: &str,
     ) -> Result<ValidatedDesign> {
@@ -298,13 +298,13 @@ impl DeclarationDesign {
 
     /// Process one captured design, checking workspace identity for pre-execution submissions.
     async fn resolve_submission(
-        &self,
+        self,
         workspace: &Path,
         title: &str,
         check_workspace: bool,
     ) -> Result<ValidatedDesign> {
         let deadline = super::resolution_deadline::ResolutionDeadline::current();
-        let design = self.clone();
+        let design = self;
         let root = workspace.to_owned();
         let title = title.to_owned();
         let mut validated = deadline
@@ -827,19 +827,23 @@ impl DeclarationDesign {
 
     /// Return original paths whose declaration content or location changed.
     pub fn changed_paths(&self) -> Vec<String> {
+        self.changed_path_refs().map(str::to_owned).collect()
+    }
+
+    /// Iterate changed file paths in lexical order without copying path text.
+    pub(super) fn changed_path_refs(&self) -> impl Iterator<Item = &str> {
         self.baseline
             .keys()
             .chain(self.proposed_source.keys())
-            .cloned()
+            .map(String::as_str)
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .filter(|path| {
+            .filter(move |path| {
                 self.baseline
-                    .get(path)
+                    .get(*path)
                     .map(|file| file.editable_text.as_str())
-                    != self.proposed_source.get(path).map(String::as_str)
+                    != self.proposed_source.get(*path).map(String::as_str)
             })
-            .collect()
     }
 
     /// Reject submission against changed workspace sources or newly occupied destinations.

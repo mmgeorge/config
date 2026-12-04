@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -107,12 +109,12 @@ pub enum ToolSemantics {
 /// Retain native arguments for inspection without defining event lifecycle.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(transparent)]
-pub struct InspectableArguments(serde_json::Value);
+pub struct InspectableArguments(Arc<serde_json::Value>);
 
 impl InspectableArguments {
     /// Create an inspection-only native argument snapshot.
     pub fn new(value: serde_json::Value) -> Self {
-        Self(value)
+        Self(Arc::new(value))
     }
     /// Get the native snapshot for inspection or rendering.
     pub fn value(&self) -> &serde_json::Value {
@@ -120,7 +122,7 @@ impl InspectableArguments {
     }
     /// Consume the native snapshot at a transport boundary.
     pub fn into_value(self) -> serde_json::Value {
-        self.0
+        Arc::unwrap_or_clone(self.0)
     }
 }
 

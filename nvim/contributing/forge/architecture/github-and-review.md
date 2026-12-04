@@ -40,6 +40,8 @@ A process can die between a page commit and snapshot publication. Every preload 
 
 The issue buffer `forge://issue/` uses `acwrite`, so `:write` produces an explicit field capture. Typing sends no request, and closing a dirty buffer hides it, so reopening restores unsaved text.
 
+The issue layout owner stages one open, close, or resize while it prepares a reflow at the oldest live view's width. It checks that the source still matches before publishing the reflow and adopting the view change. Notification layout groups borrowed records by Saved, Done, and Unread precedence. Its rendered rows own their display text and keep the captured notification identity for actions.
+
 `github.metadata` merges contributors and collaborators into a case-insensitive map of unique logins. One failed source still yields metadata with its diagnostic, and failure of both keeps the previous file. A metadata job honors a ten-minute freshness window and atomically replaces `metadata.json`. Invalid cached JSON reports a failure instead of an empty result. Lua reads this file and never writes it.
 
 Responses larger than one transport frame use request-correlated segmented delivery. Frame size bounds each chunk, never the total response.
@@ -51,3 +53,5 @@ Responses larger than one transport frame use request-correlated segmented deliv
 A write with an unknown outcome marks its resource uncertain under an evidence scope: the pull request, one comment node, or one creation operation. Any unresolved scope blocks later writes to that resource, and only a read-only reconciliation in the matching scope clears it, so a title observation cannot settle a comment write.
 
 Mutations echo a `clientMutationId` that the response must return. This correlates the immediate response but gives no server-side idempotency, so only a proven pre-dispatch failure counts as a rejection, and every other failure is reported as unknown. No mutation retries automatically. Uncertainty is process-local, and the review service persists submitted captures through its recovery store.
+
+Each request in a planned write carries the captured operation identity and its own step-specific mutation. The recovery lease persists intermediate confirmations before the next step begins, then transfers its settled record to the response owner.

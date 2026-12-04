@@ -18,8 +18,8 @@ pub(crate) struct InputDraft {
 }
 
 /// Retain content together with exactly one valid delivery phase.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(try_from = "InputRecord", into = "InputRecord")]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(try_from = "InputRecord")]
 pub struct InputMessage {
     pub id: String,
     pub revision: u64,
@@ -66,6 +66,24 @@ enum DeliveryState {
         reservation: Option<String>,
         error: String,
     },
+}
+
+/// Keep only the queue-owned fields changed during delivery and control transitions.
+pub(super) struct DeliveryUndo {
+    id: String,
+    revision: u64,
+    intent: InputIntent,
+    resend_of: Option<SubmissionId>,
+    resend_unsettled: bool,
+    state: DeliveryState,
+}
+
+/// Own the changed input fields until its edit is durable.
+pub(super) struct ContentUndo {
+    text: String,
+    attachments: Vec<Value>,
+    config: Option<Option<Value>>,
+    prompt: Option<forge_provider_api::PromptInput>,
 }
 
 /// Decode the transport representation before validating its delivery combinations.
@@ -151,15 +169,60 @@ impl InputMessage {
         self.turn.as_deref()
     }
 
-    /// Replace queued text without discarding the context captured for a Status diff request.
-    pub(crate) fn replace_text(&mut self, text: String) {
+    /// Replace queued content while retaining the original context for a Status diff request.
+    pub(super) fn replace_content(
+        &mut self,
+        text: String,
+        attachments: Vec<Value>,
+        config: Option<Value>,
+    ) -> ContentUndo {
         use forge_provider_api::{PromptInput, forge::TurnKind};
+        let mut prompt = None;
         if let Some(turn) = &mut self.turn
             && matches!(turn.kind(), TurnKind::StatusDiff { .. })
         {
-            turn.map_user_input(|_| PromptInput::Text(text.clone()));
+            turn.map_user_input(|original| {
+                prompt = Some(original);
+                PromptInput::Text(text.clone())
+            });
         }
-        self.text = text;
+        ContentUndo {
+            text: std::mem::replace(&mut self.text, text),
+            attachments: std::mem::replace(&mut self.attachments, attachments),
+            config: config.map(|config| self.config.replace(config)),
+            prompt,
+        }
+    }
+
+    pub(super) fn restore_content(&mut self, prior: ContentUndo) {
+        self.text = prior.text;
+        self.attachments = prior.attachments;
+        if let Some(config) = prior.config {
+            self.config = config;
+        }
+        if let Some(prompt) = prior.prompt {
+            self.turn.as_mut().expect("retained edited turn").map_user_input(|_| prompt);
+        }
+    }
+
+    pub(super) fn delivery_undo(&self) -> DeliveryUndo {
+        DeliveryUndo {
+            id: self.id.clone(),
+            revision: self.revision,
+            intent: self.intent.clone(),
+            resend_of: self.resend_of.clone(),
+            resend_unsettled: self.resend_unsettled,
+            state: self.state.clone(),
+        }
+    }
+
+    pub(super) fn restore_delivery(&mut self, prior: DeliveryUndo) {
+        self.id = prior.id;
+        self.revision = prior.revision;
+        self.intent = prior.intent;
+        self.resend_of = prior.resend_of;
+        self.resend_unsettled = prior.resend_unsettled;
+        self.state = prior.state;
     }
 
     /// Permit unsuccessful check evidence through the check-running input gate.
@@ -343,14 +406,16 @@ impl InputMessage {
 
     /// Get the exact submission identity bound by the owner.
     pub fn submission_id(&self) -> Option<&str> {
+        self.submission().map(SubmissionId::as_str)
+    }
+
+    fn submission(&self) -> Option<&SubmissionId> {
         match &self.state {
             DeliveryState::Queued { .. } => None,
             DeliveryState::Delivering { submission, .. }
-            | DeliveryState::Failed { submission, .. } => {
-                submission.as_ref().map(SubmissionId::as_str)
-            }
+            | DeliveryState::Failed { submission, .. } => submission.as_ref(),
             DeliveryState::Accepted { submission, .. }
-            | DeliveryState::Unknown { submission, .. } => Some(submission.as_str()),
+            | DeliveryState::Unknown { submission, .. } => Some(submission),
         }
     }
 
@@ -411,18 +476,21 @@ impl InputMessage {
         submission: Option<String>,
         error: Option<String>,
     ) -> Result<(), InputMessageError> {
-        let mut record = InputRecord::from(self.clone());
-        record.delivery = delivery;
-        record.submission_id = submission.or(record.submission_id);
-        record.error = error;
-        if delivery == InputDelivery::Queued {
-            record.route = None;
-            record.submission_id = None;
-            record.reservation = None;
-            record.error = None;
-        }
-        let replacement = Self::try_from(record)?;
-        self.state = replacement.state;
+        self.state = if delivery == InputDelivery::Queued {
+            DeliveryState::Queued { reservation: None }
+        } else {
+            let submission = match submission {
+                Some(id) => Some(SubmissionId::try_from(id).map_err(|_| InputMessageError::InvalidReceipt)?),
+                None => self.submission().cloned(),
+            };
+            DeliveryState::validate(
+                delivery,
+                self.route(),
+                self.reservation().map(str::to_owned),
+                submission,
+                error,
+            )?
+        };
         Ok(())
     }
 }
@@ -455,7 +523,32 @@ impl TryFrom<InputRecord> for InputMessage {
             .map(SubmissionId::try_from)
             .transpose()
             .map_err(|_| InputMessageError::InvalidReceipt)?;
-        let state = match delivery {
+        let state = DeliveryState::validate(delivery, route, reservation, submission, error)?;
+        Ok(Self {
+            id,
+            revision,
+            text,
+            purpose,
+            attachments,
+            config,
+            intent,
+            resend_of,
+            resend_unsettled,
+            turn,
+            state,
+        })
+    }
+}
+
+impl DeliveryState {
+    fn validate(
+        delivery: InputDelivery,
+        route: Option<InputRoute>,
+        reservation: Option<String>,
+        submission: Option<SubmissionId>,
+        error: Option<String>,
+    ) -> Result<Self, InputMessageError> {
+        Ok(match delivery {
             InputDelivery::Queued => {
                 if route.is_some() || submission.is_some() || error.is_some() {
                     return Err(InputMessageError::InvalidPhase);
@@ -496,59 +589,40 @@ impl TryFrom<InputRecord> for InputMessage {
                 reservation,
                 error: error.ok_or(InputMessageError::MissingReason)?,
             },
-        };
-        Ok(Self {
-            id,
-            revision,
-            text,
-            purpose,
-            attachments,
-            config,
-            intent,
-            resend_of,
-            resend_unsettled,
-            turn,
-            state,
         })
     }
 }
 
-impl From<InputMessage> for InputRecord {
-    fn from(message: InputMessage) -> Self {
-        let delivery = message.delivery();
-        let route = message.route();
-        let reservation = message.reservation().map(str::to_owned);
-        let submission_id = message.submission_id().map(str::to_owned);
-        let error = message.error().map(str::to_owned);
-        let InputMessage {
-            id,
-            revision,
-            text,
-            purpose,
-            attachments,
-            config,
-            intent,
-            resend_of,
-            resend_unsettled,
-            turn,
-            state: _,
-        } = message;
-        Self {
-            id,
-            revision,
-            text,
-            purpose,
-            attachments,
-            config,
-            intent,
-            resend_of,
-            resend_unsettled,
-            turn,
-            delivery,
-            route,
-            reservation,
-            submission_id,
-            error,
+impl Serialize for InputMessage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        let field_count = 12
+            + usize::from(self.resend_of.is_some())
+            + usize::from(self.resend_unsettled)
+            + usize::from(self.turn.is_some());
+        let mut record = serializer.serialize_struct("InputRecord", field_count)?;
+        record.serialize_field("id", &self.id)?;
+        record.serialize_field("revision", &self.revision)?;
+        record.serialize_field("text", &self.text)?;
+        record.serialize_field("purpose", &self.purpose)?;
+        record.serialize_field("attachments", &self.attachments)?;
+        record.serialize_field("config", &self.config)?;
+        record.serialize_field("intent", &self.intent)?;
+        if let Some(resend_of) = &self.resend_of {
+            record.serialize_field("resend_of", resend_of)?;
         }
+        if self.resend_unsettled {
+            record.serialize_field("resend_unsettled", &self.resend_unsettled)?;
+        }
+        if let Some(turn) = &self.turn {
+            record.serialize_field("turn", turn)?;
+        }
+        record.serialize_field("delivery", &self.delivery())?;
+        record.serialize_field("route", &self.route())?;
+        record.serialize_field("reservation", &self.reservation())?;
+        record.serialize_field("submission_id", &self.submission_id())?;
+        record.serialize_field("error", &self.error())?;
+        record.end()
     }
 }

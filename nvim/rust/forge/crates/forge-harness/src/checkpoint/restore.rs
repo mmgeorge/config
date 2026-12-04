@@ -416,11 +416,14 @@ impl RestoreJournal {
         self.save(objects)
     }
 
-    pub(crate) fn reverse(&self, objects: &ObjectStore) -> Result<RestorePreview> {
-        let root = Path::new(&self.preview.workspace);
-        let mut preview = self.preview.clone();
-        preview.id = uuid::Uuid::new_v4().to_string();
-        preview.recovery_of = Some(self.preview.id.clone());
+    /// Build a recovery preview from the journal's paths and their current worktree state.
+    pub(crate) fn reverse(self, objects: &ObjectStore) -> Result<RestorePreview> {
+        let mut preview = self.preview;
+        let root = Path::new(&preview.workspace);
+        preview.recovery_of = Some(std::mem::replace(
+            &mut preview.id,
+            uuid::Uuid::new_v4().to_string(),
+        ));
         preview.head = current_head(root)?;
         preview.warning.clear();
         preview.exchange_ids.clear();

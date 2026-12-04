@@ -502,7 +502,7 @@ impl SourceDocument {
             .context("plain sources have no diff controls")?
             .request(action)
             .map_err(|error| anyhow::anyhow!("source diff control failed: {error:?}"))?;
-        let prepared = (|| -> Result<_> {
+        let patch = (|| -> Result<_> {
             let fallback = BlockId("source:diff:fallback".into());
             let previous = usize::from(self.buffer.block_index(&fallback).is_some());
             let block = if request.options == forge_diff::view::DiffViewOptions::default() {
@@ -522,20 +522,22 @@ impl SourceDocument {
                     metadata: BlockMetadata::default(),
                 }]
             };
-            let mut buffer = self.buffer.clone();
-            let patch = buffer.splice(0..previous, block)?;
-            Ok((buffer, patch))
+            ensure!(
+                self.diff_view.as_ref().expect("validated controls").requested() == request,
+                "source diff control was superseded"
+            );
+            self._admission.check()?;
+            Ok(self.buffer.splice(0..previous, block)?)
         })();
         let view = self.diff_view.as_mut().expect("validated diff controls");
-        let (buffer, patch) = match prepared {
-            Ok(prepared) => prepared,
+        let patch = match patch {
+            Ok(patch) => patch,
             Err(failure) => {
                 view.fail(request);
                 return Err(failure);
             }
         };
-        ensure!(view.commit(request), "source diff control was superseded");
-        self.buffer = buffer;
+        assert!(view.commit(request), "validated source diff request");
         Ok(SourceDelivery {
             patch,
             state: self.state.clone(),

@@ -61,7 +61,7 @@ impl<'exchange> QuestionHistory<'exchange> {
                     id,
                     question,
                     answer,
-                } => Some((id.as_str(), question, answer.as_deref())),
+                } => Some((id.as_str(), question.as_ref(), answer.as_deref())),
                 ExchangeNode::QuestionWithdrawn { id, question, .. }
                     if !nodes[..position].iter().any(|node| match node {
                         ExchangeNode::QuestionPresented { question: prior, .. } => prior.id == question.id,
@@ -463,7 +463,7 @@ mod tests {
                         options: Vec::new(),
                         allow_freeform: true,
                     }],
-                },
+                }.into(),
                 answer: Some("Selected".into()),
             });
         }

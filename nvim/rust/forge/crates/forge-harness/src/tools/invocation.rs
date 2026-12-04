@@ -4,7 +4,7 @@ use crate::tools::error::{ToolContext, ToolResult as Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// Represents one provider callback into a Harness control tool.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -13,7 +13,8 @@ pub struct ControlToolInvocation {
     #[serde(skip)]
     pub(crate) call_id: Option<forge_provider_api::control::ToolCallId>,
     pub name: String,
-    pub arguments: Value,
+    /// Share the admitted payload with the original callback receipt.
+    pub arguments: Arc<Value>,
     #[serde(skip)]
     pub(crate) task_permit: Option<crate::task::TaskPermit>,
 }
@@ -199,7 +200,7 @@ pub(in crate::tools) fn decode_arguments<T>(invocation: &ControlToolInvocation) 
 where
     T: for<'de> Deserialize<'de>,
 {
-    serde_path_to_error::deserialize(serde_stacker::Deserializer::new(&invocation.arguments))
+    serde_path_to_error::deserialize(serde_stacker::Deserializer::new(invocation.arguments.as_ref()))
         .map_err(|error| {
             crate::tools::error::rejected!("{} at JSON path {}", error.inner(), error.path())
         })

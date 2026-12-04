@@ -281,12 +281,13 @@ async fn resolving_an_interrupted_fork_records_its_failure() -> Result<()> {
     let (sink, mut output) = forge_protocol::outbound::channel();
     let reader = tokio::spawn(async move { while let Ok(Some(_)) = output.recv().await {} });
     finish_first_exchange(&service, &registry.resolve(&source).await?, &source, &sink).await?;
-    let capability = registry.runtime.provider_handle().descriptor().capability;
+    let provider = registry.runtime.provider_handle();
+    let capability = &provider.descriptor().capability;
     let preparation = prepare_provider_fork(
         std::path::Path::new(&registry.initialize.data_root),
         &registry.initialize.client_id,
         registry.initialize.provider.kind.as_str(),
-        &capability,
+        capability,
         &source,
         &json!({}),
         crate::broker::ForkOptions {

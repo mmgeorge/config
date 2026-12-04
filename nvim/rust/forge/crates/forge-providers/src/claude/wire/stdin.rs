@@ -4,7 +4,7 @@ use super::content::InputBlock;
 use serde::Serialize;
 
 /// One user input, which starts a turn when the CLI is idle and is queued while a turn runs.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Debug, PartialEq, Serialize)]
 pub(crate) struct UserInput {
     #[serde(rename = "type")]
     pub kind: &'static str,
@@ -24,7 +24,7 @@ pub(crate) struct UserInput {
 }
 
 /// The `message` body of a user input.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Debug, PartialEq, Serialize)]
 pub(crate) struct UserInputMessage {
     pub role: &'static str,
     pub content: Vec<InputBlock>,

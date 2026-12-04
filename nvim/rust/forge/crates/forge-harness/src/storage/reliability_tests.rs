@@ -55,6 +55,9 @@ fn matching_version_missing_table_is_rejected_on_every_open() -> Result<()> {
     let connection = super::database::HistoryConnection::open(root.path())?;
     connection.execute_batch(
         "DROP TABLE terminal_request;
+         DROP TABLE session_question_operation;
+         DROP TABLE session_question_revision;
+         DROP TABLE session_question_record;
          DROP TABLE session_question_state;
          DROP TABLE check_inbox_session;
          DROP TABLE check_inbox_operation;
@@ -74,7 +77,8 @@ fn matching_version_missing_table_is_rejected_on_every_open() -> Result<()> {
          DROP TABLE observed_exchange_record;
          DROP TABLE observed_thread_event;
          DROP TABLE observed_host_event;
-         DROP TABLE observed_agent_history;",
+         DROP TABLE observed_pending_file;
+         DROP TABLE agent_message_record;",
     )?;
     drop(connection);
 
@@ -87,6 +91,9 @@ fn matching_version_missing_table_is_rejected_on_every_open() -> Result<()> {
         assert!(
             [
                 "terminal_request",
+                "session_question_operation",
+                "session_question_revision",
+                "session_question_record",
                 "session_question_state",
                 "check_inbox_session",
                 "check_inbox_operation",
@@ -106,7 +113,8 @@ fn matching_version_missing_table_is_rejected_on_every_open() -> Result<()> {
                 "observed_exchange_record",
                 "observed_thread_event",
                 "observed_host_event",
-                "observed_agent_history",
+                "observed_pending_file",
+                "agent_message_record",
             ]
             .iter()
             .all(|table| message.contains(table)),

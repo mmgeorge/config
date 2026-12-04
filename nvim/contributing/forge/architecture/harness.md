@@ -43,8 +43,11 @@ The exchange owner (`ExchangeDriver`) uses the following terms, each with one me
 - **Pruning.** Owner start and each confirmed reconnect page delete admitted history that no reader still needs. They keep every unadmitted row and everything after the first one, the highest sequence (sequence allocation and cursor validation read the maximum), rows after the confirmed page, and rows whose origin is a durable producer identity, which a retried producer finds instead of publishing again. A cursorless reconnect page starts after the admitted prefix, because a newly attached view adopts current state without replaying history; the response still echoes the caller's absent cursor as `after`.
 
 The exchange driver owns each deferred update until the outbox accepts it.
-It borrows the queued update for encoding and retries under the same
-publication identity, so a retry does not copy its timeline patch.
+The outbox encodes the producer event by reference inside the retention
+transaction and keeps its original identity in recovery. A direct offer borrows
+the retained payload while the transport adds the publication sequence to the
+wire frame. The delivery worker and reconnect page move the records they own
+into outbound payloads with the same sequence.
 
 ## Terminal task requests
 
@@ -89,6 +92,15 @@ Reconnect responses carry admitted events and a state snapshot with independent 
 A mutation that times out leaves the client unsure whether it ran, so retrying it blindly can apply it twice. `forge.command` prevents this by giving each mutation an immutable identity bound to the session, host epoch, method, and arguments. Rust records the response before delivering it, so a duplicate request returns the recorded response, and a client that lost an acknowledgement can ask `session.command.status.get`.
 
 `session.command.apply` persists an operation ID before dispatch, and a compare-and-set claim lets each intent run once. `session.command.operation.get` can report an uncertain outcome but never replays it, and a restarted host never authorizes replay. A request rejected locally carries `not_admitted`, so the UI never reports an unknown outcome for a request that never left Neovim.
+
+The command journal certifies the immutable request and returns its FIFO sequence and completion status to intake. Intake moves the certified request through the mailbox, and the queue reads current progress from the journal before attaching a waiter, replaying a completion, or retaining the request. When the queue starts a command, it commits active progress and start evidence together before updating the queued record in memory.
+
+The exchange driver and standalone provider operations hand prepared
+lifecycle evidence to the history writer by value. The writer borrows the
+record inside its transaction, and any dependent publication still waits
+for the commit result.
+
+For commands handled by the transport coordinator, the first response from the matching attempt shares its immutable outcome with the receipt. A repeated request gets a response with its own request ID and the same outcome. Status reads serialize the receipt with the original response ID.
 
 Settings, permission, model, resource, compaction, and cancellation commands enter the exchange owner's FIFO in admission order. It stops conflicting execution, collects the provider attempt, finishes checkpoint finalization, applies the latest intent, and resumes the same exchange if its task is still active. The turn that runs again receives the stopped turn's own input: `HarnessBroker::restarted_turn_input` reads it back from the submission journal by the exchange's `input_message_id` and adds a `Notice::TurnRestarted` that says why the turn runs again, such as which permissions changed, so a plan revision keeps its review request, comments, and edits, a check turn keeps its check results, and every input keeps its notices and attachments. Only an exchange whose input the journal does not hold continues from its first prompt; a generic continuation built from that prompt alone once sent a revision stopped by `/compact` back to the model without the review. A later pause prevents an earlier change from restarting work. Permission toggles resolve against the preceding pending selection, so rapid commands compose. An approval-mode change alone stops nothing: `ConfigurationCandidate::effect` classifies it as local, and its commit calls `PermissionCoordinator::apply_approval_mode`, which updates the mode the root owner's bound callbacks read and decides that owner's pending mode-governed requests as new ones would be (Allow approves once, Deny rejects with the reject-all reason, Ask leaves them waiting). Proposal reviews are not mode-governed and keep waiting. The interrupted attempt of a configuration restart is not a model turn: it never records goal or execution evidence, so restarts neither spend the total-turn budget nor advance the no-progress count, and only the replayed turn that completes normally counts.
 
@@ -300,6 +312,10 @@ timeout endpoint saves this policy without interrupting the current provider tur
 
 Harness separates persistent settings from disposable execution state beneath `stdpath("data")/forge/harness/`. `storage::state::VERSION` selects `state/vN/` for history, submission journals, captured objects, plans, checkpoints, traces, check artifacts, and private provider runtimes. An incompatible contract increments that version; new hosts start with fresh state without opening or migrating older sessions.
 
+The session encoder borrows the active session inside its versioned envelope.
+Reads validate the format before decoding the owned session and checking its
+task artifacts.
+
 Disposable state version 63 separates grouped check results and partial-failure identities into a host-owned inbox. Its admission receipt commits with the pending delivery; no check result enters the user input journal or its editor publication. The exchange loop schedules those deliveries independently of user-queue controls, while reusing the provider submission journal to preserve acceptance and uncertain-send evidence across restart. Steering admission compares a result's originating exchange with the exchange that installed the captured provider receiver. A result for another exchange stays queued. The captured receiver keeps the delivery bound to the same turn through asynchronous preparation. Persistent settings remain outside this version boundary. See [Project checks](project-checks.md) for collection, routing, and diagnostic events.
 
 Disposable state version 99 stores the cancellation request and collection
@@ -378,6 +394,19 @@ The reset leaves `reset-notice.txt` at the root because the editor that ran the 
 
 History and the independent provider-submission journal retain SQLite WAL mode with FULL synchronization. A configuration transaction captures its preference update with the session's recovery intent; completion applies that preference in the persistent store before acknowledging the intent. A persistent receipt makes replay idempotent if the process exits between those commits. Mutating transactions take write admission before reading baselines, while history readers can retain snapshots without blocking commits. If the five-second busy timeout expires, the operation fails visibly without replaying provider work.
 
+The input queue stages changes to the affected rows under its lock. Its journal
+commits the ordered active snapshot, any new operation receipt, its command
+outcome, and any new admission tombstone in one transaction. A failure
+restores the edited rows, ordering, and control revision before releasing the
+lock. Other receipts and tombstones stay in their original storage.
+
+The editor applies contiguous input revisions as addressed upserts and
+removals. Claims publish the new delivery state in that same revision. A
+middle insertion or a Stop reordering carries the ordered snapshot, and a
+revision gap triggers a fresh snapshot read. Operation replay returns the
+retained outcome with the current snapshot. Admission lookups keep the original
+outcome and revision.
+
 Restart steering fences unsent submission receipts before moving their input.
 The history transaction checks the queue revision, its control operation, and
 each selected row at its original position. It removes those rows and appends
@@ -408,9 +437,12 @@ in one transaction. A replacement submission can consume several retained
 rows without moving them. An early echo after a final response commits its
 exact follow-up marker in the same transaction. Acknowledgement commits the
 input and advances elapsed time before applying the change to the live record.
-It can append to the tail, insert before dispatched output, or replace an early
+The source edit can append to the tail, insert before dispatched output, or replace an early
 echo's source link while preserving the native item and retiring its marker
-in the same transaction. An active child wait releases its exact header
+in the same transaction. The exchange takes ownership of a new prepared input
+when it installs the row. A repeated acknowledgement addresses its original
+retained row. Publication copies the input only when its consumed form belongs
+in the notification. An active child wait releases its exact header
 membership and occupancy in the input transaction, preserving other blockers.
 Readers reconstruct message bodies within the same SQLite snapshot as their
 exchange metadata. The indexed provider address
@@ -890,6 +922,10 @@ Execution compares saved workspace checkpoints and plan document versions when o
 
 ## Context and compaction
 
+The broker reads the observation timestamp and native turn address before
+moving its compaction record to the receiving exchange or session. Both
+foreground and idle dispatch preserve the observation's original owner.
+
 Provider usage normalizes into durable `ContextUsage`. `AutoCompaction` is a per-session policy with an enabled flag and a token threshold. It is off for ordinary sessions, and Background sessions enable it at 128,000 tokens. It runs after completed provider work and never estimates tokens from bytes. The threshold compares with `ContextUsage.used`, the latest request's context occupancy, not the summed input of every request in a turn, so a tool-using turn can report more input than the context holds without becoming due. `AutoCompaction::validate` rejects a threshold at or above the reported capacity, and `compaction_threshold.lua` offers only presets below that capacity so cycling past the smallest preset cannot wrap to an invalid one.
 
 `Compaction` is a separate lifecycle with an operation identity, observed start and completion, and an outcome. Its after-compaction token count is accepted only once the provider confirms completion, and a turn that ends first records an unconfirmed outcome. `native_compact` gates manual `/compact`, which uses Codex `thread/compact/start` or Copilot `session.history.compact` and creates no user exchange. The sole stream returned by `thread_open` remains attached across turns for provider-initiated compaction. Manual `thread_compact` requires settled foreground work and correlated completion evidence; its result carries an observation watermark. `HarnessBroker::commit_owned_compaction` starts from the attempt's row as notifications left it, so a result that omits token figures keeps the ones the notifications reported, and the result's own fields win where both exist. A provider that declines the request returns a failed compaction whose `CompactionResult::provider_explanation` holds its sanitized words, such as Copilot's "Nothing to compact." or Claude Code's "Not enough messages to compact."; the command then fails with `ContextCompactionFailure::Declined` (`compaction_declined`), and both the row and the notice show those words instead of a normalized `Transport` category. A provider's terminal answer that is not a confirmed compaction, whether declined, failed, unconfirmed, or overtaken by an authority change, leaves `ContextCompactionRun` in its `Unsuccessful` stage with the failure and reports `CompactionProgress::Unsuccessful`. `NativeCommandRun` completes that exactly as it completes `Committed`, through `prepare_completion` and the replacement turn of the exchange the collection stopped, and only then finishes the command with `NativeCommandProgress::CompactionUnsuccessful`, which the owner reports as `CommandFailure::Compaction`. Failing the command at the provider's answer left the stopped turn paused with nothing to resume it; only a deadline or lost worker observation, where the native side may still be compacting, still fails the command before any turn is handed back. A queued `/compact` input (`InputDelivery`) still fails its input on an unsuccessful answer, because it reports through the input rather than through a command outcome.
@@ -917,11 +953,15 @@ Harness adds providers only through the typed `Backend` contract and never scrap
 
 ## Question ownership
 
-`QuestionController` stores each session's questions, resolution, discussion,
-operation receipts, and pending outbox in `session_question_state` in
-`harness.sqlite3`. Creation and answer/outbox persistence occur before publication,
-without the broker's execution lock. Independent SQLite connections serialize
-mutations with immediate transactions.
+`QuestionController` stores current question identities and their creation
+order in `session_question_record`. Each changed question gets one immutable
+payload in `session_question_revision`. An operation receipt records the exact
+request and session revision, so replay reconstructs the response in creation
+order as it appeared immediately after the commit, even after later questions
+or corrections. The question revisions, receipt, and delivery intent in
+`session_question_state` commit together before publication, without the broker's
+execution lock. Independent SQLite connections serialize mutations with
+immediate transactions.
 
 Each foreground input captures the current open questions before provider
 submission, including their tool IDs and content revisions. The typed prompt
@@ -931,19 +971,20 @@ that have become unnecessary while retaining questions that still need
 information or authorization. An empty snapshot clears an earlier reminder.
 
 The question picker owns unsubmitted answer drafts by session, question identity,
-and content revision. Confirming an intermediate answer advances locally; confirming
-the last unanswered question submits `session.question.answer_batch`. The owner
-validates and applies the complete set in one transaction, retaining one exact retry
-receipt and publishing one question snapshot. A stale or invalid entry rolls back
+and content revision. Confirming an intermediate answer advances locally. Confirming
+the last unanswered question submits `session.question.answer_batch`. The host
+decodes the batch at admission and transfers the validated decisions to the session
+owner, which checks current question revisions and applies the complete set in one
+transaction. It retains one exact retry receipt and publishes one question snapshot.
+A stale or invalid entry rolls back
 the entire set. Clarification and historical corrections retain their separate paths.
 
 Batch commits group message-delivered replies by task attribution. Each group enters
 the input journal once and renders all its question identities and answers in a
-single provider turn. Database bootstrap creates and validates the question table
+single provider turn. Database bootstrap creates and validates the question tables
 before starting owners; opening a question controller never repairs missing schema.
 Waiting tools observe the committed set through their existing
-answer destination and do not also receive message delivery. Disposable state version
-49 separates the grouped outbox and input payload from older executables.
+answer destination and do not also receive message delivery.
 
 The input worker transfers each outbox entry into the existing input journal using
 a stable operation ID, then acknowledges that transfer. Provider acknowledgment
@@ -960,9 +1001,9 @@ These questions appear as required, but do not trigger provider cleanup or a sec
 chat continuation. The tool returns their resolved records, without also sending
 the answers through the input journal. Its live registration ends on completion or
 cancellation; a later answer without a waiting tool uses ordinary message delivery.
-The transcript draws each question row from the question store, not from the exchange
-record: `crate::question::project` places it after the call that asked it. A live update
-projects the store into the exchange it draws (`HarnessBroker::live_question_rows`), and the
+The transcript reads question rows from the question store and places them after
+the call that asked them. A live update fetches current question records by
+session and exchange (`HarnessBroker::live_question_rows`). The
 owner redraws the unfinished exchange as soon as it commits a question change, before it
 acknowledges the change (`exchange::question_input::present_question_change`, which takes no broker lock because a caller may hold the broker while it awaits the acknowledgement), because a waiting
 `question_ask` hands the answer to the provider without any provider event to redraw it. An

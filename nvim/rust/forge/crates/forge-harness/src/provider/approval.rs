@@ -1141,7 +1141,7 @@ impl PermissionCoordinator {
                 id.clone(),
                 PendingApproval {
                     token,
-                    view: view.clone(),
+                    view,
                     policy_epoch,
                     presentation: presentation.clone(),
                     execution_kind,
@@ -2642,7 +2642,7 @@ mod test {
             provider_session_id: None,
             submission: None,
             acknowledged_child_reports: Vec::new(),
-            recovered_input: Vec::new(),
+            recovered_input: Default::default(),
             control_context: None,
             child_agent: None,
         };

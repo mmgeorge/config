@@ -92,7 +92,8 @@ async fn completed_check_is_delivered_once_after_owner_restart() -> Result<()> {
             message.revision,
             crate::input::InputRoute::Turn,
         )?
-        .context("internal claim")?;
+        .context("internal claim")?
+        .message;
     input.delivery_if_current(
         &claimed.id,
         crate::input::InputDeliveryGuard::Claimed(claimed.revision),
@@ -1406,9 +1407,10 @@ async fn registered_receipt_on_route(
         .coordinator
         .submissions
         .claim(id, 1, route)?
-        .unwrap();
+        .unwrap()
+        .message;
     let catalog = controller.catalog_request.read().await.clone();
-    let provider = controller.provider_handle().descriptor().kind;
+    let provider = controller.provider_handle().descriptor().kind.clone();
     let input = crate::provider::ProviderInput::from_user_text(message.text);
     let submission = match purpose {
         crate::input::InputPurpose::TaskEntry { id, .. }
@@ -2045,7 +2047,7 @@ async fn prompt_while_the_parent_waits_for_children_reaches_the_parent() -> Resu
         crate::agent::AgentSelection {
             profile: "worker".into(),
             instructions: String::new(),
-            provider: fixture.controller.provider_handle().descriptor().kind,
+            provider: fixture.controller.provider_handle().descriptor().kind.clone(),
             model: "default".into(),
             reasoning_effort: "low".into(),
             context_window: None,

@@ -16,7 +16,11 @@ Removed rows use the old source's highlights. Added and context rows use the new
 
 `DiffViewState` holds independent All/Public visibility and Full/Semantic presentation per document, bound to `ov` and `ox`. Source views start Full/All, and PlanReview is Semantic-only and starts Public. `SourceDiffProjection` keeps one exact comparison with separate Full, semantic-heading, and declaration-body cursors. `SourceComparison` matches declarations and classifies raw edits against them.
 
+`SourceDiffProjection` shares completed rows and display group definitions with its successors. Each successor advances its own cursor and detaches retained rows only when it adds a batch or filters a declaration. Switching visibility retains the previous presentation, including its published rows and expansion choices.
+
 `SavedDiffProjection` validates saved patch evidence against complete captured sources, and falls back explicitly to raw rows when evidence is missing or mismatched. Harness resolves those sources from checkpoint storage, never from the current worktree.
+
+Saved diff option changes reuse the loaded file bodies and prepare new cursors for expanded files. A collapsed file keeps its loaded projection and adopts the current options when it opens. Source edits rebase captured byte ranges over sorted prior replacements by carrying the cumulative shift from one selected range to the next. Byte-identical replacements are already satisfied, and conflicting overlaps stop the rebase.
 
 ## Compact rows
 

@@ -1163,7 +1163,7 @@ fn saturating_provider(
                                             forge_provider_api::AgentMessageRole::Response,
                                         )
                                     },
-                                    text: delta,
+                                    text: delta.into(),
                                 },
                             ),
                         )
@@ -1204,7 +1204,7 @@ fn saturating_provider(
                             event: forge_provider_api::ItemEvent::Completed(
                                 forge_provider_api::ItemCompletion::AgentMessage(
                                     forge_provider_api::MessageCompletion {
-                                        text,
+                                        text: text.into(),
                                         outcome: forge_provider_api::MessageOutcome::Completed,
                                     },
                                 ),
@@ -1425,11 +1425,8 @@ async fn streamed_response_paragraphs_reach_the_open_transcript_while_the_turn_r
             if !matches!(event, SessionUpdate::DocumentChanged { .. }) {
                 continue;
             }
-            let sync = presentation
-                .lock()
-                .unwrap()
-                .sync(&document, revision)
-                .unwrap();
+            let mut owner = presentation.lock().unwrap();
+            let sync = owner.sync(&document, revision).unwrap();
             let mut rows = Vec::new();
             if let Some(snapshot) = &sync.snapshot {
                 revision = snapshot.revision;
@@ -1443,6 +1440,7 @@ async fn streamed_response_paragraphs_reach_the_open_transcript_while_the_turn_r
                     rows.extend(edit.text.wire_rows().into_iter().map(str::to_owned));
                 }
             }
+            drop(owner);
             newest = rows
                 .iter()
                 .filter_map(|row| row.trim().strip_prefix("paragraph ")?.parse::<usize>().ok())
@@ -1619,7 +1617,7 @@ fn cleanup_retry_provider(
                             event: forge_provider_api::ItemEvent::Started(
                                 forge_provider_api::ItemStart::AgentMessage(
                                     forge_provider_api::AgentMessageStart {
-                                        text: "Partial response".into(),
+                                        text: "Partial response".to_owned().into(),
                                         classification: MessageClassification::Known(
                                             forge_provider_api::AgentMessageRole::Response,
                                         ),
@@ -1885,7 +1883,7 @@ async fn plan_fixture_tool(
                     "plan_id":plan_id,
                     "expected_version":version,
                     "patch":patch
-                }),
+                }).into(),
             },
         )
         .await?;
@@ -1907,7 +1905,7 @@ async fn plan_fixture_tool(
                     id: forge_provider_api::control::ToolCallId::new("fixture-call-2")
                         .expect("fixture call identity is nonempty"),
                     name: "plan_submit".into(),
-                    arguments: json!({"plan_id":plan_id,"expected_version":version}),
+                    arguments: json!({"plan_id":plan_id,"expected_version":version}).into(),
                 },
             )
             .await?;
@@ -2034,14 +2032,12 @@ fn nested_write_provider(broker: &HarnessBroker, workspace: &Path) -> Arc<Provid
                         .await?;
                 }
 
-                let file_changes = forge_provider_api::ProviderChangeSet {
-                    file: vec![forge_provider_api::ProviderFileChange {
-                        path: "seed.txt".into(),
-                        move_path: None,
-                        kind: forge_provider_api::ProviderChangeKind::Update,
-                        diff: "@@ -1 +1 @@\n-seed\n+provider edit".into(),
-                    }],
-                };
+                let file_changes = forge_provider_api::ProviderChangeSet::from(vec![forge_provider_api::ProviderFileChange {
+                    path: "seed.txt".into(),
+                    move_path: None,
+                    kind: forge_provider_api::ProviderChangeKind::Update,
+                    diff: "@@ -1 +1 @@\n-seed\n+provider edit".into(),
+                }]);
                 let file_call = (
                     turn.clone(),
                     forge_provider_api::ItemId::new("provider-file-change").unwrap(),
@@ -3130,12 +3126,12 @@ async fn background_tool_completes_on_settled_owner_without_touching_current_tur
         item_id.as_str(),
         ItemEvent::Tool { event },
     );
-    let changes = ProviderChangeSet { file: vec![ProviderFileChange {
+    let changes = ProviderChangeSet::from(vec![ProviderFileChange {
         path: "out.txt".into(),
         move_path: None,
         kind: ProviderChangeKind::Update,
         diff: "recorded native patch".into(),
-    }] };
+    }]);
     let arguments = InspectableArguments::new(serde_json::json!({ "command": "record" }));
     let mut descriptor = ToolDescriptor {
         name: "refined".into(),
@@ -3220,7 +3216,7 @@ async fn background_tool_completes_on_settled_owner_without_touching_current_tur
     assert_eq!(tool.state(), crate::turn::ToolState::Completed);
     assert_eq!(tool.title, "Final command title");
     assert_eq!(tool.change, changes);
-    assert_eq!(execution.descriptor, descriptor);
+    assert_eq!(execution.descriptor.as_ref(), &descriptor);
     assert_eq!(execution.input, "existing input");
     assert_eq!(tool.output, "ν\n");
     assert_eq!(tool.completed_active_ms, Some(9));

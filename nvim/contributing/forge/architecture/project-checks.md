@@ -43,7 +43,7 @@ On Windows, each test adapter CLI runs in its own job. When the CLI exits, Forge
 
 Adapter process output defaults to text. An adapter can declare `json` or `jsonl` when it starts a process whose stdout has that format. The process owner streams that stdout into a format-specific file beside the command log, leaving the combined log and the original stdout and stderr captures unchanged. After collection the supervisor records the file's path and byte length. The timeline uses that reference without scanning the log directory. Older records without it point to the combined log. Nextest opts in for execution, not for discovery or Cargo metadata.
 
-Each running check has a 60-second inactivity deadline, including the interval after the last case reports its result. Nonempty stdout or stderr and adapter progress refresh the deadline. Status queries and empty event-file polls leave it in place. On expiry, Forge stops and collects the command, reports a critical timeout, and retains the results received so far. The absolute execution deadline still applies during sustained output.
+Each running check has a 60-second inactivity deadline, including the interval after the last case reports its result. Nonempty stdout or stderr and adapter progress refresh the deadline. The test adapter updates counts and running membership as case events arrive. Output-only events can refresh inactivity while retaining the same immutable progress snapshot. Status queries and empty event-file polls leave the deadline in place. On expiry, Forge stops and collects the command, reports a critical timeout, and retains the results received so far. The absolute execution deadline still applies during sustained output.
 
 Windows shell and Git launchers create their kill-on-close job before spawning and pass it through `PROC_THREAD_ATTRIBUTE_JOB_LIST`. The job handle is not inheritable. This removes their separate suspended-spawn/assignment interval; it does not register the job in the repository journal. Abrupt-launcher-death coverage checks that a child exits after its launcher is forcibly terminated, separately from normal cancellation.
 
@@ -67,6 +67,12 @@ Definition edits share a per-workspace configuration lock and validate the
 editor's revision before atomically replacing `.forge.json`. An admitted run
 keeps its existing definition. Agent check tools reload the saved definitions
 on their next request and omit ignored entries.
+
+Run preparation borrows the saved configuration until an enablement override
+changes a definition. Discovery compares retained definitions in their
+original order, substituting only the effective task preferences for automatic
+selection and scope. The comparison also checks helper digests, authored
+definitions, and task ownership.
 
 The agent tool and the plan checks artifact both admit `checks::explicit::Invocation`.
 The editor catalog keeps every saved definition. Agent discovery and
@@ -98,5 +104,12 @@ sink is always available, but a check is not required to publish updates.
 Only the builtin supplies observed test case outcomes. Failed case identities
 belong to the originating check. A missing report is not an empty suite.
 The check history and plan snapshots share the host's versioned state directory.
+
+The live registry and persistence worker share one immutable snapshot of a
+run's progress. The registry indexes evidence by task and check definition.
+Automatic verification reads matching attempts in reverse start order and
+validates their captured inputs before reusing a result or suppressing a
+cancelled attempt. Check setup reads configuration-save events from the
+registry before deciding whether to carry a setup prompt forward.
 
 A torn run record would otherwise block resume, preview, and fork of its whole session, because `CheckSupervisor::open` runs during broker initialization. `write_record` therefore syncs each replacement before renaming it into place, and `saved_history` skips a record it cannot read or decode, logs `checks.history_skipped` with its path, and leaves the file for inspection. The persistence worker in `checks/publication.rs` keeps writing after a failed progress write, because every write replaces the whole record; only a failure of the terminal snapshot turns the run into `ExecutionError`, and `run_admitted` saves that snapshot before publishing the terminal state, so the editor sees one outcome.

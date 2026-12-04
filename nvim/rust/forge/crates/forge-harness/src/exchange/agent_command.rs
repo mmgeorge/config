@@ -71,7 +71,7 @@ impl AgentCommand {
                     StoredAgentMessage {
                         target: capture(&target)?,
                         selector: target,
-                        text: message,
+                        text: Arc::new(message),
                     },
                 )?))
             }
@@ -100,10 +100,13 @@ impl AgentCommand {
                     && start.text == request.text
                     && start.access == request.access
             }
-            (Self::SendMessage(saved), AgentOperation::Message { target, message })
-            | (Self::FollowUp(saved), AgentOperation::Followup { target, message }) => {
+            (Self::SendMessage(saved), AgentOperation::Message { target, message }) => {
                 (saved.selector == *target || saved.target.agent_id() == target)
                     && saved.text == *message
+            }
+            (Self::FollowUp(saved), AgentOperation::Followup { target, message }) => {
+                (saved.selector == *target || saved.target.agent_id() == target)
+                    && saved.text.as_str() == message
             }
             (
                 Self::Interrupt(AgentTargets::One {
@@ -130,23 +133,21 @@ impl AgentCommand {
 
 /// Preserve explicit child startup input without inheriting the parent transcript.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(
-    try_from = "crate::agent::SpawnAgentRequest",
-    into = "crate::agent::SpawnAgentRequest"
-)]
+#[serde(try_from = "crate::agent::SpawnAgentRequest")]
 pub(crate) struct AgentStartRequest {
     profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     access: Option<crate::agent::SpawnAccess>,
     text: String,
 }
 
 /// Retain informational or follow-up input with its captured child identity.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(try_from = "StoredAgentMessage", into = "StoredAgentMessage")]
+#[serde(try_from = "StoredAgentMessage")]
 pub(crate) struct AgentMessage {
     target: AgentTarget,
     selector: String,
-    text: String,
+    text: Arc<String>,
 }
 
 impl TryFrom<crate::agent::SpawnAgentRequest> for AgentStartRequest {
@@ -191,12 +192,12 @@ impl From<AgentStartRequest> for crate::agent::SpawnAgentRequest {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredAgentMessage {
     target: AgentTarget,
     selector: String,
-    text: String,
+    text: Arc<String>,
 }
 
 impl TryFrom<StoredAgentMessage> for AgentMessage {
@@ -219,22 +220,6 @@ impl TryFrom<StoredAgentMessage> for AgentMessage {
             selector,
             text,
         })
-    }
-}
-
-impl From<AgentMessage> for StoredAgentMessage {
-    /// Preserve the validated child target and input without recapturing current state.
-    fn from(message: AgentMessage) -> Self {
-        let AgentMessage {
-            target,
-            selector,
-            text,
-        } = message;
-        Self {
-            target,
-            selector,
-            text,
-        }
     }
 }
 
@@ -489,7 +474,7 @@ async fn run(
                 &operation_id,
                 AgentOperation::Followup {
                     target: message.target.agent_id().into(),
-                    message: message.text,
+                    message: Arc::unwrap_or_clone(message.text),
                 },
                 Some(message.target),
                 task_admission,
@@ -577,4 +562,25 @@ async fn interrupt(
     )
     .await
     .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_requests_keep_the_exact_validated_journal_shape() -> anyhow::Result<()> {
+        let start = r#"{"profile":null,"text":"inspect"}"#;
+        assert_eq!(serde_json::to_string(&serde_json::from_str::<AgentStartRequest>(start)?)?, start);
+        let read = r#"{"profile":"review","access":"read","text":"inspect"}"#;
+        assert_eq!(serde_json::to_string(&serde_json::from_str::<AgentStartRequest>(read)?)?, read);
+        assert!(serde_json::from_str::<AgentStartRequest>(r#"{"profile":null,"text":" "}"#).is_err());
+
+        let message = r#"{"target":{"agent_id":"child","task_id":"task"},"selector":"/root/child","text":"retain this"}"#;
+        assert_eq!(serde_json::to_string(&serde_json::from_str::<AgentMessage>(message)?)?, message);
+        assert!(serde_json::from_str::<AgentMessage>(
+            r#"{"target":{"agent_id":"child","task_id":"task"},"selector":"","text":"retain this"}"#,
+        ).is_err());
+        Ok(())
+    }
 }

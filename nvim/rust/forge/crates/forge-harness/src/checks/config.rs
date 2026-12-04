@@ -155,6 +155,35 @@ pub struct CheckDefinition {
     pub depends_on: Vec<String>,
 }
 
+impl CheckDefinition {
+    fn matches_preferences(&self, retained: &Self, overrides: &super::CheckOverrides) -> bool {
+        let Self {
+            id,
+            name,
+            category,
+            enabled,
+            auto,
+            area,
+            trigger,
+            scope,
+            directory,
+            runner,
+            depends_on,
+        } = self;
+        id == &retained.id
+            && name == &retained.name
+            && *category == retained.category
+            && *enabled == retained.enabled
+            && *overrides.auto.get(id).unwrap_or(auto) == retained.auto
+            && area == &retained.area
+            && trigger == &retained.trigger
+            && *overrides.scopes.get(id).unwrap_or(scope) == retained.scope
+            && directory == &retained.directory
+            && runner == &retained.runner
+            && depends_on == &retained.depends_on
+    }
+}
+
 /// Keep command-only checks separate from structured category adapters.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -189,12 +218,10 @@ fn automatic_default() -> bool {
     true
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(
-    try_from = "BTreeMap<String, super::spec::Check>",
-    into = "BTreeMap<String, super::spec::Check>"
-)]
 /// Owns explicit project configuration, including an intentionally empty definition list.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq)]
+#[serde(try_from = "BTreeMap<String, super::spec::Check>")]
+#[schemars(with = "BTreeMap<String, super::spec::Check>")]
 pub struct CheckConfig {
     pub version: u32,
     pub definitions: Vec<CheckDefinition>,
@@ -402,6 +429,32 @@ pub struct ConfigSnapshot {
 }
 
 impl ConfigSnapshot {
+    /// Compare a retained snapshot with the effective task selection preferences.
+    pub(super) fn matches_preferences(
+        &self,
+        retained: &Self,
+        overrides: &super::CheckOverrides,
+    ) -> bool {
+        if overrides.auto.is_empty() && overrides.scopes.is_empty() {
+            return self == retained;
+        }
+        let Self {
+            digest,
+            config: CheckConfig { version, definitions },
+            helper_digest,
+            explicit,
+        } = self;
+        digest == &retained.digest
+            && helper_digest == &retained.helper_digest
+            && explicit == &retained.explicit
+            && *version == retained.config.version
+            && definitions.len() == retained.config.definitions.len()
+            && definitions
+                .iter()
+                .zip(&retained.config.definitions)
+                .all(|(definition, retained)| definition.matches_preferences(retained, overrides))
+    }
+
     /// Reads saved configuration without inventing defaults or requiring a Git repository.
     pub fn load(workspace: &Path) -> Result<Self> {
         let document = read_document(workspace)?;

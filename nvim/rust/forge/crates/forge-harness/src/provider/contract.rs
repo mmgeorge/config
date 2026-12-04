@@ -4,6 +4,7 @@ use crate::plan::{PlanQuestionAnswer, PlanQuestionSet, PlanQuestionWithdrawal};
 use crate::session::ApprovalMode;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 pub(crate) const HARNESS_SYSTEM_MESSAGE: &str = include_str!("../plan/prompts/system.md");
 
@@ -32,9 +33,9 @@ pub struct ProviderRequest {
     #[serde(skip, default)]
     /// Durable acknowledgment capability attached before dispatch.
     pub submission: Option<std::sync::Arc<super::submission::Submission>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "<[ProviderInput]>::is_empty")]
     /// Earlier definitely undelivered input, ordered before the current instruction.
-    pub recovered_input: Vec<ProviderInput>,
+    pub recovered_input: Arc<[ProviderInput]>,
     /// Identify child reports actually carried by this original explicit user input.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acknowledged_child_reports: Vec<ExchangeId>,
@@ -47,7 +48,7 @@ pub struct ProviderRequest {
 }
 
 impl ProviderRequest {
-    /// Capture persisted invocation values without retaining dispatch, receipt, or tool capabilities.
+    /// Retain the original request without keeping dispatch, receipt, or tool capabilities.
     pub(crate) fn invocation_snapshot(&self) -> Self {
         let Self {
             dispatch: _,
@@ -98,6 +99,82 @@ impl ProviderRequest {
     /// Validate the provider runtime key before admission or cancellation routing.
     pub fn owner(&self) -> Result<ThreadOwner, crate::provider::ThreadOwnerError> {
         ThreadOwner::resolve(&self.execution_owner, &self.harness_session_id)
+    }
+
+    /// Capture the ownership and preferences that can be sealed into a prepared receipt.
+    pub(crate) fn submission_invocation(&self) -> SubmissionInvocation {
+        SubmissionInvocation {
+            execution_owner: self.execution_owner.clone(),
+            harness_session_id: self.harness_session_id.clone(),
+            workspace: self.workspace.clone(),
+            mode: self.mode,
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            context_window: self.context_window.clone(),
+            service_tier: self.service_tier,
+            access: self.access.clone(),
+            approval_mode: self.approval_mode,
+            provider_session_id: self.provider_session_id.clone(),
+            acknowledged_child_reports: self.acknowledged_child_reports.clone(),
+            child_agent: self.child_agent.clone(),
+        }
+    }
+}
+
+/// Capture invocation settings independently of the admitted input and live delivery capabilities.
+#[derive(Clone)]
+pub(crate) struct SubmissionInvocation {
+    execution_owner: Option<ThreadOwner>,
+    harness_session_id: String,
+    workspace: String,
+    mode: PromptMode,
+    model: String,
+    effort: String,
+    context_window: Option<String>,
+    service_tier: ServiceTier,
+    access: crate::session::AccessPolicy,
+    approval_mode: ApprovalMode,
+    provider_session_id: Option<forge_provider_api::ProviderSessionId>,
+    acknowledged_child_reports: Vec<ExchangeId>,
+    child_agent: Option<forge_provider_api::forge::ChildAgent>,
+}
+
+impl SubmissionInvocation {
+    /// Verify that the sealed settings address the original receipt's owner and workspace.
+    pub(crate) fn matches_request(&self, request: &ProviderRequest) -> Result<bool, ThreadOwnerError> {
+        Ok(request.owner()? == ThreadOwner::resolve(&self.execution_owner, &self.harness_session_id)?
+            && self.harness_session_id == request.harness_session_id
+            && self.workspace == request.workspace)
+    }
+
+    /// Replace effective invocation settings while keeping the receipt's original inputs.
+    pub(crate) fn apply_to(self, request: &mut ProviderRequest) {
+        let Self {
+            execution_owner,
+            harness_session_id: _,
+            workspace: _,
+            mode,
+            model,
+            effort,
+            context_window,
+            service_tier,
+            access,
+            approval_mode,
+            provider_session_id,
+            acknowledged_child_reports,
+            child_agent,
+        } = self;
+        request.execution_owner = execution_owner;
+        request.mode = mode;
+        request.model = model;
+        request.effort = effort;
+        request.context_window = context_window;
+        request.service_tier = service_tier;
+        request.access = access;
+        request.approval_mode = approval_mode;
+        request.provider_session_id = provider_session_id;
+        request.acknowledged_child_reports = acknowledged_child_reports;
+        request.child_agent = child_agent;
     }
 }
 

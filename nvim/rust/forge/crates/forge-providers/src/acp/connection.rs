@@ -649,7 +649,7 @@ impl AcpConnection {
         method: &str,
         parameter: Value,
     ) -> Result<Value, AcpConnectionError> {
-        let message = request_message(method, parameter)?;
+        let message = request_message(method, parameter);
         self.send_request(method, message).await
     }
 
@@ -688,7 +688,7 @@ impl AcpConnection {
         parameter: Value,
         cancellation: Option<&PromptCancellation>,
     ) -> Result<Option<Value>, AcpConnectionError> {
-        let message = request_message(method, parameter)?;
+        let message = request_message(method, parameter);
         let send = || self.send_request(method, message);
         let request = match cancellation {
             Some(cancellation) => match cancellation.publish_configuration(send) {
@@ -712,7 +712,7 @@ impl AcpConnection {
         cancellation: Option<&PromptCancellation>,
         observation: Option<&dyn super::submission::PromptObservation>,
     ) -> Result<Option<super::response::NativePromptEnd>, AcpConnectionError> {
-        let message = request_message(method, parameter)?;
+        let message = request_message(method, parameter);
         let prepared = self.connection.prepare_request(message);
         let response_method = method.to_owned();
         let order = self.prompt_end_count.clone();
@@ -815,11 +815,7 @@ impl AcpConnection {
     /// Send the session's native interruption without closing its response reader.
     fn cancel(&self, session_id: &str) -> Result<(), AcpConnectionError> {
         let method = "session/cancel";
-        let notification = UntypedMessage::new(method, serde_json::json!({"sessionId":session_id}))
-            .map_err(|source| AcpConnectionError::Protocol {
-                method: method.into(),
-                source: Box::new(source),
-            })?;
+        let notification = request_message(method, serde_json::json!({"sessionId":session_id}));
         self.connection
             .send_notification(notification)
             .map_err(|source| AcpConnectionError::Remote {
@@ -835,12 +831,12 @@ impl AcpConnection {
     }
 }
 
-/// Encode the request before taking the invocation's publication gate.
-fn request_message(method: &str, parameter: Value) -> Result<UntypedMessage, AcpConnectionError> {
-    UntypedMessage::new(method, parameter).map_err(|source| AcpConnectionError::Protocol {
+/// Move prebuilt parameters into the SDK envelope before taking the publication gate.
+fn request_message(method: &str, parameter: Value) -> UntypedMessage {
+    UntypedMessage {
         method: method.into(),
-        source: Box::new(source),
-    })
+        params: parameter,
+    }
 }
 
 /// Preserve the SDK's typed remote failure at the ACP boundary.

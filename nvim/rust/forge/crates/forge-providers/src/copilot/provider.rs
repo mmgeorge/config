@@ -277,7 +277,6 @@ fn close_profile_slot(
     Ok(())
 }
 
-#[derive(Clone)]
 struct InvocationCallbacks {
     scope: forge_provider_api::InvocationScope,
     generation: u64,
@@ -307,7 +306,7 @@ enum CallbackPhase {
 }
 
 struct CallbackRegistration {
-    callbacks: InvocationCallbacks,
+    callbacks: Arc<InvocationCallbacks>,
     phase: CallbackPhase,
 }
 
@@ -315,13 +314,13 @@ struct CallbackRegistration {
 struct CallbackRouter {
     shell: std::sync::OnceLock<Arc<super::shell_session::ShellSession>>,
     active: RwLock<HashMap<forge_provider_api::InvocationScope, CallbackRegistration>>,
-    native_calls: RwLock<HashMap<String, InvocationCallbacks>>,
+    native_calls: RwLock<HashMap<String, Arc<InvocationCallbacks>>>,
     retired_native_calls: RwLock<HashSet<String>>,
     observed_call_owners: RwLock<HashMap<String, TurnAddress>>,
     /// Host tool item the event decoder admitted for each native call, so a permission request
     /// that names only the native call can identify the tool it gates.
     native_call_items: RwLock<HashMap<String, forge_provider_api::ItemId>>,
-    observed_agents: RwLock<HashMap<forge_provider_api::InvocationScope, InvocationCallbacks>>,
+    observed_agents: RwLock<HashMap<forge_provider_api::InvocationScope, Arc<InvocationCallbacks>>>,
     /// Child turn each native agent ID names, so a pre-tool hook can find its actor's authority.
     ///
     /// Copilot's pre-tool hook names its actor, never its call. A finished agent stays retired,
@@ -624,7 +623,7 @@ impl CallbackRouter {
         active.insert(
             callbacks.scope.clone(),
             CallbackRegistration {
-                callbacks,
+                callbacks: Arc::new(callbacks),
                 phase: CallbackPhase::Foreground,
             },
         );
@@ -634,12 +633,12 @@ impl CallbackRouter {
     async fn callbacks(
         &self,
         scope: &forge_provider_api::InvocationScope,
-    ) -> Result<InvocationCallbacks, ProviderError> {
+    ) -> Result<Arc<InvocationCallbacks>, ProviderError> {
         self.active
             .read()
             .await
             .get(scope)
-            .map(|registration| registration.callbacks.clone())
+            .map(|registration| Arc::clone(&registration.callbacks))
             .ok_or_else(|| {
                 failure(
                     ProviderOperation::TurnStart,
@@ -895,7 +894,7 @@ impl CallbackRouter {
     async fn callbacks_for_native_call(
         &self,
         call_id: &str,
-    ) -> Result<InvocationCallbacks, ProviderError> {
+    ) -> Result<Arc<InvocationCallbacks>, ProviderError> {
         loop {
             let changed = self.callbacks_changed.notified();
             tokio::pin!(changed);
@@ -1038,8 +1037,8 @@ impl NativeCallbackRouter for CallbackRouter {
                 _ = resources.revoked.cancelled() => Err(ProviderError::Cancelled),
             };
         }
-        let original = if let Some(callbacks) = self.native_calls.read().await.get(call_id).cloned()
-        {
+        let native = self.native_calls.read().await.get(call_id).cloned();
+        let original = if let Some(callbacks) = native {
             callbacks
         } else {
             let active = self.active.read().await;
@@ -1048,7 +1047,7 @@ impl NativeCallbackRouter for CallbackRouter {
                 .filter(|registration| matches!(registration.phase, CallbackPhase::Foreground));
             let original = foreground
                 .next()
-                .map(|registration| registration.callbacks.clone());
+                .map(|registration| Arc::clone(&registration.callbacks));
             if foreground.next().is_some() {
                 return Err(failure(
                     ProviderOperation::TurnStart,
@@ -1260,7 +1259,7 @@ impl NativeCallbackRouter for CallbackRouter {
                 .read()
                 .await
                 .values()
-                .map(|registration| registration.callbacks.clone())
+                .map(|registration| Arc::clone(&registration.callbacks))
                 .collect(),
         };
         if callbacks.is_empty() {
@@ -3247,7 +3246,7 @@ impl CopilotProvider {
             owner: request.thread_id.clone(),
             runtime,
             session: RwLock::new(session),
-            request: Mutex::new(request.clone()),
+            request: Mutex::new(request),
             reported_event_types: Default::default(),
             sink,
             stream: Mutex::new(Some(stream)),
@@ -3289,7 +3288,7 @@ impl CopilotProvider {
         self.owners
             .lock()
             .await
-            .insert(request.thread_id, binding_id);
+            .insert(state.owner.clone(), binding_id);
         if self.closed.load(Ordering::Acquire) {
             self.close_binding(&binding.id).await?;
             return Err(ProviderError::Failure(
@@ -4852,7 +4851,7 @@ impl CopilotProvider {
             permissions: request.permissions.clone(),
             tools: request.provider_tools.clone(),
             control: request.turn_control.clone(),
-            allowed_tools: allowed_tools.clone(),
+            allowed_tools,
             _resource_lease: request.resource_lease.clone(),
             session_directory: super::session_directory::SessionDirectory::from_session(&session),
         };
@@ -5421,7 +5420,7 @@ mod callback_tests {
                     ToolCall {
                         id: forge_provider_api::control::ToolCallId::new("child-call").unwrap(),
                         name: "fixture_tool".into(),
-                        arguments: json!({}),
+                        arguments: json!({}).into(),
                     }
                 )
                 .await
@@ -5730,7 +5729,7 @@ mod retained_recovery_tests {
             dispatch,
             recovered_inputs: Vec::new(),
             context: Default::default(),
-            attachments: Vec::new(),
+            attachments: Default::default(),
             receipt,
             permissions: authority.clone(),
             provider_tools: authority.clone(),
@@ -5923,7 +5922,7 @@ mod retained_recovery_tests {
                             event: forge_provider_api::ToolItemEvent::Changes(changes),
                         },
                     ..
-                } => Some(changes.file.iter().map(|file| file.path.as_str())),
+                } => Some(changes.files().iter().map(|file| file.path.as_str())),
                 _ => None,
             })
             .flatten()
@@ -5960,7 +5959,7 @@ mod retained_recovery_tests {
                         event: forge_provider_api::ToolItemEvent::Changes(changes),
                     },
                 ..
-            } => Some(changes.file.as_slice()),
+            } => Some(changes.files()),
             _ => None,
         });
         let [change] = changes.expect("publish the spill file's complete diff") else {

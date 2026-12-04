@@ -87,7 +87,7 @@ pub enum AgentOperation {
     Spawn(SpawnAgentRequest),
     Message {
         target: String,
-        message: String,
+        message: Arc<String>,
     },
     Followup {
         target: String,
@@ -570,9 +570,7 @@ impl AgentAdmission {
         state
             .agent_by_id
             .insert(admission.agent.id.clone(), admission.agent.clone());
-        state
-            .task_by_id
-            .insert(admission.task.id.clone(), admission.task.clone());
+        state.retain_task(admission.task.clone());
         let mut work = admission.committed();
         work.launch = launch;
         Ok(AgentCommit::Admitted(work))
@@ -627,7 +625,8 @@ struct AgentStateStore {
     launch_hold_count: usize,
     foreground_claim_count: usize,
     agent_by_id: HashMap<String, Agent>,
-    task_by_id: HashMap<String, AgentTask>,
+    task_by_id: HashMap<String, Arc<AgentTask>>,
+    latest_task_by_agent: HashMap<String, String>,
     admission_by_operation: HashMap<String, Arc<ReservedAgentWork>>,
     execution_by_agent: HashMap<String, ChildExecution>,
     pending_launches: VecDeque<String>,
@@ -635,6 +634,20 @@ struct AgentStateStore {
 }
 
 impl AgentStateStore {
+    fn latest_task(&self, agent_id: &str) -> Option<&Arc<AgentTask>> {
+        self.latest_task_by_agent
+            .get(agent_id)
+            .and_then(|id| self.task_by_id.get(id))
+    }
+
+    fn retain_task(&mut self, task: AgentTask) {
+        if self.latest_task(&task.agent_id).is_none_or(|latest| latest.ordinal < task.ordinal) {
+            self.latest_task_by_agent
+                .insert(task.agent_id.clone(), task.id.clone());
+        }
+        self.task_by_id.insert(task.id.clone(), Arc::new(task));
+    }
+
     /// Check execution capacity while accounting for slots reserved by pending admissions.
     fn has_capacity(&self, reserved_launches: usize) -> bool {
         self.execution_by_agent.len() + reserved_launches < self.subagent_limit.0.get()
@@ -872,15 +885,21 @@ impl AgentCoordinator {
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
-    /// Returns completed results not yet delivered to the authenticated root.
-    pub fn unreported_result(&self) -> Vec<AgentTask> {
+    /// Capture unreported results selected by a borrowed predicate in completion order.
+    pub(crate) fn unreported_results(
+        &self,
+        mut select: impl FnMut(&AgentTask) -> bool,
+    ) -> Vec<Arc<AgentTask>> {
         let state = self.state.lock().expect("agent state poisoned");
         let mut result: Vec<_> = state
             .task_by_id
             .values()
-            .filter(|task| task.completed_at_ms.is_some() && !task.parent_reported)
+            .filter(|task| {
+                task.completed_at_ms.is_some() && !task.parent_reported && select(task)
+            })
             .cloned()
             .collect();
+        drop(state);
         result.sort_by_key(|task| (task.completed_at_ms, task.created_at_ms, task.ordinal));
         result
     }
@@ -1268,12 +1287,7 @@ impl AgentCoordinator {
         observed_task: Option<&str>,
     ) -> bool {
         let mut state = self.state.lock().expect("agent state poisoned");
-        let latest_task_id = state
-            .task_by_id
-            .values()
-            .filter(|task| task.agent_id == target.agent_id)
-            .max_by_key(|task| task.ordinal)
-            .map(|task| task.id.clone());
+        let latest_task_id = state.latest_task(&target.agent_id).map(|task| task.id.clone());
         if latest_task_id != target.task_id {
             return false;
         }
@@ -1320,12 +1334,7 @@ impl AgentCoordinator {
             !agent.is_primary(),
             "the root is not a child command target"
         );
-        let task_id = state
-            .task_by_id
-            .values()
-            .filter(|task| task.agent_id == agent.id)
-            .max_by_key(|task| task.ordinal)
-            .map(|task| task.id.clone());
+        let task_id = state.latest_task(&agent.id).map(|task| task.id.clone());
         Ok(AgentTarget {
             agent_id: agent.id.clone(),
             task_id,
@@ -1350,6 +1359,27 @@ impl AgentCoordinator {
         .clone())
     }
 
+    /// Resolve one managed inbox without copying the agent or its task history.
+    pub(crate) fn inbox_owner(&self, target: &str) -> Result<String> {
+        let state = self.state.lock().expect("agent state poisoned");
+        Ok(resolve_agent(&state, &self.session_id, target)?.id.clone())
+    }
+
+    /// Publish an addressed inbox receipt after the durable insertion succeeds.
+    pub(crate) fn append_message(&self, agent_id: &str, message: super::AgentMessage) {
+        let mut state = self.state.lock().expect("agent state poisoned");
+        let agent = state.agent_by_id.get_mut(agent_id).expect("committed managed inbox owner");
+        agent.inbox.push(message);
+        self.activity
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    /// Get the child's display path without retaining its conversation metadata.
+    pub(crate) fn task_path(&self, target: &str) -> Result<String> {
+        let state = self.state.lock().expect("agent state poisoned");
+        Ok(resolve_agent(&state, &self.session_id, target)?.task_path.to_string())
+    }
+
     /// Selects the executing run before queued follow-ups, or the last run when idle.
     pub(crate) fn inspection(&self, target: &str) -> Result<(Agent, AgentTask)> {
         let state = self.state.lock().expect("agent state poisoned");
@@ -1359,14 +1389,9 @@ impl AgentCoordinator {
             .get(&agent.id)
             .and_then(|execution| state.task_by_id.get(&execution.active_task_id));
         let task = active
-            .or_else(|| {
-                state
-                    .task_by_id
-                    .values()
-                    .filter(|task| task.agent_id == agent.id)
-                    .max_by_key(|task| task.ordinal)
-            })
+            .or_else(|| state.latest_task(&agent.id))
             .context("child has no admitted task")?
+            .as_ref()
             .clone();
         Ok((agent, task))
     }
@@ -1383,7 +1408,7 @@ impl AgentCoordinator {
                     .task_by_id
                     .get(id)
                     .filter(|task| task.agent_id == agent.id)
-                    .cloned()
+                    .map(|task| task.as_ref().clone())
             })
             .collect();
         let queued_ids: std::collections::HashSet<_> =
@@ -1406,7 +1431,8 @@ impl AgentCoordinator {
             .chain(
                 pending
                     .into_iter()
-                    .filter_map(|id| state.task_by_id.get(&id).cloned()),
+                    .filter_map(|id| state.task_by_id.get(&id))
+                    .map(|task| task.as_ref().clone()),
             )
             .collect())
     }
@@ -1426,6 +1452,7 @@ impl AgentCoordinator {
                 state
                     .task_by_id
                     .get(task_id.as_str())
+                    .map(Arc::as_ref)
                     .context("child continuation policy points to an unknown task")?
             };
             ensure!(
@@ -1437,7 +1464,7 @@ impl AgentCoordinator {
         }
 
         state.agent_by_id.insert(agent.id.clone(), agent);
-        state.task_by_id.insert(task.id.clone(), task);
+        state.retain_task(task);
         self.activity
             .send_modify(|revision| *revision = revision.wrapping_add(1));
         Ok(())
@@ -1468,7 +1495,7 @@ impl AgentCoordinator {
                 task.session_id == self.session_id && owners.contains_key(&task.agent_id),
                 "stored task has no owning child"
             );
-            state.task_by_id.insert(task.id.clone(), task);
+            state.retain_task(task);
         }
         let mut repaired = Vec::new();
         for agent in owners.values_mut() {
@@ -1506,24 +1533,22 @@ impl AgentCoordinator {
         if !execution.cleanup_failed {
             return None;
         }
-        state.task_by_id.get(&execution.active_task_id).cloned()
+        state
+            .task_by_id
+            .get(&execution.active_task_id)
+            .map(|task| task.as_ref().clone())
     }
 
-    pub fn pending_result(&self, parent_exchange_id: &str) -> Vec<AgentTask> {
+    /// Check whether a settled report can wake the parent without retaining any task payload.
+    pub(crate) fn has_continuation_result(&self, parent_exchange_id: &str) -> bool {
         let state = self.state.lock().expect("agent state poisoned");
-        let mut result: Vec<_> = state
-            .task_by_id
-            .values()
-            .filter(|task| {
-                task.source == AgentSource::Model
-                    && task.parent_exchange_id == parent_exchange_id
-                    && task.completed_at_ms.is_some()
-                    && !task.parent_reported
-            })
-            .cloned()
-            .collect();
-        result.sort_by_key(|task| (task.completed_at_ms, task.created_at_ms, task.ordinal));
-        result
+        state.task_by_id.values().any(|task| {
+            task.source == AgentSource::Model
+                && task.parent_exchange_id == parent_exchange_id
+                && task.completed_at_ms.is_some()
+                && !task.parent_reported
+                && task.starts_parent_continuation()
+        })
     }
 
     /// Reports unfinished model-delegated work owned by this exchange.
@@ -1580,7 +1605,7 @@ impl AgentCoordinator {
             .chain(state.pending_launches.iter())
             .filter_map(|id| state.task_by_id.get(id))
             .filter(|task| task.agent_id == agent_id && task.completed_at_ms.is_none())
-            .cloned()
+            .map(|task| task.as_ref().clone())
             .collect()
     }
 
@@ -1670,6 +1695,7 @@ impl AgentCoordinator {
                 .task_by_id
                 .get(&next)
                 .context("queued child task missing")?
+                .as_ref()
                 .clone();
             Ok(Some(AgentWork {
                 execution: AdmittedExecution {
@@ -1770,6 +1796,7 @@ impl AgentCoordinator {
             .task_by_id
             .get(&task_id)
             .context("queued child task missing")?
+            .as_ref()
             .clone();
         let agent = state
             .agent_by_id
@@ -1832,12 +1859,7 @@ impl AgentCoordinator {
             .map(|agent| {
                 (
                     agent.clone(),
-                    state
-                        .task_by_id
-                        .values()
-                        .filter(|task| task.agent_id == agent.id)
-                        .max_by_key(|task| task.ordinal)
-                        .cloned(),
+                    state.latest_task(&agent.id).map(|task| task.as_ref().clone()),
                 )
             })
             .collect();
@@ -1851,6 +1873,11 @@ impl AgentCoordinator {
     }
 
     pub fn task(&self, id: &str) -> Option<AgentTask> {
+        self.task_handle(id).map(|task| task.as_ref().clone())
+    }
+
+    /// Retain the exact task revision while an independent delivery is in progress.
+    pub(crate) fn task_handle(&self, id: &str) -> Option<Arc<AgentTask>> {
         self.state
             .lock()
             .expect("agent state poisoned")

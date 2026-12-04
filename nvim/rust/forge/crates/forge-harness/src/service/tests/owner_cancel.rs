@@ -123,7 +123,7 @@ async fn slow_collection_fixture(
                         forge_provider_api::ItemEvent::Completed(
                             forge_provider_api::ItemCompletion::UserMessage(
                                 forge_provider_api::MessageCompletion {
-                                    text,
+                                    text: text.into(),
                                     outcome: forge_provider_api::MessageOutcome::Completed,
                                 },
                             ),
@@ -1879,7 +1879,7 @@ async fn stop_removes_an_unclassified_streamed_reply_from_the_transcript() -> Re
             };
             let prose = |text: &str, classification| {
                 ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                    text: text.into(),
+                    text: text.to_owned().into(),
                     classification,
                 }))
             };

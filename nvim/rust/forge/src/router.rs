@@ -589,7 +589,7 @@ impl HostRouter {
         envelope.validate_context()?;
         let mut method = decode_method(&envelope.request.method)?;
         if matches!(method, RoutedMethod::Runtime(_)) {
-            self.host
+            envelope.harness_question = self.host
                 .harness
                 .normalize_request(envelope.session_id.as_deref(), &mut envelope.request)
                 .await?;
@@ -648,6 +648,7 @@ impl HostRouter {
             }
         }
         let harness_admission = envelope.harness_admission;
+        let harness_question = envelope.harness_question;
         let request = envelope.request;
         match method {
             RoutedMethod::TextInitialize => {
@@ -1470,7 +1471,13 @@ impl HostRouter {
             RoutedMethod::Runtime(_) => {
                 self.host
                     .harness
-                    .dispatch_admitted(envelope.session_id, request, sink, harness_admission)
+                    .dispatch_admitted(
+                        envelope.session_id,
+                        request,
+                        sink,
+                        harness_admission,
+                        harness_question,
+                    )
                     .await?;
             }
         }

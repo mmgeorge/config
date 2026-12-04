@@ -26,7 +26,7 @@ pub(crate) struct HostInvocation {
     provider_id: ProviderId,
     binding: BindingId,
     scope: InvocationScope,
-    request: super::ProviderRequest,
+    submission_invocation: super::contract::SubmissionInvocation,
     executor: ControlToolExecutor,
     template: ControlTurnContext,
     observed_authority: Arc<super::bridge::ObservedPermissionAuthority>,
@@ -72,8 +72,8 @@ impl ObservedTools {
             } else {
                 let record = Arc::new(HostCall {
                     transport: HostCallTransport::Direct,
-                    name: call.name.clone(),
-                    arguments: call.arguments.clone(),
+                    name: call.name,
+                    arguments: call.arguments,
                     state: Mutex::new(HostCallState::Running),
                     changed: Notify::new(),
                 });
@@ -86,20 +86,20 @@ impl ObservedTools {
             let invocation = ControlToolInvocation {
                 call_id: Some(call.id),
                 task_permit: None,
-                name: call.name,
-                arguments: call.arguments,
+                name: record.name.clone(),
+                arguments: Arc::clone(&record.arguments),
             };
-            let result = match self.executor.execute(invocation.clone()).await {
+            let result = match self.executor.execute(invocation).await {
                 Ok(outcome) => match outcome.result {
                     Ok(result) => Ok(ToolReply::succeeded(result.message)),
                     Err(error) => Ok(ToolReply::failed(crate::tools::control_tool_failure_text(
-                        &invocation,
+                        &record.name,
                         &error,
                         outcome.plan_document.as_ref(),
                         None,
                     ))),
                 },
-                Err(error) => refused_before_execution(&invocation, error),
+                Err(error) => refused_before_execution(&record.name, error),
             };
             *record.state.lock().map_err(|_| rejected())? = HostCallState::Complete(result);
             record.changed.notify_waiters();
@@ -128,15 +128,12 @@ impl ObservedTools {
 /// A cancelled turn stays a cancellation. Any other admission failure, such as a task that
 /// changed or stopped during the call, returns its reason to the model as a failed call, so the
 /// provider and the timeline show why instead of a bare failure or a success.
-fn refused_before_execution(
-    invocation: &ControlToolInvocation,
-    error: anyhow::Error,
-) -> Result<ToolReply, ProviderError> {
+fn refused_before_execution(name: &str, error: anyhow::Error) -> Result<ToolReply, ProviderError> {
     if error.is::<crate::broker::TurnCancelled>() {
         return Err(ProviderError::Cancelled);
     }
     Ok(ToolReply::failed(crate::tools::control_tool_failure_text(
-        invocation,
+        name,
         &crate::tools::ToolError::Operation(error.into()),
         None,
         None,
@@ -146,7 +143,7 @@ fn refused_before_execution(
 struct HostCall {
     transport: HostCallTransport,
     name: String,
-    arguments: serde_json::Value,
+    arguments: Arc<serde_json::Value>,
     state: Mutex<HostCallState>,
     changed: Notify,
 }
@@ -154,7 +151,9 @@ struct HostCall {
 impl HostCall {
     /// Bind a replay to the same transport, tool name, and arguments.
     fn matches(&self, call: &ToolCall, transport: HostCallTransport) -> bool {
-        self.transport == transport && self.name == call.name && self.arguments == call.arguments
+        self.transport == transport
+            && self.name == call.name
+            && self.arguments == call.arguments
     }
 }
 
@@ -351,7 +350,7 @@ impl HostInvocation {
             provider_id,
             binding,
             scope,
-            request: request.invocation_snapshot(),
+            submission_invocation: request.submission_invocation(),
             template: context.clone(),
             observed_authority,
             observed_tools: Default::default(),
@@ -435,14 +434,14 @@ impl HostInvocation {
         Ok(())
     }
     /// Get immutable invocation preferences only for the fully matching invocation scope.
-    pub(crate) fn request_snapshot(
+    pub(crate) fn submission_invocation(
         &self,
         scope: &InvocationScope,
-    ) -> Result<super::ProviderRequest, ProviderError> {
+    ) -> Result<&super::contract::SubmissionInvocation, ProviderError> {
         if &self.scope != scope {
             return Err(forge_provider_api::lifecycle::LifecycleError::OwnershipMismatch.into());
         }
-        Ok(self.request.clone())
+        Ok(&self.submission_invocation)
     }
 
     /// Cancel this invocation's tools without granting replacement callbacks its authority.
@@ -707,18 +706,17 @@ impl HostInvocation {
     /// Execute once, publish stable batch identity, and await any required live owner commit.
     async fn execute_call(
         &self,
-        call: ToolCall,
+        call_id: forge_provider_api::control::ToolCallId,
         record: &HostCall,
         admitted: &mut AdmittedEffect<'_>,
     ) -> Result<ToolReply, ProviderError> {
-        let call_id = call.id.clone();
         let invocation = ControlToolInvocation {
-            call_id: Some(call.id),
+            call_id: Some(call_id.clone()),
             task_permit: None,
-            name: call.name,
-            arguments: call.arguments,
+            name: record.name.clone(),
+            arguments: Arc::clone(&record.arguments),
         };
-        let outcome = self.executor.execute(invocation.clone()).await;
+        let outcome = self.executor.execute(invocation).await;
         // A call that fails before producing its batch, such as a question wait retired by
         // cancellation, publishes no host effect. Its absence is certain, so it must not leave
         // the invocation's collection uncertain and fail the owner's observation.
@@ -727,7 +725,7 @@ impl HostInvocation {
         }
         let outcome = match outcome {
             Ok(outcome) => outcome,
-            Err(error) => return refused_before_execution(&invocation, error),
+            Err(error) => return refused_before_execution(&record.name, error),
         };
         let mut completion = ProviderCompletion::default();
         let message = match &outcome.result {
@@ -743,7 +741,7 @@ impl HostInvocation {
                 ToolReply::succeeded(result.message.clone())
             }
             Err(error) => ToolReply::failed(crate::tools::control_tool_failure_text(
-                &invocation,
+                &record.name,
                 error,
                 outcome.plan_document.as_ref(),
                 self.template
@@ -907,8 +905,8 @@ impl HostInvocation {
             } else {
                 let record = Arc::new(HostCall {
                     transport,
-                    name: call.name.clone(),
-                    arguments: call.arguments.clone(),
+                    name: call.name,
+                    arguments: call.arguments,
                     state: Mutex::new(HostCallState::Running),
                     changed: Notify::new(),
                 });
@@ -920,13 +918,13 @@ impl HostInvocation {
             let _running = RunningHostCall(record.clone());
             let result = async {
                 if transport == HostCallTransport::Http
-                    && let Some(denial) = self.authorize_http_tool(scope, &call).await?
+                    && let Some(denial) = self.authorize_http_tool(scope, &record.name).await?
                 {
                     return Ok(denial);
                 }
                 // The exchange owner records and retires questions independently of their native reply.
-                admitted.published = call.name == "question_ask";
-                self.execute_call(call, &record, &mut admitted).await
+                admitted.published = record.name == "question_ask";
+                self.execute_call(call.id, &record, &mut admitted).await
             }
             .await;
             *record.state.lock().map_err(|_| rejected())? = HostCallState::Complete(result.clone());
@@ -956,7 +954,7 @@ impl HostInvocation {
     async fn authorize_http_tool(
         &self,
         scope: &InvocationScope,
-        call: &ToolCall,
+        name: &str,
     ) -> Result<Option<ToolReply>, ProviderError> {
         self.permissions.before_tool(scope).await?;
         let response = self
@@ -970,7 +968,7 @@ impl HostInvocation {
                     subject: PermissionSubject::Unattached,
                     reason: None,
                     target_list: vec![PermissionTarget::HostTool {
-                        name: call.name.clone(),
+                        name: name.to_owned(),
                     }],
                 },
             )

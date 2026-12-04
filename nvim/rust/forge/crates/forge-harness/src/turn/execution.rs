@@ -1237,7 +1237,7 @@ mod tests {
     /// Create assistant prose with independently observed classification.
     fn message(text: &str, role: Option<AgentMessageRole>) -> ItemEvent {
         ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-            text: text.into(),
+            text: text.to_owned().into(),
             classification: role.map_or(
                 MessageClassification::Unclassified,
                 MessageClassification::Known,
@@ -1247,7 +1247,7 @@ mod tests {
     /// Freeze assistant prose using its native final snapshot.
     fn message_end(text: &str) -> ItemEvent {
         ItemEvent::Completed(ItemCompletion::AgentMessage(MessageCompletion {
-            text: text.into(),
+            text: text.to_owned().into(),
             outcome: MessageOutcome::Completed,
         }))
     }

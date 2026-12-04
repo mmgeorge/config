@@ -706,7 +706,7 @@ pub(crate) fn observed_agent_fixture(
                 agent_id,
                 event: AgentEvent::Lifecycle {
                     event: AgentLifecycleEvent::Started {
-                        agent: description,
+                        agent: description.into(),
                         state: forge_provider_api::agent::AgentActiveState::Starting,
                     },
                 },

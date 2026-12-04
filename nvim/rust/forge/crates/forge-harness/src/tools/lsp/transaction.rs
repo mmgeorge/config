@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Deserialize;
 
@@ -58,8 +59,14 @@ enum Operation {
 #[derive(Clone)]
 struct Node {
     path: PathBuf,
-    bytes: Option<Vec<u8>>,
+    bytes: Option<Arc<Vec<u8>>>,
     permissions: fs::Permissions,
+}
+
+impl Node {
+    fn contents(&self) -> Option<&[u8]> {
+        self.bytes.as_deref().map(Vec::as_slice)
+    }
 }
 
 /// Own all prepared mutations and their recovery image until commit settles.
@@ -190,10 +197,10 @@ impl Transaction {
                     let node = after
                         .get_mut(&key(&path))
                         .ok_or_else(|| MutationError::PathMissing(path.clone()))?;
-                    if node.bytes.as_deref() != Some(before.as_bytes()) {
+                    if node.contents() != Some(before.as_bytes()) {
                         return Err(MutationError::SourceChanged(path));
                     }
-                    node.bytes = Some(contents.into_bytes());
+                    node.bytes = Some(Arc::new(contents.into_bytes()));
                     edits += u64::from(count);
                 }
                 Operation::Create {
@@ -216,7 +223,7 @@ impl Transaction {
                         key(&path),
                         Node {
                             path,
-                            bytes: Some(Vec::new()),
+                            bytes: Some(Arc::new(Vec::new())),
                             permissions,
                         },
                     );
@@ -252,11 +259,9 @@ impl Transaction {
                     require_parent(&new, &after, &before)?;
                     moves.push((old.clone(), new.clone()));
                     let moving: Vec<_> = after
-                        .values()
-                        .filter(|node| inside(&node.path, &old))
-                        .cloned()
+                        .extract_if(.., |_, node| inside(&node.path, &old))
+                        .map(|(_, node)| node)
                         .collect();
-                    after.retain(|_, node| !inside(&node.path, &old));
                     for mut node in moving {
                         let relative = node
                             .path
@@ -400,9 +405,9 @@ impl Transaction {
             if after.is_some_and(|after| same_node(node, after)) {
                 continue;
             }
-            let before_text = String::from_utf8_lossy(node.bytes.as_deref().unwrap_or_default());
+            let before_text = String::from_utf8_lossy(node.contents().unwrap_or_default());
             let next = after
-                .map(|node| String::from_utf8_lossy(node.bytes.as_deref().unwrap_or_default()))
+                .map(|node| String::from_utf8_lossy(node.contents().unwrap_or_default()))
                 .unwrap_or_default();
             let moved_to = after.filter(|after| after.path != node.path);
             let kind = if moved_to.is_some() {
@@ -434,7 +439,7 @@ impl Transaction {
             {
                 continue;
             }
-            let next = String::from_utf8_lossy(node.bytes.as_deref().unwrap_or_default());
+            let next = String::from_utf8_lossy(node.contents().unwrap_or_default());
             file.push(ProviderFileChange {
                 path: node.path.to_string_lossy().into_owned(),
                 move_path: None,
@@ -444,7 +449,7 @@ impl Transaction {
                     .to_string(),
             });
         }
-        forge_provider_api::ProviderChangeSet { file }
+        forge_provider_api::ProviderChangeSet::from(file)
     }
 
     /// Summarize committed changes without paginating or truncating the mutation itself.
@@ -593,7 +598,7 @@ fn capture(
         return Err(MutationError::UnsupportedPath(path.to_owned()));
     }
     let bytes = if metadata.is_file() {
-        Some(fs::read(path)?)
+        Some(Arc::new(fs::read(path)?))
     } else {
         None
     };
@@ -665,7 +670,7 @@ fn reconcile(before: &BTreeMap<String, Node>, after: &BTreeMap<String, Node>) ->
         {
             continue;
         }
-        if let Some(bytes) = &node.bytes {
+        if let Some(bytes) = node.contents() {
             let parent = node
                 .path
                 .parent()
@@ -867,6 +872,39 @@ mod tests {
         );
         assert!(matches!(result, Err(MutationError::PathDenied(_))));
         assert_eq!(fs::read(root.path().join("a")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn subtree_move_then_text_edit_keeps_original_content_for_attribution() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir_all(root.path().join("before/nested"))?;
+        fs::write(root.path().join("before/nested/a"), b"old\n")?;
+        fs::write(root.path().join("before/b"), b"keep\n")?;
+        let (scope, _lease, policy) = fixture(root.path());
+        let mut transaction = Transaction::prepare(
+            &scope,
+            &policy,
+            prepared(serde_json::json!([
+                {"kind":"rename","old_path":"before","new_path":"after"},
+                {"kind":"text","path":"after/nested/a","before":"old\n","after":"new\n","edits":1}
+            ])),
+            None,
+        )?;
+        let changes = transaction.changes();
+        assert_eq!(changes.files().len(), 2);
+        let edited = changes
+            .files()
+            .iter()
+            .find(|change| Path::new(&change.path).ends_with("nested/a"))
+            .expect("moved and edited file is present in change attribution");
+        assert_eq!(edited.kind, forge_provider_api::ProviderChangeKind::Move);
+        assert!(edited.diff.contains("-old\n"));
+        assert!(edited.diff.contains("+new\n"));
+        transaction.commit()?;
+        assert!(!root.path().join("before").exists());
+        assert_eq!(fs::read(root.path().join("after/nested/a"))?, b"new\n");
+        assert_eq!(fs::read(root.path().join("after/b"))?, b"keep\n");
+        Ok(())
     }
 
     #[test]

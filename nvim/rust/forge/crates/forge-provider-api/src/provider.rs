@@ -40,6 +40,17 @@ use crate::{
 /// claiming unsupported changes. Catalog reads never become configuration writes.
 #[async_trait]
 pub trait Provider: Send + Sync + 'static {
+    /// Select how the adapter receives verified images. Negotiated capability checks
+    /// still run at native dispatch.
+    fn image_attachment_delivery(&self) -> crate::input::ImageAttachmentDelivery {
+        crate::input::ImageAttachmentDelivery::RetainedPath
+    }
+
+    /// Select how the adapter receives images from earlier undelivered input.
+    fn recovered_image_attachment_delivery(&self) -> crate::input::ImageAttachmentDelivery {
+        self.image_attachment_delivery()
+    }
+
     /// Open fresh or resumed history together with a fresh binding, negotiated support, and its sole reader.
     /// Create the reader before returning and retain cleanup across dropped awaits. The caller
     /// installs stream consumption before submission. Resume and temporary modes may be unsupported;

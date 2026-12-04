@@ -65,7 +65,7 @@ pub(super) async fn catalog(
         registry.runtime.trace(),
         PathBuf::from(&registry.initialize.data_root),
     )?;
-    let mut capability = adapter.descriptor().capability;
+    let mut capability = adapter.descriptor().capability.clone();
     let result = tokio::time::timeout(
         Duration::from_secs(30),
         adapter.model_list(forge_provider_api::QueryContext::Workspace(

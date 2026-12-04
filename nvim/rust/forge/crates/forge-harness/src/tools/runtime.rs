@@ -702,24 +702,18 @@ mod test {
                 .is_none()
         );
         assert!(submit.input_schema["properties"].get("reason").is_some());
-        let failed_submit = ControlToolInvocation {
-            call_id: None,
-            name: "plan_submit".into(),
-            arguments: serde_json::json!({"plan_id": plan_id}),
-            task_permit: None,
-        };
         let failure = crate::tools::control_tool_failure_text(
-            &failed_submit,
+            "plan_submit",
             &crate::tools::ToolError::Rejected("A required artifact is missing".into()),
             context.plan_document.as_ref(),
             Some(&directory),
         );
         assert!(!failure.contains("expected_version"));
         assert!(failure.contains("planning directory"));
-        let invocation = |arguments| ControlToolInvocation {
+        let invocation = |arguments: serde_json::Value| ControlToolInvocation {
             call_id: None,
             name: "plan_capture_file".into(),
-            arguments,
+            arguments: arguments.into(),
             task_permit: None,
         };
         let mut runtime = ControlToolRuntime::new(context);
@@ -861,7 +855,7 @@ mod test {
         let invocation = |name: &str| ControlToolInvocation {
             call_id: None,
             name: name.into(),
-            arguments: json!({"summary":"Finished the requested work"}),
+            arguments: json!({"summary":"Finished the requested work"}).into(),
             task_permit: None,
         };
         assert!(runtime.invoke(invocation("goal_complete")).await.is_err());
@@ -974,7 +968,7 @@ mod test {
                 call_id: None,
                 task_permit: None,
                 name: "plan_submit".into(),
-                arguments: json!({"plan_id":"plan"}),
+                arguments: json!({"plan_id":"plan"}).into(),
             })
             .await
             .unwrap();
@@ -1018,7 +1012,7 @@ mod test {
             call_id: None,
             task_permit: None,
             name: name.into(),
-            arguments,
+            arguments: arguments.into(),
         };
         for refused in [
             invoke("plan_submit", json!({"plan_id":"plan","reason":"Revise"})),
@@ -1102,7 +1096,7 @@ mod test {
             call_id: None,
             task_permit: None,
             name: name.into(),
-            arguments,
+            arguments: arguments.into(),
         };
         let refused = runtime
             .invoke(invoke("plan_complete", json!({"summary":"Done"})))

@@ -520,9 +520,6 @@ impl QuestionEventError {
             Self::Replay(crate::question::QuestionCreationReplayError::IdentityConflict) => {
                 "question_call_conflict"
             }
-            Self::Replay(crate::question::QuestionCreationReplayError::LegacyResultUnavailable) => {
-                "question_legacy_result_unavailable"
-            }
             Self::Replay(crate::question::QuestionCreationReplayError::Incomplete) => {
                 "question_receipt_incomplete"
             }

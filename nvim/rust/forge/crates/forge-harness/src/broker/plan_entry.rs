@@ -40,12 +40,8 @@ impl HarnessBroker {
     ) -> Result<ProviderInput> {
         use forge_provider_api::forge::{PlanReview, TurnKind};
         if mode == PromptMode::PlanDiscussion {
-            let retyped = input.retype_user_message(|input| TurnKind::PlanDiscussion { input });
             let review = self.pending_plan_review()?;
-            return Ok(
-                ProviderInput::new(retyped.turn().clone().with_pending_review(review))
-                    .with_attachments(retyped.attachments().to_vec()),
-            );
+            return Ok(input.plan_discussion(review));
         }
         if matches!(
             input.turn().kind(),

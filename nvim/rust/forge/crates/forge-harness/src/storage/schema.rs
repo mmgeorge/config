@@ -10,6 +10,9 @@ const REQUIRED_TABLES: &[&str] = &[
     "setting_application",
     "session_setting_layer",
     "session_question_state",
+    "session_question_record",
+    "session_question_revision",
+    "session_question_operation",
     "task_record",
     "exchange_record",
     "exchange_turn_address",
@@ -38,7 +41,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "agent_run_record",
     "observed_binding_unavailable",
     "observed_agent_record",
-    "observed_agent_history",
+    "observed_pending_file",
     "observed_host_event",
     "observed_thread_event",
     "observed_exchange_record",
@@ -49,6 +52,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "observed_usage_report",
     "observed_usage_completion",
     "agent_task_record",
+    "agent_message_record",
     "session_event_record",
     "status_question",
     "fork_history_record",
@@ -154,7 +158,7 @@ pub(super) fn validate(connection: &Connection) -> Result<i64> {
         );
         validate_structure(connection)?;
         connection
-            .prepare("SELECT session_id,format_version,payload FROM session_question_state LIMIT 0")
+            .prepare("SELECT session_id,format_version,revision,payload FROM session_question_state LIMIT 0")
             .context("Harness question schema is incompatible. Clear this state version with ForgeHistoryClear")?;
         let incompatible_questions: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM session_question_state WHERE format_version <> ?1)",
@@ -217,7 +221,36 @@ pub(super) fn initialize(connection: &mut Connection) -> Result<()> {
             CREATE TABLE IF NOT EXISTS session_question_state (
                 session_id TEXT PRIMARY KEY REFERENCES session_record(id) ON DELETE CASCADE,
                 format_version INTEGER NOT NULL,
+                revision INTEGER NOT NULL CHECK(revision > 0),
                 payload TEXT NOT NULL
+            );
+            CREATE TABLE session_question_record (
+                session_id TEXT NOT NULL REFERENCES session_question_state(session_id) ON DELETE CASCADE,
+                question_id TEXT NOT NULL,
+                exchange_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
+                created_revision INTEGER NOT NULL CHECK(created_revision > 0),
+                current_revision INTEGER NOT NULL CHECK(current_revision >= created_revision),
+                PRIMARY KEY(session_id, question_id),
+                UNIQUE(session_id, ordinal)
+            );
+            CREATE INDEX session_question_exchange ON session_question_record(session_id, exchange_id, ordinal);
+            CREATE INDEX session_question_creation ON session_question_record(session_id, created_revision, ordinal);
+            CREATE TABLE session_question_revision (
+                session_id TEXT NOT NULL,
+                question_id TEXT NOT NULL,
+                revision INTEGER NOT NULL CHECK(revision > 0),
+                payload TEXT NOT NULL,
+                PRIMARY KEY(session_id, question_id, revision),
+                FOREIGN KEY(session_id, question_id)
+                    REFERENCES session_question_record(session_id, question_id) ON DELETE CASCADE
+            );
+            CREATE TABLE session_question_operation (
+                session_id TEXT NOT NULL REFERENCES session_question_state(session_id) ON DELETE CASCADE,
+                operation_id TEXT NOT NULL,
+                request TEXT NOT NULL,
+                revision INTEGER NOT NULL CHECK(revision > 0),
+                PRIMARY KEY(session_id, operation_id)
             );
             CREATE TABLE IF NOT EXISTS task_record (
                 id TEXT PRIMARY KEY,
@@ -308,6 +341,19 @@ pub(super) fn initialize(connection: &mut Connection) -> Result<()> {
                 payload TEXT NOT NULL,
                 FOREIGN KEY(session_id) REFERENCES session_record(id) ON DELETE CASCADE
             );
+            CREATE TABLE agent_message_record (
+                agent_id TEXT NOT NULL REFERENCES agent_run_record(id) ON DELETE CASCADE,
+                id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL CHECK(ordinal > 0),
+                message TEXT NOT NULL,
+                delivery TEXT NOT NULL CHECK(delivery IN ('queued', 'steered', 'attached')),
+                task_id TEXT CHECK((delivery = 'attached') = (task_id IS NOT NULL)),
+                created_at_ms INTEGER NOT NULL,
+                PRIMARY KEY(agent_id, id),
+                UNIQUE(agent_id, ordinal)
+            );
+            CREATE INDEX agent_message_attachment ON agent_message_record(agent_id, task_id)
+                WHERE delivery = 'attached';
             CREATE TABLE IF NOT EXISTS observed_binding_unavailable (
                 binding_id TEXT PRIMARY KEY
             );
@@ -316,18 +362,23 @@ pub(super) fn initialize(connection: &mut Connection) -> Result<()> {
                 agent_id TEXT NOT NULL,
                 session_id TEXT NOT NULL,
                 payload TEXT NOT NULL,
+                pending_file_revision INTEGER NOT NULL DEFAULT 0 CHECK(pending_file_revision >= 0),
                 PRIMARY KEY(binding_id,agent_id),
                 FOREIGN KEY(session_id) REFERENCES session_record(id) ON DELETE CASCADE
             );
             CREATE INDEX observed_session_agent ON observed_agent_record(session_id);
-            CREATE TABLE observed_agent_history (
+            CREATE TABLE observed_pending_file (
+                ordinal INTEGER PRIMARY KEY,
                 binding_id TEXT NOT NULL,
                 agent_id TEXT NOT NULL,
-                pending_count INTEGER NOT NULL CHECK(pending_count >= 0),
+                invocation TEXT NOT NULL,
+                call_id TEXT NOT NULL,
+                native_item TEXT,
                 payload TEXT NOT NULL,
-                PRIMARY KEY(binding_id, agent_id),
+                UNIQUE(binding_id, agent_id, invocation, call_id),
                 FOREIGN KEY(binding_id, agent_id) REFERENCES observed_agent_record(binding_id, agent_id) ON DELETE CASCADE
             );
+            CREATE INDEX observed_pending_file_source ON observed_pending_file(binding_id, agent_id, invocation, native_item);
             CREATE TABLE observed_thread_event (
                 binding_id TEXT NOT NULL,
                 agent_id TEXT NOT NULL,

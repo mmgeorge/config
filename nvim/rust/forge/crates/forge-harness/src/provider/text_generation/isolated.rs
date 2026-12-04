@@ -388,7 +388,7 @@ async fn generate(
         dispatch,
         recovered_inputs: Vec::new(),
         context: Default::default(),
-        attachments: Vec::new(),
+        attachments: Default::default(),
         receipt,
         permissions: callbacks.clone(),
         provider_tools: callbacks.clone(),
@@ -640,7 +640,7 @@ async fn collect(
                         let message = match start {
                             api::ItemStart::AgentMessage(start) => IsolatedMessage::Agent {
                                 classification: start.classification,
-                                text: start.text,
+                                text: Arc::unwrap_or_clone(start.text),
                             },
                             api::ItemStart::UserMessage(_)
                             | api::ItemStart::Reasoning(_)
@@ -680,7 +680,7 @@ async fn collect(
                                         ProviderFailureKind::Protocol,
                                     ));
                                 };
-                                *text = completion.text;
+                                *text = Arc::unwrap_or_clone(completion.text);
                                 if completion.outcome == api::MessageOutcome::Interrupted {
                                     return Err(ProviderError::Cancelled);
                                 }

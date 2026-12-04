@@ -1,5 +1,5 @@
 use super::{ResourceCatalog, SettingsStore, SkillResource};
-use crate::provider::{McpDefinition, McpStatus, ProviderCatalogRequest, SkillDefinition};
+use crate::provider::{McpDefinition, McpStatus, ResourceCatalogScope, SkillDefinition};
 use anyhow::{Result, ensure};
 use forge_provider_api::session::{McpLaunch, McpTransport, ResourceSelection};
 use std::collections::HashSet;
@@ -32,23 +32,23 @@ impl SessionResources {
     /// Resolve persisted selection and reject provider-name collisions before launching a session.
     pub(crate) fn load(
         root: &Path,
-        request: &ProviderCatalogRequest,
+        scope: ResourceCatalogScope<'_>,
         provider: &str,
         target: &str,
     ) -> Result<Self> {
-        Self::load_with_selection(root, request, provider, target, None)
+        Self::load_with_selection(root, scope, provider, target, None)
     }
 
     /// Resolve a proposed selection before committing it to the host settings store.
     pub(crate) fn load_with_selection(
         root: &Path,
-        request: &ProviderCatalogRequest,
+        scope: ResourceCatalogScope<'_>,
         provider: &str,
         target: &str,
         selection: Option<&super::PortableSettings>,
     ) -> Result<Self> {
         let store = SettingsStore::open(root)?;
-        let catalog = store.catalog(&request.workspace, &request.harness_session_id, provider)?;
+        let catalog = store.catalog(scope.workspace, scope.session_id, provider)?;
         let settings = selection.unwrap_or(&catalog.settings.desired);
         let mut selected_skill = Vec::new();
         let mut skill = Vec::new();
@@ -103,7 +103,7 @@ impl SessionResources {
                         let skipped = forge_providers::registry::mcp_launch_incompatibility(provider, &payload)
                             .map(|reason| format!("MCP server {} was not started. {reason}.", definition.name))
                             .or_else(|| {
-                                unavailable_command(&payload, Path::new(&request.workspace)).map(|command| {
+                                unavailable_command(&payload, Path::new(scope.workspace)).map(|command| {
                                     let retry = if provider == "antigravity" {
                                         "Install it and open a new binding."
                                     } else {
@@ -203,6 +203,7 @@ fn unavailable_command(payload: &McpLaunch, workspace: &Path) -> Option<String> 
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::provider::ProviderCatalogRequest;
     use crate::session::{AccessPolicy, ApprovalMode};
 
     /// Keep incompatible servers visible without preventing compatible Antigravity launches.
@@ -229,7 +230,7 @@ mod test {
             provider_session_id: None,
         };
         let resources =
-            SessionResources::load(root.path(), &request, "antigravity", "antigravity-cli")?;
+            SessionResources::load(root.path(), (&request).into(), "antigravity", "antigravity-cli")?;
         let legacy = resources
             .mcp
             .iter()
@@ -277,7 +278,7 @@ mod test {
             provider_session_id: None,
         };
         let loaded =
-            SessionResources::load(root.path(), &request, "fixture-beta", "fixture-beta-target")
+            SessionResources::load(root.path(), (&request).into(), "fixture-beta", "fixture-beta-target")
                 .unwrap();
         assert_eq!(loaded.skill.len(), 1);
         assert_eq!(loaded.selected_skill[0].name, "shared-skill");
@@ -321,7 +322,7 @@ mod test {
             )
             .unwrap();
         assert!(
-            SessionResources::load(root.path(), &request, "fixture-beta", "fixture-beta-target")
+            SessionResources::load(root.path(), (&request).into(), "fixture-beta", "fixture-beta-target")
                 .unwrap()
                 .selected_skill
                 .is_empty()
@@ -342,7 +343,7 @@ mod test {
             ("fixture-gamma", "fixture-gamma-target"),
             ("fixture-delta", "fixture-delta-target"),
         ] {
-            let loaded = SessionResources::load(root.path(), &request, provider, target).unwrap();
+            let loaded = SessionResources::load(root.path(), (&request).into(), provider, target).unwrap();
             let missing = loaded
                 .mcp
                 .iter()

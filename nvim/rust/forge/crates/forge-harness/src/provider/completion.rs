@@ -76,11 +76,13 @@ impl CompletionSlot {
         completion: ProviderCompletion,
     ) -> Result<HostEffectBatch, ProviderError> {
         let mut state = self.state.lock().map_err(|_| publication_failure())?;
-        let mut file_changes = state.file_changes.clone();
+        let mut file_changes = Vec::new();
         for change in &completion.host_file_changes {
-            if let Some(previous) = file_changes.iter().find(|previous| {
-                previous.scope == change.scope && previous.call_id == change.call_id
-            }) {
+            let previous = state.file_changes.iter().chain(file_changes.iter().copied())
+                .find(|previous| {
+                    previous.scope == change.scope && previous.call_id == change.call_id
+                });
+            if let Some(previous) = previous {
                 if previous != change {
                     return Err(ProviderError::Failure(
                         forge_provider_api::ProviderFailure::new(
@@ -90,17 +92,17 @@ impl CompletionSlot {
                     ));
                 }
             } else {
-                file_changes.push(change.clone());
+                file_changes.push(change);
             }
         }
         let revision = state
             .revision
             .checked_add(1)
             .ok_or_else(publication_failure)?;
+        state.file_changes.extend(file_changes.into_iter().cloned());
         state
             .batches
             .push(HostEffectBatch::new(revision, completion));
-        state.file_changes = file_changes;
         state.revision = revision;
         Ok(state
             .batches

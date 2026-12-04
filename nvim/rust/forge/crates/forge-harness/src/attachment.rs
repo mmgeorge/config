@@ -1,11 +1,13 @@
 use crate::storage::objects::ObjectStore;
 use anyhow::{Context, Result, ensure};
+use forge_provider_api::input::{AttachmentContents, FileAttachment, ImageAttachmentDelivery};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 /// A composer-owned attachment and its editable label span in UTF-8 bytes.
@@ -49,8 +51,6 @@ pub(crate) enum AttachmentPreparationError {
     Path,
     #[error("the retained attachment contents are unavailable")]
     Contents,
-    #[error("the attachment context could not be prepared")]
-    Context,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -164,22 +164,35 @@ impl Attachment {
 }
 
 impl InputAttachment {
-    /// Prepare admitted file contents and context for a provider-neutral request.
+    /// Verify the stored file and prepare the content needed by the adapter.
     pub(crate) fn prepare(
         &self,
-    ) -> std::result::Result<forge_provider_api::input::FileAttachment, AttachmentPreparationError>
-    {
-        Ok(forge_provider_api::input::FileAttachment {
-            path: self.path().map_err(|_| AttachmentPreparationError::Path)?,
+        image_delivery: ImageAttachmentDelivery,
+    ) -> std::result::Result<FileAttachment, AttachmentPreparationError> {
+        let path = self.path().map_err(|_| AttachmentPreparationError::Path)?;
+        let objects =
+            ObjectStore::open(&self.root).map_err(|_| AttachmentPreparationError::Contents)?;
+        let object_id = &self.attachment.object_id;
+        let contents = if image_delivery == ImageAttachmentDelivery::Inline
+            && self.media_type().starts_with("image/")
+        {
+            AttachmentContents::InlineImage(Arc::new(
+                objects
+                    .get(object_id)
+                    .map_err(|_| AttachmentPreparationError::Contents)?,
+            ))
+        } else {
+            objects
+                .verify(object_id)
+                .map_err(|_| AttachmentPreparationError::Contents)?;
+            AttachmentContents::RetainedPath
+        };
+        Ok(FileAttachment {
+            context: self.file_context(&path),
+            path,
             label: self.label.clone(),
             media_type: self.media_type().to_owned(),
-            contents: self
-                .bytes()
-                .map_err(|_| AttachmentPreparationError::Contents)?
-                .into(),
-            context: self
-                .file_context()
-                .map_err(|_| AttachmentPreparationError::Context)?,
+            contents,
         })
     }
 
@@ -191,37 +204,18 @@ impl InputAttachment {
     pub(crate) fn path(&self) -> Result<PathBuf> {
         self.attachment.path(&self.root)
     }
-    /// Read the complete admitted object for an adapter encoder.
-    pub(crate) fn bytes(&self) -> Result<Vec<u8>> {
-        ObjectStore::open(&self.root)?.get(&self.attachment.object_id)
-    }
-
-    pub(crate) fn opening(&self) -> Result<String> {
+    fn file_context(&self, path: &Path) -> String {
         let tag = if self.attachment.media_type.starts_with("image/") {
             "image"
         } else {
             "file"
         };
-        Ok(format!(
-            "<{tag} name={} path=\"{}\" media_type=\"{}\">",
+        format!(
+            "<{tag} name={} path=\"{}\" media_type=\"{}\">\nUse file-reading tools to inspect the complete retained file.\n</{tag}>",
             escape(&self.label),
-            escape(&self.attachment.path(&self.root)?.to_string_lossy()),
+            escape(&path.to_string_lossy()),
             escape(&self.attachment.media_type)
-        ))
-    }
-    pub(crate) fn closing(&self) -> &'static str {
-        if self.attachment.media_type.starts_with("image/") {
-            "</image>"
-        } else {
-            "</file>"
-        }
-    }
-    pub(crate) fn file_context(&self) -> Result<String> {
-        Ok(format!(
-            "{}\nUse file-reading tools to inspect the complete retained file.\n{}",
-            self.opening()?,
-            self.closing()
-        ))
+        )
     }
 }
 
@@ -303,6 +297,42 @@ fn media_type(source: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparation_verifies_retained_paths_and_inline_images() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("data");
+        let source = directory.path().join("image.png");
+        let bytes = b"\x89PNG\r\n\x1a\n";
+        std::fs::write(&source, bytes)?;
+        let attachment = Attachment::import(&root, &source)?;
+        let selected = attachment.selection(1)?;
+        let [input]: [InputAttachment; 1] = resolve_selections(&root, vec![selected])?
+            .try_into()
+            .unwrap();
+
+        let retained = input.prepare(ImageAttachmentDelivery::RetainedPath)?;
+        let inline = input.prepare(ImageAttachmentDelivery::Inline)?;
+        assert_eq!(retained.path, inline.path);
+        assert_eq!(std::fs::read(&retained.path)?, bytes);
+        assert_eq!(retained.context, inline.context);
+        assert_eq!(retained.image_bytes(), None);
+        assert_eq!(inline.image_bytes(), Some(bytes.as_slice()));
+
+        let objects = ObjectStore::open(&root)?;
+        std::fs::write(objects.path(&attachment.object_id)?, b"corrupt!")?;
+        for delivery in [
+            ImageAttachmentDelivery::RetainedPath,
+            ImageAttachmentDelivery::Inline,
+        ] {
+            assert!(matches!(
+                input.prepare(delivery),
+                Err(AttachmentPreparationError::Contents)
+            ));
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn literal_text_never_loads_or_creates_attachments() -> Result<()> {
         let text = format!(

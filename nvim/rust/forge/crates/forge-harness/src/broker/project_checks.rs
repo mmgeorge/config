@@ -21,14 +21,9 @@ impl HarnessBroker {
         let Some(setup) = previous.check_setup else {
             return Ok(None);
         };
-        let published = self.check_runner.history()?.iter().any(|run| {
-            run.lifecycle.iter().any(|event| {
-                matches!(
-                    event.kind,
-                    crate::checks::CheckEventKind::ConfigurationSaved
-                ) && event.created_at_ms >= previous.created_at_ms
-            })
-        });
+        let published = self
+            .check_runner
+            .has_configuration_evidence(previous.created_at_ms, None)?;
         Ok((!published).then_some(setup))
     }
 
@@ -65,17 +60,9 @@ impl HarnessBroker {
         else {
             return Ok(result);
         };
-        let published = self.check_runner.history()?.iter().any(|run| {
-            run.context
-                .as_ref()
-                .is_some_and(|context| context.snapshot.digest == snapshot.digest)
-                && run.lifecycle.iter().any(|event| {
-                    matches!(
-                        event.kind,
-                        crate::checks::CheckEventKind::ConfigurationSaved
-                    ) && event.created_at_ms >= plan.created_at_ms
-                })
-        });
+        let published = self
+            .check_runner
+            .has_configuration_evidence(plan.created_at_ms, Some(&snapshot.digest))?;
         if !published {
             return Ok(result);
         }

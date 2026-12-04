@@ -12,6 +12,7 @@ use super::wire::control::{
 use super::wire::stdout::{FrameDecodeError, StdoutFrame};
 use async_trait::async_trait;
 use forge_provider_api::ProviderError;
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -50,6 +51,8 @@ pub(crate) enum TransportFailure {
     Closed,
     #[error("Claude Code input could not be written")]
     Write,
+    #[error("Claude Code input could not be encoded")]
+    Encode,
     #[error("Claude Code wrote an undecodable frame: {0}")]
     Decode(String),
     #[error("Claude Code rejected `{subtype}`: {message}")]
@@ -79,8 +82,8 @@ struct TransportShared {
 
 impl TransportShared {
     /// Write one frame as a single line.
-    async fn write(&self, frame: &Value) -> Result<(), TransportFailure> {
-        let mut line = serde_json::to_vec(frame).map_err(|_| TransportFailure::Write)?;
+    async fn write(&self, frame: &impl Serialize) -> Result<(), TransportFailure> {
+        let mut line = serde_json::to_vec(frame).map_err(|_| TransportFailure::Encode)?;
         line.push(b'\n');
         let mut writer = self.writer.lock().await;
         let writer = writer.as_mut().ok_or(TransportFailure::Closed)?;
@@ -133,7 +136,7 @@ impl ClaudeTransport {
     }
 
     /// Write one user or control frame.
-    pub(crate) async fn send(&self, frame: &Value) -> Result<(), TransportFailure> {
+    pub(crate) async fn send(&self, frame: &impl Serialize) -> Result<(), TransportFailure> {
         crate::request_trace::observe("claude", "stream.write", self.shared.write(frame)).await
     }
 

@@ -270,7 +270,7 @@ pub(crate) enum CoreOutcome {
 
 impl CoreOutcome {
     /// Classify a durable command result without copying its domain payload or error text.
-    pub(crate) fn command(result: &Result<CommandOutcome, CommandFailure>) -> Self {
+    pub(crate) fn command(result: Result<&CommandOutcome, &CommandFailure>) -> Self {
         match result {
             Ok(CommandOutcome::Cancelled(
                 super::command::CancellationOutcome::Cancelled { .. }
@@ -323,8 +323,8 @@ impl CoreOutcome {
     /// Classify a response attempt, including failures before durable command admission.
     pub(crate) fn response(result: &Result<CommandResult, ExecuteCommandError>) -> Self {
         match result {
-            Ok(result) => Self::command(&Ok(result.outcome.clone())),
-            Err(ExecuteCommandError::Failed(failure)) => Self::command(&Err(failure.clone())),
+            Ok(result) => Self::command(Ok(&result.outcome)),
+            Err(ExecuteCommandError::Failed(failure)) => Self::command(Err(failure)),
             Err(ExecuteCommandError::OutcomeUncommitted) => Self::StorageUnavailable,
             Err(ExecuteCommandError::ObservationLost) => Self::ObservationLost,
             Err(ExecuteCommandError::OwnerClosed) => Self::Interrupted,
@@ -423,7 +423,7 @@ impl CoreEventLog {
     pub(crate) fn append(
         &self,
         session: &str,
-        record: &CoreRecord,
+        record: CoreRecord,
     ) -> Result<Option<u64>, CommandJournalError> {
         let mut sessions = self
             .sessions

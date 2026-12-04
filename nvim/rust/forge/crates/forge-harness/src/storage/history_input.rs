@@ -848,13 +848,13 @@ mod tests {
             AcceptedInputDelivery::Steering,
             14,
         )?;
-        assert_eq!(prepared.prompt().follow_up_at_ms, Some(13));
+        assert_eq!(prepared.prompt(&loaded).follow_up_at_ms, Some(13));
         let commit = |store: &mut SqliteStore| {
             store.save_addressed_input_acceptance(
                 &loaded,
                 &address.scope,
                 &submission,
-                prepared.prompt(),
+                prepared.prompt(&loaded),
                 loaded
                     .accepted_input_source_edit(&prepared)
                     .context("prepared source edit")?,
@@ -877,7 +877,7 @@ mod tests {
             .connection()
             .execute_batch("DROP TRIGGER refuse_marker_removal")?;
         commit(&mut store)?;
-        let prompt = loaded.apply_prepared_input(prepared);
+        let prompt_id = loaded.apply_prepared_input(prepared).id.clone();
         loaded.observe_blocker("agent_wait".into(), false, 14);
         let restored = store
             .load_exchange(&exchange.id)?
@@ -885,7 +885,7 @@ mod tests {
         assert!(restored.follow_up_anchors.is_empty());
         assert_eq!(
             restored
-                .input_node(&prompt.id)
+                .input_node(&prompt_id)
                 .context("restored follow-up")?
                 .follow_up_at_ms,
             Some(13)
@@ -976,7 +976,7 @@ mod tests {
                 &exchange,
                 &address.scope,
                 &receipt,
-                prepared.prompt(),
+                prepared.prompt(&exchange),
                 edit,
                 13,
             )?;
@@ -1136,7 +1136,7 @@ mod tests {
                     &exchange,
                     &address.scope,
                     &receipt,
-                    prepared.prompt(),
+                    prepared.prompt(&exchange),
                     exchange
                         .accepted_input_source_edit(&prepared)
                         .context("prepared wait edit")?,
@@ -1229,7 +1229,7 @@ mod tests {
                     &exchange,
                     &address.scope,
                     &receipt,
-                    prepared.prompt(),
+                    prepared.prompt(&exchange),
                     exchange
                         .accepted_input_source_edit(&prepared)
                         .context("prepared source edit")?,
@@ -1407,7 +1407,7 @@ mod tests {
                 event: MessageItemEvent::Delta("partial λ".into()),
             },
             ItemEvent::Completed(ItemCompletion::UserMessage(MessageCompletion {
-                text: "final ν".into(),
+                text: "final ν".to_owned().into(),
                 outcome: MessageOutcome::Completed,
             })),
         ] {

@@ -15,7 +15,9 @@ use tokio::sync::{Mutex, OnceCell, mpsc};
 use crate::tools::control_server::ControlServer;
 use crate::tools::control_session::{BindingControl, ControlSession};
 
-use super::{ProviderRequest, approval::PermissionCoordinator, operation::OperationControl};
+use super::{
+    ProviderInput, ProviderRequest, approval::PermissionCoordinator, operation::OperationControl,
+};
 
 mod observed_permissions;
 pub(super) use observed_permissions::ObservedPermissionAuthority;
@@ -593,21 +595,13 @@ impl ProviderBridge {
                     session.open_operation.cancel();
                 }
                 let descriptor = self.descriptor();
-                let catalog = super::ProviderCatalogRequest {
-                    execution_owner: Some(owner.clone()),
-                    harness_session_id: request.harness_session_id.clone(),
-                    workspace: request.workspace.clone(),
-                    access: request.access.clone(),
-                    approval_mode: request.approval_mode,
-                    provider_session_id: request.provider_session_id.clone(),
-                };
                 // Background generation is tool-free, so it selects no skills or MCP servers; an
                 // empty selection excludes inherited resources rather than restoring defaults.
                 let resources = match session.open_operation.pending_resources() {
                     Some(resources) => resources,
                     None if request.mode == super::PromptMode::Background => Arc::default(),
                     None => self
-                        .desired_resources(&catalog)
+                        .desired_resources(request.into())
                         .map_err(|_| {
                             failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Rejected)
                         })?
@@ -944,13 +938,16 @@ impl ProviderBridge {
             .submission
             .as_ref()
             .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected))?;
-        let invocation = request.invocation_snapshot();
+        let invocation = request.submission_invocation();
         submission
             .persist(move |receipt| receipt.seal_request(invocation).map_err(Into::into))
             .await
             .map_err(super::submission::journal_failure)?;
-        let prepared_attachments =
-            prepare_attachments(request.input.attachments().to_vec()).await?;
+        let prepared_attachments = prepare_attachments(
+            request.input.clone(),
+            self.native.image_attachment_delivery(),
+        )
+        .await?;
         let input = neutralized_input(request.input.normalized());
         let included_inputs = submission.included_inputs()?;
         if included_inputs.len() != request.recovered_input.len() {
@@ -959,11 +956,16 @@ impl ProviderBridge {
             ));
         }
         let mut recovered_inputs = Vec::with_capacity(request.recovered_input.len());
+        let recovered_image_delivery = self.native.recovered_image_attachment_delivery();
         for (recovered, covered_input) in request.recovered_input.iter().zip(included_inputs) {
             recovered_inputs.push(forge_provider_api::RecoveredInput {
                 covered_input,
                 input: neutralized_input(recovered.normalized()),
-                attachments: prepare_attachments(recovered.attachments().to_vec()).await?,
+                attachments: prepare_attachments(
+                    recovered.clone(),
+                    recovered_image_delivery,
+                )
+                .await?,
             });
         }
         let binding = self.binding_under_admission(&request).await?;
@@ -1018,7 +1020,7 @@ impl ProviderBridge {
                     Arc::new(
                         crate::settings::SessionResources::load(
                             &self.root,
-                            &catalog_request(&request),
+                            (&request).into(),
                             self.descriptor.kind.as_str(),
                             target,
                         )
@@ -1214,9 +1216,9 @@ impl ProviderBridge {
         })
     }
 
-    /// Describe the selected implementation using only registry-owned normalized metadata.
-    pub fn descriptor(&self) -> forge_provider_api::ProviderDescriptor {
-        self.descriptor.clone()
+    /// Borrow the selected provider's baseline identity and registry capabilities.
+    pub fn descriptor(&self) -> &forge_provider_api::ProviderDescriptor {
+        &self.descriptor
     }
 
     /// Adapt deterministic provider controls without exposing any native protocol.
@@ -1340,11 +1342,12 @@ impl ProviderBridge {
             .get(&scope.turn_id)
             .cloned()
             .ok_or_else(|| failure(ProviderOperation::TurnSteer, ProviderFailureKind::Rejected))?;
-        let request = invocation.request_snapshot(&scope)?;
+        let invocation = invocation.submission_invocation(&scope)?;
         let (delivery, normalized, attachments) = match input.submission() {
             Some(receipt) => {
+                let invocation = invocation.clone();
                 receipt
-                    .persist(move |receipt| receipt.seal_request(request).map_err(Into::into))
+                    .persist(move |receipt| receipt.seal_request(invocation).map_err(Into::into))
                     .await
                     .map_err(super::submission::journal_failure)?;
                 let record = receipt.record().map_err(|_| {
@@ -1354,8 +1357,11 @@ impl ProviderBridge {
                     )
                 })?;
                 let normalized = record.request.input.normalized();
-                let attachments =
-                    prepare_attachments(record.request.input.attachments().to_vec()).await?;
+                let attachments = prepare_attachments(
+                    record.request.input.clone(),
+                    self.native.image_attachment_delivery(),
+                )
+                .await?;
                 (
                     forge_provider_api::SteeringDelivery::Journaled {
                         receipt: receipt.receipt_for_attempt()?,
@@ -1369,7 +1375,7 @@ impl ProviderBridge {
                     forge_provider_api::SteeringDelivery::Context,
                     forge_provider_api::forge::TurnInput::child_continuation(vec![result.clone()])
                         .expect("one child result is not empty"),
-                    Vec::new(),
+                    Arc::from([]),
                 ),
                 None => {
                     return Err(failure(
@@ -1444,13 +1450,10 @@ impl ProviderBridge {
     /// Read negotiated owner state, using registry baseline before a binding exists.
     pub async fn capabilities(
         &self,
-        request: super::ProviderCatalogRequest,
-    ) -> Result<forge_provider_api::CapabilityManifest, ProviderError> {
-        let owner = request
-            .owner()
-            .map_err(|_| failure(ProviderOperation::Inspect, ProviderFailureKind::Rejected))?;
-        let session = self.sessions.lock().await.get(&owner).cloned();
-        Ok(session
+        owner: &ThreadOwner,
+    ) -> forge_provider_api::CapabilityManifest {
+        let session = self.sessions.lock().await.get(owner).cloned();
+        session
             .and_then(|host| {
                 host.observation
                     .lock()
@@ -1459,8 +1462,8 @@ impl ProviderBridge {
                     .clone()
             })
             .unwrap_or_else(|| {
-                forge_provider_api::CapabilityManifest::from_descriptor(self.descriptor())
-            }))
+                forge_provider_api::CapabilityManifest::from_descriptor(self.descriptor().clone())
+            })
     }
 
     /// Select discovery context without opening or reconfiguring a session.
@@ -1522,7 +1525,7 @@ impl ProviderBridge {
         let (context, bound_resources) = self.catalog_binding(request).await?;
         let resources = match bound_resources {
             Some(resources) => Some(resources),
-            None => self.desired_resources(request)?,
+            None => self.desired_resources(request.into())?,
         };
         Ok((context, resources))
     }
@@ -1556,14 +1559,14 @@ impl ProviderBridge {
             }
         }
         Ok(ConfigurationResources::Desired(
-            self.desired_resources(request)?,
+            self.desired_resources(request.into())?,
         ))
     }
 
     /// Resolve a provider's requested resources without starting native work.
     fn desired_resources(
         &self,
-        request: &super::ProviderCatalogRequest,
+        scope: super::ResourceCatalogScope<'_>,
     ) -> anyhow::Result<Option<Arc<crate::settings::SessionResources>>> {
         self.descriptor
             .capability
@@ -1573,7 +1576,7 @@ impl ProviderBridge {
             .map(|target| {
                 crate::settings::SessionResources::load(
                     &self.root,
-                    request,
+                    scope,
                     self.descriptor.kind.as_str(),
                     target,
                 )
@@ -1607,7 +1610,7 @@ impl ProviderBridge {
             } else if host.open_operation.pending_resources().is_some() {
                 // A native open outlives its waiter and retains the original settings.
                 Some(forge_provider_api::CapabilityManifest::from_descriptor(
-                    self.descriptor(),
+                    self.descriptor().clone(),
                 ))
             } else {
                 None
@@ -1627,7 +1630,8 @@ impl ProviderBridge {
     /// Keep opening selections when the native binding has no live resource mutation.
     fn retains_resource_snapshot(&self) -> bool {
         use forge_provider_api::capability::CapabilityId;
-        let manifest = forge_provider_api::CapabilityManifest::from_descriptor(self.descriptor());
+        let manifest =
+            forge_provider_api::CapabilityManifest::from_descriptor(self.descriptor().clone());
         self.descriptor
             .capability
             .integration
@@ -1646,7 +1650,6 @@ impl ProviderBridge {
         deadline: Option<tokio::time::Instant>,
     ) -> Result<ConfigureReceipt, ProviderError> {
         self.ensure_admission(ProviderOperation::ThreadConfigure)?;
-        let request = catalog_request(&desired);
         let _admission = self.admission.write().await;
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(failure(
@@ -1654,7 +1657,7 @@ impl ProviderBridge {
                 ProviderFailureKind::Rejected,
             ));
         }
-        let owner = request.owner().map_err(|_| {
+        let owner = desired.owner().map_err(|_| {
             failure(
                 ProviderOperation::ThreadConfigure,
                 ProviderFailureKind::Rejected,
@@ -1713,7 +1716,7 @@ impl ProviderBridge {
             (Some(resources), _) => resources.selection(),
             (None, Some(target)) => crate::settings::SessionResources::load_with_selection(
                 &self.root,
-                &request,
+                (&desired).into(),
                 descriptor.kind.as_str(),
                 target,
                 Some(selection),
@@ -1730,7 +1733,7 @@ impl ProviderBridge {
         let configuration = forge_provider_api::SessionConfiguration {
             model: model_selection(&desired),
             access: desired.access.clone(),
-            approval: request.approval_mode,
+            approval: desired.approval_mode,
             resources,
         };
         let configured = super::operation::observe(
@@ -2070,7 +2073,7 @@ impl ProviderBridge {
     ) -> Result<String, ProviderError> {
         self.ensure_admission(ProviderOperation::ThreadOpen)?;
         // Check workflow support before allocating temporary history.
-        let manifest = self.capabilities(request.clone()).await?;
+        let manifest = self.capabilities(&request.inspection_owner()?).await;
         if !manifest.supports(forge_provider_api::capability::CapabilityId::IsolatedGeneration) {
             return Err(forge_provider_api::capability::UnsupportedCapability(
                 forge_provider_api::capability::ProviderFeature::TextGeneration,
@@ -2322,7 +2325,7 @@ impl ProviderBridge {
         })?;
         let invocation = host.invocations.lock().await.get(&scope.turn_id).cloned();
         if let Some(invocation) = &invocation {
-            invocation.request_snapshot(&scope)?;
+            invocation.submission_invocation(&scope)?;
             if invocation.foreground_pending() {
                 invocation.cancel();
             }
@@ -2405,7 +2408,7 @@ impl ProviderBridge {
         };
         let invocation = host.invocations.lock().await.get(&scope.turn_id).cloned();
         let native_input = if let Some(invocation) = invocation {
-            invocation.request_snapshot(scope)?;
+            invocation.submission_invocation(scope)?;
             invocation.cancel()
         } else {
             super::host_invocation::NativeInputAdmission::Preparing
@@ -2476,7 +2479,7 @@ impl ProviderBridge {
         };
         let invocation = host.invocations.lock().await.get(&scope.turn_id).cloned();
         if let Some(invocation) = &invocation {
-            invocation.request_snapshot(scope)?;
+            invocation.submission_invocation(scope)?;
         }
         collect_selected_invocations(invocation.into_iter().collect()).await
     }
@@ -3147,7 +3150,7 @@ impl ProviderBridge {
     pub(crate) fn record_core_event(
         &self,
         owner: &ThreadOwner,
-        record: &crate::exchange::core_log::CoreRecord,
+        record: crate::exchange::core_log::CoreRecord,
     ) -> Result<(), ProviderError> {
         self.core_events
             .append(owner.session_id().as_str(), record)
@@ -3365,19 +3368,16 @@ impl ProviderBridge {
         &self,
         request: super::ProviderForkRequest,
     ) -> Result<forge_provider_api::SessionForkRequest, ProviderError> {
-        let owner = ThreadOwner::root(request.target_harness_session_id.clone());
-        let source = catalog_request(&request.source);
-        let target_catalog = super::ProviderCatalogRequest {
-            execution_owner: Some(owner.clone()),
-            harness_session_id: request.target_harness_session_id,
-            provider_session_id: None,
-            ..source.clone()
+        let owner = ThreadOwner::root(request.target_harness_session_id);
+        let scope = super::ResourceCatalogScope {
+            workspace: &request.source.workspace,
+            session_id: owner.session_id().as_str(),
         };
         let descriptor = self.descriptor();
         let resources = match descriptor.capability.integration.resource_target.as_deref() {
             Some(target) => crate::settings::SessionResources::load(
                 &self.root,
-                &target_catalog,
+                scope,
                 descriptor.kind.as_str(),
                 target,
             )
@@ -3385,21 +3385,11 @@ impl ProviderBridge {
             .selection(),
             None => Default::default(),
         };
-        let target = forge_provider_api::ForkTarget {
-            thread_id: owner.thread_id(),
-            workspace: request.source.workspace.clone(),
-            configuration: forge_provider_api::SessionConfiguration {
-                model: model_selection(&request.source),
-                access: request.source.access.clone(),
-                approval: request.source.approval_mode,
-                resources,
-            },
-            // The forked target opens with its own binding and delivery record, which delivers
-            // every context section again on its first turn.
-            system_instructions: request
-                .source
-                .open_instructions(descriptor.capability.integration.context_channel),
-        };
+        let model = model_selection(&request.source);
+        // The forked target opens with its own binding and delivery record.
+        let system_instructions = request
+            .source
+            .open_instructions(descriptor.capability.integration.context_channel);
         let checkpoint = request
             .checkpoint_id
             .map(forge_provider_api::CheckpointId::new)
@@ -3426,6 +3416,17 @@ impl ProviderBridge {
                 let binding = self.binding_under_admission(&request.source).await?;
                 forge_provider_api::ForkSource::Binding(binding.id)
             }
+        };
+        let target = forge_provider_api::ForkTarget {
+            thread_id: owner.thread_id(),
+            workspace: request.source.workspace,
+            configuration: forge_provider_api::SessionConfiguration {
+                model,
+                access: request.source.access,
+                approval: request.source.approval_mode,
+                resources,
+            },
+            system_instructions,
         };
         Ok(forge_provider_api::SessionForkRequest { source, target })
     }
@@ -3481,18 +3482,6 @@ impl ProviderBridge {
 
 fn process_scope_failure(error: std::io::Error) -> ProviderError {
     super::lifecycle_error::classify(ProviderOperation::ThreadClose, error.into())
-}
-
-/// Convert only host-owned catalog context into its normalized request.
-fn catalog_request(request: &ProviderRequest) -> super::ProviderCatalogRequest {
-    super::ProviderCatalogRequest {
-        execution_owner: request.execution_owner.clone(),
-        harness_session_id: request.harness_session_id.clone(),
-        workspace: request.workspace.clone(),
-        access: request.access.clone(),
-        approval_mode: request.approval_mode,
-        provider_session_id: request.provider_session_id.clone(),
-    }
 }
 
 /// Keep open catalog identifiers together with typed reasoning and service choices.
@@ -3556,13 +3545,15 @@ fn neutralized_input(
 
 /// Resolve admitted attachments on the blocking pool before any native dispatch.
 async fn prepare_attachments(
-    attachments: Vec<crate::attachment::InputAttachment>,
-) -> Result<Vec<forge_provider_api::FileAttachment>, ProviderError> {
+    input: ProviderInput,
+    image_delivery: forge_provider_api::input::ImageAttachmentDelivery,
+) -> Result<Arc<[forge_provider_api::FileAttachment]>, ProviderError> {
     tokio::task::spawn_blocking(move || {
-        attachments
+        input
+            .attachments()
             .iter()
-            .map(crate::attachment::InputAttachment::prepare)
-            .collect::<Result<Vec<_>, crate::attachment::AttachmentPreparationError>>()
+            .map(|attachment| attachment.prepare(image_delivery))
+            .collect::<Result<Arc<[_]>, crate::attachment::AttachmentPreparationError>>()
     })
     .await
     .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Runtime))?

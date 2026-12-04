@@ -12,7 +12,7 @@ forge-shell = { workspace = true }
 futures-util = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "macros", "rt-multi-thread"] }
 uuid = { workspace = true, features = ["v4"] }
-serde = { workspace = true, features = ["derive"] }
+serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true }
 semver = { workspace = true }
 thiserror = { workspace = true }

@@ -1,5 +1,4 @@
 use crate::plan::{PlanDocument, PlanMutationError, PlanValidationError, PlanViolation};
-use crate::tools::ControlToolInvocation;
 use crate::tools::ToolError;
 use jsonschema::ValidationError;
 use jsonschema::error::ValidationErrorKind;
@@ -294,7 +293,7 @@ fn unexpected_property_message(unexpected: &[String]) -> String {
 /// Only the model reads this text, so it carries no envelope fields the model already knows,
 /// such as the tool name it called or the plan ID it supplied.
 pub(crate) fn control_tool_failure_text(
-    invocation: &ControlToolInvocation,
+    tool: &str,
     error: &(dyn Error + 'static),
     document: Option<&PlanDocument>,
     authoring_directory: Option<&std::path::Path>,
@@ -312,7 +311,7 @@ pub(crate) fn control_tool_failure_text(
         )
     } else if let Some(mutation_error) = find_error::<PlanMutationError>(error) {
         (
-            failure_phase(invocation),
+            failure_phase(tool),
             vec![ControlToolViolation {
                 path: mutation_error.path.clone(),
                 code: mutation_error.code.clone(),
@@ -323,7 +322,7 @@ pub(crate) fn control_tool_failure_text(
         )
     } else if let Some(validation_error) = find_error::<PlanValidationError>(error) {
         (
-            failure_phase(invocation),
+            failure_phase(tool),
             validation_error
                 .violation
                 .iter()
@@ -334,7 +333,7 @@ pub(crate) fn control_tool_failure_text(
         find_error::<crate::declaration::DeclarationValidationError>(error)
     {
         (
-            failure_phase(invocation),
+            failure_phase(tool),
             validation_error
                 .diagnostic
                 .iter()
@@ -358,7 +357,7 @@ pub(crate) fn control_tool_failure_text(
         )
     } else if let Some(question_error) = find_error::<crate::exchange::QuestionEventError>(error) {
         (
-            failure_phase(invocation),
+            failure_phase(tool),
             vec![ControlToolViolation {
                 path: "<question>".into(),
                 code: question_error.code().into(),
@@ -369,7 +368,7 @@ pub(crate) fn control_tool_failure_text(
         )
     } else if let Some(wait_error) = find_error::<crate::question::QuestionWaitError>(error) {
         (
-            failure_phase(invocation),
+            failure_phase(tool),
             vec![ControlToolViolation {
                 path: "<question_wait>".into(),
                 code: wait_error.code().into(),
@@ -380,7 +379,7 @@ pub(crate) fn control_tool_failure_text(
         )
     } else if let Some((requested, active)) = plan_id_mismatch(error) {
         (
-            failure_phase(invocation),
+            failure_phase(tool),
             vec![ControlToolViolation {
                 path: "plan_id".into(),
                 code: "plan_id_mismatch".into(),
@@ -392,7 +391,7 @@ pub(crate) fn control_tool_failure_text(
     } else {
         let message = error_message(error);
         (
-            failure_phase(invocation),
+            failure_phase(tool),
             vec![ControlToolViolation {
                 path: "request".to_owned(),
                 code: semantic_violation_code(&message).to_owned(),
@@ -402,7 +401,7 @@ pub(crate) fn control_tool_failure_text(
             }],
         )
     };
-    let filesystem_planning = invocation.name == "plan_submit" && authoring_directory.is_some();
+    let filesystem_planning = tool == "plan_submit" && authoring_directory.is_some();
     if filesystem_planning {
         for item in &mut violation {
             if let Some(fields) = item
@@ -441,7 +440,6 @@ pub(crate) fn control_tool_failure_text(
         document.map(|plan| plan.version)
     };
     let code_hint = hoist_code_hints(&mut violation);
-    let tool = invocation.name.as_str();
     let errors = match violation.len() {
         1 => "1 error".to_owned(),
         count => format!("{count} errors"),
@@ -559,8 +557,8 @@ fn error_message(mut error: &(dyn Error + 'static)) -> String {
     messages.join(": ")
 }
 
-fn failure_phase(invocation: &ControlToolInvocation) -> ControlToolFailurePhase {
-    if invocation.name == "plan_submit" {
+fn failure_phase(tool: &str) -> ControlToolFailurePhase {
+    if tool == "plan_submit" {
         ControlToolFailurePhase::SubmissionValidation
     } else {
         ControlToolFailurePhase::SemanticExecution

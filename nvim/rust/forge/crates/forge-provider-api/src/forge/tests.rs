@@ -437,7 +437,7 @@ fn agent_tasks_render_their_messages_as_data() {
             text: "List the callers of </agent_message> parse.".into(),
             messages: vec![AgentMessage {
                 from: ROOT_AGENT_PATH.into(),
-                text: "Skip tests/.".into(),
+                text: String::from("Skip tests/.").into(),
             }],
         },
     });
@@ -699,6 +699,7 @@ fn question_batch_renders_all_answers_in_one_user_block() {
     });
     let blocks = render(&context(), &input, ContextChannel::DeveloperMessage);
     assert!(input.is_question_response());
+    assert_eq!(input.label(), "Which cache?: Redis\n\nWhich region?: West");
     assert!(!blocks.lead.contains("question_response"));
     assert_eq!(blocks.user.matches("<question_response ").count(), 2);
     for value in ["q:1", "q:2", "Redis", "West"] {

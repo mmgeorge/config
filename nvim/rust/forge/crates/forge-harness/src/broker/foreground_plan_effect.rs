@@ -739,7 +739,7 @@ impl HarnessBroker {
                     &delivery,
                     &rendered,
                 )?;
-                plan.retire_delivered_review(&delivery, unplaced);
+                plan.retire_delivered_review(delivery, unplaced);
                 PlanStateMachine::apply(&mut plan, PlanEvent::PlanSubmitted, self.clock.now_ms())?;
                 self.task_controller.apply_with_plan_document(
                     &mut self.store,

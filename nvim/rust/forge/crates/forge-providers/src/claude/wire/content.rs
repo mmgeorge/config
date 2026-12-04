@@ -14,13 +14,12 @@ pub(crate) fn decode_tagged<Known: serde::de::DeserializeOwned>(
     let tag = value
         .get("type")
         .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    if known_tags.contains(&tag.as_str()) {
+        .unwrap_or_default();
+    if known_tags.contains(&tag) {
         Ok(Tagged::Known(serde_json::from_value(value)?))
     } else {
         Ok(Tagged::Other {
-            kind: tag,
+            kind: tag.to_owned(),
             payload: value,
         })
     }
@@ -84,9 +83,9 @@ pub(crate) struct ToolResultBlock {
 
 impl ToolResultBlock {
     /// Flatten tool result content into display text.
-    pub(crate) fn text(&self) -> String {
-        match &self.content {
-            Value::String(text) => text.clone(),
+    pub(crate) fn into_text(self) -> String {
+        match self.content {
+            Value::String(text) => text,
             Value::Array(parts) => parts
                 .iter()
                 .filter_map(|part| part.get("text").and_then(Value::as_str))
@@ -231,7 +230,7 @@ impl Usage {
 }
 
 /// Encode user input blocks sent to the CLI.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Debug, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum InputBlock {
     Text { text: String },
@@ -239,7 +238,7 @@ pub(crate) enum InputBlock {
 }
 
 /// Inline image data for an input block.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Debug, PartialEq, Serialize)]
 pub(crate) struct ImageSource {
     #[serde(rename = "type")]
     pub kind: &'static str,
@@ -266,8 +265,12 @@ mod tests {
                 text: "hello".into()
             })
         );
-        assert!(
-            matches!(&blocks[1], ContentBlock::Other { kind, .. } if kind == "server_tool_use")
+        assert_eq!(
+            blocks[1],
+            ContentBlock::Other {
+                kind: "server_tool_use".into(),
+                payload: json!({"type":"server_tool_use","id":"srv","name":"web_search","input":{}}),
+            }
         );
         assert!(matches!(&blocks[2], ContentBlock::ToolUse(block) if block.name == "Read"));
         assert!(serde_json::from_value::<ContentBlock>(json!({"type":"tool_use"})).is_err());
@@ -283,6 +286,6 @@ mod tests {
         let ContentBlock::ToolResult(result) = block else {
             panic!("tool result decodes as a tool result");
         };
-        assert_eq!(result.text(), "one\ntwo");
+        assert_eq!(result.into_text(), "one\ntwo");
     }
 }

@@ -44,8 +44,8 @@ pub enum ExchangeNode {
     },
     QuestionPresented {
         id: String,
-        question: crate::plan::PlanQuestionSet,
-        answer: Option<String>,
+        question: Arc<crate::plan::PlanQuestionSet>,
+        answer: Option<Arc<str>>,
     },
     QuestionWithdrawn {
         id: String,
@@ -162,8 +162,8 @@ impl ExchangeNode {
     ) -> Self {
         Self::QuestionPresented {
             id: format!("{PROJECTED_QUESTION_PREFIX}{question_id}"),
-            question,
-            answer,
+            question: Arc::new(question),
+            answer: answer.map(Arc::from),
         }
     }
 

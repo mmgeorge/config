@@ -2324,7 +2324,7 @@ impl TimelineStream {
             return Ok(None);
         }
         if let Some(history) = &history
-            && !history.can_project(agent)?
+            && !history.can_project(agent)
         {
             return Ok(None);
         }
@@ -2738,13 +2738,12 @@ impl TimelineStream {
             return Ok(None);
         }
         if let Some(history) = &history
-            && !history.can_project(agent)?
+            && !history.can_project(agent)
         {
             return Ok(None);
         }
-        let pending_files_changed = matches!(&history,
-            Some(crate::storage::ObservedHostHistoryEdit::Pending { history, .. })
-                if observed_pending_files_changed(agent, history));
+        let pending_files_changed = history.as_ref()
+            .is_some_and(crate::storage::ObservedHostHistoryEdit::pending_files_changed);
         let text = if pending_files_changed {
             None
         } else {
@@ -3173,7 +3172,7 @@ impl TimelineStream {
     /// Initialize the stream from the full snapshot returned to a new client.
     pub fn initialize(&mut self, entry_list: Vec<TimelineEntry>) -> Result<()> {
         ensure!(self.revision == 0, "timeline stream is already initialized");
-        self.value_list = serialize_entry_list(&entry_list)?;
+        self.value_list = entry_list.iter().map(entry_update_value).collect::<Result<_>>()?;
         self.entry_list = entry_list;
         self.reindex();
         self.revision = 1;
@@ -3605,8 +3604,7 @@ impl TimelineStream {
                     .get(&status_id)
                     .copied()
                     .unwrap_or(self.entry_list.len());
-                let value = crate::codec::to_value(&entry)?;
-                self.upsert(entry, value, insertion, &mut operation);
+                self.upsert(entry, Value::Null, insertion, &mut operation);
             }
         }
         let next_status = TimelineEntry::Status {
@@ -3959,54 +3957,47 @@ impl TimelineStream {
             }
         }
 
-        let mut changed_value = Vec::with_capacity(next_entry_list.len());
+        let mut next_value_list = Vec::with_capacity(next_entry_list.len());
         for (index, next_entry) in next_entry_list.iter().enumerate() {
+            let value = entry_update_value(next_entry)?;
             if let Some(previous) = previous_position[index].filter(|&previous| retained[previous])
             {
-                let next = crate::codec::to_value(next_entry)?;
-                let cached = &mut self.value_list[previous];
-                if cached.is_null() {
-                    *cached = crate::codec::to_value(&self.entry_list[previous])?;
-                }
-                if *cached == next {
-                    changed_value.push(None);
+                let current = &self.entry_list[previous];
+                let same = if !value.is_null() && !self.value_list[previous].is_null() {
+                    self.value_list[previous] == value
                 } else {
-                    changed_value.push(Some(next));
+                    match (current, next_entry) {
+                        (
+                            TimelineEntry::Exchange { exchange: before, agent_by_id: old, .. },
+                            TimelineEntry::Exchange { exchange: after, agent_by_id: new, .. },
+                        ) if old.is_empty() && new.is_empty() => {
+                            current.created_at_ms() == next_entry.created_at_ms()
+                                && before.projected_json_eq(after)?
+                        }
+                        _ => crate::codec::json_eq(current, next_entry)?,
+                    }
+                };
+                if !same {
                     operation.push(TimelineOperation::Replace {
                         index,
                         entry: next_entry.into(),
                     });
                 }
             } else {
-                // Only entries that can be upserted need an eager cache for their next update.
-                let cache = match next_entry {
-                    TimelineEntry::Status { .. } | TimelineEntry::Checks { .. } => {
-                        crate::codec::to_value(next_entry)?
-                    }
-                    _ => Value::Null,
-                };
-                changed_value.push(Some(cache));
                 operation.push(TimelineOperation::Insert {
                     index,
                     entry: next_entry.into(),
                 });
             }
+            next_value_list.push(value);
         }
 
+        // Install the recovered runtime state even when the visible revision is unchanged.
+        self.value_list = next_value_list;
+        self.entry_list = next_entry_list;
         if !operation.is_empty() {
             self.revision += 1;
-            let mut old_value = std::mem::take(&mut self.value_list);
             let old_owner = std::mem::take(&mut self.exchange_owner);
-            self.value_list = changed_value
-                .into_iter()
-                .zip(previous_position)
-                .map(|(value, previous)| {
-                    value.unwrap_or_else(|| {
-                        std::mem::take(&mut old_value[previous.expect("retained timeline entry")])
-                    })
-                })
-                .collect();
-            self.entry_list = next_entry_list;
             self.reindex();
             self.removed_exchange.extend(
                 old_owner
@@ -4035,19 +4026,6 @@ fn prepare_usage_candidate(
         turn_count: exchange.turn.len(),
         fingerprint: exchange.metrics.accounting_fingerprint(),
         mutation,
-    })
-}
-
-fn observed_pending_files_changed(
-    agent: &crate::agent::ObservedAgent,
-    history: &crate::agent::ObservedAgentHistory,
-) -> bool {
-    let previous = agent.pending_file_changes();
-    let current = history.pending_file_changes();
-    previous.len() != current.len() || previous.iter().zip(current).any(|(previous, current)| {
-        previous.scope != current.scope
-            || previous.call_id != current.call_id
-            || previous.changes != current.changes
     })
 }
 
@@ -4115,12 +4093,13 @@ fn ticking(entry: &TimelineEntry) -> bool {
     }
 }
 
-fn serialize_entry_list(entry_list: &[TimelineEntry]) -> Result<Vec<Value>> {
-    entry_list
-        .iter()
-        .map(crate::codec::to_value)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(Into::into)
+fn entry_update_value(entry: &TimelineEntry) -> Result<Value> {
+    match entry {
+        TimelineEntry::Status { .. } | TimelineEntry::Checks { .. } => {
+            Ok(crate::codec::to_value(entry)?)
+        }
+        _ => Ok(Value::Null),
+    }
 }
 
 #[cfg(test)]
@@ -4312,7 +4291,7 @@ mod test {
             let scope = address.scope.clone().into();
             exchange.observe_provider_event(&scope, &message_event(&address,
                 ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                    text: "Retained text".into(), classification,
+                    text: "Retained text".to_owned().into(), classification,
                 }))), 40)?;
             Ok(exchange)
         };
@@ -4478,20 +4457,32 @@ mod test {
         ])?;
 
         let prepared = source.prepare_accepted_input(
-            &address.scope, "follow-up".into(), receipt,
+            &address.scope, "follow-up".into(), receipt.clone(),
             InputIntent::user_text("follow-up".into()), "follow-up".into(),
             AcceptedInputDelivery::Steering, 35,
         )?;
         let placement = source.accepted_input_source_edit(&prepared)
             .context("early echo placement")?.committed();
+        let prepared_text = prepared.prompt(&source).text.as_ptr();
         let prompt = source.apply_prepared_input(prepared);
         assert_eq!(prompt.follow_up_at_ms, Some(33));
+        assert_eq!(prompt.text.as_ptr(), prepared_text);
+        let prompt_id = prompt.id.clone();
+        let replay = source.prepare_accepted_input(
+            &address.scope, "different-input-id".into(), receipt,
+            InputIntent::user_text("follow-up".into()), "follow-up".into(),
+            AcceptedInputDelivery::Steering, 36,
+        )?;
+        assert!(source.accepted_input_source_edit(&replay).is_none());
+        let replayed = source.apply_prepared_input(replay);
+        assert_eq!(replayed.id, prompt_id);
+        assert_eq!(replayed.text.as_ptr(), prepared_text);
         let foreign = test_support::address(&source, "other");
         assert!(stream.publish_root_input_acceptance(
-            &source, &prompt.id, &foreign.scope, &placement, &SessionPhase::Idle, false,
+            &source, &prompt_id, &foreign.scope, &placement, &SessionPhase::Idle, false,
         )?.is_none());
         let patch = stream.publish_root_input_acceptance(
-            &source, &prompt.id, &address.scope, &placement, &SessionPhase::Idle, false,
+            &source, &prompt_id, &address.scope, &placement, &SessionPhase::Idle, false,
         )?.context("retained early echo")?;
         assert!(matches!(patch.operation.as_slice(), [TimelineOperation::Replace { index: 0, .. }]));
         let target = stream.projected_exchange(0, &source.id).context("retained root")?;
@@ -4499,7 +4490,7 @@ mod test {
         assert_eq!(target.node_list.last().unwrap().id().as_ptr(), later);
         assert!(!target.has_content_node(&anchor));
         assert!(!target.follow_up_anchors.contains_key(&anchor));
-        assert!(target.conversation_sections().unwrap().next_back().unwrap().starts_with_input(&prompt.id));
+        assert!(target.conversation_sections().unwrap().next_back().unwrap().starts_with_input(&prompt_id));
         assert_eq!(crate::codec::to_value(&source)?, crate::codec::to_value(target)?);
         Ok(())
     }
@@ -4539,9 +4530,9 @@ mod test {
         )?;
         let placement = source.accepted_input_source_edit(&prepared)
             .context("dispatched prompt gap")?.committed();
-        let prompt = source.apply_prepared_input(prepared);
+        let prompt_id = source.apply_prepared_input(prepared).id.clone();
         stream.publish_root_input_acceptance(
-            &source, &prompt.id, &address.scope, &placement, &SessionPhase::Idle, false,
+            &source, &prompt_id, &address.scope, &placement, &SessionPhase::Idle, false,
         )?.context("retained middle acknowledgement")?;
         let target = stream.projected_exchange(0, &source.id).context("retained root")?;
         assert_eq!(target.node_list[0].id(), "prompt");
@@ -4592,9 +4583,9 @@ mod test {
                 } }, "Build results".into(), AcceptedInputDelivery::TurnPrompt, 32,
             )?;
             let placement = source.accepted_input_source_edit(&prepared).context("result position")?.committed();
-            let prompt = source.apply_prepared_input(prepared);
+            let prompt_id = source.apply_prepared_input(prepared).id.clone();
             let patch = stream.publish_root_input_acceptance(
-                &source, &prompt.id, &address.scope, &placement, &SessionPhase::Idle, false,
+                &source, &prompt_id, &address.scope, &placement, &SessionPhase::Idle, false,
             )?.context("addressed check result")?;
             assert_eq!(patch.operation.len(), usize::from(complete));
             assert_eq!(stream.revision(), revision + u64::from(complete));
@@ -5976,13 +5967,13 @@ mod test {
         };
         let start = |text: &str, classification| {
             ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                text: text.into(),
+                text: text.to_owned().into(),
                 classification,
             }))
         };
         let complete = |text: &str, outcome| {
             ItemEvent::Completed(ItemCompletion::AgentMessage(MessageCompletion {
-                text: text.into(),
+                text: text.to_owned().into(),
                 outcome,
             }))
         };
@@ -6148,7 +6139,7 @@ mod test {
         let completion = event(ItemEvent::Completed(
             forge_provider_api::ItemCompletion::Reasoning(forge_provider_api::MessageCompletion {
                 outcome: forge_provider_api::MessageOutcome::Completed,
-                text: "Reviewed the admission queue".into(),
+                text: "Reviewed the admission queue".to_owned().into(),
             }),
         ));
         let observation = live.observe_provider_evidence(&scope, &completion, 63, Vec::new())?;
@@ -6288,6 +6279,28 @@ mod test {
     }
 
     #[test]
+    fn equal_reconciliation_installs_recovered_runtime_state() -> anyhow::Result<()> {
+        let make_entry = |output_store: &str| {
+            let mut exchange = crate::storage::test::running_exchange("retained-reconcile");
+            exchange.output_store = Some(output_store.into());
+            TimelineEntry::Exchange {
+                id: exchange.id.clone(),
+                created_at_ms: exchange.created_at_ms,
+                exchange: Box::new(exchange),
+                agent_by_id: Default::default(),
+            }
+        };
+        let mut stream = TimelineStream::new("session".into());
+        stream.initialize(vec![make_entry("first")])?;
+        let patch = stream.reconcile(vec![make_entry("recovered")])?;
+        assert!(patch.is_empty());
+        assert_eq!(patch.revision, patch.base_revision);
+        let exchange = stream.projected_exchange(0, "retained-reconcile").unwrap();
+        assert_eq!(exchange.output_store.as_deref(), Some(std::path::Path::new("recovered")));
+        Ok(())
+    }
+
+    #[test]
     fn reconciliation_preserves_patch_order_across_moves_removals_and_replacements() {
         let entry = |id: &str, name: &str| TimelineEntry::SessionEvent {
             id: id.into(),
@@ -6340,10 +6353,6 @@ mod test {
             }
         }
         assert_eq!(replica, expected);
-        assert_eq!(stream.value_list[2], expected[2]);
-        assert!(stream.value_list[0].is_null());
-        assert!(stream.value_list[1].is_null());
-        assert!(stream.value_list[3].is_null());
         let unchanged = vec![
             entry("other", "other"),
             entry("last", "last"),
@@ -6351,6 +6360,6 @@ mod test {
             entry("new", "new"),
         ];
         assert!(stream.reconcile(unchanged).unwrap().is_empty());
-        assert_eq!(stream.value_list, expected);
+        assert!(stream.value_list.iter().all(serde_json::Value::is_null));
     }
 }

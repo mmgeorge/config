@@ -1643,7 +1643,8 @@ impl TaskCommandRun {
                     crate::input::InputRoute::Turn,
                 )
                 .map_err(|_| TaskSynchronizationFailure::StateUnavailable)?
-                .ok_or(TaskSynchronizationFailure::InputPreparationUnavailable)?;
+                .ok_or(TaskSynchronizationFailure::InputPreparationUnavailable)?
+                .message;
             Ok((message, updates))
         })();
         let (message, updates) = match prepared {
@@ -2192,7 +2193,7 @@ fn prepare_workflow_continuation(
                     } = node
                         && question.id == elicitation.question_set.id
                     {
-                        *answer = Some(feedback.clone());
+                        *answer = Some(feedback.as_str().into());
                     }
                 });
                 exchange

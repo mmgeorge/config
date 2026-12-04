@@ -218,29 +218,29 @@ impl WalkthroughService {
         let owner = self.get(id)?;
         let mut document = owner.lock().expect("walkthrough document");
         document.admission.check()?;
-        let mut views = document.views.clone();
-        let changed = views.open(view.clone(), width)?;
-        let patch = if changed {
-            reflow(&mut document, views.profile().cloned().unwrap_or_default())?
+        let change = document.views.prepare_open(view.clone(), width)?;
+        let patch = if document.views.changes_profile(&change) {
+            let profile = document.views.profile_after(&change).cloned().unwrap_or_default();
+            reflow(&mut document, profile)?
         } else {
             None
         };
-        document.views = views;
+        document.views.apply(change)?;
         document.input.entry(view).or_insert(InputSequence(0));
         Ok(patch)
     }
     pub fn close_view(&self, id: &DocumentId, view: &ViewId) -> Result<Option<BufferPatch>> {
         let owner = self.get(id)?;
         let mut document = owner.lock().expect("walkthrough document");
-        document.input.remove(view);
-        let mut views = document.views.clone();
-        let changed = views.close(view);
-        let patch = if changed {
-            reflow(&mut document, views.profile().cloned().unwrap_or_default())?
+        let change = document.views.prepare_close(view);
+        let patch = if document.views.changes_profile(&change) {
+            let profile = document.views.profile_after(&change).cloned().unwrap_or_default();
+            reflow(&mut document, profile)?
         } else {
             None
         };
-        document.views = views;
+        document.views.apply(change)?;
+        document.input.remove(view);
         Ok(patch)
     }
     pub async fn close_collected(&self, id: &DocumentId) -> bool {
@@ -437,19 +437,18 @@ impl WalkthroughService {
             .annotation
             .get_mut(annotation)
             .context("unknown Walkthrough annotation")?;
-        let mut views = annotation.views.clone();
         let opening = width.is_some();
-        let changed = if let Some(width) = width {
-            views.open(view.clone(), width)?
+        let change = if let Some(width) = width {
+            annotation.views.prepare_open(view.clone(), width)?
         } else {
-            views.close(&view)
+            annotation.views.prepare_close(&view)
         };
-        let patch = if changed {
+        let patch = if annotation.views.changes_profile(&change) {
             let mut blocks = project_annotation(
                 &annotation.content,
                 &annotation.anchor,
                 annotation.stale,
-                &views.profile().cloned().unwrap_or_default(),
+                &annotation.views.profile_after(&change).cloned().unwrap_or_default(),
             )?;
             if let Some(review) = &annotation.review {
                 review.prepend(&mut blocks)?;
@@ -471,7 +470,7 @@ impl WalkthroughService {
         } else {
             annotation.input.remove(&view);
         }
-        annotation.views = views;
+        annotation.views.apply(change)?;
         Ok(patch)
     }
     /// Releases one annotation and all its views. Repeated closure returns false while the parent is open.

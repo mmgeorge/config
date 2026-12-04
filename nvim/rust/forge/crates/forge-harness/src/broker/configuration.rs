@@ -1220,7 +1220,7 @@ impl HarnessBroker {
                 .transpose()?,
             submission: None,
             acknowledged_child_reports: Vec::new(),
-            recovered_input: Vec::new(),
+            recovered_input: Default::default(),
             control_context: None,
             child_agent: None,
         };
@@ -1445,7 +1445,7 @@ impl HarnessBroker {
             provider: provider_id.clone(),
             revision: intent_revision,
             scope,
-            portable: changed.then_some(portable.clone()),
+            portable: changed.then(|| portable.clone()),
             provider_setting: provider_setting.clone(),
         };
         let committed = controller.with_task_snapshot(|current| {
@@ -1470,11 +1470,14 @@ impl HarnessBroker {
             session.acquire_lease(&self.client_id)?;
             session.updated_at_ms = self.clock.now_ms();
             let prior_preference = self.store.load_preference(&session.workspace, &session.provider)?;
-            let preference = if session.background.is_some() { None } else {
-                let mut preference = preference_for_session(&session, prior_preference.clone());
-                if !update_model_preference && let Some(previous) = prior_preference {
-                    preference.model = previous.model; preference.effort = previous.effort; preference.model_setting = previous.model_setting;
-                }
+            let preference = if session.background.is_some() {
+                None
+            } else {
+                let mut preference = preference_for_session(
+                    &session,
+                    prior_preference,
+                    update_model_preference,
+                );
                 if confirms_model_default {
                     preference.confirmed_revision = Some(intent_revision);
                 }

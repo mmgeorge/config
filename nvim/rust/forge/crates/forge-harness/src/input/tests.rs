@@ -167,7 +167,7 @@ fn local_input_completion_cannot_remove_an_edited_or_reserved_revision() -> Resu
 fn accepted_input_never_returns_as_failed_and_retry_preserves_identity() -> Result<()> {
     let input = SessionInputQueue::default();
     input.apply(submit("message"))?;
-    let claimed = input.claim("message", 1, InputRoute::Turn)?.unwrap();
+    let claimed = input.claim("message", 1, InputRoute::Turn)?.unwrap().message;
     assert!(
         input
             .claim("message", claimed.revision, InputRoute::Turn)?
@@ -237,7 +237,7 @@ fn accepted_input_never_returns_as_failed_and_retry_preserves_identity() -> Resu
 fn retry_of_a_failed_message_resumes_a_paused_queue() -> Result<()> {
     let input = SessionInputQueue::default();
     input.apply(submit("message"))?;
-    let claimed = input.claim("message", 1, InputRoute::Turn)?.unwrap();
+    let claimed = input.claim("message", 1, InputRoute::Turn)?.unwrap().message;
     let failed = input.delivery(
         "message",
         Some(InputDelivery::Failed),
@@ -315,9 +315,11 @@ fn interrupt_prioritizes_only_the_selected_steering() -> Result<()> {
     exchange.pause_for_restart(3)?;
     let selected = [pending];
     let report = input.transfer_restart_steering("interrupt", &mut exchange, &selected)?;
+    assert!(report.snapshot.is_none());
+    assert_eq!(report.removed, ["selected"]);
     input.transfer_restart_steering("interrupt", &mut exchange, &selected)?;
     assert_eq!(exchange.node_list.iter().filter(|node| matches!(node, crate::exchange::ExchangeNode::ExchangeInput { prompt } if prompt.id == "selected" && prompt.adopted_attachments.is_some())).count(), 1);
-    let snapshot = report.snapshot.unwrap();
+    let snapshot = input.snapshot()?;
     assert!(!snapshot.suspended);
     assert_eq!(
         snapshot
@@ -328,6 +330,36 @@ fn interrupt_prioritizes_only_the_selected_steering() -> Result<()> {
         ["other", "follow-up"]
     );
     assert_eq!(snapshot.control_operation_id.as_deref(), Some("interrupt"));
+    Ok(())
+}
+
+#[test]
+fn input_publication_uses_deltas_unless_order_requires_a_snapshot() -> Result<()> {
+    let input = SessionInputQueue::default();
+    let automatic = |id| {
+        let mut operation = submit(id);
+        if let InputAction::Submit { message } = &mut operation.action {
+            message.intent = InputIntent::Auto;
+        }
+        operation
+    };
+    assert!(input.apply(submit("follow-up"))?.snapshot.is_none());
+    let first = input.apply(automatic("first"))?;
+    assert!(first.prepend && first.snapshot.is_none());
+    let second = input.apply(automatic("second"))?;
+    let ordered = second.snapshot.context("middle insertion needs full order")?;
+    assert_eq!(
+        ordered.messages.iter().map(|message| message.id.as_str()).collect::<Vec<_>>(),
+        ["first", "second", "follow-up"],
+    );
+    let claim = input.claim("first", 1, InputRoute::Turn)?.context("claim first")?;
+    let update = claim.update.context("publish the user claim")?;
+    assert!(update.snapshot.is_none());
+    assert_eq!(update.revision, second.revision + 1);
+    assert_eq!(update.upsert[0].revision, claim.message.revision);
+    assert_eq!(update.upsert[0].delivery(), InputDelivery::Delivering);
+    let stored = input.admission_receipt("submit-second")?.context("second admission")?;
+    assert!(stored.snapshot.is_none());
     Ok(())
 }
 

@@ -44,7 +44,7 @@ impl ToolHandler for ControlToolHandler {
                 ToolCall {
                     id,
                     name: name.clone(),
-                    arguments: invocation.arguments,
+                    arguments: invocation.arguments.into(),
                 },
             )
             .await;

@@ -32,6 +32,13 @@ pub struct WidthProfile {
     pub cell_width: Vec<CellWidthRange>,
 }
 
+/// Borrow display rules for one effective layout width.
+#[derive(Clone, Copy)]
+pub struct LayoutWidth<'profile> {
+    profile: &'profile WidthProfile,
+    columns: usize,
+}
+
 /// The visible prefix of a physical row under a fixed display width.
 pub struct WrappedRowPreview {
     /// End byte of the preview, including any excluded leading source columns.
@@ -57,6 +64,76 @@ impl Default for WidthProfile {
 }
 
 impl WidthProfile {
+    /// Measure the visible text using the viewport's columns and display rules.
+    pub fn clip_plain(&self, text: &str, ellipsis: &str) -> Result<String, ContractError> {
+        LayoutWidth::from(self).clip_plain(text, ellipsis)
+    }
+
+    /// Measure the retained bytes and display rows of a word-wrapped preview.
+    pub fn wrapped_prefix(
+        &self,
+        text: &str,
+        rows: usize,
+        continuation_indent: usize,
+    ) -> Result<(usize, usize), ContractError> {
+        let (bytes, display_rows, _) =
+            LayoutWidth::from(self).measure_wrapped_prefix(text, rows, continuation_indent)?;
+        Ok((bytes, display_rows))
+    }
+
+    /// Measure a row preview from its source fragments with enough lookahead to fix the boundary.
+    pub fn wrapped_row_preview(
+        &self,
+        text: &BufferText,
+        row: usize,
+        skip: usize,
+        rows: usize,
+    ) -> Result<WrappedRowPreview, ContractError> {
+        LayoutWidth::from(self).wrapped_row_preview(text, row, skip, rows)
+    }
+
+    /// Wrap literal text with the viewport's columns and display rules.
+    pub fn wrap_plain(
+        &self,
+        text: &str,
+        continuation_indent_cells: usize,
+    ) -> Result<Vec<String>, ContractError> {
+        LayoutWidth::from(self).wrap_plain(text, continuation_indent_cells)
+    }
+}
+
+impl<'profile> From<&'profile WidthProfile> for LayoutWidth<'profile> {
+    fn from(profile: &'profile WidthProfile) -> Self {
+        Self {
+            profile,
+            columns: profile.columns,
+        }
+    }
+}
+
+impl LayoutWidth<'_> {
+    /// Get the columns available to this layout.
+    pub fn columns(self) -> usize {
+        self.columns
+    }
+
+    /// Subtract an enclosing margin while leaving at least one column for the content.
+    pub fn inset(mut self, columns: usize) -> Self {
+        self.columns = self.columns.saturating_sub(columns).max(1);
+        self
+    }
+
+    /// Validate the effective columns and their shared display rules.
+    pub fn validate(self) -> Result<(), ContractError> {
+        self.profile.validate_columns(self.columns)
+    }
+
+    /// Measure display cells using the same tab stops and character widths as the layout.
+    pub fn cells(self, text: &str, start_column: usize) -> Result<usize, ContractError> {
+        self.validate()?;
+        self.profile.measure_cells(text, start_column)
+    }
+
     /// Fits a literal line to the viewport, marking omitted text with the supplied ellipsis.
     /// Grapheme clusters and tab widths follow this profile. The caller retains the full source.
     pub fn clip_plain(&self, text: &str, ellipsis: &str) -> Result<String, ContractError> {
@@ -92,18 +169,6 @@ impl WidthProfile {
             }
         }
         Ok(text.to_owned())
-    }
-
-    /// Returns the retained byte count and display rows for a word-wrapped single-line preview.
-    /// The limit bounds only the preview, leaving the complete source available to its owner.
-    pub fn wrapped_prefix(
-        &self,
-        text: &str,
-        rows: usize,
-        continuation_indent: usize,
-    ) -> Result<(usize, usize), ContractError> {
-        let (bytes, display_rows, _) = self.measure_wrapped_prefix(text, rows, continuation_indent)?;
-        Ok((bytes, display_rows))
     }
 
     /// Measure a row preview from its source fragments with enough lookahead to fix the boundary.
@@ -243,9 +308,15 @@ impl WidthProfile {
         }
         Ok(rows)
     }
+}
 
+impl WidthProfile {
     pub fn validate(&self) -> Result<(), ContractError> {
-        if self.columns == 0 || self.tabstop == 0 || self.variable_tabstop.contains(&0) {
+        self.validate_columns(self.columns)
+    }
+
+    fn validate_columns(&self, columns: usize) -> Result<(), ContractError> {
+        if columns == 0 || self.tabstop == 0 || self.variable_tabstop.contains(&0) {
             return Err(ContractError("columns and tab stops must be positive"));
         }
         let mut previous = None;
@@ -266,6 +337,10 @@ impl WidthProfile {
 
     pub fn cells(&self, text: &str, start_column: usize) -> Result<usize, ContractError> {
         self.validate()?;
+        self.measure_cells(text, start_column)
+    }
+
+    fn measure_cells(&self, text: &str, start_column: usize) -> Result<usize, ContractError> {
         if text.contains('\n') {
             return Err(ContractError("display width requires one physical row"));
         }
@@ -336,6 +411,32 @@ impl WidthProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_margin_keeps_custom_widths_and_tab_stops() -> Result<(), ContractError> {
+        let profile = WidthProfile {
+            columns: 8,
+            variable_tabstop: vec![3, 5],
+            ambiguous: AmbiguousWidth::Double,
+            cell_width: vec![CellWidthRange {
+                first: u32::from('x'),
+                last: u32::from('x'),
+                cells: 2,
+            }],
+            ..WidthProfile::default()
+        };
+        let layout = LayoutWidth::from(&profile).inset(3);
+        assert_eq!(layout.columns(), 5);
+        assert_eq!(layout.cells("\tx·", 0)?, 7);
+        let narrowed = WidthProfile { columns: 5, ..profile.clone() };
+        assert_eq!(
+            layout.wrap_plain("\tx· example", 2)?,
+            narrowed.wrap_plain("\tx· example", 2)?,
+        );
+        assert_eq!(layout.inset(usize::MAX).columns(), 1);
+        assert_eq!(profile.columns, 8);
+        Ok(())
+    }
 
     #[test]
     fn wrapped_preview_seals_only_after_its_word_or_grapheme_is_complete() -> Result<(), ContractError> {

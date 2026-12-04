@@ -44,17 +44,8 @@ impl DiscoveryInputs {
 
     /// Require a retained run to describe this configuration and task-preference namespace.
     pub(super) fn validate_context(&self, context: &super::model::CheckRunContext) -> Result<()> {
-        let mut expected = self.snapshot.clone();
-        for definition in &mut expected.config.definitions {
-            if let Some(auto) = self.overrides.auto.get(&definition.id) {
-                definition.auto = *auto;
-            }
-            if let Some(scope) = self.overrides.scopes.get(&definition.id) {
-                definition.scope = *scope;
-            }
-        }
         ensure!(
-            expected == context.snapshot
+            self.snapshot.matches_preferences(&context.snapshot, &self.overrides)
                 && self.overrides == context.task_overrides
                 && self.task_id == context.task_id,
             "check configuration, helpers, or task settings changed since preparation"
@@ -85,7 +76,7 @@ impl DiscoveryInputs {
 /// Collect discovery under one deadline and preserve process collection on cancellation.
 pub(super) async fn discover(
     runner: &CheckSupervisor,
-    inputs: DiscoveryInputs,
+    inputs: &DiscoveryInputs,
     request: CheckDiscoverRequest,
     deadline: tokio::time::Instant,
     mut cancelled: watch::Receiver<bool>,
@@ -100,7 +91,7 @@ pub(super) async fn discover(
         scratch.path().join("discovery.output"),
     )
     .owner_bind(process_owner);
-    let operation = collect(runner, &inputs, request, &processes, scratch.path());
+    let operation = collect(runner, inputs, request, &processes, scratch.path());
     tokio::pin!(operation);
     tokio::select! {
         biased;
@@ -188,4 +179,54 @@ async fn collect(
         "check configuration, helpers, or workspace changed during discovery; discover again"
     );
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_configuration_applies_only_effective_preferences_without_reordering() -> Result<()> {
+        let snapshot = ConfigSnapshot {
+            digest: "configuration".into(),
+            config: serde_json::from_value(serde_json::json!({
+                "alpha": {"action": {"category": "custom", "command": ["unused"]}},
+                "beta": {"action": {"category": "custom", "command": ["unused"]}}
+            }))?,
+            helper_digest: [(".forge/checks/helper.nu".into(), "original".into())].into(),
+            explicit: Some(Vec::new()),
+        };
+        let inputs = DiscoveryInputs {
+            snapshot,
+            task_id: Some("task".into()),
+            overrides: crate::checks::CheckOverrides {
+                auto: [("alpha".into(), true)].into(),
+                scopes: [("beta".into(), crate::checks::CheckScope::Paths)].into(),
+                ..Default::default()
+            },
+        };
+        let mut context = crate::checks::model::CheckRunContext {
+            automatic: true,
+            trigger: "selection".into(),
+            task_id: inputs.task_id.clone(),
+            snapshot: inputs.snapshot.clone(),
+            overrides: Default::default(),
+            task_overrides: inputs.overrides.clone(),
+            changed_files: Vec::new(),
+        };
+        context.snapshot.config.definitions[0].auto = true;
+        context.snapshot.config.definitions[1].scope = crate::checks::CheckScope::Paths;
+        inputs.validate_context(&context)?;
+
+        context.snapshot.config.definitions.reverse();
+        assert!(inputs.validate_context(&context).is_err());
+        context.snapshot.config.definitions.reverse();
+
+        context.snapshot.config.definitions[1].enabled = false;
+        assert!(inputs.validate_context(&context).is_err());
+        context.snapshot.config.definitions[1].enabled = true;
+        context.snapshot.helper_digest.clear();
+        assert!(inputs.validate_context(&context).is_err());
+        Ok(())
+    }
 }

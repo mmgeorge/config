@@ -1,6 +1,6 @@
 use super::{HARNESS_SYSTEM_MESSAGE, PromptMode, ProviderRequest};
 
-use super::context_delivery::StandingSections;
+use super::context_delivery::{StandingSections, StandingTask};
 use forge_provider_api::forge::{
     ExecuteTask, GoalTask, PausedTask, Permissions, PlanTask, ReadAccess, Task, WriteAccess,
 };
@@ -57,7 +57,7 @@ impl ProviderRequest {
     /// Each turn's host tools reach the model through native tool definitions, so no section
     /// lists them. Background generation receives no sections because its open-time
     /// instructions are complete.
-    pub(crate) fn standing_sections(&self) -> StandingSections {
+    pub(crate) fn standing_sections(&self) -> StandingSections<'_> {
         if self.mode == PromptMode::Background {
             return StandingSections::default();
         }
@@ -68,7 +68,7 @@ impl ProviderRequest {
                 .as_ref()
                 .and_then(|context| context.aside.as_ref())
                 .map(|scope| scope.section()),
-            agent: self.child_agent.clone(),
+            agent: self.child_agent.as_ref(),
             task: Some(self.task()),
         }
     }
@@ -80,11 +80,11 @@ impl ProviderRequest {
     /// the task: planning and plan discussion use the editable planning directory and contract,
     /// Execute and Goal turns use the instructions the broker resolved, and every other turn has
     /// no task.
-    fn task(&self) -> Task {
+    fn task(&self) -> StandingTask<'_> {
         let context = self.control_context.as_ref();
         let instructions = context.and_then(|context| context.task_instructions.as_ref());
         if let Some(TaskInstructions::Paused(paused)) = instructions {
-            return Task::Paused(paused.clone());
+            return StandingTask::Paused(paused);
         }
         if matches!(self.mode, PromptMode::Plan | PromptMode::PlanDiscussion)
             && let Some(scope) = context.and_then(|context| context.plan_authoring.as_ref())
@@ -93,21 +93,21 @@ impl ProviderRequest {
                 Some(TaskInstructions::Plan { request }) => request.clone(),
                 _ => String::new(),
             };
-            return Task::Plan(PlanTask {
+            return StandingTask::Owned(Task::Plan(PlanTask {
                 plan_id: scope.plan_id().to_owned(),
                 directory: scope.directory().display().to_string(),
                 request,
                 contract: crate::plan::PlanPrompt::planning_contract().to_owned(),
-            });
+            }));
         }
         match (self.mode, instructions) {
             (PromptMode::ExecutePlan, Some(TaskInstructions::Execute(task))) => {
-                Task::Execute(task.clone())
+                StandingTask::Execute(task)
             }
             (PromptMode::GoalContinuation, Some(TaskInstructions::Goal(task))) => {
-                Task::Goal(task.clone())
+                StandingTask::Goal(task)
             }
-            _ => Task::None,
+            _ => StandingTask::Owned(Task::None),
         }
     }
 
@@ -175,7 +175,7 @@ mod tests {
             provider_session_id: None,
             submission: None,
             acknowledged_child_reports: Vec::new(),
-            recovered_input: Vec::new(),
+            recovered_input: Default::default(),
             control_context: None,
             child_agent: None,
         }
@@ -189,8 +189,8 @@ mod tests {
                 record: String::new(),
                 permissions: sections.permissions,
                 aside: sections.aside,
-                agent: sections.agent,
-                task: sections.task,
+                agent: sections.agent.cloned(),
+                task: sections.task.and_then(|task| task.pending(None)),
             },
             &TurnInput::user(forge_provider_api::PromptInput::Text(String::new())),
             ContextChannel::UserMessage,
@@ -217,7 +217,7 @@ mod tests {
                 .contains("as a developer message")
         );
         let sections = request.standing_sections();
-        assert_eq!(sections.task, Some(Task::None));
+        assert_eq!(sections.task, Some(StandingTask::Owned(Task::None)));
         assert_eq!(
             rendered(&request),
             "<forge>\n<permissions>\nTool approval: ask.\nRead access: full.\nWrite access: workspace.\nWrite directories: \".\".\nToolsets: lsp_* off, harness_session_* off, agent_* off, check_definition_edit off.\n</permissions>\n<task kind=\"none\">\nNo Harness task is active for this turn. Do not start, clear, or complete a task, and earlier task instructions no longer apply.\n</task>\n</forge>"
@@ -283,7 +283,7 @@ mod tests {
         }));
         goal.control_context = Some(context);
         assert_eq!(
-            goal.standing_sections().task,
+            goal.standing_sections().task.and_then(|task| task.pending(None)),
             Some(Task::Goal(GoalTask {
                 objective: "Ship the feature.".into()
             }))
@@ -292,7 +292,7 @@ mod tests {
             request(PromptMode::GoalContinuation)
                 .standing_sections()
                 .task,
-            Some(Task::None),
+            Some(StandingTask::Owned(Task::None)),
             "a turn without resolved instructions has no task"
         );
     }

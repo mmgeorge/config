@@ -584,16 +584,14 @@ impl CodexProvider {
         let recovered = request
             .recovered_inputs
             .iter()
-            .map(|recovered| (recovered.input.clone(), user_text(&recovered.input)))
-            .collect::<Vec<_>>();
-        let prompt = forge_provider_api::input::recovered_text(&current, &recovered);
-        let mut attachments = request
+            .map(|recovered| (&recovered.input, user_text(&recovered.input)));
+        let prompt = forge_provider_api::input::recovered_text(&current, recovered);
+        let attachments = request
             .recovered_inputs
             .iter()
-            .flat_map(|recovered| recovered.attachments.iter().cloned())
-            .collect::<Vec<_>>();
-        attachments.extend(request.attachments.iter().cloned());
-        let mut native_input = super::attachments::input(prompt, &attachments);
+            .flat_map(|recovered| recovered.attachments.iter())
+            .chain(request.attachments.iter());
+        let mut native_input = super::attachments::input(prompt, attachments);
         for recovered in &request.recovered_inputs {
             if let Some(PromptInput::Skill { name, .. }) = recovered.input.user_input() {
                 let rpc = session.rpc.lock().await;
@@ -734,6 +732,7 @@ impl CodexProvider {
             }
         };
         request.dispatch.confirm();
+        let request = Arc::new(request);
         let NativeAdmission {
             turn_id,
             initial_messages,
@@ -1475,7 +1474,7 @@ impl CodexProvider {
         let mut params = json!({
             "threadId":session.history_id().as_str(),
             "expectedTurnId":expected_turn_id,
-            "input":super::attachments::input(prompt, &request.attachments)
+            "input":super::attachments::input(prompt, request.attachments.iter())
         });
         if let Some(submission_id) = &submission_id {
             params["clientUserMessageId"] = json!(native_input_id(
@@ -3474,7 +3473,7 @@ struct CodexTurnDriver {
     started_at_ms: i64,
     native_confirmation: Option<forge_provider_api::ResolvedModel>,
     admission_model: Option<forge_provider_api::ResolvedModel>,
-    request: PromptRequest,
+    request: Arc<PromptRequest>,
     address: forge_provider_api::TurnAddress,
     native_address: NativeTurnAddress,
     submissions: Arc<Mutex<Vec<forge_provider_api::CoveredInput>>>,
@@ -3781,7 +3780,7 @@ struct ActiveExecution {
     native_turn_id: String,
     turn_updates: watch::Sender<Option<String>>,
     submissions: Arc<Mutex<Vec<forge_provider_api::CoveredInput>>>,
-    request: PromptRequest,
+    request: Arc<PromptRequest>,
     cancel: mpsc::UnboundedSender<()>,
     task: Option<Arc<crate::turn_runner::RetainedTurn>>,
 }
@@ -3823,7 +3822,7 @@ struct CodexBinding {
     normalization: Mutex<CodexNormalization>,
     child_observations: Mutex<HashMap<forge_provider_api::TurnId, ChildObservation>>,
     child_runners: Arc<Mutex<Vec<Arc<crate::turn_runner::RetainedTurn>>>>,
-    callback_requests: Mutex<HashMap<forge_provider_api::InvocationScope, PromptRequest>>,
+    callback_requests: Mutex<HashMap<forge_provider_api::InvocationScope, Arc<PromptRequest>>>,
     pending_messages: Mutex<std::collections::VecDeque<Value>>,
     mcp_context: Mutex<super::protocol::McpContext>,
     resources: Mutex<CodexResources>,
@@ -4969,7 +4968,7 @@ async fn fence_unobserved_acceptance(
 /// Own the native reader, cancellation input, and retained collection proof for one turn.
 struct NativeTurnObservation {
     session: Arc<CodexBinding>,
-    request: PromptRequest,
+    request: Arc<PromptRequest>,
     address: forge_provider_api::TurnAddress,
     native_address: NativeTurnAddress,
     submissions: Arc<Mutex<Vec<forge_provider_api::CoveredInput>>>,
@@ -5109,19 +5108,20 @@ async fn observe_execution(
                 )
                 .await);
             }
+            let callback_id = message.get("id").cloned().unwrap_or(Value::Null);
             let handled = tokio::select! {
                 biased;
                 signal = cancel.recv(), if !cancelled => {
                     if signal.is_some() {
                         cancelled = true;
                         let mut errors = Vec::new();
-                        if let Err(error) = session.rpc.lock().await.reject_request(message.get("id").unwrap_or(&Value::Null)).await { errors.push(error); }
+                        if let Err(error) = session.rpc.lock().await.reject_request(&callback_id).await { errors.push(error); }
                         record_interrupt_attempt(interrupt_native(&session, &native_address.thread_id, active_parent_turn.as_ref(), &descendants).await, &mut retry_interrupt_on_start, &mut errors);
                         if !errors.is_empty() { native_cleanup_failed = true; cleanup_errors.extend(errors); }
                     }
                     Ok(())
                 }
-                handled = dispatch_native_request(&session, &request, &message, &mut child_observations) => handled,
+                handled = dispatch_native_request(&session, &request, message, &mut child_observations) => handled,
             };
             if let Err(error) = handled {
                 return Err(lose_observation(
@@ -5573,7 +5573,7 @@ async fn start_background_reader(
                     .cloned();
                 if let Some(original) = original {
                     let mut children = retained.child_observations.lock().await;
-                    dispatch_native_request(&retained, &original, &message, &mut children).await?;
+                    dispatch_native_request(&retained, &original, message, &mut children).await?;
                 } else {
                     retained
                         .rpc
@@ -5796,9 +5796,9 @@ async fn terminal_inventory(
 /// Resolve a live root or retained child callback to its original request authority.
 async fn callback_request(
     session: &CodexBinding,
-    request: &PromptRequest,
+    request: &Arc<PromptRequest>,
     params: &Value,
-) -> Option<(PromptRequest, super::normalization::NativeCallbackOwner)> {
+) -> Option<(Arc<PromptRequest>, super::normalization::NativeCallbackOwner)> {
     let normalization = session.normalization.lock().await;
     if let Ok(owner) = normalization.callback_owner(params, &request.scope) {
         return Some((request.clone(), owner));
@@ -5816,8 +5816,8 @@ async fn callback_request(
 /// Transfer independently owned child callbacks before allowing root native-end observation to proceed.
 async fn dispatch_native_request(
     session: &Arc<CodexBinding>,
-    request: &PromptRequest,
-    message: &Value,
+    request: &Arc<PromptRequest>,
+    message: Value,
     children: &mut HashMap<forge_provider_api::TurnId, ChildObservation>,
 ) -> Result<(), ProviderError> {
     if let Some((original, super::normalization::NativeCallbackOwner::ObservedChild(address))) =
@@ -5832,15 +5832,15 @@ async fn dispatch_native_request(
                 .await;
         };
         let binding = session.clone();
-        let message = message.clone();
+        let callback_id = message["id"].clone();
         let task = tokio::spawn(async move {
-            let result = handle_native_request(&binding, &original, &message).await;
+            let result = handle_native_request(&binding, &original, message).await;
             if result.is_err() {
                 let _ = binding
                     .rpc
                     .lock()
                     .await
-                    .reject_request(&message["id"])
+                    .reject_request(&callback_id)
                     .await;
             }
             result
@@ -5898,8 +5898,8 @@ async fn callback_subject(
 
 async fn handle_native_request(
     session: &CodexBinding,
-    request: &PromptRequest,
-    message: &Value,
+    request: &Arc<PromptRequest>,
+    mut message: Value,
 ) -> Result<(), ProviderError> {
     if session.is_fenced() || session.isolated {
         return session
@@ -5911,6 +5911,7 @@ async fn handle_native_request(
     }
     let id = message
         .get("id")
+        .cloned()
         .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
     let method = message
         .get("method")
@@ -5918,10 +5919,11 @@ async fn handle_native_request(
         .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
     let params = message.get("params").unwrap_or(&Value::Null);
     let Some((request, owner)) = callback_request(session, request, params).await else {
-        return session.rpc.lock().await.reject_request(id).await;
+        return session.rpc.lock().await.reject_request(&id).await;
     };
     let response = match method {
         "item/tool/call" => {
+            let params = message.get_mut("params").map(Value::take).unwrap_or(Value::Null);
             let call = super::decode::dynamic_tool_call(params).map_err(|_| {
                 failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
             })?;
@@ -5947,13 +5949,13 @@ async fn handle_native_request(
                 };
                 // A stop revokes the host callback before the native turn can report its terminal.
                 if matches!(&admission, Err(ProviderError::Cancelled)) {
-                    return session.rpc.lock().await.reject_request(id).await;
+                    return session.rpc.lock().await.reject_request(&id).await;
                 }
                 admission?;
                 let permission = PermissionRequest {
                     id: uuid::Uuid::new_v4().to_string(),
                     provider: crate::registry::select("codex").expect("Codex is registered"),
-                    subject: callback_subject(session, &request, &owner, params["callId"].as_str())
+                    subject: callback_subject(session, &request, &owner, Some(call.id.as_str()))
                         .await,
                     reason: None,
                     target_list: vec![PermissionTarget::HostTool {
@@ -5977,7 +5979,7 @@ async fn handle_native_request(
                 match authorization {
                     PermissionResponse::Allow => {
                         if session.is_fenced() {
-                            return session.rpc.lock().await.reject_request(id).await;
+                            return session.rpc.lock().await.reject_request(&id).await;
                         }
                         session.normalization.lock().await.replay_sensitive = true;
                         let result = match &owner {
@@ -6026,7 +6028,7 @@ async fn handle_native_request(
                 callback_subject(session, &request, &owner, params["itemId"].as_str()).await;
             let prepared = session
                 .approval_context
-                .prepare(message, subject)
+                .prepare(&message, subject)
                 .map_err(|_| {
                     failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
                 })?;
@@ -6045,7 +6047,7 @@ async fn handle_native_request(
                 }
             };
             if session.is_fenced() {
-                return session.rpc.lock().await.reject_request(id).await;
+                return session.rpc.lock().await.reject_request(&id).await;
             }
             // Codex reports the item declined after both `decline` and `cancel`, and its decline
             // reply carries no reason, so the declined item would otherwise report a generic
@@ -6103,7 +6105,7 @@ async fn handle_native_request(
                     .deliver(&rpc, &thread, &[declined_call_note(reason)], || {})
                     .await;
             }
-            super::approval::codex_response(message, &decision)
+            super::approval::codex_response(&message, &decision)
         }
         _ => {
             return Err(failure(
@@ -6113,9 +6115,9 @@ async fn handle_native_request(
         }
     };
     if session.is_fenced() {
-        return session.rpc.lock().await.reject_request(id).await;
+        return session.rpc.lock().await.reject_request(&id).await;
     }
-    session.rpc.lock().await.respond(id, response).await
+    session.rpc.lock().await.respond(&id, response).await
 }
 
 /// Explain a declined approval to the model, which Codex tells only that the user rejected it.
@@ -6243,7 +6245,7 @@ struct NativeAdmission {
 /// Observe exact native admission without making cancellation depend on its RPC acknowledgement.
 async fn await_admission(
     session: &CodexBinding,
-    request: &PromptRequest,
+    request: &Arc<PromptRequest>,
     pending: PendingRequest,
 ) -> Result<NativeAdmission, ProviderError> {
     let rpc = session.rpc.lock().await.shared();
@@ -6268,7 +6270,7 @@ async fn await_admission(
             message = rpc.receive() => {
                 let message = message?;
                 if message.get("method").and_then(Value::as_str) == Some("account/chatgptAuthTokens/refresh") && message.get("id").is_some() {
-                    handle_native_request(session, request, &message).await?;
+                    handle_native_request(session, request, message).await?;
                     continue;
                 }
                 let params = message.get("params").unwrap_or(&Value::Null);
@@ -7000,7 +7002,7 @@ mod continuation_tests {
         use futures_util::SinkExt;
         async {
             let (provider, session, mut events, mut socket) = compaction_fixture(forge_provider_api::SessionHistory::Durable { resume: None }).await;
-            let request = request();
+            let request = Arc::new(request());
             let scope = request.scope.clone();
             session.normalization.lock().await.bind(Some(scope.clone()));
             let address = forge_provider_api::TurnAddress { scope: scope.clone(), thread_id: request.thread_id.clone(), turn_id: request.turn_id.clone() };
@@ -7050,7 +7052,7 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
             assert!(matches!(completed.result().outcome(), TurnOutcome::Completed { .. }));
             assert_eq!(completed.result().checkpoint_id().unwrap().as_str(), "completed-turn");
 
-            let mut successor = request;
+            let mut successor = request.as_ref().clone();
             successor.scope = forge_provider_api::InvocationScope::new(session.owner.clone(), "successor"); successor.turn_id = successor.scope.turn_id().unwrap();
             let successor_scope = successor.scope.clone();
             let (cancel, mut cancelled) = mpsc::unbounded_channel();
@@ -7058,7 +7060,7 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
             let completed = collected_result(&successor, retained.completed.result().outcome());
             let worker = Arc::new(crate::retained_task::RetainedTask::new(ProviderOperation::TurnStart, tokio::spawn(async move { released.await.unwrap(); Ok(completed) })));
         let worker = fixture_worker(&session, &successor_scope, worker);
-            *session.active.lock().await = Some(ActiveExecution { scope: successor_scope.clone(), native_turn_id: "successor-turn".into(), turn_updates: watch::channel(Some("successor-turn".into())).0, submissions: Arc::new(Mutex::new(Vec::new())), request: successor, cancel, task: Some(worker.clone()) });
+            *session.active.lock().await = Some(ActiveExecution { scope: successor_scope.clone(), native_turn_id: "successor-turn".into(), turn_updates: watch::channel(Some("successor-turn".into())).0, submissions: Arc::new(Mutex::new(Vec::new())), request: Arc::new(successor), cancel, task: Some(worker.clone()) });
             let settled = provider.turn_interrupt(context(), &session.binding.id, forge_provider_api::CancelRequest { scope: scope.clone() , input: forge_provider_api::operations::InterruptInput::Retain,}).await.unwrap();
             assert_eq!(settled.watermark, retained.watermark);
             assert_eq!(settled.thread_id, session.owner.clone());
@@ -7107,7 +7109,7 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
                 request.submission_id.clone(),
                 request.attempt_id.clone(),
             )])),
-            request,
+            request: Arc::new(request),
             cancel: Mutex::new(Some(receiver)),
             initial_messages: Mutex::new(Some(vec![terminal])),
             cleanup_errors: Arc::default(),
@@ -7174,7 +7176,7 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
             let (_provider, session, mut events, _socket) =
                 compaction_fixture(forge_provider_api::SessionHistory::Durable { resume: None })
                     .await;
-            let request = request();
+            let request = Arc::new(request());
             {
                 let mut normalization = session.normalization.lock().await;
                 normalization.bind(Some(request.scope.clone()));
@@ -7628,24 +7630,26 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
             let authority = Arc::new(ChildCallbackAuthority { parent: request.scope.clone(), child, calls: std::sync::Mutex::new(Vec::new()) });
             request.permissions = authority.clone(); request.provider_tools = authority.clone();
             request.tools.push(forge_provider_api::control::ControlToolDefinition { name:"lsp_rename", description:"fixture", input_schema:json!({}) });
+            let request = Arc::new(request);
             let message = json!({"id":10,"method":"item/tool/call","params":{"threadId":"native-child","turnId":"child-turn","callId":"original-child-call","tool":"lsp_rename","arguments":{}}});
-            handle_native_request(&session, &request, &message).await.unwrap();
+            handle_native_request(&session, &request, message.clone()).await.unwrap();
             let response: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
             assert_eq!(response["result"]["success"], true);
             assert_eq!(*authority.calls.lock().unwrap(), ["before","authorize","call"]);
-            let mut successor = request.clone();
+            let mut successor = request.as_ref().clone();
             successor.scope = forge_provider_api::InvocationScope::new(request.scope.thread_id.clone(), "successor");
+            let successor = Arc::new(successor);
             for (active, envelope) in [(&successor, message.clone()), (&request, json!({"id":11,"method":"item/tool/call","params":{"callId":"original-child-call","tool":"lsp_rename","arguments":{}}}))] {
-                handle_native_request(&session, active, &envelope).await.unwrap();
+                handle_native_request(&session, active, envelope).await.unwrap();
                 let denied: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
                 assert!(denied.get("error").is_some());
             }
             session.callback_requests.lock().await.insert(request.scope.clone(), request.clone());
-            handle_native_request(&session, &successor, &message).await.unwrap();
+            handle_native_request(&session, &successor, message.clone()).await.unwrap();
             let original: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
             assert_eq!(original["result"]["success"], true, "retained child must use its original request during a successor");
             session.normalization.lock().await.normalize(&json!({"method":"turn/completed","params":{"threadId":"native-child","turn":{"id":"child-turn","status":"completed"}}}), &mut super::super::normalization::CodexOutput::default(), None, "").await.unwrap();
-            handle_native_request(&session, &request, &message).await.unwrap();
+            handle_native_request(&session, &request, message).await.unwrap();
             let denied: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
             assert!(denied.get("error").is_some());
             assert_eq!(*authority.calls.lock().unwrap(), ["before","authorize","call","before","authorize","call"]);
@@ -7696,6 +7700,7 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
                     .await;
             let mut request = request();
             request.permissions = Arc::new(ReasonedDenial);
+            let request = Arc::new(request);
             let command = |status: &str| {
                 json!({"threadId":"compaction-thread","turnId":"native-turn","item":{
                     "type":"commandExecution","id":"shell-write","cwd":".",
@@ -7736,7 +7741,7 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
                 (injection, reply)
             };
             let (handled, (injection, reply)) = tokio::join!(
-                handle_native_request(&session, &request, &approval),
+                handle_native_request(&session, &request, approval),
                 native
             );
             handled.unwrap();
@@ -7820,6 +7825,7 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
                 description: "fixture",
                 input_schema: json!({}),
             });
+        let request = Arc::new(request);
         session
             .normalization
             .lock()
@@ -7829,7 +7835,7 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
         let callback = json!({"id":23,"method":"item/tool/call","params":{
             "threadId":"compaction-thread","turnId":"native-turn",
             "callId":"delegate","tool":"agent_spawn","arguments":{}}});
-        handle_native_request(&session, &request, &callback)
+        handle_native_request(&session, &request, callback)
             .await
             .unwrap();
         let message = socket.next().await.unwrap().unwrap();
@@ -7856,6 +7862,7 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
                     .await;
             let mut request = request();
             request.permissions = Arc::new(CancelledApproval);
+            let request = Arc::new(request);
             let command = |status: &str| {
                 json!({"threadId":"compaction-thread","turnId":"native-turn","item":{
                     "type":"commandExecution","id":"long-command","cwd":".",
@@ -7886,7 +7893,7 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
                 .unwrap()
             };
             let (handled, reply) =
-                tokio::join!(handle_native_request(&session, &request, &approval), native);
+                tokio::join!(handle_native_request(&session, &request, approval), native);
             handled.unwrap();
             // Codex offers no reply that means "interrupted"; `cancel` is the one that ends the turn.
             assert_eq!(reply["result"], json!({"decision":"cancel"}), "{reply}");
@@ -8132,7 +8139,7 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
             ),
             recovered_inputs: Vec::new(),
             context: Default::default(),
-            attachments: Vec::new(),
+            attachments: Default::default(),
             receipt: Arc::new(FixtureReceipt(
                 forge_provider_api::SubmissionId::try_from("submission".to_owned())
                     .expect("fixture identity is valid"),

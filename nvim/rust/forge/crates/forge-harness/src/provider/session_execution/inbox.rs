@@ -887,7 +887,7 @@ mod tests {
                 provider_session_id: None,
                 submission: None,
                 acknowledged_child_reports: Vec::new(),
-                recovered_input: Vec::new(),
+                recovered_input: Default::default(),
                 control_context: None,
                 child_agent: None,
             };

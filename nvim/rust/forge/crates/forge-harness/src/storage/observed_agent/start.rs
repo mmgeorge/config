@@ -9,7 +9,7 @@ use crate::turn::{Message, MessageKind, ToolAddress, ToolExecution, ToolStore};
 
 use super::super::{decode, encode};
 use super::exchange::{TurnOwner, append_chunk};
-use super::{ObservedAgentContent, load_history, pending_file_changes, read_count, source, user};
+use super::{ObservedAgentContent, pending, read_count, source, user};
 
 pub(super) fn apply(
     connection: &Connection,
@@ -78,10 +78,7 @@ pub(super) fn apply(
         }
         return Ok(boundary());
     }
-    if !is_message
-        && pending_file_changes(connection, key)? > 0
-        && load_history(connection, key)?.could_apply_file_change_to(&address.scope, item_id)
-    {
+    if !is_message && pending::awaits_tool(connection, key, &address.scope, item_id)? {
         return Ok(None);
     }
     let previous: Option<usize> = connection.query_row(

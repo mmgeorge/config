@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use forge_protocol::message::Response;
+use forge_protocol::message::{Request, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
@@ -159,6 +159,12 @@ struct CommandRecord {
     running: bool,
 }
 
+#[derive(Serialize)]
+struct CommandReceiptStatus<'receipt> {
+    state: &'static str,
+    response: Option<&'receipt Response>,
+}
+
 /// Coordinates one session independently of every other session in the host.
 pub(crate) struct SessionCoordinator {
     pub(crate) execution: Arc<ExecutionAdmission>,
@@ -189,11 +195,11 @@ impl SessionCoordinator {
         })
     }
 
+    /// Admit an intent or pair its completed receipt with the incoming request ID.
     pub(crate) fn admit(
         self: &Arc<Self>,
         identity: &CommandIdentity,
-        method: &str,
-        params: &Value,
+        request: &Request,
     ) -> Result<CommandAdmission> {
         ensure!(!identity.id.is_empty(), "command identity is empty");
         let mut record = self
@@ -202,7 +208,7 @@ impl SessionCoordinator {
             .map_err(|_| anyhow::anyhow!("command receipt lock poisoned"))?;
         if let Some(existing) = record.get(&identity.id) {
             ensure!(
-                existing.method == method && existing.params == *params,
+                existing.method == request.method && existing.params == request.params,
                 "command identity was reused for a different intent"
             );
             if existing
@@ -212,7 +218,9 @@ impl SessionCoordinator {
                 .is_none_or(|error| error.code != "not_admitted")
             {
                 return Ok(match &existing.response {
-                    Some(response) => CommandAdmission::Recorded(response.clone()),
+                    Some(response) => {
+                        CommandAdmission::Recorded(response.for_request(request.id))
+                    }
                     None => CommandAdmission::Pending,
                 });
             }
@@ -222,8 +230,8 @@ impl SessionCoordinator {
             identity.id.clone(),
             CommandRecord {
                 attempt,
-                method: method.into(),
-                params: params.clone(),
+                method: request.method.clone(),
+                params: request.params.clone(),
                 response: None,
                 running: true,
             },
@@ -255,18 +263,28 @@ impl SessionCoordinator {
         Ok(())
     }
 
-    pub(crate) fn status(&self, id: &str) -> Result<Value> {
+    /// Encode the caller's status response directly from the original receipt.
+    pub(crate) fn status_response(&self, id: &str, request_id: u64) -> Result<Response> {
         let record = self
             .record
             .lock()
             .map_err(|_| anyhow::anyhow!("command receipt lock poisoned"))?;
-        Ok(match record.get(id) {
-            None => serde_json::json!({"state":"not_admitted"}),
-            Some(entry) => serde_json::json!({
-                "state": if entry.response.is_some() { "completed" } else if entry.running { "running" } else { "outcome_unknown" },
-                "response": entry.response,
-            }),
-        })
+        let Some(entry) = record.get(id) else {
+            return Ok(Response::success(
+                request_id,
+                serde_json::json!({"state":"not_admitted"}),
+            )?);
+        };
+        let response = entry.response.as_ref();
+        let state = match (response, entry.running) {
+            (Some(_), _) => "completed",
+            (None, true) => "running",
+            (None, false) => "outcome_unknown",
+        };
+        Ok(Response::success(
+            request_id,
+            CommandReceiptStatus { state, response },
+        )?)
     }
 }
 
@@ -278,5 +296,55 @@ impl Drop for CommandLease {
         {
             entry.running = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn replay_rebinds_the_first_response_of_the_current_attempt() -> Result<()> {
+        let coordinator = SessionCoordinator::new(Arc::default());
+        let identity = CommandIdentity {
+            id: "apply".into(),
+            runtime_epoch: None,
+        };
+        let mut request = Request {
+            id: 1,
+            method: "session.example".into(),
+            params: Value::Null,
+        };
+        let CommandAdmission::Execute(first) = coordinator.admit(&identity, &request)? else {
+            panic!("fresh command must execute");
+        };
+        let rejected = Response::failure(1, "not_admitted", "retry");
+        coordinator.complete(&identity.id, first.attempt, &rejected)?;
+
+        request.id = 2;
+        let CommandAdmission::Execute(retry) = coordinator.admit(&identity, &request)? else {
+            panic!("a locally rejected command can retry");
+        };
+        coordinator.complete(&identity.id, first.attempt, &Response::success(1, ())?)?;
+        let status = coordinator.status_response(&identity.id, 3)?;
+        assert_eq!(status.result().unwrap()["state"], "running");
+
+        let failure = Response::failure_with_data(2, "conflict", "lease held", json!({"owner":"a"}));
+        coordinator.complete(&identity.id, retry.attempt, &failure)?;
+        coordinator.complete(&identity.id, retry.attempt, &Response::success(2, ())?)?;
+
+        request.id = 4;
+        let CommandAdmission::Recorded(replay) = coordinator.admit(&identity, &request)? else {
+            panic!("completed command must replay");
+        };
+        assert_eq!(replay.id, 4);
+        assert!(std::ptr::eq(replay.error().unwrap(), failure.error().unwrap()));
+        let status = coordinator.status_response(&identity.id, 5)?;
+        assert_eq!(
+            status.result().unwrap(),
+            &json!({"state":"completed","response":failure}),
+        );
+        Ok(())
     }
 }

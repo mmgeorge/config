@@ -7,6 +7,8 @@ use forge_buffer::identity::{BlockId, FoldId, TargetId};
 use forge_buffer::markdown::{MarkdownRenderer, RenderedMarkdown};
 use forge_buffer::node::{NodeDisplay, NodeKind, NodeState};
 use forge_buffer::text::BufferText;
+use forge_buffer::width::LayoutWidth;
+#[cfg(test)]
 use forge_buffer::width::WidthProfile;
 
 use super::duration::tool_duration;
@@ -17,7 +19,7 @@ use super::tool::{ToolOutputPreview, ToolOutputView};
 const HEADING_MARKERS: [&str; 4] = ["▸", "◇", "●", "≡"];
 
 pub struct TranscriptRenderer<'profile> {
-    profile: &'profile WidthProfile,
+    profile: LayoutWidth<'profile>,
 }
 
 /// Captures a tool heading's presentation independently of its output body.
@@ -225,7 +227,8 @@ impl<'profile> TranscriptRenderer<'profile> {
         Ok(block)
     }
 
-    pub fn new(profile: &'profile WidthProfile) -> Result<Self> {
+    pub fn new(profile: impl Into<LayoutWidth<'profile>>) -> Result<Self> {
+        let profile = profile.into();
         profile.validate()?;
         Ok(Self { profile })
     }
@@ -317,7 +320,7 @@ impl<'profile> TranscriptRenderer<'profile> {
             id,
             text: BufferText::from_rows(
                 self.profile
-                    .wrap_plain(source, indent.min(self.profile.columns - 1))?,
+                    .wrap_plain(source, indent.min(self.profile.columns() - 1))?,
             )?,
             metadata: BlockMetadata::default(),
         };
@@ -535,7 +538,7 @@ impl<'profile> TranscriptRenderer<'profile> {
 }
 
 fn tool_output_rows(
-    profile: &WidthProfile,
+    profile: LayoutWidth<'_>,
     output: &ToolOutputPreview<'_>,
     expanded: bool,
 ) -> Result<Vec<String>> {
@@ -553,11 +556,9 @@ fn tool_output_rows(
 }
 
 /// Wraps body content before adding its marker so long tokens cannot strand the marker.
-fn tool_body_rows(profile: &WidthProfile, text: &str, branch: bool) -> Result<Vec<String>> {
-    let mut content_profile = profile.clone();
-    let margin = 3.min(content_profile.columns - 1);
-    content_profile.columns -= margin;
-    Ok(content_profile
+fn tool_body_rows(profile: LayoutWidth<'_>, text: &str, branch: bool) -> Result<Vec<String>> {
+    let margin = 3.min(profile.columns() - 1);
+    Ok(profile.inset(margin)
         .wrap_plain(text, 0)?
         .into_iter()
         .enumerate()
@@ -602,7 +603,7 @@ pub(super) fn tool_display_title(kind: &str, title: &str, shell: Option<&str>) -
 /// denied one, names its tool where the duration column shows `—`; without the name the column
 /// read as an empty gap before the dash.
 fn tool_heading(
-    profile: &WidthProfile,
+    profile: LayoutWidth<'_>,
     kind: &str,
     title: &str,
     elapsed_ms: Option<u64>,
@@ -617,7 +618,7 @@ fn tool_heading(
     } else {
         format!("• {duration} {normalized}")
     };
-    if profile.cells(&full, 0)? <= profile.columns {
+    if profile.cells(&full, 0)? <= profile.columns() {
         return Ok(full);
     }
     let mut prefix = String::new();
@@ -654,7 +655,7 @@ fn tool_heading(
         }
         let suffix: String = closing.iter().rev().collect();
         let candidate = format!("{prefix}…{}{suffix}", if quoted { "\"" } else { "" });
-        if profile.cells(&candidate, 0)? > profile.columns {
+        if profile.cells(&candidate, 0)? > profile.columns() {
             break;
         }
         best = candidate;
@@ -662,7 +663,7 @@ fn tool_heading(
     Ok(best)
 }
 
-fn tool_source_rows(profile: &WidthProfile, kind: &str, title: &str) -> Result<Vec<String>> {
+fn tool_source_rows(profile: LayoutWidth<'_>, kind: &str, title: &str) -> Result<Vec<String>> {
     if kind == "tool_call" && title.contains('(') {
         return tool_body_rows(profile, &format!("Call: {title}"), true);
     }

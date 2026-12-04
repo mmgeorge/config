@@ -143,8 +143,8 @@ pub(super) async fn respond_status(
             .as_str()
             .context("command identity is required")?,
     )?;
-    let result = match controller.exchange_owner.command_status(id.clone()).await? {
-        None => controller.coordinator.status(id.as_str())?,
+    let response = match controller.exchange_owner.command_status(id.clone()).await? {
+        None => controller.coordinator.status_response(id.as_str(), request.id)?,
         Some(record) => {
             let mut status =
                 json!({"id":id,"sequence":record.sequence,"revision":record.state.revision()});
@@ -176,11 +176,10 @@ pub(super) async fn respond_status(
                     }
                 }
             }
-            status
+            Response::success(request.id, status)?
         }
     };
-    sink.send_control_response(Response::success(request.id, result)?)
-        .await?;
+    sink.send_control_response(response).await?;
     Ok(())
 }
 

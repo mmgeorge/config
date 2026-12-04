@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
@@ -94,7 +95,7 @@ pub struct TestFailure {
 }
 
 /// Publish progress derived only from accepted events.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TestProgress {
     pub phase: Option<TestPhase>,
     /// Latest detail for the current phase, cleared when the phase changes.
@@ -103,7 +104,7 @@ pub struct TestProgress {
     pub total: Option<usize>,
     pub finished: usize,
     pub failed: usize,
-    pub running: Vec<TestItemId>,
+    pub running: Arc<[TestItemId]>,
 }
 
 /// Retain one planned case even when it never receives a terminal event.
@@ -170,20 +171,19 @@ pub struct TestEventSink {
     output_directory: PathBuf,
     cases: BTreeMap<TestItemId, CaseResult>,
     items: BTreeMap<TestItemId, TestItem>,
-    started: BTreeSet<TestItemId>,
+    running: BTreeSet<TestItemId>,
     planned: bool,
     complete: bool,
     unsupported: bool,
     record_count: usize,
     widened: Option<String>,
-    phase: Option<TestPhase>,
-    phase_message: Option<String>,
+    progress: Arc<TestProgress>,
     error: Option<String>,
     protocol_error: Option<String>,
     retained_bytes: usize,
     case_bytes: BTreeMap<TestItemId, usize>,
     output_truncated_bytes: u64,
-    progress_sender: Option<tokio::sync::watch::Sender<TestProgress>>,
+    progress_sender: Option<tokio::sync::watch::Sender<Arc<TestProgress>>>,
 }
 
 impl TestEventSink {
@@ -198,14 +198,13 @@ impl TestEventSink {
             output_directory: output_directory.to_owned(),
             cases: BTreeMap::new(),
             items: BTreeMap::new(),
-            started: BTreeSet::new(),
+            running: BTreeSet::new(),
             planned: false,
             complete: false,
             unsupported: false,
             record_count: 0,
             widened: None,
-            phase: None,
-            phase_message: None,
+            progress: Arc::default(),
             error: None,
             protocol_error: None,
             retained_bytes: 0,
@@ -222,13 +221,14 @@ impl TestEventSink {
             self.protocol_error.get_or_insert_with(|| error.to_string());
         }
         if let Some(sender) = &self.progress_sender {
+            // Output-only records still renew inactivity without replacing the progress snapshot.
             sender.send_replace(self.progress());
         }
         result
     }
 
     /// Subscribe to accepted progress without sharing mutable event state.
-    pub fn progress_subscribe(&mut self) -> tokio::sync::watch::Receiver<TestProgress> {
+    pub fn progress_subscribe(&mut self) -> tokio::sync::watch::Receiver<Arc<TestProgress>> {
         let (sender, receiver) = tokio::sync::watch::channel(self.progress());
         self.progress_sender = Some(sender);
         receiver
@@ -269,32 +269,8 @@ impl TestEventSink {
     }
 
     /// Get live counts without inferring a plan from observed case output.
-    pub fn progress(&self) -> TestProgress {
-        TestProgress {
-            phase: self.phase,
-            message: self.phase_message.clone(),
-            total: self.planned.then_some(self.cases.len()),
-            finished: self
-                .cases
-                .values()
-                .filter(|case| case.status.is_some())
-                .count(),
-            failed: self
-                .cases
-                .values()
-                .filter(|case| case.status.is_some_and(CaseStatus::is_failure))
-                .count(),
-            running: self
-                .started
-                .iter()
-                .filter(|id| {
-                    self.cases
-                        .get(*id)
-                        .is_some_and(|case| case.status.is_none())
-                })
-                .cloned()
-                .collect(),
-        }
+    pub fn progress(&self) -> Arc<TestProgress> {
+        Arc::clone(&self.progress)
     }
 
     /// Reconcile completion, requested coverage, and process exit while retaining partial results.
@@ -360,8 +336,11 @@ impl TestEventSink {
         match event {
             TestEvent::Unknown => Ok(()),
             TestEvent::Phase { name, message } => {
-                self.phase = Some(name);
-                self.phase_message = message;
+                if self.progress.phase != Some(name) || self.progress.message != message {
+                    let progress = Arc::make_mut(&mut self.progress);
+                    progress.phase = Some(name);
+                    progress.message = message;
+                }
                 Ok(())
             }
             TestEvent::Plan {
@@ -371,11 +350,12 @@ impl TestEventSink {
             } => self.plan_accept(cases, widened, items),
             TestEvent::Started { id } => {
                 self.case_get(&id)?;
-                if self.cases[&id].status.is_some() || !self.started.insert(id) {
+                if self.cases[&id].status.is_some() || !self.running.insert(id) {
                     return Err(AdapterError::Protocol(
                         "duplicate or late case start".into(),
                     ));
                 }
+                Arc::make_mut(&mut self.progress).running = self.running.iter().cloned().collect();
                 Ok(())
             }
             TestEvent::Output { id, text } => self.output_accept(id, text),
@@ -412,6 +392,12 @@ impl TestEventSink {
                 case.status = Some(status);
                 case.duration_ms = duration_ms;
                 case.failures = failures;
+                let progress = Arc::make_mut(&mut self.progress);
+                progress.finished += 1;
+                progress.failed += usize::from(status.is_failure());
+                if self.running.remove(&id) {
+                    progress.running = self.running.iter().cloned().collect();
+                }
                 Ok(())
             }
             TestEvent::Error { message } => {
@@ -420,8 +406,7 @@ impl TestEventSink {
             }
             TestEvent::Complete => {
                 if (!self.planned && self.error.is_none())
-                    || (self.error.is_none()
-                        && self.cases.values().any(|case| case.status.is_none()))
+                    || (self.error.is_none() && self.progress.finished != self.cases.len())
                 {
                     return Err(AdapterError::Protocol(
                         "completion before plan or terminal case results".into(),
@@ -487,6 +472,7 @@ impl TestEventSink {
         self.items = items;
         self.widened = widened;
         self.planned = true;
+        Arc::make_mut(&mut self.progress).total = Some(self.cases.len());
         Ok(())
     }
 
@@ -638,6 +624,39 @@ mod tests {
         let result = finish(sink);
         assert!(result.not_found.is_empty());
         assert_eq!(result.state(), CheckState::Passed);
+    }
+
+    #[test]
+    fn test_progress_reuses_unchanged_views_and_updates_only_addressed_cases() {
+        let mut sink = sink();
+        let mut progress = sink.progress_subscribe();
+        events(
+            &mut sink,
+            &[
+                r#"{"event":"plan","cases":["z","a","b"]}"#,
+                r#"{"event":"started","id":"z"}"#,
+                r#"{"event":"started","id":"a"}"#,
+            ],
+        );
+        let running = Arc::clone(&progress.borrow_and_update());
+        assert_eq!(
+            running.running.iter().map(TestItemId::as_str).collect::<Vec<_>>(),
+            ["a", "z"],
+        );
+        sink.accept_line(r#"{"event":"output","id":"a","text":""}"#).unwrap();
+        assert!(progress.has_changed().unwrap(), "output renews the watchdog");
+        assert!(Arc::ptr_eq(&running, &progress.borrow_and_update()));
+
+        sink.accept_line(r#"{"event":"finished","id":"b","status":"failed"}"#).unwrap();
+        let finished = sink.progress();
+        assert_eq!((finished.finished, finished.failed), (1, 1));
+        assert!(Arc::ptr_eq(&finished.running, &running.running));
+        sink.accept_line(r#"{"event":"finished","id":"z","status":"skipped"}"#).unwrap();
+        let finished = sink.progress();
+        assert_eq!((finished.finished, finished.failed), (2, 1));
+        assert_eq!(finished.running[0].as_str(), "a");
+        assert_eq!(finished.running.len(), 1);
+        assert_eq!((running.finished, running.failed), (0, 0));
     }
 
     #[test]

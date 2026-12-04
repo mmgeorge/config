@@ -135,7 +135,7 @@ struct AcpMessage {
 impl AcpMessage {
     fn complete(self, outcome: MessageOutcome) -> AdapterActivity {
         let completion = MessageCompletion {
-            text: self.text,
+            text: self.text.into(),
             outcome,
         };
         let completion = if self.role == Some(AcpMessageRole::Reasoning) {
@@ -683,7 +683,7 @@ impl AcpSessionState {
                     })
                 } else {
                     ItemStart::AgentMessage(AgentMessageStart {
-                        text: text.into(),
+                        text: text.to_owned().into(),
                         classification: message_classification(role),
                     })
                 };
@@ -847,33 +847,29 @@ impl AcpSessionState {
         for (index, text) in split.following.into_iter().enumerate() {
             let item_id = ItemId::new(uuid::Uuid::new_v4().to_string())
                 .map_err(|_| provider_failure(ProviderFailureKind::Protocol))?;
-            let role = Some(AcpMessageRole::Response);
-            self.emit(AdapterActivity::Item {
-                thread_id: address.thread_id.clone(),
-                turn_id: address.turn_id.clone(),
-                item_id: item_id.clone(),
-                event: ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                    text: text.clone(),
-                    classification: message_classification(role),
+            let text = Arc::new(text);
+            self.emit(item_activity(
+                address,
+                &item_id,
+                ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
+                    text: Arc::clone(&text),
+                    classification: MessageClassification::Known(AgentMessageRole::Response),
                 })),
-            })
+            ))
             .await?;
             let outcome = if index + 1 == following_count && !split.last_completed {
                 MessageOutcome::Interrupted
             } else {
                 MessageOutcome::Completed
             };
-            self.emit(
-                AcpMessage {
-                    address: address.clone(),
-                    item_id,
-                    native_message_id: None,
-                    role,
+            self.emit(item_activity(
+                address,
+                &item_id,
+                ItemEvent::Completed(ItemCompletion::AgentMessage(MessageCompletion {
                     text,
-                    closed: true,
-                }
-                .complete(outcome),
-            )
+                    outcome,
+                })),
+            ))
             .await?;
         }
         Ok(())
@@ -901,7 +897,7 @@ impl AcpSessionState {
                 .cloned()
                 .ok_or_else(|| provider_failure(ProviderFailureKind::Protocol))?;
             let (initial_kind, descriptor) = normalize_descriptor(&snapshot, &self.workspace);
-            let (item_id, kind, admitted) = self.admit_tool(&key, initial_kind).await?;
+            let (item_id, kind, admitted) = self.admit_tool(&key, Some(initial_kind)).await?;
             if admitted {
                 let start = match kind {
                     ToolKind::Command => ItemStart::CommandExecution(descriptor.clone()),
@@ -961,17 +957,18 @@ impl AcpSessionState {
         {
             return Ok(json!({"outcome":{"outcome":"cancelled"}}));
         }
-        let active = self.active.read().await.clone();
+        let child = child_authority.is_some();
         let (parent_scope, permissions, revocation, callback_work, generation) =
-            if let Some(child) = &child_authority {
+            if let Some(child) = child_authority {
                 (
-                    child.parent_scope.clone(),
-                    Some(child.permissions.clone()),
-                    child.revocation.clone(),
-                    child.callback_work.clone(),
-                    child.generation.clone(),
+                    child.parent_scope,
+                    Some(child.permissions),
+                    child.revocation,
+                    child.callback_work,
+                    child.generation,
                 )
             } else {
+                let active = self.active.read().await;
                 let active = active
                     .as_ref()
                     .context("ACP permission request has no active root turn")?;
@@ -1011,7 +1008,6 @@ impl AcpSessionState {
                     .await
                     .context("ACP permission request has no active session owner")?,
             };
-            let child = child_authority.is_some();
             if !child {
                 self.observe_native_start(super::children::timestamp())
                     .await?;
@@ -1141,7 +1137,7 @@ impl AcpSessionState {
             result = authorizing => result,
         };
         // The child can finish while this request waits for its original callback authority.
-        if child_authority.is_some()
+        if child
             && self
                 .children
                 .lock()
@@ -1642,7 +1638,18 @@ impl AcpSessionState {
         {
             return Ok(());
         }
-        let snapshot = snapshot.clone();
+        let descriptor = (invocation_started || patch.descriptor_changed || completing)
+            .then(|| normalize_descriptor(snapshot, &self.workspace));
+        let mut output = if patch.output_changed || completing {
+            tool_output(snapshot)?
+        } else {
+            None
+        };
+        let mut changes = if patch.changes_changed || completing {
+            file_changes(snapshot)
+        } else {
+            ProviderChangeSet::default()
+        };
         drop(tool_map);
         {
             let mut owners = self.tool_owner.lock().await;
@@ -1659,22 +1666,35 @@ impl AcpSessionState {
             self.classify_messages(&turn, AcpMessageRole::Commentary)
                 .await?;
         }
-        let (initial_kind, descriptor) = normalize_descriptor(&snapshot, &self.workspace);
+        let initial_kind = descriptor.as_ref().map(|(kind, _)| *kind);
         let (item_id, kind, admitted) = self.admit_tool(&key, initial_kind).await?;
+        let mut descriptor = descriptor.map(|(_, descriptor)| descriptor);
         if admitted {
+            let initial = if completing {
+                descriptor.clone()
+            } else {
+                descriptor.take()
+            }
+            .expect("initial observation prepared a descriptor");
             let start = match kind {
-                ToolKind::Command => ItemStart::CommandExecution(descriptor.clone()),
-                ToolKind::FileChange => ItemStart::FileChange(descriptor.clone()),
-                ToolKind::ToolCall => ItemStart::ToolCall(descriptor.clone()),
+                ToolKind::Command => ItemStart::CommandExecution(initial),
+                ToolKind::FileChange => ItemStart::FileChange(initial),
+                ToolKind::ToolCall => ItemStart::ToolCall(initial),
             };
             self.emit(item_activity(&turn, &item_id, ItemEvent::Started(start)))
                 .await?;
         } else if patch.descriptor_changed {
+            let updated = if completing {
+                descriptor.clone()
+            } else {
+                descriptor.take()
+            }
+            .expect("descriptor patch prepared a descriptor");
             self.emit(item_activity(
                 &turn,
                 &item_id,
                 ItemEvent::Tool {
-                    event: ToolItemEvent::DescriptorUpdated(descriptor.clone()),
+                    event: ToolItemEvent::DescriptorUpdated(updated),
                 },
             ))
             .await?;
@@ -1694,37 +1714,37 @@ impl AcpSessionState {
         if starts_execution || matches!(status, ToolStatus::Succeeded | ToolStatus::Failed) {
             self.output.lock().await.evidence.tool_called = true;
         }
-        let output = if patch.output_changed || completing {
-            tool_output(&snapshot)?
-        } else {
-            None
-        };
         if patch.output_changed && patch.previous_output != output {
+            let replacement = if completing {
+                output.clone()
+            } else {
+                output.take()
+            };
             self.emit(item_activity(
                 &turn,
                 &item_id,
                 ItemEvent::Tool {
                     event: ToolItemEvent::Output(TextUpdate::Replace(
-                        output.clone().unwrap_or_default(),
+                        replacement.unwrap_or_default(),
                     )),
                 },
             ))
             .await?;
         }
-        let changes = if patch.changes_changed || completing {
-            file_changes(&snapshot)
-        } else {
-            ProviderChangeSet::default()
-        };
         if status == ToolStatus::Succeeded && !changes.is_empty() {
             self.output.lock().await.evidence.workspace_changed = true;
         }
         if patch.changes_changed && (patch.had_diff || !changes.is_empty()) {
+            let replacement = if completing {
+                changes.clone()
+            } else {
+                std::mem::take(&mut changes)
+            };
             self.emit(item_activity(
                 &turn,
                 &item_id,
                 ItemEvent::Tool {
-                    event: ToolItemEvent::Changes(changes.clone()),
+                    event: ToolItemEvent::Changes(replacement),
                 },
             ))
             .await?;
@@ -1735,7 +1755,7 @@ impl AcpSessionState {
         {
             let completion = ToolCompletion {
                 outcome,
-                descriptor: Some(descriptor),
+                descriptor,
                 output,
                 changes,
             };
@@ -1758,12 +1778,13 @@ impl AcpSessionState {
     async fn admit_tool(
         &self,
         key: &(String, String),
-        initial_kind: ToolKind,
+        initial_kind: Option<ToolKind>,
     ) -> Result<(ItemId, ToolKind, bool), ProviderError> {
         let mut items = self.admitted_tool.lock().await;
         if let Some(item) = items.get(key) {
             return Ok((item.item_id.clone(), item.kind, false));
         }
+        let initial_kind = initial_kind.ok_or_else(|| provider_failure(ProviderFailureKind::Protocol))?;
         let item_id = ItemId::new(uuid::Uuid::new_v4().to_string())
             .map_err(|_| provider_failure(ProviderFailureKind::Protocol))?;
         items.insert(
@@ -1820,7 +1841,7 @@ fn tool_output(update: &Value) -> Result<Option<String>> {
 
 fn file_changes(update: &Value) -> ProviderChangeSet {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
-    let file = update["content"]
+    let file: Vec<_> = update["content"]
         .as_array()
         .into_iter()
         .flatten()
@@ -1864,7 +1885,7 @@ fn file_changes(update: &Value) -> ProviderChangeSet {
             })
         })
         .collect();
-    ProviderChangeSet { file }
+    ProviderChangeSet::from(file)
 }
 
 /// Normalize optional compaction evidence without exposing native error text.

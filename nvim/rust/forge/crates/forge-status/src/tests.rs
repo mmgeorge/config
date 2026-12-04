@@ -1226,6 +1226,15 @@ async fn linked_status_diff_controls_publish_matching_bodies_and_protocol_fixtur
             .diff_view
             .is_some_and(|options| options.presentation == DiffPresentation::Semantic)
     }));
+    for update in &semantic {
+        let snapshot = service.snapshot(&update.document).await.unwrap();
+        assert_eq!(update.delta.next, snapshot.revision);
+        assert_eq!(update.delta.next, update.delta.base.next().unwrap());
+        assert!(update.delta.file.is_empty());
+        assert!(update.delta.section_edit.is_empty());
+        assert!(update.delta.head.is_none());
+        assert!(update.delta.context.is_none());
+    }
     let current = service.snapshot(&initial.document).await.unwrap();
     let selected = file(&current, "sample.rs", None);
     let loaded = body(&service, &current, selected).await;

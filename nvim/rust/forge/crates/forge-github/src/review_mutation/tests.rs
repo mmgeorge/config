@@ -222,6 +222,26 @@ fn setup(wrong_actor: bool, uncertain: bool) -> (tempfile::TempDir, GithubServic
 }
 
 #[tokio::test]
+async fn preflight_rejection_returns_durable_capture_without_dispatch() -> Result<()> {
+    let (_directory, service, remote) = setup(true, false);
+    let request = request();
+    let resource = request.resource.clone();
+    let result = service.review_mutation(remote.clone(), request).await?;
+    assert!(matches!(
+        result.state,
+        RecoveryPhase::Rejected { ref diagnostic }
+            if diagnostic == "authenticated actor changed after mutation capture"
+    ));
+    assert_eq!(remote.calls.load(Ordering::SeqCst), 0);
+    let saved = remote
+        .store
+        .inspect(&resource)?
+        .context("saved preflight rejection")?;
+    assert_eq!(serde_json::to_value(saved)?, serde_json::to_value(result)?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn durable_dispatch_precedes_one_attempt_and_confirmation_requires_exact_ack() {
     let (_directory, service, remote) = setup(false, false);
     let result = service

@@ -337,7 +337,7 @@ pub(super) fn project(
                 .filter_map(|anchor| {
                     anchor
                         .columns
-                        .map(|[start, end]| ((*anchor).clone(), start as usize, end as usize))
+                        .map(|[start, end]| (anchor, start as usize, end as usize))
                 })
                 .collect::<Vec<_>>();
             if matches!(
@@ -349,12 +349,12 @@ pub(super) fn project(
                 .iter()
                 .any(|decoration| decoration.capture.ends_with(".algorithm"))
             {
-                let text = row.text.row(0).unwrap_or_default().to_owned();
+                let text = row.text.row(0).unwrap_or_default();
                 if entry_span.is_empty() {
                     super::review_projection::append_semantic_style(
                         &mut row.metadata,
                         &anchor.target,
-                        &text,
+                        text,
                     );
                     restyle_narrative_reference(
                         &mut row.metadata,
@@ -366,7 +366,7 @@ pub(super) fn project(
                         super::review_projection::append_semantic_span(
                             &mut row.metadata,
                             &entry.target,
-                            &text,
+                            text,
                             *start..*end,
                         );
                         restyle_narrative_reference(
@@ -377,18 +377,18 @@ pub(super) fn project(
                     }
                 }
             }
-            for (entry, start, end) in &entry_span {
+            for (entry, start, end) in entry_span {
                 let id = TargetId(format!("plan:declaration:{}:{start}", row.id.0));
                 row.metadata.target.push(TargetRange {
                     id: id.clone(),
                     range: TextRange {
                         start: TextPosition {
                             row: 0,
-                            column: *start,
+                            column: start,
                         },
                         end: TextPosition {
                             row: 0,
-                            column: *end,
+                            column: end,
                         },
                     },
                 });
@@ -1152,9 +1152,11 @@ fn rows(
                     } else {
                         RowChange::Modified
                     };
-                    let paired = paired_signature_row(&old, &display)
-                        .context("signature pair lacks coordinates")?;
-                    presenter.row(id, &paired, &hunk.group, change)?
+                    display = std::borrow::Cow::Owned(
+                        paired_signature_row(&old, display)
+                            .context("signature pair lacks coordinates")?,
+                    );
+                    presenter.row(id, &display, &hunk.group, change)?
                 } else if let Some(change_line) = change_line {
                     let change = match (row.kind(), change_line.kind) {
                         (RowKind::Removed, _) | (_, AlgorithmDiffLineKind::Removed) => {
@@ -1611,34 +1613,48 @@ fn inspection_row<'row>(
     source: &super::calls::CallPresentation,
     line: usize,
 ) -> std::borrow::Cow<'row, DisplayRow> {
-    let mut display = std::borrow::Cow::Borrowed(row);
-    if let Some(body) = source.body.get(&line) {
-        let display = display.to_mut();
-        display.text.clone_from(&body.declaration);
-        display.emphasis.clear();
-    } else if !row.emphasis.is_empty() && source.behavior_row.contains_key(&line) {
-        display.to_mut().emphasis.clear();
+    let body = source.body.get(&line);
+    if body.is_none() && (row.emphasis.is_empty() || !source.behavior_row.contains_key(&line)) {
+        return std::borrow::Cow::Borrowed(row);
     }
-    display
+    std::borrow::Cow::Owned(DisplayRow {
+        group_index: row.group_index,
+        text: body.map_or(&row.text, |body| &body.declaration).clone(),
+        source: row.source,
+        raw_id: row.raw_id,
+        emphasis: Vec::new(),
+        emphasis_fallback: row.emphasis_fallback,
+    })
 }
 
 /// Paint the proposed signature with both gutters and its own changed byte ranges.
-fn paired_signature_row(baseline: &DisplayRow, proposed: &DisplayRow) -> Option<DisplayRow> {
+fn paired_signature_row(
+    baseline: &DisplayRow,
+    proposed: std::borrow::Cow<'_, DisplayRow>,
+) -> Option<DisplayRow> {
     let old_line = baseline.old_coordinate()?.line;
     let new_line = proposed.new_coordinate()?.line;
-    let mut row = proposed.clone();
-    row.source = DisplaySource::Diff(RowCoordinates::Context { old_line, new_line });
-    match compare_replacement(Default::default(), &[&baseline.text], &[&proposed.text]) {
-        IntralineResult::Emphasis(lines) => {
-            row.emphasis = lines.into_iter().flat_map(|line| line.new).collect();
-            row.emphasis_fallback = None;
-        }
-        IntralineResult::LineStyle(reason) => {
-            row.emphasis.clear();
-            row.emphasis_fallback = Some(reason);
-        }
-    }
-    Some(row)
+    let (emphasis, emphasis_fallback) =
+        match compare_replacement(Default::default(), &[&baseline.text], &[&proposed.text]) {
+            IntralineResult::Emphasis(lines) => {
+                (lines.into_iter().flat_map(|line| line.new).collect(), None)
+            }
+            IntralineResult::LineStyle(reason) => (Vec::new(), Some(reason)),
+        };
+    let group_index = proposed.group_index;
+    let raw_id = proposed.raw_id;
+    let text = match proposed {
+        std::borrow::Cow::Borrowed(row) => row.text.clone(),
+        std::borrow::Cow::Owned(row) => row.text,
+    };
+    Some(DisplayRow {
+        group_index,
+        text,
+        source: DisplaySource::Diff(RowCoordinates::Context { old_line, new_line }),
+        raw_id,
+        emphasis,
+        emphasis_fallback,
+    })
 }
 
 /// Append Harness's automated-check summary after the test inventory.

@@ -263,7 +263,7 @@ pub(crate) enum StreamDelta {
 impl<'de> Deserialize<'de> for StreamEvent {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error;
-        let value = Value::deserialize(deserializer)?;
+        let mut value = Value::deserialize(deserializer)?;
         let kind = value
             .get("type")
             .and_then(Value::as_str)
@@ -296,16 +296,17 @@ impl<'de> Deserialize<'de> for StreamEvent {
                     .to_owned(),
             },
             "content_block_delta" => {
-                let delta = &value["delta"];
+                let index = index()?;
+                let mut delta = value.get_mut("delta").map(Value::take).unwrap_or_default();
+                let text = |delta: &mut Value, field| match delta.get_mut(field).map(Value::take) {
+                    Some(Value::String(text)) => text,
+                    _ => String::new(),
+                };
                 Self::ContentBlockDelta {
-                    index: index()?,
-                    delta: match delta["type"].as_str() {
-                        Some("text_delta") => {
-                            StreamDelta::Text(delta["text"].as_str().unwrap_or_default().into())
-                        }
-                        Some("thinking_delta") => StreamDelta::Thinking(
-                            delta["thinking"].as_str().unwrap_or_default().into(),
-                        ),
+                    index,
+                    delta: match delta.get("type").and_then(Value::as_str) {
+                        Some("text_delta") => StreamDelta::Text(text(&mut delta, "text")),
+                        Some("thinking_delta") => StreamDelta::Thinking(text(&mut delta, "thinking")),
                         _ => StreamDelta::Other,
                     },
                 }

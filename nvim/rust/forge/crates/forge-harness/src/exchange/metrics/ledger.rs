@@ -405,13 +405,10 @@ impl AccountingIndex {
                     calls.insert(old, None);
                 }
             }
-            if let Some(call) = calls
-                .entry(key.clone())
-                .or_insert_with(|| self.calls.get(&key).cloned())
-            {
-                call.merge(&sample.report, slot)?;
-            } else {
-                calls.insert(key, Some(Call::new(&sample.report, slot)));
+            let call = calls.entry(key).or_insert_with_key(|key| self.calls.get(key).cloned());
+            match call {
+                Some(call) => call.merge(&sample.report, slot)?,
+                None => *call = Some(Call::new(&sample.report, slot)),
             }
         }
 

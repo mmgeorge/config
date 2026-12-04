@@ -1096,7 +1096,8 @@ impl CopilotSession {
         trace: &super::input::DeliveryTrace,
     ) -> Result<String, ProviderError> {
         self.ensure_healthy()?;
-        let message = super::input::message(input).with_mode(DeliveryMode::Immediate);
+        let message = super::input::message(input.prompt, input.attachments.iter())
+            .with_mode(DeliveryMode::Immediate);
         if let Some(receipt) = &receipt {
             let (cursor, anchor) = self.delivery_boundary().await?;
             self.ensure_healthy()?;

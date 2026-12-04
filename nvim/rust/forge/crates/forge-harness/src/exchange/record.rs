@@ -128,9 +128,12 @@ enum InputAppend {
 }
 
 /// A validated input and its placement in the exchange's current source order.
-pub(crate) struct PreparedInput {
-    prompt: ExchangeInput,
-    placement: Option<InputPlacement>,
+pub(crate) struct PreparedInput(PreparedInputRecord);
+
+#[allow(clippy::large_enum_variant, reason = "new inputs move directly into source order")]
+enum PreparedInputRecord {
+    New { prompt: ExchangeInput, placement: InputPlacement },
+    Existing(SourceHandle),
 }
 
 /// Describe which presentation owners an accepted input can change.
@@ -273,8 +276,11 @@ impl CommittedInputPlacement {
 
 impl PreparedInput {
     /// Borrow the canonical input for its durable commit.
-    pub(crate) fn prompt(&self) -> &ExchangeInput {
-        &self.prompt
+    pub(crate) fn prompt<'input>(&'input self, exchange: &'input Exchange) -> &'input ExchangeInput {
+        match &self.0 {
+            PreparedInputRecord::New { prompt, .. } => prompt,
+            PreparedInputRecord::Existing(handle) => exchange.input_at(*handle),
+        }
     }
 }
 
@@ -871,6 +877,22 @@ pub struct Exchange {
     pub(crate) follow_up_anchors: std::collections::BTreeMap<String, i64>,
 }
 
+impl Exchange {
+    /// Compare the visible records of two projections, excluding runtime state.
+    pub(crate) fn projected_json_eq(&self, next: &Self) -> Result<bool, serde_json::Error> {
+        if self.state() != next.state()
+            || self.node_list.len() != next.node_list.len()
+            || self.turn.len() != next.turn.len()
+            || self.created_at_ms != next.created_at_ms
+            || self.checkpoint_before != next.checkpoint_before
+            || self.checkpoint_after != next.checkpoint_after
+        {
+            return Ok(false);
+        }
+        crate::codec::json_eq(self, next)
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(remote = "Exchange")]
 struct ExchangeRecord {
@@ -1051,6 +1073,15 @@ impl Exchange {
             }
         }
         Ok(exchange)
+    }
+
+    /// Borrow the normalized exchange header for storage with independently addressed turns.
+    pub(crate) fn history_header(&self) -> impl Serialize + '_ {
+        #[derive(Serialize)]
+        #[serde(transparent)]
+        struct HistoryHeader<'a>(#[serde(with = "ExchangeRecord")] &'a Exchange);
+
+        HistoryHeader(self)
     }
 
     /// Borrow the durable exchange metadata and references to separately stored items.
@@ -3524,7 +3555,7 @@ impl Exchange {
         intent: InputIntent,
         text: String,
         now_ms: i64,
-    ) -> anyhow::Result<ExchangeInput> {
+    ) -> anyhow::Result<&ExchangeInput> {
         self.record_input(InputAppend::User, None, None, intent, text, None, now_ms)
     }
 
@@ -3578,7 +3609,7 @@ impl Exchange {
             text,
             None,
             now_ms,
-        )
+        ).cloned()
     }
 
     /// Restore an accepted user steer whose transcript append did not survive owner shutdown.
@@ -3590,7 +3621,7 @@ impl Exchange {
         text: String,
         delivery: crate::provider::session_execution::AcceptedInputDelivery,
         now_ms: i64,
-    ) -> anyhow::Result<ExchangeInput> {
+    ) -> anyhow::Result<&ExchangeInput> {
         use crate::provider::session_execution::AcceptedInputDelivery;
         let admission = match delivery {
             AcceptedInputDelivery::Steering => InputAppend::RecoveredSteering(invocation.clone()),
@@ -3631,7 +3662,7 @@ impl Exchange {
             text,
             None,
             now_ms,
-        )
+        ).cloned()
     }
 
     /// Validate an accepted receipt and locate its source placement before persistence.
@@ -3662,7 +3693,10 @@ impl Exchange {
         &'exchange self,
         input: &PreparedInput,
     ) -> Option<AcceptedInputSourceEdit<'exchange>> {
-        input.placement.as_ref().map(|placement| self.input_source_edit(placement))
+        match &input.0 {
+            PreparedInputRecord::New { placement, .. } => Some(self.input_source_edit(placement)),
+            PreparedInputRecord::Existing(_) => None,
+        }
     }
 
     fn input_source_edit(&self, placement: &InputPlacement) -> AcceptedInputSourceEdit<'_> {
@@ -3691,13 +3725,17 @@ impl Exchange {
         )
     }
 
-    /// Apply a prepared input after the owner accepts its persistence result.
-    pub(crate) fn apply_prepared_input(&mut self, input: PreparedInput) -> ExchangeInput {
-        if let Some(placement) = input.placement {
-            let node = ExchangeNode::ExchangeInput { prompt: input.prompt.clone() };
-            self.place_admitted_input(node, placement.anchor, placement.before);
-        }
-        input.prompt
+    /// Install a prepared input after persistence and borrow the retained record.
+    pub(crate) fn apply_prepared_input(&mut self, input: PreparedInput) -> &ExchangeInput {
+        let handle = match input.0 {
+            PreparedInputRecord::New { prompt, placement } => self.place_admitted_input(
+                ExchangeNode::ExchangeInput { prompt },
+                placement.anchor,
+                placement.before,
+            ),
+            PreparedInputRecord::Existing(handle) => handle,
+        };
+        self.input_at(handle)
     }
 
     /// Apply a committed acknowledgement through its verified retained source placement.
@@ -3789,7 +3827,7 @@ impl Exchange {
         text: String,
         question: Option<QuestionInput>,
         now_ms: i64,
-    ) -> anyhow::Result<ExchangeInput> {
+    ) -> anyhow::Result<&ExchangeInput> {
         let prepared = self.prepare_input(admission, id, submission_id, intent, text, question, now_ms)?;
         Ok(self.apply_prepared_input(prepared))
     }
@@ -3819,7 +3857,7 @@ impl Exchange {
             .and_then(|submission| self.content_index.input_by_submission.get(submission)?.first())
             .map(|position| position.handle);
         if let Some(position) = by_id.into_iter().chain(by_submission).min_by_key(|&handle| self.node_list.rank(handle)) {
-            return Ok(PreparedInput { prompt: self.input_at(position).clone(), placement: None });
+            return Ok(PreparedInput(PreparedInputRecord::Existing(position)));
         }
         anyhow::ensure!(
             accepts_input,
@@ -3911,7 +3949,7 @@ impl Exchange {
         let before = dispatched_position.filter(|&dispatch| {
             anchor.is_none_or(|anchor| self.node_list.rank(dispatch) < self.node_list.rank(anchor))
         });
-        Ok(PreparedInput { prompt, placement: Some(InputPlacement { anchor, before }) })
+        Ok(PreparedInput(PreparedInputRecord::New { prompt, placement: InputPlacement { anchor, before } }))
     }
 
     /// Classify one recorded message of a turn as native input or as model output.
@@ -4555,14 +4593,12 @@ mod test {
                     event: ToolItemEvent::ExecutionStarted,
                 },
                 ItemEvent::Tool {
-                    event: ToolItemEvent::Changes(crate::provider::ProviderChangeSet {
-                        file: vec![crate::provider::ProviderFileChange {
-                            path: "owned.rs".into(),
-                            move_path: None,
-                            kind: crate::provider::ProviderChangeKind::Add,
-                            diff: "+owned".into(),
-                        }],
-                    }),
+                    event: ToolItemEvent::Changes(crate::provider::ProviderChangeSet::from(vec![crate::provider::ProviderFileChange {
+                        path: "owned.rs".into(),
+                        move_path: None,
+                        kind: crate::provider::ProviderChangeKind::Add,
+                        diff: "+owned".into(),
+                    }])),
                 },
                 ItemEvent::Completed(ItemCompletion::FileChange(ToolCompletion {
                     outcome: forge_provider_api::ToolOutcome::Succeeded,
@@ -5762,7 +5798,7 @@ mod test {
             },
             ItemEvent::Completed(forge_provider_api::ItemCompletion::UserMessage(
                 forge_provider_api::MessageCompletion {
-                    text: text.into(),
+                    text: text.to_owned().into(),
                     outcome: forge_provider_api::MessageOutcome::Completed,
                 },
             )),

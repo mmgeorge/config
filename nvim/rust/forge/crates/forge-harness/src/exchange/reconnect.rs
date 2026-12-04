@@ -102,11 +102,21 @@ pub(super) fn capture(
     let (records, receipt) = page.into_parts();
     let through = records.last().map(|record| record.sequence());
     let events: Vec<_> = records
-        .iter()
+        .into_iter()
         .map(|record| {
-            serde_json::json!({
-                "sequence": record.sequence(), "event": record.delivery_event(), "delivery": record.state(),
-            })
+            let mut row = serde_json::json!({
+                "sequence": record.sequence(), "delivery": record.state(),
+            });
+            let event = record.into_delivery_event();
+            row["event"] = serde_json::Value::Object(serde_json::Map::from_iter([
+                (
+                    "session_id".into(),
+                    serde_json::Value::String(event.session_id),
+                ),
+                ("event".into(), serde_json::Value::String(event.event)),
+                ("payload".into(), event.payload),
+            ]));
+            row
         })
         .collect();
     let mut response =
@@ -115,12 +125,14 @@ pub(super) fn capture(
     // Include their authoritative queue state before that page can be confirmed.
     response["input"] =
         serde_json::to_value(input).map_err(|error| ReconnectError::Snapshot(error.into()))?;
-    response["owner_publication"] = serde_json::json!({
+    let mut owner_publication = serde_json::json!({
         "receipt_id": uuid::Uuid::new_v4().to_string(),
         "after": cursor, "through": through, "high_water": high_water,
-        "more": through.or(page_start) != high_water, "events": events,
+        "more": through.or(page_start) != high_water,
         "update_step": step, "execution_available": execution_available,
     });
+    owner_publication["events"] = serde_json::Value::Array(events);
+    response["owner_publication"] = owner_publication;
     Ok(ReconnectSnapshot {
         response,
         confirmation: ReconnectConfirmation { lease, receipt },

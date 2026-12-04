@@ -4,7 +4,7 @@ use crate::provider::ScopeOwner;
 use super::SqliteStore;
 use crate::agent::{
     ObservedAgent, ObservedAgentError, ObservedAgentHead, ObservedAgentHistory, ObservedAgentKey,
-    ObservedNativeEvent,
+    ObservedNativeEvent, ObservedPendingFileEdit,
 };
 use crate::provider::events::NativeEventSource;
 use crate::provider::{EventScope, ObservedAgentAssociation, TurnAddress};
@@ -18,6 +18,7 @@ mod exchange;
 mod host;
 mod ledger;
 mod message;
+mod pending;
 mod read;
 mod source;
 mod start;
@@ -141,10 +142,7 @@ pub(crate) enum ObservedAgentContent {
 }
 
 pub(crate) enum ObservedHostHistoryEdit {
-    Pending {
-        previous: [u8; 32],
-        history: Box<ObservedAgentHistory>,
-    },
+    Pending(Vec<ObservedPendingFileEdit>),
     Policy {
         ordinal: usize,
         event: Box<crate::agent::ObservedHostEvent>,
@@ -152,16 +150,28 @@ pub(crate) enum ObservedHostHistoryEdit {
 }
 
 impl ObservedHostHistoryEdit {
-    pub(crate) fn can_project(&self, agent: &ObservedAgent) -> Result<bool, ObservedAgentError> {
+    /// Report a pending change that alters the child's visible file records.
+    pub(crate) fn pending_files_changed(&self) -> bool {
+        matches!(self, Self::Pending(edits) if edits.iter().any(|edit|
+            matches!(edit, ObservedPendingFileEdit::Append(_) | ObservedPendingFileEdit::Commit(_))))
+    }
+
+    /// Check the predecessors of the addressed changes against the retained child.
+    pub(crate) fn can_project(&self, agent: &ObservedAgent) -> bool {
         match self {
-            Self::Pending { previous, .. } => agent.projected_history_matches(*previous),
-            Self::Policy { ordinal, .. } => Ok(agent.host_event_count() == *ordinal),
+            Self::Pending(edits) => edits.iter().all(|edit| edit.can_project(agent)),
+            Self::Policy { ordinal, .. } => agent.host_event_count() == *ordinal,
         }
     }
 
+    /// Apply the accepted history change after its exchange edit projects.
     pub(crate) fn project(self, agent: &mut ObservedAgent) {
         match self {
-            Self::Pending { history, .. } => agent.update_projected_history(*history),
+            Self::Pending(edits) => {
+                for edit in edits {
+                    edit.project(agent);
+                }
+            }
             Self::Policy { event, .. } => agent.project_host_event(*event),
         }
     }
@@ -204,9 +214,6 @@ impl SqliteStore {
             validate_hierarchy(&transaction, &head)?;
         }
         write_head(&transaction, &head, stored.as_deref())?;
-        if stored.is_none() {
-            write_history(&transaction, head.key(), &ObservedAgentHistory::default())?;
-        }
         transaction.commit()?;
         Ok(if structural || availability_changed {
             ObservedAgentCommit::Reconcile
@@ -272,7 +279,6 @@ impl SqliteStore {
         }
         if !existed {
             write_head(&transaction, &head, None)?;
-            write_history(&transaction, head.key(), &ObservedAgentHistory::default())?;
         }
         let change = match accepted {
             ObservedNativeEvent::Thread(event) => {
@@ -296,14 +302,7 @@ impl SqliteStore {
                 if let Some(change) = incremental {
                     Some(change)
                 } else {
-                    let pending = pending_file_changes(&transaction, head.key())?;
-                    let mut history = if pending != 0 {
-                        load_history(&transaction, head.key())?
-                    } else {
-                        ObservedAgentHistory::default()
-                    };
-                    let previous_history =
-                        (pending != 0).then(|| history.fingerprint()).transpose()?;
+                    let pending = pending::load(&transaction, head.key(), Some(&target.address.scope))?;
                     let mut exchange = match &owner {
                         Some(_) => exchange::load(&transaction, head.key(), &target.id)?,
                         None => target.admit(
@@ -317,7 +316,7 @@ impl SqliteStore {
                             event,
                         )?,
                     };
-                    let changed = target.reduce(&mut exchange, &mut history, event, now_ms)?;
+                    let (changed, committed) = target.reduce(&mut exchange, pending, event, now_ms)?;
                     if changed || owner.is_none() {
                         let items = match event {
                             ProviderEvent::Item { item_id, .. } => exchange::Items::One(item_id),
@@ -329,9 +328,11 @@ impl SqliteStore {
                         };
                         exchange::write(&transaction, head.key(), &exchange, items)?;
                     }
-                    let history_changed = pending != history.pending_file_change_count();
-                    if history_changed {
-                        write_history(&transaction, head.key(), &history)?;
+                    let edits = committed.into_iter()
+                        .map(|effect| pending::remove(&transaction, head.key(), effect))
+                        .collect::<Result<Vec<_>>>()?;
+                    if !edits.is_empty() {
+                        pending::advance(&transaction, &mut head)?;
                     }
                     owner.is_some().then(|| {
                         let effect = if changed {
@@ -341,13 +342,9 @@ impl SqliteStore {
                                 exchange_id: exchange.id,
                             }
                         };
-                        if history_changed {
+                        if !edits.is_empty() {
                             ObservedAgentContent::Host {
-                                history: ObservedHostHistoryEdit::Pending {
-                                    previous: previous_history
-                                        .expect("changed pending history had an original value"),
-                                    history: Box::new(history),
-                                },
+                                history: ObservedHostHistoryEdit::Pending(edits),
                                 effect: Box::new(effect),
                             }
                         } else {
@@ -423,23 +420,7 @@ impl SqliteStore {
         if structural {
             validate_hierarchy(&transaction, &head)?;
         }
-        let mut pending = match observation {
-            HostObservation::Policy(_) => None,
-            HostObservation::Files(effect) => {
-                let mut history = if stored.is_some() {
-                    load_history(&transaction, head.key())?
-                } else {
-                    ObservedAgentHistory::default()
-                };
-                let previous = history.fingerprint()?;
-                let mut durable = effect.clone();
-                durable.reservation = None;
-                history.retain_file_change(&durable)?;
-                Some((previous, history))
-            }
-        };
-        let mut change = ObservedAgentContent::Heading;
-        if let Some(invocation) = scope.invocation() {
+        let owner = if let Some(invocation) = scope.invocation() {
             let address = TurnAddress {
                 scope: invocation.clone(),
                 thread_id: invocation.owner().thread_id(),
@@ -447,17 +428,7 @@ impl SqliteStore {
             };
             let id = head.exchange_id(&address.turn_id);
             if let Some(owner) = exchange::owner(&transaction, head.key(), &id, &address)? {
-                change = match observation {
-                    HostObservation::Policy(event) => {
-                        host::policy(&transaction, &owner, &address, scope, event, now_ms)?
-                    }
-                    HostObservation::Files(_) => {
-                        let (_, history) = pending
-                            .as_mut()
-                            .expect("file observation retains pending effects");
-                        host::files(&transaction, &owner, &address, history)?
-                    }
-                };
+                Some((owner, address))
             } else {
                 let occupied: bool = transaction.query_row(
                     "SELECT EXISTS(SELECT 1 FROM observed_exchange_record WHERE id=?1)",
@@ -467,31 +438,46 @@ impl SqliteStore {
                 if occupied {
                     return Err(ObservedAgentError::Ownership.into());
                 }
-            }
-        }
-        write_head(&transaction, &head, stored.as_deref())?;
-        let history = if let Some((previous, history)) = pending {
-            write_history(&transaction, head.key(), &history)?;
-            ObservedHostHistoryEdit::Pending {
-                previous,
-                history: Box::new(history),
+                None
             }
         } else {
-            if stored.is_none() {
-                write_history(&transaction, head.key(), &ObservedAgentHistory::default())?;
+            None
+        };
+        write_head(&transaction, &head, stored.as_deref())?;
+        let (history, change) = match observation {
+            HostObservation::Policy(event) => {
+                let change = if let Some((owner, address)) = &owner {
+                    host::policy(&transaction, owner, address, scope, event, now_ms)?
+                } else {
+                    ObservedAgentContent::Heading
+                };
+                let event = crate::agent::ObservedHostEvent {
+                    scope: scope.clone(),
+                    event: event.clone(),
+                    observed_at_ms: now_ms,
+                };
+                let ordinal = host::append_event(&transaction, head.key(), &event)?;
+                (ObservedHostHistoryEdit::Policy { ordinal, event: Box::new(event) }, change)
             }
-            let HostObservation::Policy(event) = observation else {
-                unreachable!("file observation retains pending effects")
-            };
-            let event = crate::agent::ObservedHostEvent {
-                scope: scope.clone(),
-                event: event.clone(),
-                observed_at_ms: now_ms,
-            };
-            let ordinal = host::append_event(&transaction, head.key(), &event)?;
-            ObservedHostHistoryEdit::Policy {
-                ordinal,
-                event: Box::new(event),
+            HostObservation::Files(effect) => {
+                let previous = pending::predecessor(&transaction, head.key(), effect)?;
+                let admitted = previous.as_ref()
+                    .filter(|retained| retained.native_item_id.is_some())
+                    .unwrap_or(effect);
+                let (edit, change) = if let Some((owner, _)) = &owner
+                    && host::admits_file(&transaction, owner, admitted)?
+                {
+                    let change = host::file(&transaction, owner, admitted)?;
+                    let edit = previous.map(|effect| pending::remove(&transaction, head.key(), effect)).transpose()?;
+                    (edit, change)
+                } else {
+                    let edit = pending::retain(&transaction, head.key(), previous, effect)?;
+                    (edit, ObservedAgentContent::Heading)
+                };
+                if edit.is_some() {
+                    pending::advance(&transaction, &mut head)?;
+                }
+                (ObservedHostHistoryEdit::Pending(edit.into_iter().collect()), change)
             }
         };
         transaction.commit()?;
@@ -523,7 +509,7 @@ impl SqliteStore {
         )?;
         let mut records = select(
             &transaction,
-            "SELECT binding_id,agent_id,session_id,payload FROM observed_agent_record WHERE binding_id=?1 ORDER BY rowid",
+            "SELECT binding_id,agent_id,session_id,payload,pending_file_revision FROM observed_agent_record WHERE binding_id=?1 ORDER BY rowid",
             [binding.as_str()],
         )?;
         for record in &mut records {
@@ -581,7 +567,7 @@ impl SqliteStore {
     pub(crate) fn list_observed_agents(&self, session_id: &str) -> Result<Vec<ObservedAgent>> {
         self.read_snapshot(|| select(
             &self.connection,
-            "SELECT binding_id,agent_id,session_id,payload FROM observed_agent_record WHERE session_id=?1 ORDER BY rowid",
+            "SELECT binding_id,agent_id,session_id,payload,pending_file_revision FROM observed_agent_record WHERE session_id=?1 ORDER BY rowid",
             [session_id],
         ))
     }
@@ -592,7 +578,7 @@ impl SqliteStore {
         session_id: &str,
     ) -> Result<Vec<ObservedAgentHead>> {
         select_heads(&self.connection,
-            "SELECT binding_id,agent_id,session_id,payload FROM observed_agent_record WHERE session_id=?1 ORDER BY rowid",
+            "SELECT binding_id,agent_id,session_id,payload,pending_file_revision FROM observed_agent_record WHERE session_id=?1 ORDER BY rowid",
             [session_id],
         ).map(|rows| rows.into_iter().map(|(head, _)| head).collect())
     }
@@ -672,7 +658,8 @@ fn select(
         .into_iter()
         .map(|(head, _)| {
             let exchanges = exchange::list(connection, head.key())?;
-            let mut history = load_history(connection, head.key())?;
+            let mut history = ObservedAgentHistory::default();
+            history.pending_file_changes = pending::load(connection, head.key(), None)?;
             thread::hydrate(connection, head.key(), &mut history)?;
             for event in host::load_events(connection, head.key(), None)? {
                 history.push_host_event(event);
@@ -695,13 +682,15 @@ fn select_heads(
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
+                read_count::<u64>(row, 4)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter()
-        .map(|(binding, agent, session, payload)| {
-            let record: ObservedAgentHead =
+        .map(|(binding, agent, session, payload, pending_revision)| {
+            let mut record: ObservedAgentHead =
                 super::decode(&payload).context("decode observed native child")?;
+            record.set_pending_file_revision(pending_revision);
             record.validate()?;
             anyhow::ensure!(
                 record.key().binding_id().as_str() == binding
@@ -722,7 +711,7 @@ fn load(
 ) -> Result<Option<ObservedAgent>> {
     let mut records = select(
         connection,
-        "SELECT binding_id,agent_id,session_id,payload FROM observed_agent_record WHERE binding_id=?1 AND agent_id=?2",
+        "SELECT binding_id,agent_id,session_id,payload,pending_file_revision FROM observed_agent_record WHERE binding_id=?1 AND agent_id=?2",
         params![binding.as_str(), agent.as_str()],
     )?;
     Ok(records.pop())
@@ -762,13 +751,10 @@ fn prepare_head(
     } else {
         false
     };
-    if availability_changed && stored.is_some() {
-        let mut retained = load(connection, association.binding_id(), association.agent_id())?
-            .context("observed child disappeared while losing its binding")?;
-        if retained.mark_unavailable() {
-            write(connection, &retained, exchange::Items::Unchanged)?;
-            stored = Some(super::encode(retained.head())?);
-        }
+    if availability_changed && let Some(prior) = stored.as_deref() {
+        exchange::freeze_clocks(connection, head.key(), head.observation_boundary_ms())?;
+        write_head(connection, &head, Some(prior))?;
+        stored = Some(super::encode(&head)?);
     }
     Ok(PreparedHead {
         head,
@@ -791,7 +777,7 @@ fn load_head(
 ) -> Result<Option<(ObservedAgentHead, String)>> {
     let mut records = select_heads(
         connection,
-        "SELECT binding_id,agent_id,session_id,payload FROM observed_agent_record WHERE binding_id=?1 AND agent_id=?2",
+        "SELECT binding_id,agent_id,session_id,payload,pending_file_revision FROM observed_agent_record WHERE binding_id=?1 AND agent_id=?2",
         params![binding.as_str(), agent.as_str()],
     )?;
     Ok(records.pop())
@@ -804,7 +790,7 @@ fn validate_hierarchy(
 ) -> Result<()> {
     let siblings = select_heads(
         transaction,
-        "SELECT binding_id,agent_id,session_id,payload FROM observed_agent_record \
+        "SELECT binding_id,agent_id,session_id,payload,pending_file_revision FROM observed_agent_record \
          WHERE session_id=?1 AND binding_id=?2 AND agent_id<>?3",
         params![
             observed.parent_scope().owner().session_id().as_str(),
@@ -856,44 +842,6 @@ where
     T::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
 }
 
-fn load_history(connection: &Connection, key: &ObservedAgentKey) -> Result<ObservedAgentHistory> {
-    let (pending, payload): (usize, String) = connection.query_row(
-        "SELECT pending_count,payload FROM observed_agent_history WHERE binding_id=?1 AND agent_id=?2",
-        params![key.binding_id().as_str(), key.agent_id().as_str()], |row| Ok((read_count(row, 0)?, row.get(1)?)),
-    ).context("observed child has no retained ancillary history")?;
-    let history: ObservedAgentHistory = super::decode(&payload)?;
-    ensure!(
-        history.pending_file_change_count() == pending,
-        "observed child effects disagree with durable membership"
-    );
-    Ok(history)
-}
-
-fn pending_file_changes(connection: &Connection, key: &ObservedAgentKey) -> Result<usize> {
-    connection
-        .query_row(
-            "SELECT pending_count FROM observed_agent_history WHERE binding_id=?1 AND agent_id=?2",
-            params![key.binding_id().as_str(), key.agent_id().as_str()],
-            |row| read_count(row, 0),
-        )
-        .context("observed child has no retained pending effect count")
-}
-
-fn write_history(
-    connection: &Connection,
-    key: &ObservedAgentKey,
-    history: &ObservedAgentHistory,
-) -> Result<()> {
-    connection.execute(
-        "INSERT INTO observed_agent_history(binding_id,agent_id,pending_count,payload) VALUES(?1,?2,?3,?4)
-         ON CONFLICT(binding_id,agent_id) DO UPDATE SET pending_count=excluded.pending_count,payload=excluded.payload
-         WHERE observed_agent_history.payload<>excluded.payload OR observed_agent_history.pending_count<>excluded.pending_count",
-        params![key.binding_id().as_str(), key.agent_id().as_str(), i64::try_from(history.pending_file_change_count())?,
-            super::encode(&history.pending_history())?],
-    )?;
-    Ok(())
-}
-
 /// Commit structural availability or host history using the same normalized records.
 fn write(
     transaction: &Connection,
@@ -917,7 +865,6 @@ fn write_observed_history(transaction: &Connection, observed: &ObservedAgent) ->
         )
         .optional()?;
     write_head(transaction, observed.head(), previous.as_deref())?;
-    write_history(transaction, key, observed.history())?;
     Ok(())
 }
 
@@ -928,7 +875,7 @@ pub(super) fn recover_observed_agents(
 ) -> Result<()> {
     let mut records = select(
         transaction,
-        "SELECT binding_id,agent_id,session_id,payload FROM observed_agent_record WHERE session_id=?1",
+        "SELECT binding_id,agent_id,session_id,payload,pending_file_revision FROM observed_agent_record WHERE session_id=?1",
         [session_id],
     )?;
     for record in &records {
@@ -989,13 +936,13 @@ mod tests {
         };
         let active = AgentEvent::Lifecycle {
             event: AgentLifecycleEvent::Started {
-                agent: description.clone(),
+                agent: description.clone().into(),
                 state: AgentActiveState::Running,
             },
         };
         let finished = AgentEvent::Lifecycle {
             event: AgentLifecycleEvent::Finished {
-                agent: description,
+                agent: description.into(),
                 outcome: AgentOutcome::Completed,
             },
         };
@@ -1166,7 +1113,7 @@ mod tests {
             item(
                 "message",
                 ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                    text: "prefix".into(),
+                    text: "prefix".to_owned().into(),
                     classification: MessageClassification::Unclassified,
                 })),
             )?,
@@ -1295,6 +1242,15 @@ mod tests {
         )?;
         store.observe_native_agent_file_change(&association, &pending, 5)?;
         store.connection().execute("UPDATE observed_item_chunk SET byte_offset=1 WHERE exchange_id=?1 AND item_id='message'", [&owner_id])?;
+        let pending_payload: String = store.connection().query_row(
+            "SELECT payload FROM observed_pending_file WHERE binding_id=?1 AND agent_id=?2 AND call_id=?3",
+            params![binding.as_str(), association.agent_id().as_str(), pending.call_id.as_str()],
+            |row| row.get(0),
+        )?;
+        store.connection().execute(
+            "UPDATE observed_pending_file SET payload='{}' WHERE binding_id=?1 AND agent_id=?2 AND call_id=?3",
+            params![binding.as_str(), association.agent_id().as_str(), pending.call_id.as_str()],
+        )?;
         assert!(load(store.connection(), &binding, association.agent_id()).is_err());
         let mut applied_file = pending.clone();
         applied_file.call_id = forge_provider_api::control::ToolCallId::new("applied-effect")?;
@@ -1314,6 +1270,10 @@ mod tests {
                 .update_observed_content(&previous, &head, change)?
                 .is_some()
         );
+        store.connection().execute(
+            "UPDATE observed_pending_file SET payload=?4 WHERE binding_id=?1 AND agent_id=?2 AND call_id=?3",
+            params![binding.as_str(), association.agent_id().as_str(), pending.call_id.as_str(), pending_payload],
+        )?;
         let retry = crate::provider::retry::ProviderRetry {
             attempt: 1,
             max_attempts: 2,
@@ -1485,7 +1445,7 @@ mod tests {
                 "message",
                 ItemEvent::Completed(ItemCompletion::AgentMessage(MessageCompletion {
                     outcome: MessageOutcome::Completed,
-                    text: text.into(),
+                    text: text.to_owned().into(),
                 })),
             )
         };
@@ -1596,7 +1556,7 @@ mod tests {
             item(
                 id,
                 ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                    text: text.into(),
+                    text: text.to_owned().into(),
                     classification,
                 })),
             )
@@ -2264,22 +2224,17 @@ mod tests {
         assert!(!closed_approval.exchanges()[0].metrics.awaiting_approval());
         assert_eq!(closed_approval.exchanges()[0].approval_resolution.len(), 1);
         assert_eq!(closed_approval.host_event_count(), 3);
-        let host_history: String = store.connection().query_row(
-            "SELECT payload FROM observed_agent_history WHERE binding_id=?1 AND agent_id=?2",
-            params![binding.as_str(), association.agent_id().as_str()],
+        let pending_file: String = store.connection().query_row(
+            "SELECT payload FROM observed_pending_file WHERE binding_id=?1 AND agent_id=?2 AND call_id=?3",
+            params![binding.as_str(), association.agent_id().as_str(), pending.call_id.as_str()],
             |row| row.get(0),
         )?;
-        assert!(
-            super::super::decode::<serde_json::Value>(&host_history)?
-                .as_object()
-                .is_some_and(
-                    |history| history.len() == 1 && history.contains_key("pending_file_changes")
-                )
-        );
+        assert_eq!(super::super::decode::<crate::tools::lsp::HostFileChange>(&pending_file)?, pending);
         store.connection().execute(
-            "UPDATE observed_agent_history SET payload='{}' WHERE binding_id=?1 AND agent_id=?2",
-            params![binding.as_str(), association.agent_id().as_str()],
+            "UPDATE observed_pending_file SET payload='{}' WHERE binding_id=?1 AND agent_id=?2 AND call_id=?3",
+            params![binding.as_str(), association.agent_id().as_str(), pending.call_id.as_str()],
         )?;
+        assert!(load(store.connection(), &binding, association.agent_id()).is_err());
         let thread_scope = EventScope::Binding {
             thread_id: address.thread_id.clone(),
         };
@@ -2315,11 +2270,12 @@ mod tests {
             assert!(patch.operation.is_empty());
         }
         store.connection().execute(
-            "UPDATE observed_agent_history SET payload=?3 WHERE binding_id=?1 AND agent_id=?2",
+            "UPDATE observed_pending_file SET payload=?3 WHERE binding_id=?1 AND agent_id=?2 AND call_id=?4",
             params![
                 binding.as_str(),
                 association.agent_id().as_str(),
-                host_history
+                pending_file,
+                pending.call_id.as_str()
             ],
         )?;
         let reopened_thread = load(store.connection(), &binding, association.agent_id())?
@@ -2330,6 +2286,20 @@ mod tests {
             snapshot["thread_events"][1]["sequence"].as_u64(),
             Some(u64::MAX - 1)
         );
+
+        // The retained projection intentionally misses a callback at the same wall-clock time.
+        let mut missed = pending.clone();
+        missed.call_id = forge_provider_api::control::ToolCallId::new("missed-pending-effect")?;
+        store.observe_native_agent_file_change(&association, &missed, 30)?;
+        let mut next = pending;
+        next.call_id = forge_provider_api::control::ToolCallId::new("later-pending-effect")?;
+        let ObservedAgentCommit::Content { previous, head, change } =
+            store.observe_native_agent_file_change(&association, &next, 30)?
+        else {
+            anyhow::bail!("expected addressed pending file receipt");
+        };
+        assert_eq!(previous.updated_at_ms(), head.updated_at_ms());
+        assert!(late_stream.update_observed_content(&previous, &head, change)?.is_none());
         Ok(())
     }
 }

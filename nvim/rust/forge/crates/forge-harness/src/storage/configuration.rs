@@ -17,9 +17,9 @@ pub(crate) struct ConfigurationIntent {
 
 /// Retain the settings request and preference write in the same session transaction.
 #[derive(Deserialize, Serialize)]
-struct PendingConfiguration {
-    intent: ConfigurationIntent,
-    preference: Option<HarnessPreference>,
+struct PendingConfiguration<Intent, Preference> {
+    intent: Intent,
+    preference: Option<Preference>,
 }
 
 impl SqliteStore {
@@ -86,8 +86,8 @@ impl SqliteStore {
         anyhow::ensure!(!pending, "a configuration intent requires recovery");
         transaction.execute("UPDATE session_record SET workspace=?2, updated_at_ms=?3, payload=json_set(?4,'$.session.name',json_extract(payload,'$.session.name'),'$.session.active_task',json_extract(payload,'$.session.active_task')) WHERE id=?1", params![session.id, session.workspace, session.updated_at_ms, encode_session(session)?])?;
         let pending = PendingConfiguration {
-            intent: intent.clone(),
-            preference: preference.cloned(),
+            intent,
+            preference,
         };
         transaction.execute(
             "INSERT INTO command_receipt(session_id,id,request,result) VALUES(?1,?2,?3,?4)",
@@ -108,7 +108,8 @@ impl SqliteStore {
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
-        let pending: PendingConfiguration = decode(&row.get::<_, String>(0)?)?;
+        let pending: PendingConfiguration<ConfigurationIntent, HarnessPreference> =
+            decode(&row.get::<_, String>(0)?)?;
         let intent = pending.intent;
         anyhow::ensure!(
             rows.next()?.is_none() && intent.session == session,
@@ -126,7 +127,8 @@ impl SqliteStore {
             params![intent.session, intent.id, INTENT_KIND],
             |row| row.get(0),
         )?;
-        let pending: PendingConfiguration = decode(&payload)?;
+        let pending: PendingConfiguration<ConfigurationIntent, HarnessPreference> =
+            decode(&payload)?;
         if let Some(preference) = pending.preference {
             super::preferences::apply_configuration(&self.data_root, intent, &preference)?;
         }

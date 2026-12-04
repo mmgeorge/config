@@ -74,24 +74,29 @@ pub enum QuestionReplyResponse {
 ///
 /// Each earlier input is rendered as its [`crate::forge::earlier_input_block`] followed by its
 /// text, so the marker and the earlier input's own elements precede the user's words.
-pub fn recovered_text(current: &str, previous: &[(crate::forge::TurnInput, String)]) -> String {
-    let mut parts = previous
-        .iter()
-        .enumerate()
-        .map(|(index, (input, text))| {
-            [
-                crate::forge::earlier_input_block(index + 1, input),
-                text.clone(),
-            ]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n")
-        })
-        .collect::<Vec<_>>();
-    parts.push(current.to_owned());
-    parts.retain(|part| !part.is_empty());
-    parts.join("\n\n")
+pub fn recovered_text<'input>(
+    current: &str,
+    previous: impl IntoIterator<Item = (&'input crate::forge::TurnInput, String)>,
+) -> String {
+    let mut prompt = String::new();
+    for (index, (input, text)) in previous.into_iter().enumerate() {
+        let block = crate::forge::earlier_input_block(index + 1, input);
+        if !prompt.is_empty() {
+            prompt.push_str("\n\n");
+        }
+        prompt.push_str(&block);
+        if !text.is_empty() {
+            prompt.push('\n');
+            prompt.push_str(&text);
+        }
+    }
+    if !current.is_empty() {
+        if !prompt.is_empty() {
+            prompt.push_str("\n\n");
+        }
+        prompt.push_str(current);
+    }
+    prompt
 }
 
 /// Carry prepared user text and explicitly selected files into a native provider adapter.
@@ -100,7 +105,7 @@ pub struct MessageInput {
     /// User text and labels prepared by the input owner.
     pub prompt: String,
     /// Files already admitted and resolved by the input owner.
-    pub attachments: Vec<FileAttachment>,
+    pub attachments: std::sync::Arc<[FileAttachment]>,
 }
 
 /// Identify one admitted file independently of a provider's attachment wire format.
@@ -112,10 +117,38 @@ pub struct FileAttachment {
     pub label: String,
     /// Detected media type, normalized before crossing the provider boundary.
     pub media_type: String,
-    /// Admitted bytes used by native encoders for inline image or document input.
-    pub contents: std::sync::Arc<[u8]>,
+    /// Verified content prepared for this adapter's native delivery.
+    pub contents: AttachmentContents,
     /// Prepared neutral context wrapper for providers that retain files by path.
     pub context: String,
+}
+
+impl FileAttachment {
+    /// Borrow the verified bytes when the input carries an inline image.
+    pub fn image_bytes(&self) -> Option<&[u8]> {
+        match &self.contents {
+            AttachmentContents::RetainedPath => None,
+            AttachmentContents::InlineImage(contents) => Some(contents.as_slice()),
+        }
+    }
+}
+
+/// Select the preparation required by an adapter's native image input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImageAttachmentDelivery {
+    /// Pass a verified retained path with the input.
+    RetainedPath,
+    /// Give the adapter verified bytes to encode into its native frame.
+    Inline,
+}
+
+/// Carry an attachment by retained path or by a shared, verified image buffer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AttachmentContents {
+    /// The file is available at the retained path.
+    RetainedPath,
+    /// Native frame encoders can borrow the admitted image bytes.
+    InlineImage(std::sync::Arc<Vec<u8>>),
 }
 
 /// Select the provider-neutral execution posture for one admitted prompt.

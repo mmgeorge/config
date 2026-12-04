@@ -54,7 +54,6 @@ pub(crate) struct CompactionEnd {
 }
 
 /// Capture immutable callback routing for the admitted provider turn.
-#[derive(Clone)]
 struct ActiveTurn {
     generation: Arc<()>,
     revocation: CancellationToken,
@@ -184,13 +183,11 @@ struct RecordedSteering {
     text: String,
 }
 
-/// Session catalog learned from `initialize` and `system/init`.
-#[derive(Clone, Debug, Default)]
+/// Retain live selection and MCP status while the conversation owns the model catalog.
+#[derive(Default)]
 pub(crate) struct SessionCatalog {
-    pub models: Vec<super::wire::control::ModelInfo>,
     pub selected_model: Option<String>,
-    pub mcp_status: HashMap<String, String>,
-    pub version: Option<String>,
+    mcp_status: HashMap<String, String>,
 }
 
 /// Own native observations and callback authority for one binding.
@@ -536,7 +533,7 @@ impl ClaudeSessionState {
             &address,
             &item_id,
             ItemEvent::Completed(ItemCompletion::UserMessage(MessageCompletion {
-                text: steering.text,
+                text: steering.text.into(),
                 outcome: MessageOutcome::Completed,
             })),
         ))
@@ -626,15 +623,16 @@ impl ClaudeSessionState {
 
     /// Close unfinished items, then retain the turn's routing for late collection.
     pub(crate) async fn finish(&self, outcome: turn::TurnOutcome) -> Result<(), ProviderError> {
-        let Some(active) = self.active.read().await.clone() else {
+        let address = self.active.read().await.as_ref().map(|active| active.address.clone());
+        let Some(address) = address else {
             return Ok(());
         };
         // Steering the retiring invocation never started, or that no output answered, has no
         // turn left to report into.
         self.recorded_steering()
-            .retain(|_, steering| steering.scope != active.address.scope);
+            .retain(|_, steering| steering.scope != address.scope);
         self.started_steering()
-            .retain(|steering| steering.scope != active.address.scope);
+            .retain(|steering| steering.scope != address.scope);
         let completed = matches!(outcome, turn::TurnOutcome::Completed { .. });
         let mut events = Vec::new();
         {
@@ -644,12 +642,12 @@ impl ClaudeSessionState {
             // at an interruption would stay in the transcript as no other provider's does.
             events.extend(classify_pending(
                 &mut decoder,
-                &active.address,
+                &address,
                 Some(AgentMessageRole::Response),
             ));
             for message in std::mem::take(&mut decoder.messages) {
                 let completion = MessageCompletion {
-                    text: message.text,
+                    text: message.text.into(),
                     outcome: if completed {
                         MessageOutcome::Completed
                     } else {
@@ -657,7 +655,7 @@ impl ClaudeSessionState {
                     },
                 };
                 events.push(item(
-                    &active.address,
+                    &address,
                     &message.item_id,
                     ItemEvent::Completed(if message.reasoning {
                         ItemCompletion::Reasoning(completion)
@@ -675,7 +673,7 @@ impl ClaudeSessionState {
                 }
                 tool.finished = true;
                 events.push(item(
-                    &active.address,
+                    &address,
                     &tool.item_id,
                     ItemEvent::Completed(tool_completion(
                         tool.kind,
@@ -903,8 +901,28 @@ impl ClaudeSessionState {
             .map(|(_, manifest)| manifest.clone())
     }
 
-    pub(crate) async fn catalog(&self) -> SessionCatalog {
-        self.catalog.read().await.clone()
+    /// Get the model selected for subsequent turns.
+    pub(crate) async fn selected_model(&self) -> Option<String> {
+        self.catalog.read().await.selected_model.clone()
+    }
+
+    /// Apply the observed native status to each selected MCP definition.
+    pub(crate) async fn apply_mcp_status(
+        &self,
+        definitions: &mut [forge_provider_api::catalog::McpDefinition],
+    ) {
+        use forge_provider_api::catalog::McpStatus;
+        let catalog = self.catalog.read().await;
+        for definition in definitions {
+            definition.status = match catalog.mcp_status.get(&definition.name).map(String::as_str) {
+                Some("connected") => McpStatus::Connected,
+                Some("disabled") => McpStatus::Disabled,
+                Some("needs-auth") => McpStatus::NeedsAuthentication,
+                Some("failed") => McpStatus::Failed,
+                Some("pending") => McpStatus::Loading,
+                _ => McpStatus::Unavailable,
+            };
+        }
     }
 
     pub(crate) async fn update_catalog(&self, update: impl FnOnce(&mut SessionCatalog)) {
@@ -1091,10 +1109,10 @@ impl ClaudeSessionState {
                     };
                     match delta {
                         StreamDelta::Text(text) => {
-                            append_text(&mut decoder, &address, &message, index, false, &text)?
+                            append_text(&mut decoder, &address, &message, index, false, text)?
                         }
                         StreamDelta::Thinking(text) => {
-                            append_text(&mut decoder, &address, &message, index, true, &text)?
+                            append_text(&mut decoder, &address, &message, index, true, text)?
                         }
                         StreamDelta::Other => Vec::new(),
                     }
@@ -1185,7 +1203,7 @@ impl ClaudeSessionState {
                         &message_id,
                         index,
                         false,
-                        &text.text,
+                        text.text,
                     )?),
                     ContentBlock::Thinking(thinking) => events.extend(complete_text(
                         &mut decoder,
@@ -1193,7 +1211,7 @@ impl ClaudeSessionState {
                         &message_id,
                         index,
                         true,
-                        &thinking.thinking,
+                        thinking.thinking,
                     )?),
                     ContentBlock::ToolUse(tool) => {
                         // Every earlier prose block precedes this tool call.
@@ -1238,14 +1256,19 @@ impl ClaudeSessionState {
     }
 
     async fn user(&self, frame: UserFrame) -> Result<(), ProviderError> {
-        if let Some(operation) = self.operation.lock().await.as_mut()
-            && let UserContent::Text(text) = &frame.message.content
-            && operation.compaction.state == CompactionState::Running
-            && !text.starts_with("<local-command")
-        {
-            // The CLI reports the compaction summary as the first message of the new context.
-            operation.compaction.result.summary_content = Some(text.clone());
-        }
+        let blocks = match frame.message.content {
+            UserContent::Text(text) => {
+                if !text.starts_with("<local-command")
+                    && let Some(operation) = self.operation.lock().await.as_mut()
+                    && operation.compaction.state == CompactionState::Running
+                {
+                    // The first message in the new context is the CLI's compaction summary.
+                    operation.compaction.result.summary_content = Some(text);
+                }
+                return Ok(());
+            }
+            UserContent::Blocks(blocks) => blocks,
+        };
         let Some((address, turn_progress)) = self.active.read().await.as_ref().map(|active| {
             (
                 active.address.clone(),
@@ -1256,9 +1279,6 @@ impl ClaudeSessionState {
                 },
             )
         }) else {
-            return Ok(());
-        };
-        let UserContent::Blocks(blocks) = frame.message.content else {
             return Ok(());
         };
         let mut events = Vec::new();
@@ -1277,7 +1297,7 @@ impl ClaudeSessionState {
                     &mut decoder,
                     &address,
                     turn_progress,
-                    &result,
+                    result,
                     frame.tool_use_result.as_ref(),
                 );
                 tool_called |= !completion_events.is_empty();
@@ -1302,12 +1322,9 @@ impl ClaudeSessionState {
                 let mut catalog = self.catalog.write().await;
                 catalog.mcp_status = init
                     .mcp_servers
-                    .iter()
-                    .map(|server| (server.name.clone(), server.status.clone()))
+                    .into_iter()
+                    .map(|server| (server.name, server.status))
                     .collect();
-                if init.claude_code_version.is_some() {
-                    catalog.version = init.claude_code_version;
-                }
                 Ok(())
             }
             SystemFrame::Status(status) => {
@@ -1433,7 +1450,10 @@ impl ClaudeSessionState {
             }
             return Ok(());
         }
-        let Some(active) = self.active.read().await.clone() else {
+        let active = self.active.read().await.as_ref().map(|active| {
+            (active.address.clone(), active.interrupting)
+        });
+        let Some((address, interrupting)) = active else {
             if result.unsolicited() {
                 return Err(ProviderError::Observation(
                     lifecycle::ObservationFailure::LifecycleUnavailable,
@@ -1444,7 +1464,8 @@ impl ClaudeSessionState {
         let streamed_usage = std::mem::take(&mut self.decoder.lock().await.message_usage);
         // A turn the CLI did not finish successfully may have cut off its last message, whether
         // the adapter interrupted it or the CLI ended it for a reason the adapter does not know.
-        let unfinished = result.interrupted() || active.interrupting || result.subtype != "success";
+        let interrupted = result.interrupted();
+        let unfinished = interrupted || interrupting || result.subtype != "success";
         // A message cut off before its final output count leaves the turn's output unknown
         // rather than understated. An aborted result that carries usage sums the same start
         // counts, so the rule applies to its output as well; its input figures stand. Without
@@ -1517,15 +1538,16 @@ impl ClaudeSessionState {
             )
             .map_err(|_| provider_failure(ProviderFailureKind::Protocol))?;
             self.emit(AdapterActivity::Turn {
-                thread_id: active.address.thread_id.clone(),
-                turn_id: active.address.turn_id.clone(),
+                thread_id: address.thread_id,
+                turn_id: address.turn_id,
                 event: TurnMetadataEvent::Usage(report),
             })
             .await?;
         }
+        let outcome = result_outcome(&result);
         let (checkpoint, unanswered, duration_ms) = {
             let mut decoder = self.decoder.lock().await;
-            decoder.last_result = Some(result.clone());
+            decoder.last_result = Some(result);
             decoder.current_api_message = None;
             (
                 decoder.checkpoint.clone(),
@@ -1544,10 +1566,10 @@ impl ClaudeSessionState {
         if !active.interrupting && self.awaits_native_start(active) {
             return Ok(());
         }
-        let outcome = if active.interrupting || result.interrupted() {
+        let outcome = if active.interrupting || interrupted {
             turn::TurnOutcome::Interrupted
         } else {
-            result_outcome(&result)
+            outcome
         };
         self.end_turn(Ok(TurnEnd {
             outcome,
@@ -1570,15 +1592,15 @@ impl ClaudeSessionState {
         match request.request {
             InboundControl::CanUseTool(permission) => {
                 let tool_use_id = permission.tool_use_id.clone();
-                let decision = self.authorize(*permission, cancelled).await;
-                Ok(
-                    serde_json::to_value(decision.unwrap_or(PermissionDecision::Deny {
+                let decision = self
+                    .authorize(*permission, cancelled)
+                    .await
+                    .unwrap_or_else(|| PermissionDecision::Deny {
                         message: "Forge could not resolve this permission request".into(),
                         interrupt: true,
                         tool_use_id,
-                    }))
-                    .map_err(|error| error.to_string())?,
-                )
+                    });
+                Ok(decision.into())
             }
             InboundControl::McpMessage {
                 server_name,
@@ -1589,33 +1611,25 @@ impl ClaudeSessionState {
             )),
             InboundControl::HookCallback { callback_id, input } => {
                 let _callback = self.callback_work.read().await;
-                let active = self.active.read().await.clone();
                 if callback_id == "forge-instructions"
                     && input.get("hook_event_name").and_then(Value::as_str)
                         == Some("InstructionsLoaded")
                     && let Some(path) = input.get("file_path").and_then(Value::as_str)
                     && let Some(prompt_id) = input.get("prompt_id").and_then(Value::as_str)
-                    && let Some(active) = active.filter(|active| {
+                {
+                    let authority = self.active.read().await.as_ref().filter(|active| {
                         !active.revocation.is_cancelled()
                             && active.commands.iter().any(|command| command == prompt_id)
-                    })
-                {
-                    self.observe_native_start(timestamp())
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    let workspace = self.instruction_workspace.read().await.clone();
-                    let read =
-                        self.instructions
-                            .lock()
-                            .await
-                            .read(&active.address, path, &workspace);
-                    if let Some(read) = read {
-                        active
-                            .sink
-                            .activity_writer()
-                            .send_wait(read)
+                    }).map(|active| (active.address.clone(), active.sink.activity_writer()));
+                    if let Some((address, writer)) = authority {
+                        self.observe_native_start(timestamp())
                             .await
                             .map_err(|error| error.to_string())?;
+                        let workspace = self.instruction_workspace.read().await.clone();
+                        let read = self.instructions.lock().await.read(&address, path, &workspace);
+                        if let Some(read) = read {
+                            writer.send_wait(read).await.map_err(|error| error.to_string())?;
+                        }
                     }
                 }
                 Ok(json!({"continue": true}))
@@ -1641,12 +1655,20 @@ impl ClaudeSessionState {
         if !self.is_admitting() {
             return Some(cancel());
         }
-        let active = self.active.read().await.clone()?;
-        let permissions = active.permissions.clone()?;
+        let (address, permissions, generation, revocation) = {
+            let active = self.active.read().await;
+            let active = active.as_ref()?;
+            (
+                active.address.clone(),
+                active.permissions.as_ref()?.clone(),
+                active.generation.clone(),
+                active.revocation.clone(),
+            )
+        };
         let _callback = self.callback_work.read().await;
         let authorizing = async {
             self.observe_native_start(timestamp()).await.ok()?;
-            permissions.before_tool(&active.address.scope).await.ok()?;
+            permissions.before_tool(&address.scope).await.ok()?;
             // The decoder admits each `tool_use` block before Claude asks to run it.
             let subject = self
                 .decoder
@@ -1661,19 +1683,16 @@ impl ClaudeSessionState {
                 id: uuid::Uuid::new_v4().to_string(),
                 provider: ProviderId::new("claude").ok()?,
                 subject,
-                reason: permission
-                    .decision_reason
-                    .clone()
-                    .or_else(|| permission.description.clone()),
+                reason: permission.decision_reason.or(permission.description),
                 target_list: tool_targets::permission_targets(
                     &permission.tool_name,
                     &permission.input,
                     permission.blocked_path.as_deref(),
                 ),
             };
-            let response = permissions.authorize(&active.address.scope, request).await;
+            let response = permissions.authorize(&address.scope, request).await;
             let current = self.active.read().await.as_ref().is_some_and(|current| {
-                Arc::ptr_eq(&current.generation, &active.generation)
+                Arc::ptr_eq(&current.generation, &generation)
                     && !current.revocation.is_cancelled()
             });
             if !current || !self.is_admitting() {
@@ -1681,11 +1700,11 @@ impl ClaudeSessionState {
             }
             Some(match response {
                 PermissionResponse::Allow => {
-                    self.tool_execution_started(&active.address, &tool_use_id)
+                    self.tool_execution_started(&address, &tool_use_id)
                         .await
                         .ok()?;
                     PermissionDecision::Allow {
-                        updated_input: permission.input.clone(),
+                        updated_input: permission.input,
                         tool_use_id: tool_use_id.clone(),
                     }
                 }
@@ -1707,7 +1726,7 @@ impl ClaudeSessionState {
         tokio::select! {
             biased;
             _ = self.admission_revocation.cancelled() => Some(cancel()),
-            _ = active.revocation.cancelled() => Some(cancel()),
+            _ = revocation.cancelled() => Some(cancel()),
             _ = cancelled.cancelled() => Some(cancel()),
             decision = authorizing => decision,
         }
@@ -1775,16 +1794,16 @@ impl ClaudeSessionState {
         if !tools.iter().any(|tool| tool.name == name) {
             return Err(format!("Tool {name} is not available in this turn"));
         }
-        let active = self
-            .active
-            .read()
-            .await
-            .clone()
-            .ok_or_else(|| "No Forge turn is active".to_owned())?;
-        let provider_tools = active
-            .provider_tools
-            .clone()
-            .ok_or_else(|| "The Forge turn no longer accepts tool calls".to_owned())?;
+        let (scope, provider_tools, revocation) = {
+            let active = self.active.read().await;
+            let active = active.as_ref().ok_or_else(|| "No Forge turn is active".to_owned())?;
+            let provider_tools = active
+                .provider_tools
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| "The Forge turn no longer accepts tool calls".to_owned())?;
+            (active.address.scope.clone(), provider_tools, active.revocation.clone())
+        };
         let _callback = self.callback_work.read().await;
         let id = control::ToolCallId::new(
             tool_use_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
@@ -1793,12 +1812,12 @@ impl ClaudeSessionState {
         let call = control::ToolCall {
             id,
             name,
-            arguments,
+            arguments: arguments.into(),
         };
         tokio::select! {
             biased;
-            _ = active.revocation.cancelled() => Err("The Forge turn ended".to_owned()),
-            outcome = provider_tools.call_reply(&active.address.scope, call) => {
+            _ = revocation.cancelled() => Err("The Forge turn ended".to_owned()),
+            outcome = provider_tools.call_reply(&scope, call) => {
                 host_tool_result(outcome)
             }
         }
@@ -1867,7 +1886,7 @@ fn append_text(
     message_id: &str,
     index: u64,
     reasoning: bool,
-    text: &str,
+    text: String,
 ) -> Result<Vec<AdapterActivity>, ProviderError> {
     if text.is_empty() {
         return Ok(Vec::new());
@@ -1877,12 +1896,12 @@ fn append_text(
         .iter_mut()
         .find(|message| message.api_message_id == message_id && message.block_index == index)
     {
-        message.text.push_str(text);
+        message.text.push_str(&text);
         return Ok(vec![item(
             address,
             &message.item_id,
             ItemEvent::Message {
-                event: MessageItemEvent::Delta(text.into()),
+                event: MessageItemEvent::Delta(text),
             },
         )]);
     }
@@ -1893,12 +1912,12 @@ fn append_text(
         api_message_id: message_id.to_owned(),
         block_index: index,
         reasoning,
-        text: text.into(),
+        text: text.clone(),
         role: None,
     });
     let start = if reasoning {
         ItemStart::Reasoning(ReasoningStart {
-            text: text.into(),
+            text,
             kind: ReasoningKind::Summary,
         })
     } else {
@@ -1910,7 +1929,6 @@ fn append_text(
     Ok(vec![item(address, &item_id, ItemEvent::Started(start))])
 }
 
-/// Reconcile a block's streamed text with its complete text from the `assistant` frame.
 /// Apply one frame's usage report to its API message, keeping messages in arrival order.
 fn record_message_usage(
     decoder: &mut TurnDecoder,
@@ -1938,13 +1956,14 @@ fn record_message_usage(
     }
 }
 
+/// Reconcile streamed text with the authoritative text from the `assistant` frame.
 fn complete_text(
     decoder: &mut TurnDecoder,
     address: &TurnAddress,
     message_id: &str,
     index: u64,
     reasoning: bool,
-    complete: &str,
+    complete: String,
 ) -> Result<Vec<AdapterActivity>, ProviderError> {
     let existing = decoder
         .messages
@@ -1954,7 +1973,7 @@ fn complete_text(
         Some(message) => {
             if complete.len() > message.text.len() && complete.starts_with(&message.text) {
                 let suffix = complete[message.text.len()..].to_owned();
-                message.text = complete.to_owned();
+                message.text = complete;
                 Ok(vec![item(
                     address,
                     &message.item_id,
@@ -1964,7 +1983,7 @@ fn complete_text(
                 )])
             } else {
                 // A lost or reordered delta cannot corrupt the completed item.
-                message.text = complete.to_owned();
+                message.text = complete;
                 Ok(Vec::new())
             }
         }
@@ -2029,7 +2048,7 @@ fn start_tool(
         name: tool_targets::display_name(&tool.name).to_owned(),
         title,
         semantics,
-        arguments: InspectableArguments::new(tool.input.clone()),
+        arguments: InspectableArguments::new(tool.input),
     };
     let item_id = ItemId::new(uuid::Uuid::new_v4().to_string())
         .map_err(|_| provider_failure(ProviderFailureKind::Protocol))?;
@@ -2058,7 +2077,7 @@ fn finish_tool(
     decoder: &mut TurnDecoder,
     address: &TurnAddress,
     turn_progress: TurnProgress,
-    result: &ToolResultBlock,
+    result: ToolResultBlock,
     tool_use_result: Option<&Value>,
 ) -> (Vec<AdapterActivity>, bool) {
     let Some(tool) = decoder.tools.get_mut(&result.tool_use_id) else {
@@ -2069,12 +2088,13 @@ fn finish_tool(
     }
     tool.finished = true;
     let mut events = Vec::new();
-    let output = if tool.kind == ToolKind::Command {
-        without_cwd_reset(result.text())
-    } else {
-        result.text()
-    };
     let failed = result.is_error == Some(true);
+    let output = result.into_text();
+    let output = if tool.kind == ToolKind::Command {
+        without_cwd_reset(output)
+    } else {
+        output
+    };
     let outcome = if let Some(reason) = tool.denied.clone() {
         ToolOutcome::Denied {
             reason: SanitizedMessage::new(reason).unwrap_or_else(|_| {
@@ -2113,7 +2133,7 @@ fn finish_tool(
     } else {
         Default::default()
     };
-    let changed = !changes.file.is_empty();
+    let changed = !changes.is_empty();
     if changed {
         events.push(item(
             address,
@@ -2143,12 +2163,15 @@ fn finish_tool(
 ///
 /// Claude Code restores its working directory after every shell call and reports that in the
 /// command's stderr. The line describes the CLI's own bookkeeping, not command output.
-fn without_cwd_reset(output: String) -> String {
+fn without_cwd_reset(mut output: String) -> String {
     match output.rsplit_once('\n') {
-        Some((body, footer)) if footer.starts_with("Shell cwd was reset to ") => body.to_owned(),
-        None if output.starts_with("Shell cwd was reset to ") => String::new(),
-        _ => output,
+        Some((body, footer)) if footer.starts_with("Shell cwd was reset to ") => {
+            output.truncate(body.len());
+        }
+        None if output.starts_with("Shell cwd was reset to ") => output.clear(),
+        _ => {}
     }
+    output
 }
 
 /// Convert a `Write` or `Edit` result into a unified diff.
@@ -2185,14 +2208,12 @@ fn file_changes(result: &Value) -> ProviderChangeSet {
         .context_radius(3)
         .header(if before.is_none() { "/dev/null" } else { path }, path)
         .to_string();
-    ProviderChangeSet {
-        file: vec![ProviderFileChange {
-            path: path.into(),
-            move_path: None,
-            kind,
-            diff,
-        }],
-    }
+    ProviderChangeSet::from(vec![ProviderFileChange {
+        path: path.into(),
+        move_path: None,
+        kind,
+        diff,
+    }])
 }
 
 /// Publish a `TodoWrite` call as the turn's checklist.
@@ -2324,7 +2345,47 @@ pub(crate) fn timestamp() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{host_tool_result, without_cwd_reset};
+    use super::{
+        AdapterActivity, ItemEvent, MessageItemEvent, TurnAddress, TurnDecoder, append_text,
+        complete_text, host_tool_result, without_cwd_reset,
+    };
+
+    #[test]
+    fn streamed_message_moves_deltas_and_keeps_authoritative_completion() {
+        let thread_id = forge_provider_api::testing::root_thread("claude-output");
+        let address = TurnAddress {
+            scope: forge_provider_api::InvocationScope::new(thread_id.clone(), "exchange"),
+            thread_id,
+            turn_id: forge_provider_api::TurnId::new("turn").unwrap(),
+        };
+        let mut decoder = TurnDecoder::default();
+        append_text(&mut decoder, &address, "message", 0, false, "é".into()).unwrap();
+
+        let delta = String::from("lan");
+        let source = delta.as_ptr();
+        let events = append_text(&mut decoder, &address, "message", 0, false, delta).unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [AdapterActivity::Item {
+                event: ItemEvent::Message { event: MessageItemEvent::Delta(text) },
+                ..
+            }] if text == "lan" && text.as_ptr() == source
+        ));
+
+        let events =
+            complete_text(&mut decoder, &address, "message", 0, false, "élan 🍃".into()).unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [AdapterActivity::Item {
+                event: ItemEvent::Message { event: MessageItemEvent::Delta(text) },
+                ..
+            }] if text == " 🍃"
+        ));
+        let corrected =
+            complete_text(&mut decoder, &address, "message", 0, false, "élan!".into()).unwrap();
+        assert!(corrected.is_empty());
+        assert_eq!(decoder.messages[0].text, "élan!");
+    }
 
     /// A Harness tool that refused or failed is an MCP error result carrying its reason, so the
     /// CLI records a failed call; an answered call stays a success.

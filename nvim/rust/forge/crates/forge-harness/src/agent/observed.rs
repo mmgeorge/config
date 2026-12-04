@@ -6,6 +6,7 @@ use crate::provider::events::NativeEventSource;
 use crate::provider::{
     EventScope, InvocationScope, ObservedAgentAssociation, ThreadOwner, TurnAddress,
 };
+use crate::tools::lsp::HostFileChange;
 use forge_provider_api::agent::{
     AgentActiveState, AgentDescription, AgentEvent, AgentId, AgentLifecycleEvent, AgentOutcome,
 };
@@ -122,6 +123,8 @@ pub(crate) struct ObservedAgentHead {
     created_at_ms: i64,
     updated_at_ms: i64,
     publication: Option<ObservedPublication>,
+    #[serde(skip)]
+    pending_file_revision: u64,
 }
 
 /// Retain one observed child's ancestry, metadata, and independent native exchanges.
@@ -146,17 +149,53 @@ pub(crate) struct ObservedAgentHistory {
     thread_events: Vec<ObservedThreadEvent>,
     #[serde(default)]
     host_events: Vec<ObservedHostEvent>,
-    pending_file_changes: Vec<crate::tools::lsp::HostFileChange>,
+    pub(crate) pending_file_changes: Vec<HostFileChange>,
+}
+
+/// Carry the exact callback admitted, correlated, or transferred out of pending history.
+pub(crate) enum ObservedPendingFileEdit {
+    Append(HostFileChange),
+    Correlate {
+        previous: HostFileChange,
+        item: forge_provider_api::ItemId,
+    },
+    Commit(HostFileChange),
+}
+
+impl ObservedPendingFileEdit {
+    fn predecessor(&self) -> (&HostFileChange, Option<&HostFileChange>) {
+        match self {
+            Self::Append(effect) => (effect, None),
+            Self::Correlate { previous, .. } | Self::Commit(previous) => (previous, Some(previous)),
+        }
+    }
+
+    /// Check only the pending callback addressed by this edit.
+    pub(crate) fn can_project(&self, agent: &ObservedAgent) -> bool {
+        let (effect, previous) = self.predecessor();
+        agent.pending_file_position(effect).map(|position| &agent.history.pending_file_changes[position])
+            == previous
+    }
+
+    /// Update the already validated callback in its original presentation order.
+    pub(crate) fn project(self, agent: &mut ObservedAgent) {
+        let position = agent.pending_file_position(self.predecessor().0);
+        let records = &mut agent.history.pending_file_changes;
+        match self {
+            Self::Append(effect) => records.push(effect),
+            Self::Correlate { item, .. } => {
+                records[position.expect("validated pending callback")].native_item_id = Some(item);
+            }
+            Self::Commit(_) => {
+                records.remove(position.expect("validated pending callback"));
+            }
+        }
+    }
 }
 impl ObservedAgent {
     /// Borrow the bounded child record for an addressed write.
     pub(crate) fn head(&self) -> &ObservedAgentHead {
         &self.head
-    }
-
-    /// Borrow ancillary evidence independently of the child's turns.
-    pub(crate) fn history(&self) -> &ObservedAgentHistory {
-        &self.history
     }
 
     /// Get the exact original binding and agent identity.
@@ -262,10 +301,6 @@ impl ObservedAgent {
         self.head = head.clone();
     }
 
-    pub(crate) fn update_projected_history(&mut self, history: ObservedAgentHistory) {
-        self.history.pending_file_changes = history.pending_file_changes;
-    }
-
     pub(crate) fn host_event_count(&self) -> usize {
         self.history.host_events.len()
     }
@@ -293,11 +328,10 @@ impl ObservedAgent {
         self.history.push_thread(event);
     }
 
-    pub(crate) fn projected_history_matches(
-        &self,
-        previous: [u8; 32],
-    ) -> Result<bool, ObservedAgentError> {
-        Ok(self.history.fingerprint()? == previous)
+    fn pending_file_position(&self, effect: &HostFileChange) -> Option<usize> {
+        self.history.pending_file_changes.iter().position(|pending| {
+            pending.scope == effect.scope && pending.call_id == effect.call_id
+        })
     }
 
     /// Assemble a complete child from one committed read snapshot.
@@ -371,8 +405,9 @@ impl ObservedAgent {
         if let Some(questions) = questions.take() {
             questions.apply(&mut replacement);
         }
-        if crate::codec::to_value(&*current).map_err(ObservedAgentError::Encoding)?
-            == crate::codec::to_value(&replacement).map_err(ObservedAgentError::Encoding)?
+        if current
+            .projected_json_eq(&replacement)
+            .map_err(ObservedAgentError::Encoding)?
         {
             current.output_store = replacement.output_store;
             current.metrics.user_wait_resume = replacement.metrics.user_wait_resume;
@@ -450,6 +485,16 @@ impl ObservedAgent {
 }
 
 impl ObservedAgentHead {
+    /// Get the projection boundary loaded from the child's pending-file revision column.
+    pub(crate) fn pending_file_revision(&self) -> u64 {
+        self.pending_file_revision
+    }
+
+    /// Install the revision read or committed with the addressed pending callbacks.
+    pub(crate) fn set_pending_file_revision(&mut self, revision: u64) {
+        self.pending_file_revision = revision;
+    }
+
     /// Get the exact original binding and agent identity.
     pub(crate) fn key(&self) -> &ObservedAgentKey {
         &self.key
@@ -533,7 +578,8 @@ impl ObservedAgentHead {
                 && self.observation_boundary_ms() != previous.observation_boundary_ms())
     }
 
-    fn observation_boundary_ms(&self) -> i64 {
+    /// Get the last native publication time used to freeze observation clocks.
+    pub(crate) fn observation_boundary_ms(&self) -> i64 {
         self.publication
             .as_ref()
             .map_or(self.created_at_ms, |publication| publication.observed_at_ms)
@@ -726,6 +772,7 @@ impl ObservedAgentHead {
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
             publication: None,
+            pending_file_revision: 0,
         };
         agent.validate_identity()?;
         Ok(agent)
@@ -913,10 +960,10 @@ impl ObservedTurnTarget {
     pub(crate) fn reduce(
         &self,
         exchange: &mut Exchange,
-        history: &mut ObservedAgentHistory,
+        pending_file_changes: Vec<HostFileChange>,
         event: &ProviderEvent,
         now_ms: i64,
-    ) -> Result<bool, ObservedAgentError> {
+    ) -> Result<(bool, Vec<HostFileChange>), ObservedAgentError> {
         if exchange.id != self.id || !exchange.has_turn(&self.address) {
             return Err(ObservedAgentError::Ownership);
         }
@@ -937,121 +984,29 @@ impl ObservedTurnTarget {
                 .finish(outcome, completed.result().completed_at_ms())
                 .map_err(ObservedAgentError::Exchange)?;
         }
-        let pending = history.pending_file_change_count();
-        history.flush_turn_effects(exchange, &self.address.scope)?;
-        Ok(changed || history.pending_file_change_count() != pending)
+        let mut committed = Vec::new();
+        for effect in pending_file_changes {
+            if effect_matches_exchange(&effect, exchange) {
+                exchange
+                    .record_host_file_change(&effect)
+                    .map_err(ObservedAgentError::Exchange)?;
+                committed.push(effect);
+            }
+        }
+        Ok((changed || !committed.is_empty(), committed))
     }
 }
 
 impl ObservedAgentHistory {
-    /// Borrow the only mutable ancillary records. Sealed observations own separate rows.
-    pub(crate) fn pending_history(&self) -> impl Serialize + '_ {
-        #[derive(Serialize)]
-        struct PendingHistory<'a> {
-            pending_file_changes: &'a [crate::tools::lsp::HostFileChange],
-        }
-        PendingHistory {
-            pending_file_changes: &self.pending_file_changes,
-        }
-    }
-    /// Compare decoded ancillary observations independently of JSON object order.
-    pub(crate) fn fingerprint(&self) -> Result<[u8; 32], ObservedAgentError> {
-        let mut value =
-            crate::codec::to_value(self.pending_history()).map_err(ObservedAgentError::Encoding)?;
-        value.sort_all_objects();
-        fingerprint(&value)
-    }
-
-    pub(crate) fn pending_file_changes(&self) -> &[crate::tools::lsp::HostFileChange] {
-        &self.pending_file_changes
-    }
-
     /// Append an accepted thread observation independently of turn history.
     pub(crate) fn push_thread(&mut self, event: ObservedThreadEvent) {
         self.thread_events.push(event);
-    }
-
-    /// Get the number of host file changes still awaiting native source ownership.
-    pub(crate) fn pending_file_change_count(&self) -> usize {
-        self.pending_file_changes.len()
     }
 
     pub(crate) fn push_host_event(&mut self, event: ObservedHostEvent) {
         self.host_events.push(event);
     }
 
-    pub(crate) fn retain_file_change(
-        &mut self,
-        effect: &crate::tools::lsp::HostFileChange,
-    ) -> Result<(), ObservedAgentError> {
-        if let Some(previous) = self
-            .pending_file_changes
-            .iter_mut()
-            .find(|previous| previous.scope == effect.scope && previous.call_id == effect.call_id)
-        {
-            if previous.changes != effect.changes
-                || previous
-                    .native_item_id
-                    .as_ref()
-                    .zip(effect.native_item_id.as_ref())
-                    .is_some_and(|(old, new)| old != new)
-            {
-                return Err(ObservedAgentError::Ownership);
-            }
-            if previous.native_item_id.is_none() {
-                previous.native_item_id = effect.native_item_id.clone();
-            }
-        } else {
-            self.pending_file_changes.push(effect.clone());
-        }
-        Ok(())
-    }
-
-    pub(crate) fn flush_file_changes(
-        &mut self,
-        scope: &InvocationScope,
-        mut apply: impl FnMut(&crate::tools::lsp::HostFileChange) -> Result<bool, ObservedAgentError>,
-    ) -> Result<(), ObservedAgentError> {
-        let mut pending = Vec::new();
-        for effect in self.pending_file_changes.drain(..) {
-            if &effect.scope != scope || !apply(&effect)? {
-                pending.push(effect);
-            }
-        }
-        self.pending_file_changes = pending;
-        Ok(())
-    }
-
-    pub(crate) fn could_apply_file_change_to(
-        &self,
-        invocation: &InvocationScope,
-        item: &forge_provider_api::ItemId,
-    ) -> bool {
-        self.pending_file_changes.iter().any(|effect| {
-            &effect.scope == invocation
-                && effect
-                    .native_item_id
-                    .as_ref()
-                    .is_none_or(|owner| owner == item)
-        })
-    }
-
-    fn flush_turn_effects(
-        &mut self,
-        exchange: &mut Exchange,
-        scope: &InvocationScope,
-    ) -> Result<(), ObservedAgentError> {
-        self.flush_file_changes(scope, |effect| {
-            if effect_matches_exchange(effect, exchange) {
-                exchange
-                    .record_host_file_change(effect)
-                    .map_err(ObservedAgentError::Exchange)?;
-                Ok(true)
-            } else {
-                Ok(false)
-            }
-        })
-    }
 }
 
 /// Bind replay identity to the exact typed contents published at one native sequence.

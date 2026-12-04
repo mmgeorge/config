@@ -7,7 +7,9 @@ Delegated work must not outlive its parent's authority or replay after a crash, 
 `AgentCoordinator` owns child conversations per root session, including unique `/root/<name>` paths, durable `AgentTask` records, inboxes, follow-up queues, and cancellation. A child admission can reserve an execution slot immediately when capacity permits. It commits the agent, the parent `Delegation`, the queued child `Exchange`, and the task in one transaction, so a crash cannot leave a child without its parent record. Each child runs one task at a time and starts with fresh provider history in the shared workspace.
 
 The broker resolves a replay through the task's unique session operation ID.
-For a new admission, it stages one delegation on the retained parent and
+The provider selection worker reads the spawn parameters from the original
+request it returns to the broker with the same authority and reply channel.
+For a new admission, the broker stages one delegation on the retained parent and
 removes that row and its indexes if the admission fails. An existing durable
 parent with a matching source tail admits the delegation through the source
 chain in the same transaction as the new child. A new host-created admission
@@ -54,6 +56,16 @@ A child never receives its parent's words as user text, because a model gives a 
 
 `agent_send` to a running child first tries to steer the message into the running turn, but `ProviderBridge` admits a steer only with a journaled submission or a child result, and an agent message has neither. The steer is therefore rejected, the broker records `agent.message_queued`, and the message waits in the inbox until the child's next task. While it waits, the child's status row ends with `1 message waiting` (`StatusAgent::waiting_message_count` counts the inbox's `Queued` messages), so the message is visible before the child reads it.
 
+The coordinator resolves the selected child and indexes its latest task by
+agent ID. A send checks the original operation in that child's inbox and
+publishes the receipt after committing its ordered row. Steering and the
+retained message share the same text. State v106 keeps managed inbox rows
+separate from the agent's identity. Dispatch attaches the exact rows carried
+by the new task. A launch that never reaches a native turn returns those rows
+to the queue, and startup recovery returns attachments of unfinished tasks
+before settling their detached executions. These transitions preserve the
+original operation ID, text, and position.
+
 Two drains read that channel: the active root turn and the idle controller task. The idle task takes the broker lock for one command at a time through `drain_next_agent_command`, so a slow command, such as a child cleanup retry, does not also hold back the session requests and root events waiting behind the rest of the queue. The idle drain still applies child events and completions while a root turn runs, but it has no parent exchange to authenticate a model request against. It therefore hands any model request whose authority is still live to the turn through `AgentCoordinator::defer_to_foreground`, which the turn reads first. `AgentForegroundClaim`, held by each `ForegroundTransaction`, marks that a turn owns those requests. When the claim drops, the idle drain receives the leftovers and rejects them as unauthenticated. Before this hand-off, the idle drain could win the race and reject every `agent_spawn` with "agent request has no active authenticated root authority".
 
 The idle drain settles each command independently. A child event or completion that fails is published as an error notice among the batch's events, and a completion is applied even when publishing its approval cancellations fails, because an unapplied completion leaves an execution with no runtime. `drain_next_agent_command` settles one command at a time so a caller can release the broker lock between commands. Once the lane is empty and no root turn holds the foreground claim, the drain launches every queued child that capacity now admits; the active root turn was previously the only poller, so an admitted child waited for the next root prompt. Every unfinished task that `has_active_task` and `has_unresolved_task` count can still reach a durable outcome, because no admitted task can wait behind a stopped child's authorization gate (see below). Those predicates once excluded such queued tasks so a parent would not park on them; the parent then finalized with an unsettled descendant, checkpoint settlement rejected it, and every later prompt failed on the same descendant.
@@ -65,6 +77,13 @@ A managed child's native outcome also controls automatic continuation. A collect
 A child cancelled through Harness, by the user or by its parent's model, is not such a stop. The cancel was its requester's decision about that one child, so `continuation_blocked` blocks only on interrupted or failed reports, and the siblings' results continue the parent by themselves. `AgentCoordinator::interrupt` records which source asked, and `AgentSource::cancellation_reason` gives the cancelled report its error, so the parent reads `Cancelled by the user before it finished.` rather than the provider error that the interrupted runtime returned. `acknowledge_agent_result` marks a cancelled report reported once a turn receives it. Whether a report wakes the waiting parent is `AgentTask::starts_parent_continuation`, which reads the task's `cancelled_by`, the interrupter the broker records when the cancelled task settles: a report the user cancelled starts the continuation, also when the user cancelled every child with `Ctrl-A`, so the model can report or respawn; a lone report of a child the parent's own model interrupted does not, because the model made that decision during its turn, and the report travels with the next input. Every stopped child once suppressed continuation, so after the user cancelled one child the parent settled without its sibling's completed result, which reached the model only with the next prompt; later every cancelled report still needed a sibling result beside it, so after `Ctrl-A` the parent settled on its promise to report once the children finished, with nothing left to wake it.
 
 A model-delegated child reports only to the turn that delegated it. `HarnessBroker::deliverable_child_results` drops an unreported result whose delegating exchange ended cancelled, failed, or interrupted, both when a new exchange starts and when a parent continues, because that exchange never resumes. Such a result once reached the next prompt's turn, whose model then reported on the earlier turn's children instead of its own work. A child cancelled together with that exchange is the exception: the next turn receives it once, and `agent_result` replaces its response and error with `AgentTask::STOPPED_REQUEST_CANCELLATION`, which says the child was cancelled with the stopped request and will not report. Without that notice the model still read its earlier spawn result as admitted work, and a later turn told the user it would report the cancelled children once they arrived.
+
+The coordinator checks for work that can wake the parent by borrowing its task
+records. When a turn can deliver reports, the broker captures immutable task
+revisions in completion order. It checks parent eligibility outside the
+coordinator lock and renders only the reports the next input or steer carries.
+A steer retains the task revision through native acceptance so the broker can
+acknowledge the exact report it sent.
 
 Stop commits a parent exchange as `Cancelled` even when its provider turn has finished
 and the parent is waiting for children. The owner retires queued child tasks, signals
@@ -82,7 +101,7 @@ identity Harness learns from the child thread the adapter derived with
 the native scope. Each observed exchange owns its received `CompletedTurn`, and
 child lifecycle summaries update their own state.
 
-Disposable state v103 stores ancestry and the latest native publication in a
+The disposable-state schema stores ancestry and the latest native publication in a
 child head. It stores structural host and thread observations, independent
 exchange headers, item metadata, text chunks, ordered source rows, and
 historical tool placement in separate tables. The exchange row stores scalar
@@ -112,7 +131,13 @@ Thread observations append in binding sequence order and advance the retained
 child's publication without changing the transcript revision.
 Policy observations append in callback order even when timestamps coincide.
 Before admitting a child's turn, the store reads just the callbacks for that
-invocation. Pending file effects keep their own membership record.
+invocation. Each pending file effect is keyed by binding, child, invocation,
+and callback. Host callbacks read just the previous record for that callback.
+A durable child revision detects skipped pending edits even when callbacks
+share a timestamp. An admission moves matching pending effects to the exchange
+in the same transaction that commits the source and native cursor. Structural writes
+serialize borrowed exchange and turn headers without visiting native message
+bodies, tool output, or accounting reports owned by separate records.
 
 The child indexes its admitted exchanges by stable identity. After committing
 message changes or tool-output bytes, storage returns the reducer's accepted

@@ -62,12 +62,12 @@ impl CommandIntake {
             mpsc::error::TrySendError::Full(_) => ExecuteCommandError::QueueFull,
             mpsc::error::TrySendError::Closed(_) => ExecuteCommandError::OwnerClosed,
         })?;
-        let record = match journal
+        let admission = match journal
             .as_mut()
             .ok_or(ExecuteCommandError::OutcomeUncommitted)?
             .admit(&request)
         {
-            Ok(record) => record,
+            Ok(admission) => admission,
             Err(CommandJournalError::IdentityConflict) => {
                 return Err(ExecuteCommandError::IdentityConflict);
             }
@@ -79,7 +79,7 @@ impl CommandIntake {
         };
         let receipt = match &request.command {
             Command::Input(super::command::InputCommand::Submit(input))
-                if messages.is_some() && record.completion().is_none() =>
+                if messages.is_some() && !admission.completed =>
             {
                 Some(forge_protocol::message::SessionEvent {
                     session_id: self.session_id.clone(),
@@ -87,7 +87,7 @@ impl CommandIntake {
                     payload: serde_json::json!({
                         "operation_id": request.id.as_str(),
                         "id": input.id.as_str(),
-                        "sequence": record.sequence,
+                        "sequence": admission.sequence,
                     }),
                 })
             }

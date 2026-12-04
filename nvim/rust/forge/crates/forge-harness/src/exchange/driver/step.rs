@@ -548,7 +548,7 @@ impl ExchangeDriver {
                         kind: (&queued.record.request.command).into(),
                     },
                 };
-                if record_owner_core(&mut self.commands, &record, trace, session_id, step).is_ok() {
+                if record_owner_core(&mut self.commands, record, trace, session_id, step).is_ok() {
                     if matches!(
                         &queued.record.request.command,
                         Command::ConfigureSession(

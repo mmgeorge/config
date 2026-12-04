@@ -439,7 +439,7 @@ fn author_continuation(request: &mut ProviderRequest) {
     });
     request.submission = None;
     request.dispatch = super::DispatchTracker::default();
-    request.recovered_input.clear();
+    request.recovered_input = Default::default();
     if let Some(context) = request.control_context.as_mut() {
         context.task_start = None;
     }
@@ -645,7 +645,7 @@ mod tests {
             provider_session_id: None,
             submission: None,
             acknowledged_child_reports: Vec::new(),
-            recovered_input: Vec::new(),
+            recovered_input: Default::default(),
             control_context: None,
             child_agent: None,
         }

@@ -34,6 +34,74 @@ fn submission_store(root: &std::path::Path) -> Result<Arc<SubmissionStore>> {
     SubmissionStore::open(root, Arc::new(crate::trace::TraceStore::open(root)?))
 }
 
+#[test]
+fn failed_input_receipt_restores_addressed_queue_edits() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let submissions = submission_store(root.path())?;
+    let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
+    for id in ["edited", "removed", "released"] {
+        queue.apply(queued_operation(id))?;
+        queue.apply(InputOperation {
+            id: format!("reserve-{id}"),
+            control_revision: 0,
+            after_control: None,
+            action: InputAction::Reserve { id: id.into(), revision: 1, reservation: "edit".into() },
+        })?;
+    }
+    let original = serde_json::to_value(queue.snapshot()?)?;
+    let database = crate::storage::test::raw_connection(root.path())?;
+    let payload = || database.query_row(
+        "SELECT payload FROM input_session WHERE session_id='session'", [], |row| row.get::<_, String>(0),
+    );
+    let original_payload = payload()?;
+    database.execute_batch(
+        "CREATE TRIGGER refuse_input_receipt BEFORE INSERT ON input_operation
+         WHEN NEW.id IN ('edit-failed', 'operation-later')
+         BEGIN SELECT RAISE(ABORT, 'input receipt refused'); END;",
+    )?;
+    let edit = InputOperation {
+        id: "edit-failed".into(),
+        control_revision: 0,
+        after_control: None,
+        action: InputAction::Commit {
+            reservation: "edit".into(),
+            edits: vec![
+                InputEdit {
+                    id: "edited".into(),
+                    revision: 2,
+                    text: "replacement".into(),
+                    attachments: Vec::new(),
+                    config: Some(serde_json::json!({"model":"updated"})),
+                },
+                InputEdit {
+                    id: "removed".into(),
+                    revision: 2,
+                    text: String::new(),
+                    attachments: Vec::new(),
+                    config: None,
+                },
+            ],
+        },
+    };
+    for operation in [edit.clone(), queued_operation("later")] {
+        let id = operation.id.clone();
+        let error = queue.apply(operation).err().context("commit should fail")?;
+        assert!(format!("{error:#}").contains("input receipt refused"));
+        assert!(queue.admission_receipt(&id)?.is_none());
+        assert_eq!(serde_json::to_value(queue.snapshot()?)?, original);
+        assert_eq!(payload()?, original_payload);
+    }
+    assert!(!queue.owns("later")?);
+    database.execute_batch("DROP TRIGGER refuse_input_receipt")?;
+    let update = queue.apply(edit)?;
+    assert!(update.snapshot.is_none());
+    assert_eq!(update.removed, ["removed"]);
+    assert_eq!(update.upsert[0].text, "replacement");
+    assert!(update.upsert[1].reservation().is_none());
+    assert!(queue.apply(queued_operation("later"))?.error.is_none());
+    Ok(())
+}
+
 /// Adoption preserves the retained owner and declines a stale durable predecessor before transfer.
 #[test]
 fn parked_steering_adoption_matches_reopen_and_declines_stale_source() -> Result<()> {
@@ -282,7 +350,7 @@ fn stop_removes_a_task_input_the_provider_had_not_accepted() -> Result<()> {
     }))?;
     let message = queue
         .claim(id.as_str(), 1, InputRoute::Turn)?
-        .context("claim the task input")?;
+        .context("claim the task input")?.message;
     let mut request = fixture_request();
     request.input = crate::provider::ProviderInput::from_message(&message);
     let submission = submissions.prepare_input_request(
@@ -321,7 +389,7 @@ fn stop_requeues_a_claimed_prompt_whose_receipt_was_retired_unsent() -> Result<(
     queue.apply(queued_operation("unsent"))?;
     let message = queue
         .claim("unsent", 1, InputRoute::Turn)?
-        .context("claim the queued prompt")?;
+        .context("claim the queued prompt")?.message;
     let mut request = fixture_request();
     request.input = crate::provider::ProviderInput::from_message(&message);
     let submission = submissions.prepare_input_request(
@@ -360,7 +428,7 @@ fn stop_queues_a_resend_for_an_accepted_input_the_provider_never_started() -> Re
     queue.apply(queued_operation("unproven"))?;
     let message = queue
         .claim("unproven", 1, InputRoute::Turn)?
-        .context("claim the queued prompt")?;
+        .context("claim the queued prompt")?.message;
     let mut request = fixture_request();
     request.input = crate::provider::ProviderInput::from_message(&message);
     let submission = submissions.prepare_input_request(
@@ -409,7 +477,7 @@ fn an_acknowledgment_after_stop_withdraws_the_queued_resend() -> Result<()> {
     }
     let message = queue
         .claim("in-flight", 1, InputRoute::Turn)?
-        .context("claim the queued prompt")?;
+        .context("claim the queued prompt")?.message;
     let mut request = fixture_request();
     request.input = crate::provider::ProviderInput::from_message(&message);
     let submission = submissions.prepare_input_request(
@@ -483,7 +551,7 @@ fn an_unacknowledged_stop_settles_its_resend_copy() -> Result<()> {
     queue.apply(queued_operation("in-flight"))?;
     let message = queue
         .claim("in-flight", 1, InputRoute::Turn)?
-        .context("claim the queued prompt")?;
+        .context("claim the queued prompt")?.message;
     let mut request = fixture_request();
     request.input = crate::provider::ProviderInput::from_message(&message);
     let submission = submissions.prepare_input_request(
@@ -527,7 +595,7 @@ fn an_unacknowledged_stop_settles_its_resend_copy() -> Result<()> {
     queue.apply(queued_operation("in-flight"))?;
     let message = queue
         .claim("in-flight", 1, InputRoute::Turn)?
-        .context("claim the queued prompt")?;
+        .context("claim the queued prompt")?.message;
     let mut request = fixture_request();
     request.input = crate::provider::ProviderInput::from_message(&message);
     let submission = submissions.prepare_input_request(
@@ -572,7 +640,7 @@ fn stop_recovers_the_resend_from_a_retired_receipt() -> Result<()> {
     }
     let message = queue
         .claim("uncertain", 1, InputRoute::Turn)?
-        .context("claim the uncertain draft")?;
+        .context("claim the uncertain draft")?.message;
     let mut request = fixture_request();
     request.input = crate::provider::ProviderInput::from_message(&message);
     let submission = submissions.prepare_input_request(
@@ -644,7 +712,7 @@ fn send_in_flight(
         .revision;
     let message = queue
         .claim(id, revision, InputRoute::Turn)?
-        .context("the queue refused the claim")?;
+        .context("the queue refused the claim")?.message;
     let mut request = fixture_request();
     request.input = crate::provider::ProviderInput::from_message(&message);
     let submission = submissions.prepare_input_request(
@@ -772,7 +840,7 @@ fn stopped_queue_entry_keeps_its_place_when_its_send_is_retracted() -> Result<()
             paused.messages[0].revision,
             InputRoute::Turn,
         )?
-        .context("the queue refused the resend's claim")?;
+        .context("the queue refused the resend's claim")?.message;
     queue
         .retract(&resend.id, InputDeliveryGuard::Claimed(resend.revision))?
         .context("the Stop could not retract the unsent resend")?;
@@ -792,7 +860,7 @@ fn stopped_queue_entry_keeps_its_place_when_its_send_is_retracted() -> Result<()
     direct.apply(automatic_operation("prompt", None))?;
     let prompt = direct
         .claim("prompt", 1, InputRoute::Turn)?
-        .context("the queue refused the prompt's claim")?;
+        .context("the queue refused the prompt's claim")?.message;
     direct
         .retract("prompt", InputDeliveryGuard::Claimed(prompt.revision))?
         .context("the Stop could not retract the unsent prompt")?;
@@ -838,7 +906,7 @@ fn stop_recovers_the_unsent_draft_before_the_retraction_commits() -> Result<()> 
     queue.apply(queued_operation("opening"))?;
     let message = queue
         .claim("opening", 1, InputRoute::Turn)?
-        .context("claim opening")?;
+        .context("claim opening")?.message;
     let mut request = fixture_request();
     request.input = crate::provider::ProviderInput::from_message(&message);
     let submission = submissions.prepare_input_request(
@@ -953,7 +1021,7 @@ fn check_inbox_commits_without_user_publication_and_preserves_receipt() -> Resul
     assert_eq!(rejected.error_code, Some(InputRejection::WrongChannel));
     let claimed = queue
         .claim("check", revision, InputRoute::Turn)?
-        .context("claim internal result")?;
+        .context("claim internal result")?.message;
     queue.delivery_if_current(
         "check",
         InputDeliveryGuard::Claimed(claimed.revision),
@@ -1162,7 +1230,7 @@ fn fixture_request() -> crate::provider::ProviderRequest {
         provider_session_id: None,
         submission: None,
         acknowledged_child_reports: Vec::new(),
-        recovered_input: Vec::new(),
+        recovered_input: Default::default(),
         control_context: None,
         child_agent: None,
     }
@@ -1423,7 +1491,7 @@ fn queue_restart_reconciles_dispatch_cuts_without_replay() -> Result<()> {
                 provider_session_id: None,
                 submission: None,
                 acknowledged_child_reports: Vec::new(),
-                recovered_input: Vec::new(),
+                recovered_input: Default::default(),
                 control_context: None,
                 child_agent: None,
             };

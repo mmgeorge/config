@@ -10,6 +10,7 @@ use crate::turn::{TurnOutcome, TurnState};
 use anyhow::Result;
 use forge_provider_api::BindingId;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 struct ContinuationHistory<'a> {
     session_id: &'a str,
@@ -59,7 +60,18 @@ impl HarnessBroker {
         Ok(())
     }
 
-    /// List the unreported child results the root may still receive while running `exchange_id`.
+    /// Capture unreported task revisions the root may still receive while running `exchange_id`.
+    pub(super) fn deliverable_child_results(&self, exchange_id: &str) -> Result<Vec<Arc<AgentTask>>> {
+        let mut deliverable = Vec::new();
+        for task in self.agent_coordinator.unreported_results(|_| true) {
+            if self.child_result_is_deliverable(exchange_id, &task)? {
+                deliverable.push(task);
+            }
+        }
+        Ok(deliverable)
+    }
+
+    /// Check whether a report still belongs to work the root may receive.
     ///
     /// A model-delegated child reports to the turn that delegated it. When that turn was
     /// cancelled, failed, or interrupted, it never resumes, so a later exchange never receives
@@ -67,26 +79,27 @@ impl HarnessBroker {
     /// the earlier turn's children instead of its own. A child cancelled with that turn is still
     /// listed, once, so the model learns that it will not report; `agent_result` sends it as a
     /// cancellation with no result text.
-    pub(super) fn deliverable_child_results(&self, exchange_id: &str) -> Result<Vec<AgentTask>> {
-        let mut deliverable = Vec::new();
-        for task in self.agent_coordinator.unreported_result() {
-            if task.source == AgentSource::Model
-                && task.parent_exchange_id != exchange_id
-                && task.state != ExchangeState::Cancelled
-            {
-                let state = self.store.continuation_parent_state(
-                    &self.session.id, &task.parent_exchange_id,
-                )?;
-                if matches!(
-                    state,
-                    Some(ExchangeState::Cancelled | ExchangeState::Failed | ExchangeState::Interrupted)
-                ) {
-                    continue;
-                }
-            }
-            deliverable.push(task);
+    pub(super) fn child_result_is_deliverable(
+        &self,
+        exchange_id: &str,
+        task: &AgentTask,
+    ) -> Result<bool> {
+        if task.source != AgentSource::Model
+            || task.parent_exchange_id == exchange_id
+            || task.state == ExchangeState::Cancelled
+        {
+            return Ok(true);
         }
-        Ok(deliverable)
+        Ok(!self.child_result_parent_stopped(task)?)
+    }
+
+    /// Read the original parent's terminal state without hydrating its exchange.
+    pub(super) fn child_result_parent_stopped(&self, task: &AgentTask) -> Result<bool> {
+        let state = self.store.continuation_parent_state(&self.session.id, &task.parent_exchange_id)?;
+        Ok(matches!(
+            state,
+            Some(ExchangeState::Cancelled | ExchangeState::Failed | ExchangeState::Interrupted)
+        ))
     }
 
     /// Require new user authorization after a stopped own cycle or unresolved stopped descendant.
@@ -322,7 +335,7 @@ mod tests {
                 item_id: ItemId::new("body")?,
                 event: ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
                     classification: MessageClassification::Unclassified,
-                    text: "retained body".into(),
+                    text: "retained body".to_owned().into(),
                 })),
             })?;
             if stop {

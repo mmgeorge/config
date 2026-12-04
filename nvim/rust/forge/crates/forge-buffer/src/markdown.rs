@@ -9,7 +9,7 @@ use crate::ContractError;
 use crate::block::{BlockMetadata, BufferBlock, Decoration, TargetRange, TextPosition, TextRange};
 use crate::identity::{BlockId, TargetId};
 use crate::text::BufferText;
-use crate::width::WidthProfile;
+use crate::width::{LayoutWidth, WidthProfile};
 
 /// Connect an activation target in rendered Markdown to its destination.
 pub struct MarkdownLink {
@@ -204,7 +204,7 @@ pub struct MarkdownSourceRange {
 pub struct MarkdownRenderer;
 
 struct RenderState<'profile> {
-    profile: &'profile WidthProfile,
+    profile: LayoutWidth<'profile>,
     row: Vec<String>,
     metadata: BlockMetadata,
     capture: Vec<&'static str>,
@@ -291,25 +291,25 @@ impl MarkdownRenderer {
         source: &str,
         profile: &WidthProfile,
     ) -> Result<RenderedMarkdown, ContractError> {
-        Self::project_source(id, source, profile, false, 0, None)
+        Self::project_source(id, source, profile.into(), false, 0, None)
     }
 
     /// Presents labelled links, file and web alike, as their labels, retaining destinations as
     /// link targets and physical rows. A view measures soft wrapping with `linebreak` on the
     /// buffer text, concealed or not, so a destination left in the row would wrap it early.
     /// Linked fences retain their source text and bind the block to its file location.
-    pub fn link_labels(
+    pub fn link_labels<'profile>(
         id: BlockId,
         source: &str,
-        profile: &WidthProfile,
+        profile: impl Into<LayoutWidth<'profile>>,
     ) -> Result<RenderedMarkdown, ContractError> {
-        Self::project_source(id, source, profile, true, 0, None)
+        Self::project_source(id, source, profile.into(), true, 0, None)
     }
 
     fn project_source<'source>(
         id: BlockId,
         source: &'source str,
-        profile: &WidthProfile,
+        profile: LayoutWidth<'_>,
         labels: bool,
         origin: usize,
         prefix_definition: Option<&'source HashMap<String, ReferenceDefinition>>,
@@ -635,12 +635,13 @@ impl MarkdownRenderer {
     }
 
     /// Produces read-only presentation. Editable bodies retain their original source rows.
-    pub fn render(
+    pub fn render<'profile>(
         id: BlockId,
         source: &str,
-        profile: &WidthProfile,
+        profile: impl Into<LayoutWidth<'profile>>,
     ) -> Result<RenderedMarkdown, ContractError> {
         id.validate()?;
+        let profile = profile.into();
         profile.validate()?;
         if source.contains('\0') {
             return Err(ContractError("Markdown source contains NUL"));
@@ -821,7 +822,7 @@ impl MarkdownRenderer {
                 Event::HardBreak => state.break_row(true)?,
                 Event::Rule => {
                     state.break_row(false)?;
-                    state.append(&"─".repeat(profile.columns), false)?;
+                    state.append(&"─".repeat(profile.columns()), false)?;
                     state.break_row(false)?;
                 }
                 Event::TaskListMarker(checked) => {
@@ -956,7 +957,7 @@ impl MarkdownReferenceTail {
             return Ok(None);
         }
         let mut rendered = MarkdownRenderer::project_source(
-            id, suffix, profile, true, first.byte, Some(&self.definition),
+            id, suffix, profile.into(), true, first.byte, Some(&self.definition),
         )?;
         let Some(definitions) = &rendered.reference_definitions else { return Ok(None) };
         if definitions.get(&definition.label) != Some(&definition) {
@@ -1072,7 +1073,7 @@ impl MarkdownTableTail {
         if !Self::supports(suffix) || !suffix.contains('\n') {
             return Ok(None);
         }
-        let suffix = MarkdownRenderer::project_source(id, suffix, profile, true, boundary.byte, None)?;
+        let suffix = MarkdownRenderer::project_source(id, suffix, profile.into(), true, boundary.byte, None)?;
         if suffix.table_tail.is_none() {
             return Ok(None);
         }
@@ -1096,7 +1097,7 @@ impl MarkdownSourceTail {
     ) -> Result<Option<(MarkdownSuffixReplacement, Self)>, ContractError> {
         let boundary = self.0;
         let Some(source) = source.get(boundary.byte..) else { return Ok(None) };
-        let suffix = MarkdownRenderer::project_source(id, source, profile, true, boundary.byte, None)?;
+        let suffix = MarkdownRenderer::project_source(id, source, profile.into(), true, boundary.byte, None)?;
         if !suffix.source_tail_allowed || suffix.link.iter().any(|link| link.kind != MarkdownLinkKind::Inline) {
             return Ok(None);
         }
@@ -1248,19 +1249,19 @@ impl RenderState<'_> {
                     if !current.is_empty()
                         && self.profile.cells(current, 0)?
                             + self.profile.cells(part, self.profile.cells(current, 0)?)?
-                            > self.profile.columns
+                            > self.profile.columns()
                     {
                         self.break_row(false)?;
                     }
                     let prefix_cells = self.quote_depth * 2;
                     if self.profile.cells(part, prefix_cells)?
-                        > self.profile.columns.saturating_sub(prefix_cells).max(1)
+                        > self.profile.columns().saturating_sub(prefix_cells).max(1)
                     {
                         for cluster in part.graphemes(true) {
                             let current = self.row.last().unwrap();
                             if !current.is_empty()
                                 && self.profile.cells(&format!("{current}{cluster}"), 0)?
-                                    > self.profile.columns
+                                    > self.profile.columns()
                             {
                                 self.break_row(false)?;
                             }

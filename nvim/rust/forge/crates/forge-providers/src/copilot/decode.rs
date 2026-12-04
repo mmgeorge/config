@@ -109,7 +109,7 @@ pub fn timestamp_ms() -> i64 {
 }
 
 pub fn provider_change_set(data: &Value) -> ProviderChangeSet {
-    let file = data
+    let file: Vec<_> = data
         .get("changes")
         .or_else(|| data.pointer("/result/changes"))
         .and_then(Value::as_array)
@@ -134,7 +134,7 @@ pub fn provider_change_set(data: &Value) -> ProviderChangeSet {
             })
         })
         .collect();
-    ProviderChangeSet { file }
+    ProviderChangeSet::from(file)
 }
 
 pub fn checklist_update(data: &Value, scope_id: String) -> Option<ProviderChecklistUpdate> {

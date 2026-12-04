@@ -494,8 +494,8 @@ impl NewPlan {
 }
 
 /// Retain nonempty user intent without interpreting its content as a protocol discriminator.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(try_from = "String")]
 struct TaskObjective(String);
 
 impl TryFrom<String> for TaskObjective {
@@ -509,10 +509,9 @@ impl TryFrom<String> for TaskObjective {
     }
 }
 
-impl From<TaskObjective> for String {
-    /// Preserve the caller's complete objective and its existing string representation.
-    fn from(objective: TaskObjective) -> Self {
-        objective.0
+impl Serialize for TaskObjective {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
     }
 }
 

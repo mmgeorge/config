@@ -1079,7 +1079,7 @@ impl TimelineRenderer<'_> {
             output.load_prefix(limit)?;
         }
         let width = self.content_width();
-        let renderer = TranscriptRenderer::new(&width)?;
+        let renderer = TranscriptRenderer::new(width)?;
         let start = self.block.len();
         self.push(renderer.tool_header(
             BlockId(format!("{call_id}:tool")),

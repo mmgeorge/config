@@ -128,7 +128,7 @@ impl AgentRuntime {
                     request.submission = Some(
                         match self
                             .submission_store
-                            .prepare(&request, self.provider.descriptor().kind)
+                            .prepare(&request, self.provider.descriptor().kind.clone())
                         {
                             Ok(submission) => submission,
                             Err(error) => break 'execution Err(error),
@@ -247,7 +247,7 @@ impl AgentRuntime {
                     },
                 );
                 request.submission = None;
-                request.recovered_input.clear();
+                request.recovered_input = Default::default();
             }
         };
         drop(self.lsp_lease.take());

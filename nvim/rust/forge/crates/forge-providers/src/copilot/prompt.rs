@@ -164,27 +164,28 @@ pub async fn run(
     let provider_text = user_text(session, &options.input).await?;
     let provider_text = with_attachment_context(provider_text, &options.attachments.attachments);
     let mut recovered = Vec::new();
-    let mut recovered_attachments = Vec::new();
     for input in &options.recovered {
         let text = user_text(session, &input.input).await?;
         recovered.push((
-            input.input.clone(),
+            &input.input,
             with_attachment_context(text, &input.attachments),
         ));
-        recovered_attachments.extend(input.attachments.iter().cloned());
     }
-    let provider_text = forge_provider_api::input::recovered_text(&provider_text, &recovered);
+    let provider_text = forge_provider_api::input::recovered_text(&provider_text, recovered);
     let prompt = [options.instructions.as_str(), provider_text.as_str()]
         .into_iter()
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
     let (cursor, anchor) = owned_session.delivery_boundary().await?;
-    let mut message_input = options.attachments;
-    recovered_attachments.extend(message_input.attachments);
-    message_input.attachments = recovered_attachments;
-    message_input.prompt.push_str(&prompt);
-    let message = super::input::message(message_input);
+    let attachments = options
+        .recovered
+        .iter()
+        .flat_map(|input| input.attachments.iter())
+        .chain(options.attachments.attachments.iter());
+    let mut message_prompt = options.attachments.prompt;
+    message_prompt.push_str(&prompt);
+    let message = super::input::message(message_prompt, attachments);
     let sending = turn_event_guard
         .send_native(
             cursor.clone(),

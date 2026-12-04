@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use anyhow::{Result, ensure};
 
@@ -42,7 +43,7 @@ impl CopilotPhaseMetadata {
 #[derive(Clone, Debug)]
 pub struct CopilotMessageState {
     pub phase: CopilotPhaseMetadata,
-    pub text: String,
+    pub text: Arc<String>,
     pub published: bool,
     pub completed: bool,
     order: usize,
@@ -62,7 +63,7 @@ impl CopilotMessageStore {
         })
     }
 
-    pub fn interrupt_open(&mut self, thread: Option<&str>) -> Vec<((String, String), String)> {
+    pub fn interrupt_open(&mut self, thread: Option<&str>) -> Vec<((String, String), Arc<String>)> {
         self.message
             .iter_mut()
             .filter_map(|(key, message)| {
@@ -89,7 +90,7 @@ impl CopilotMessageStore {
             .entry((thread.into(), id.into()))
             .or_insert_with(|| CopilotMessageState {
                 phase: CopilotPhaseMetadata::Missing,
-                text: String::new(),
+                    text: Arc::default(),
                 published: false,
                 completed: false,
                 order,
@@ -100,7 +101,7 @@ impl CopilotMessageStore {
         Ok(message)
     }
 
-    pub fn fallback(&mut self, root_thread: &str) -> Option<(String, String)> {
+    pub fn fallback(&mut self, root_thread: &str) -> Option<(String, Arc<String>)> {
         if self.explicit_final_seen || self.fallback_id.is_some() {
             return None;
         }
@@ -125,17 +126,49 @@ impl CopilotMessageStore {
             !message.completed,
             "completed Copilot message rejects a text delta"
         );
-        message.text.push_str(text);
+        Arc::make_mut(&mut message.text).push_str(text);
         Ok(())
     }
 
     pub fn complete(message: &mut CopilotMessageState, text: &str) -> Result<()> {
         ensure!(
-            !message.completed || message.text == text,
+            !message.completed || message.text.as_str() == text,
             "completed Copilot message rejects a conflicting snapshot"
         );
-        message.text = text.into();
+        if message.text.as_str() != text {
+            message.text = Arc::new(text.to_owned());
+        }
         message.completed = true;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interruption_shares_original_text_and_checks_late_completions() -> Result<()> {
+        let mut store = CopilotMessageStore::default();
+        let message = store.observe("thread", "reply", CopilotPhaseMetadata::Missing, true)?;
+        CopilotMessageStore::append(message, "α reply")?;
+        message.published = true;
+        let original = message.text.as_ptr();
+
+        let interrupted = store.interrupt_open(Some("thread"));
+        let [((thread, id), text)] = interrupted.as_slice() else {
+            panic!("exactly one open message must settle");
+        };
+        assert_eq!(thread, "thread");
+        assert_eq!(id, "reply");
+        assert_eq!(text.as_ptr(), original);
+        assert!(store.interrupt_open(Some("thread")).is_empty());
+
+        let retained = store.observe("thread", "reply", CopilotPhaseMetadata::Missing, true)?;
+        assert!(Arc::ptr_eq(text, &retained.text));
+        CopilotMessageStore::complete(retained, "α reply")?;
+        assert!(Arc::ptr_eq(text, &retained.text));
+        assert!(CopilotMessageStore::complete(retained, "conflicting reply").is_err());
         Ok(())
     }
 }

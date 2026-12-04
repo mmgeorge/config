@@ -225,14 +225,18 @@ impl InputJournal {
     }
 
     /// Commit only active state and newly admitted receipts, never rewrite historical receipts.
-    pub(super) fn save(&mut self, previous: &InputState, next: &InputState) -> Result<()> {
+    pub(super) fn save<'input>(
+        &mut self,
+        snapshot: &InputSnapshot,
+        receipt: Option<(&str, &str, &InputUpdate)>,
+        submitted: impl IntoIterator<Item = &'input str>,
+    ) -> Result<()> {
         let mut connection = self.writer.connection()?;
-        let snapshot = serde_json::to_string(&next.snapshot)?;
+        let snapshot = serde_json::to_string(snapshot)?;
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         transaction.execute(&format!("INSERT INTO {}(session_id,payload) VALUES(?1,?2) ON CONFLICT(session_id) DO UPDATE SET payload=excluded.payload", self.table("session")),params![self.session_id,snapshot])?;
-        for (id, (request, outcome)) in &next.operation {
-            if !previous.operation.contains_key(id) {
+        if let Some((id, request, outcome)) = receipt {
                 transaction.execute(
                     &format!(
                         "INSERT INTO {}(session_id,id,request,payload) VALUES(?1,?2,?3,?4)",
@@ -253,9 +257,8 @@ impl InputJournal {
                         outcome,
                     )?;
                 }
-            }
         }
-        for id in next.submitted.difference(&previous.submitted) {
+        for id in submitted {
             transaction.execute(
                 &format!(
                     "INSERT INTO {}(session_id,id) VALUES(?1,?2)",

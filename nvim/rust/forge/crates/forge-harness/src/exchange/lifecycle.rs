@@ -1,8 +1,8 @@
 use super::{ExchangeOutcome, ExchangeState, HistoryDisposition};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(from = "QuestionRecord", into = "QuestionRecord")]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(from = "QuestionRecord")]
 /// Retains pending questions independently of an active clarification execution.
 pub(crate) enum ExchangeQuestion {
     None,
@@ -11,7 +11,7 @@ pub(crate) enum ExchangeQuestion {
     Answering(crate::plan::PlanElicitation),
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct QuestionRecord {
     #[serde(default)]
     awaiting_input: bool,
@@ -77,12 +77,13 @@ impl From<QuestionRecord> for ExchangeQuestion {
     }
 }
 
-impl From<ExchangeQuestion> for QuestionRecord {
-    fn from(question: ExchangeQuestion) -> Self {
-        Self {
-            awaiting_input: question.waiting(),
-            elicitation: question.into_elicitation(),
-        }
+impl Serialize for ExchangeQuestion {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut record = serializer.serialize_struct("QuestionRecord", 2)?;
+        record.serialize_field("awaiting_input", &self.waiting())?;
+        record.serialize_field("elicitation", &self.elicitation())?;
+        record.end()
     }
 }
 

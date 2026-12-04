@@ -977,9 +977,12 @@ impl ProviderEventSink {
 
 impl EventReceiver {
     fn accept(&mut self, bytes: &[u8]) -> Result<Option<BoundProviderEvent>, EventDeliveryError> {
-        let value: serde_json::Value =
+        let mut value: serde_json::Value =
             serde_json::from_slice(bytes).map_err(EventDeliveryError::transport)?;
-        let Some(part) = value.get("forge_event_part") else {
+        let Some(part) = value
+            .as_object_mut()
+            .and_then(|envelope| envelope.remove("forge_event_part"))
+        else {
             if let Some((sequence, count, bytes, payload)) = &self.transfer {
                 return Err(EventDeliveryError::IncompleteTransfer {
                     received_parts: *sequence,
@@ -992,7 +995,7 @@ impl EventReceiver {
             return self.accept_envelope(event).map(Some);
         };
         let part: forge_protocol::transfer::JsonPart =
-            serde_json::from_value(part.clone()).map_err(EventDeliveryError::transport)?;
+            serde_json::from_value(part).map_err(EventDeliveryError::transport)?;
         if part.part_count == 0
             || part.part_count > part.total_bytes
             || part.payload.is_empty()
@@ -1517,36 +1520,33 @@ impl AdapterActivityWriter {
         &self,
         activity: crate::AdapterActivity,
     ) -> Result<(), EventDeliveryError> {
+        let event = activity.into();
         self.sink
-            .validate_scope(&ProviderEvent::from(activity.clone()))
+            .validate_scope(&event)
             .inspect_err(|error| self.sink.fail(error.clone()))?;
-        let activity = self.retain_prestart_model(activity);
-        match activity {
-            Some(activity) => self.sink.send_wait(activity.into()).await,
+        match self.retain_prestart_model(event) {
+            Some(event) => self.sink.send_wait(event).await,
             None => Ok(()),
         }
     }
     /// Publish permitted activity without waiting for bounded capacity.
     pub fn send(&self, activity: crate::AdapterActivity) -> Result<(), EventDeliveryError> {
+        let event = activity.into();
         self.sink
-            .validate_scope(&ProviderEvent::from(activity.clone()))
+            .validate_scope(&event)
             .inspect_err(|error| self.sink.fail(error.clone()))?;
-        let activity = self.retain_prestart_model(activity);
-        match activity {
-            Some(activity) => self.sink.send(activity.into()),
+        match self.retain_prestart_model(event) {
+            Some(event) => self.sink.send(event),
             None => Ok(()),
         }
     }
     /// Retain only positively correlated model metadata until its native turn has started.
-    fn retain_prestart_model(
-        &self,
-        activity: crate::AdapterActivity,
-    ) -> Option<crate::AdapterActivity> {
-        if let crate::AdapterActivity::Turn {
+    fn retain_prestart_model(&self, event: ProviderEvent) -> Option<ProviderEvent> {
+        if let ProviderEvent::Turn {
             thread_id,
             turn_id,
-            event: crate::TurnMetadataEvent::ModelResolved(model),
-        } = activity
+            event: crate::TurnEvent::ModelResolved(model),
+        } = event
         {
             let mut ownership = self
                 .sink
@@ -1558,13 +1558,13 @@ impl AdapterActivityWriter {
                 ownership.pending_models.entry(key).or_default().push(model);
                 return None;
             }
-            return Some(crate::AdapterActivity::Turn {
+            return Some(ProviderEvent::Turn {
                 thread_id,
                 turn_id,
-                event: crate::TurnMetadataEvent::ModelResolved(model),
+                event: crate::TurnEvent::ModelResolved(model),
             });
         }
-        Some(activity)
+        Some(event)
     }
     /// Record the first observation failure independently of transport capacity.
     pub fn fail(&self, error: EventDeliveryError) {
@@ -1774,6 +1774,50 @@ mod tests {
         (sink, stream, address)
     }
 
+    #[tokio::test]
+    async fn multipart_receiver_preserves_event_order_and_rejects_a_gap() {
+        let (_, mut stream, address) = fixture();
+        let observation = |sequence| BoundProviderEvent {
+            binding_id: BindingId::new("binding").unwrap(),
+            sequence: crate::EventSequence::new(sequence),
+            event: ProviderEvent::Thread {
+                thread_id: address.thread_id.clone(),
+                event: crate::ThreadEvent::IdentityResolved(
+                    crate::ProviderSessionId::try_from("earlier-€").unwrap(),
+                ),
+            },
+        };
+        let encoded = serde_json::to_string(&observation(1)).unwrap();
+        let split = encoded.find('€').unwrap();
+        let part = |sequence, payload| {
+            serde_json::to_vec(&serde_json::json!({"forge_event_part": {
+                "sequence": sequence,
+                "part_count": 2,
+                "total_bytes": encoded.len(),
+                "payload": payload,
+            }}))
+            .unwrap()
+        };
+        let first = part(0, &encoded[..split]);
+        let second = part(1, &encoded[split..]);
+        assert!(stream.input.accept(&first).unwrap().is_none());
+        assert!(matches!(
+            stream.input.accept(&serde_json::to_vec(&observation(2)).unwrap()),
+            Err(EventDeliveryError::IncompleteTransfer { received_parts: 1, .. })
+        ));
+        let received = stream.input.accept(&second).unwrap().unwrap();
+        assert_eq!(serde_json::to_string(&received).unwrap(), encoded);
+        assert_eq!(
+            stream
+                .input
+                .accept(&serde_json::to_vec(&observation(2)).unwrap())
+                .unwrap()
+                .unwrap()
+                .sequence,
+            crate::EventSequence::new(2)
+        );
+    }
+
     /// Identical start and completion replays are acknowledged once; changed replays still fail.
     #[tokio::test]
     async fn identical_item_replay_is_acknowledged_without_republication() {
@@ -1793,7 +1837,7 @@ mod tests {
         let completion = |text: &str| {
             crate::ItemEvent::Completed(crate::ItemCompletion::Reasoning(
                 crate::MessageCompletion {
-                    text: text.into(),
+                    text: text.to_owned().into(),
                     outcome: crate::MessageOutcome::Completed,
                 },
             ))

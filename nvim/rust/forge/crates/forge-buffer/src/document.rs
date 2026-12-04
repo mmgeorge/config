@@ -235,6 +235,7 @@ impl BufferDocument {
                 )
             })
             .collect::<Vec<_>>();
+        // Exclude matching anchors before consuming the replacement blocks.
         let previous = self
             .sequence
             .range(range.clone())?
@@ -243,6 +244,7 @@ impl BufferDocument {
             .collect::<HashMap<_, _>>();
         let mut old_start = range.start;
         let mut new_start = 0;
+        let mut ranges = Vec::new();
         for (new_index, replacement) in block.iter().enumerate() {
             let Some(&(old_index, original)) = previous.get(&replacement.id) else {
                 continue;
@@ -251,20 +253,24 @@ impl BufferDocument {
                 continue;
             }
             if old_index != old_start || new_index != new_start {
-                edits.push(SequenceEdit {
-                    range: old_start..old_index,
-                    block: block[new_start..new_index].to_vec(),
-                });
+                ranges.push((old_start..old_index, new_start..new_index));
             }
             old_start = old_index + 1;
             new_start = new_index + 1;
         }
         if old_start != range.end || new_start != block.len() {
-            edits.push(SequenceEdit {
-                range: old_start..range.end,
-                block: block[new_start..].to_vec(),
-            });
+            ranges.push((old_start..range.end, new_start..block.len()));
         }
+
+        // Move changed blocks into the same admission as the enclosing fold edits.
+        let mut remaining = block.into_iter();
+        let mut consumed = 0;
+        edits.extend(ranges.into_iter().map(|(range, incoming)| {
+            remaining.by_ref().take(incoming.start - consumed).for_each(drop);
+            let block = remaining.by_ref().take(incoming.len()).collect();
+            consumed = incoming.end;
+            SequenceEdit { range, block }
+        }));
         self.edit_many(edits)
     }
 

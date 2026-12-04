@@ -1,9 +1,9 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::{
     broker::ElicitationOwner,
     exchange::{ActiveWait, Exchange, ExchangeActivity, ExchangeState},
-    plan::{PlanRecord, PlanState, execution::SemanticProgress},
+    plan::{PlanExecutionRecord, PlanRecord, PlanState, execution::SemanticProgress},
 };
 
 /// Represents the user-visible work class rendered by the timeline status.
@@ -289,44 +289,21 @@ impl From<&PlanRecord> for PlanStatus {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
-pub(crate) struct ExecutionStatusSnapshot {
-    pub id: String,
-    pub state: crate::plan::PlanExecutionState,
-    pub progress: SemanticProgress,
-}
-
-impl From<&crate::plan::PlanExecutionRecord> for ExecutionStatusSnapshot {
-    fn from(execution: &crate::plan::PlanExecutionRecord) -> Self {
-        Self {
-            id: execution.id.clone(),
-            state: execution.state,
-            progress: execution.progress.clone(),
-        }
-    }
-}
-
-impl ExecutionStatusSnapshot {
-    pub(crate) fn apply(&self, status: &mut SessionPhase) {
-        if matches!(status, SessionPhase::Idle)
-            && self.state == crate::plan::PlanExecutionState::Paused
-        {
-            *status = SessionPhase::Paused { waiting: None };
-            return;
-        }
-        if !matches!(status, SessionPhase::Working { .. } | SessionPhase::Idle) {
-            return;
-        }
-        if let SessionPhase::Working { execution, .. } = status {
-            *execution = Some(Box::new(ExecutionStatus {
-                id: self.id.clone(),
-                progress: self.progress.clone(),
-            }));
-        }
-    }
-}
-
 impl SessionPhase {
+    /// Project execution progress only when the phase displays it.
+    pub(crate) fn apply_execution(&mut self, record: &PlanExecutionRecord) {
+        if let Self::Working { execution, .. } = self {
+            *execution = Some(Box::new(ExecutionStatus {
+                id: record.id.clone(),
+                progress: record.progress.clone(),
+            }));
+            return;
+        }
+        if matches!(self, Self::Idle) && record.state == crate::plan::PlanExecutionState::Paused {
+            *self = Self::Paused { waiting: None };
+        }
+    }
+
     /// Resolve one deterministic workflow phase from the session's durable owners.
     pub fn resolve(
         active_plan: Option<&PlanRecord>,
@@ -593,6 +570,42 @@ impl SessionPhase {
 #[cfg(test)]
 mod paused_tests {
     use super::{PausedWait, SessionPhase};
+
+    #[test]
+    fn execution_progress_projects_to_working_and_pauses_idle() -> anyhow::Result<()> {
+        let record: super::PlanExecutionRecord = serde_json::from_value(serde_json::json!({
+            "id":"execution", "session_id":"session", "plan_id":"plan", "state":"paused",
+            "original_revision":1, "revision":1, "generation":1,
+            "lifecycle":[], "findings":[], "revision_history":[],
+            "progress":{"matched":["work"],"missing":[],"different":[],"unverified":[],
+                        "warning":[],"source_digest":{}},
+            "resume_after_review":false, "observed_source":{}, "created_at_ms":0,
+        }))?;
+        let mut idle = SessionPhase::Idle;
+        idle.apply_execution(&record);
+        assert_eq!(idle, SessionPhase::Paused { waiting: None });
+
+        let mut working = SessionPhase::Working {
+            duration_ms: 0,
+            started_at_ms: None,
+            activity: super::WorkflowActivity::Working,
+            reasoning_summary: None,
+            running_tool: None,
+            execution: None,
+        };
+        working.apply_execution(&record);
+        let SessionPhase::Working { execution: Some(execution), .. } = working else {
+            panic!("expected working execution status");
+        };
+        assert_eq!(execution.id, record.id);
+        assert_eq!(execution.progress, record.progress);
+
+        let waiting = SessionPhase::WaitingForAgent { agent_count: 1 };
+        let mut status = waiting.clone();
+        status.apply_execution(&record);
+        assert_eq!(status, waiting);
+        Ok(())
+    }
 
     /// Pausing keeps what still waits: a stopping turn stays Stopping, a plan review stays
     /// named, and other phases become a plain pause.

@@ -342,18 +342,19 @@ impl ControlEndpoint for ControlSession {
         let (active, _pending) = self.admit_call(&call.name)?;
         let executor = active.executor.clone();
         let sink = active.sink.clone();
+        let name = call.name.clone();
         let invocation = ControlToolInvocation {
             call_id: Some(call.id),
             task_permit: None,
             name: call.name,
             arguments: call.arguments,
         };
-        let outcome = executor.execute(invocation.clone()).await?;
+        let outcome = executor.execute(invocation).await?;
         let result = match outcome.result {
             Ok(result) => result,
             Err(error) => {
                 let failure = super::control_tool_failure_text(
-                    &invocation,
+                    &name,
                     &error,
                     outcome.plan_document.as_ref(),
                     active.authoring_directory.as_deref(),
@@ -430,7 +431,7 @@ mod binding_tests {
             .call(ToolCall {
                 id: ToolCallId::new("fixture-call").unwrap(),
                 name: "check_run".into(),
-                arguments: serde_json::json!({"contract": true}),
+                arguments: serde_json::json!({"contract": true}).into(),
             })
             .await
             .unwrap();
@@ -444,7 +445,7 @@ mod binding_tests {
                 .call(ToolCall {
                     id: ToolCallId::new("fixture-call").unwrap(),
                     name: "check_run".into(),
-                    arguments: serde_json::json!({"contract": true}),
+                    arguments: serde_json::json!({"contract": true}).into(),
                 })
                 .await
                 .is_err()
@@ -458,7 +459,7 @@ mod binding_tests {
         let call = || ToolCall {
             id: ToolCallId::new("fixture-call").unwrap(),
             name: "fixture".into(),
-            arguments: serde_json::json!({}),
+            arguments: serde_json::json!({}).into(),
         };
         assert!(endpoint.call(call()).await.is_err());
 

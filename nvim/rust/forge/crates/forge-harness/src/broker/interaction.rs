@@ -388,7 +388,7 @@ impl HarnessBroker {
                         if !plan_waiting {
                             interaction.append_content_node(ExchangeNode::QuestionPresented {
                                 id: format!("{}:question:{}", interaction.id, Uuid::new_v4()),
-                                question: question.clone(),
+                                question: question.clone().into(),
                                 answer: None,
                             });
                         }
@@ -439,11 +439,13 @@ impl HarnessBroker {
     }
 
     /// Apply interaction admission and retain all presentation for ordered delivery.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn stage_admit_interaction(
         &mut self,
         text: &str,
         mode: PromptMode,
         admission: Option<&ExchangeAdmission>,
+        user_opening: Option<crate::exchange::ExchangeOpening>,
         selected: Option<&crate::provider::ExchangeId>,
         input: &ProviderInput,
         submission: &crate::provider::submission::Submission,
@@ -465,7 +467,8 @@ impl HarnessBroker {
             previous.repair_checks(now_ms)?;
             self.store.save_exchange(&previous)?;
         }
-        let session_title = match admission.map(|value| &value.opening) {
+        let opening = user_opening.as_ref().or_else(|| admission.map(|value| &value.opening));
+        let session_title = match opening {
             Some(crate::exchange::ExchangeOpening::TaskStarted { start }) => start.title.as_str(),
             _ => admitted_prompt,
         };
@@ -473,14 +476,14 @@ impl HarnessBroker {
         // Join only ordinary user input, never a new task or an explicit continuation.
         let waiting = if selected.is_none()
             && matches!(self.input_purpose, crate::input::InputPurpose::User)
-            && let Some(ExchangeAdmission {
-                opening: crate::exchange::ExchangeOpening::User { content },
+            && let Some(crate::exchange::ExchangeOpening::User { content }) = opening
+            && matches!(admission, Some(ExchangeAdmission {
                 automatic_owner: None,
                 plan_event_id: None,
                 agent_run_id: None,
                 check_owner: None,
                 ..
-            }) = admission
+            }))
             && let Some(mut previous) = self.store.latest_exchange(&self.session.id)?
             && previous.state() == ExchangeState::Complete
             && previous.disposition() == crate::exchange::HistoryDisposition::Current
@@ -533,7 +536,7 @@ impl HarnessBroker {
         }
         interaction.approval_mode = Some(self.session.approval_mode);
         if new_interaction && let Some(admission) = admission {
-            interaction.opening = admission.opening.clone();
+            interaction.opening = user_opening.unwrap_or_else(|| admission.opening.clone());
             if self.check_setup {
                 interaction.check_setup = Some(crate::checks::CheckSetupState::Discovery);
             } else if mode == PromptMode::Chat {
@@ -600,10 +603,10 @@ impl HarnessBroker {
             && mode == PromptMode::Chat
             && selected.is_none()
             && matches!(self.input_purpose, crate::input::InputPurpose::User)
+            && matches!(interaction.opening, crate::exchange::ExchangeOpening::User {
+                content: crate::input::UserInputContent::UserText { .. }
+            })
             && matches!(admission, Some(ExchangeAdmission {
-                opening: crate::exchange::ExchangeOpening::User {
-                    content: crate::input::UserInputContent::UserText { .. }
-                },
                 check_owner: None,
                 automatic_owner: None,
                 plan_event_id: None,

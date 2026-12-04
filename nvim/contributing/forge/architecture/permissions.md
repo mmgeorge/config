@@ -52,6 +52,12 @@ Adapters reconstruct the affected paths before the coordinator sees a request. C
 
 Path authorization resolves relative paths from the execution workspace, follows symlinks before later `..` components, and compares path components rather than string prefixes. Comparing components stops `/repo-other` from matching a grant for `/repo`. The approval popup can add a reported file's directory to the global readable or writable lists. A write grant uses the containing Git worktree root, and accepted grants persist before the provider receives approval.
 
+Directory evaluation borrows the saved rules and evaluates them against the
+execution workspace. It resolves each reported file path in place and retains
+the original spelling when resolution changes it. It checks the original and
+resolved rules for that file before applying directory grants. Pending file
+targets carry the resolved paths.
+
 ## Shell command analysis
 
 A rule that matches `git status` is worthless if `git status; rm -rf .` also passes. Harness parses shell commands with pinned PowerShell, Bash, Zsh, and Nushell grammars, without running them, and splits compound commands into separate targets, each with its own approval decision. Targets that are already allowed are skipped. Callback builtins such as `ForEach-Object`, `Where-Object`, and Nushell's `each` and `where` pass only if every nested command passes.

@@ -149,13 +149,21 @@ pub(super) enum NativeCallbackOwner {
 
 struct NativeItem {
     id: ItemId,
-    start: ItemStart,
+    kind: NativeItemKind,
     text: String,
     completed: Option<String>,
     lifetime: NativeItemLifetime,
     descriptor: Option<forge_provider_api::tool::ToolDescriptor>,
-    output: String,
     changes: ProviderChangeSet,
+}
+
+/// Retain the start identity needed to validate later observations.
+#[derive(Clone, Copy)]
+enum NativeItemKind {
+    UserMessage,
+    AgentMessage(MessageClassification),
+    Reasoning,
+    Tool(NativeToolKind),
 }
 
 impl NativeItem {
@@ -163,11 +171,7 @@ impl NativeItem {
     /// teardown, rather than from a native terminal snapshot. Native completions
     /// record their non-empty JSON signature; `finish_tool` records an empty one.
     fn completion_synthesized(&self) -> bool {
-        self.completed.as_deref() == Some("")
-            && !matches!(
-                self.start,
-                ItemStart::UserMessage(_) | ItemStart::AgentMessage(_) | ItemStart::Reasoning(_)
-            )
+        self.completed.as_deref() == Some("") && matches!(self.kind, NativeItemKind::Tool(_))
     }
 }
 
@@ -622,7 +626,7 @@ impl CodexNormalization {
             .filter(|((turn, _, part), item)| {
                 turn == &address.turn_id
                     && *part == ItemPart::Tool
-                    && matches!(item.start, ItemStart::CommandExecution(_))
+                    && matches!(item.kind, NativeItemKind::Tool(NativeToolKind::Command))
                     && item.lifetime == NativeItemLifetime::Foreground
                     && (item.completed.is_none() || item.completion_synthesized())
             })
@@ -652,7 +656,7 @@ impl CodexNormalization {
             .filter(|((turn, _, part), item)| {
                 turns.contains(&turn)
                     && *part == ItemPart::Tool
-                    && matches!(item.start, ItemStart::CommandExecution(_))
+                    && matches!(item.kind, NativeItemKind::Tool(NativeToolKind::Command))
                     && item.lifetime == NativeItemLifetime::Foreground
                     && (item.completed.is_none()
                         || item.completion_synthesized()
@@ -926,15 +930,13 @@ impl CodexNormalization {
                     self.unresolved_sessions.insert(address.turn_id.clone());
                     continue;
                 }
-                match &item.start {
-                    ItemStart::UserMessage(_)
-                    | ItemStart::AgentMessage(_)
-                    | ItemStart::Reasoning(_) => {
+                match item.kind {
+                    NativeItemKind::UserMessage
+                    | NativeItemKind::AgentMessage(_)
+                    | NativeItemKind::Reasoning => {
                         events.push(finish_message(&address, item, MessageOutcome::Interrupted));
                     }
-                    ItemStart::CommandExecution(_)
-                    | ItemStart::FileChange(_)
-                    | ItemStart::ToolCall(_) => {
+                    NativeItemKind::Tool(_) => {
                         events.push(finish_tool(
                             &address,
                             item,
@@ -1077,7 +1079,7 @@ impl CodexNormalization {
                 native,
                 ItemPart::Message,
                 ItemStart::AgentMessage(AgentMessageStart {
-                    text: String::new(),
+                    text: Default::default(),
                     classification,
                 }),
                 if completed {
@@ -1177,11 +1179,11 @@ impl CodexNormalization {
                 .items
                 .get_mut(&(address.turn_id.clone(), native, ItemPart::Tool))
                 .ok_or_else(protocol_error)?;
-            if item.completion_synthesized() && matches!(item.start, ItemStart::CommandExecution(_))
+            if item.completion_synthesized() && matches!(item.kind, NativeItemKind::Tool(NativeToolKind::Command))
             {
                 return Ok(events);
             }
-            if !matches!(item.start, ItemStart::CommandExecution(_)) || item.completed.is_some() {
+            if !matches!(item.kind, NativeItemKind::Tool(NativeToolKind::Command)) || item.completed.is_some() {
                 return Err(protocol_error().into());
             }
             if let NativeItemLifetime::UnifiedExec { process_id } = &item.lifetime
@@ -1219,34 +1221,17 @@ impl CodexNormalization {
                 },
             };
             let key = (address.turn_id.clone(), snapshot.id, ItemPart::Tool);
-            let mut descriptor = super::tool_semantics::normalize_descriptor(
-                forge_provider_api::tool::ToolDescriptor {
-                    semantics: Default::default(),
-                    name: snapshot.name,
-                    title: snapshot.title,
-                    arguments: forge_provider_api::tool::InspectableArguments::new(
-                        snapshot.arguments,
-                    ),
-                },
-                snapshot.kind,
-                workspace,
-            );
             let first = !self.items.contains_key(&key);
             if first && self.terminal.contains_key(&address.turn_id) {
                 return Err(protocol_error().into());
             }
             let item = self.items.entry(key).or_insert_with(|| NativeItem {
                 id: new_item_id(),
-                start: match snapshot.kind {
-                    NativeToolKind::Command => ItemStart::CommandExecution(descriptor.clone()),
-                    NativeToolKind::FileChange => ItemStart::FileChange(descriptor.clone()),
-                    NativeToolKind::ToolCall => ItemStart::ToolCall(descriptor.clone()),
-                },
+                kind: NativeItemKind::Tool(snapshot.kind),
                 text: String::new(),
                 completed: None,
                 lifetime: NativeItemLifetime::Foreground,
-                descriptor: Some(descriptor.clone()),
-                output: String::new(),
+                descriptor: None,
                 changes: Default::default(),
             });
             if method == "item/started"
@@ -1293,33 +1278,7 @@ impl CodexNormalization {
             {
                 item.lifetime = NativeItemLifetime::UnobservableProcess;
             }
-            if let Some(previous) = &item.descriptor {
-                if descriptor.name == "tool" {
-                    descriptor.name = previous.name.clone();
-                }
-                if matches!(
-                    descriptor.title.as_str(),
-                    "tool" | "command" | "file changes"
-                ) {
-                    descriptor.title = previous.title.clone();
-                }
-                let envelope = params.get("update").unwrap_or(params);
-                let supplied = envelope.get("item").unwrap_or(envelope);
-                if !["arguments", "command", "cwd"]
-                    .iter()
-                    .any(|field| supplied.get(field).is_some() || envelope.get(field).is_some())
-                {
-                    descriptor.arguments = previous.arguments.clone();
-                    descriptor.semantics = previous.semantics.clone();
-                }
-            }
-            let same_kind = matches!(
-                (&item.start, snapshot.kind),
-                (ItemStart::CommandExecution(_), NativeToolKind::Command)
-                    | (ItemStart::FileChange(_), NativeToolKind::FileChange)
-                    | (ItemStart::ToolCall(_), NativeToolKind::ToolCall)
-            );
-            if !same_kind {
+            if !matches!(item.kind, NativeItemKind::Tool(kind) if snapshot.kind == kind) {
                 return Err(protocol_error().into());
             }
             if item.completion_synthesized() {
@@ -1328,52 +1287,61 @@ impl CodexNormalization {
                 // The turn is settled; this late activity belongs to no observer.
                 return Ok(events);
             }
-            if item.completed.is_some() {
-                if method != "item/completed" {
-                    return Err(protocol_error().into());
-                }
-                let outcome = match snapshot.status {
-                    Some(ToolStatus::Succeeded) => ToolOutcome::Succeeded,
-                    Some(ToolStatus::Cancelled) => ToolOutcome::Cancelled,
-                    Some(ToolStatus::Interrupted) => ToolOutcome::Interrupted,
-                    Some(ToolStatus::Failed) => ToolOutcome::Failed {
-                        diagnostic: ToolDiagnostic {
-                            kind: ProviderFailureKind::Unknown,
-                            message: SanitizedMessage::new("Provider tool failed")
-                                .expect("static text"),
-                        },
+            // Resolve terminal replay evidence before moving the incoming payloads.
+            let descriptor = super::tool_semantics::normalize_descriptor(
+                snapshot.descriptor,
+                snapshot.kind,
+                workspace,
+                item.descriptor.as_ref(),
+            );
+            let effective = descriptor.as_ref().or(item.descriptor.as_ref())
+                .expect("an admitted tool has a descriptor");
+            let outcome = match snapshot.status {
+                Some(ToolStatus::Succeeded) => Some(ToolOutcome::Succeeded),
+                Some(ToolStatus::Cancelled) => Some(ToolOutcome::Cancelled),
+                Some(ToolStatus::Interrupted) => Some(ToolOutcome::Interrupted),
+                Some(ToolStatus::Failed) => Some(ToolOutcome::Failed {
+                    diagnostic: ToolDiagnostic {
+                        kind: ProviderFailureKind::Unknown,
+                        message: SanitizedMessage::new("Provider tool failed").expect("static text"),
                     },
-                    Some(ToolStatus::Denied) => declined_outcome,
-                    Some(ToolStatus::Running) | None => return Err(protocol_error().into()),
-                };
+                }),
+                Some(ToolStatus::Denied) => Some(declined_outcome),
+                Some(ToolStatus::Running) | None => None,
+            };
+            let completion = outcome.map(|outcome| {
                 let signature = serde_json::to_string(&(
                     &outcome,
-                    &descriptor,
+                    effective,
                     &snapshot.output,
                     &snapshot.change,
                 ))?;
-                if item.completed.as_ref() == Some(&signature) {
+                Ok::<_, serde_json::Error>((outcome, signature))
+            }).transpose()?;
+            if let Some(previous) = &item.completed {
+                if method == "item/completed"
+                    && completion.as_ref().is_some_and(|(_, signature)| signature == previous)
+                {
                     return Ok(events);
                 }
                 return Err(protocol_error().into());
             }
-            if first {
-                events.push(item_event(
-                    &address,
-                    &item.id,
-                    ItemEvent::Started(item.start.clone()),
-                ));
-            } else if item.descriptor.as_ref() != Some(&descriptor) {
+            if let Some(descriptor) = descriptor {
                 item.descriptor = Some(descriptor.clone());
-                events.push(item_event(
-                    &address,
-                    &item.id,
+                let event = if first {
+                    ItemEvent::Started(match snapshot.kind {
+                        NativeToolKind::Command => ItemStart::CommandExecution(descriptor),
+                        NativeToolKind::FileChange => ItemStart::FileChange(descriptor),
+                        NativeToolKind::ToolCall => ItemStart::ToolCall(descriptor),
+                    })
+                } else {
                     ItemEvent::Tool {
                         event: forge_provider_api::tool::ToolItemEvent::DescriptorUpdated(
-                            descriptor.clone(),
+                            descriptor,
                         ),
-                    },
-                ));
+                    }
+                };
+                events.push(item_event(&address, &item.id, event));
             }
             self.replay_sensitive = true;
             if let Some(status) = snapshot.status
@@ -1388,21 +1356,17 @@ impl CodexNormalization {
                     },
                 ));
             }
-            if let Some(text) = &snapshot.output {
-                if snapshot.output_delta {
-                    item.output.push_str(text);
-                } else {
-                    item.output = text.clone();
-                }
+            let final_output = completion.as_ref().and(snapshot.output.as_ref()).cloned();
+            if let Some(text) = snapshot.output {
                 events.push(item_event(
                     &address,
                     &item.id,
                     ItemEvent::Tool {
                         event: forge_provider_api::tool::ToolItemEvent::Output(
                             if snapshot.output_delta {
-                                TextUpdate::Append(text.clone())
+                                TextUpdate::Append(text)
                             } else {
-                                TextUpdate::Replace(text.clone())
+                                TextUpdate::Replace(text)
                             },
                         ),
                     },
@@ -1415,43 +1379,16 @@ impl CodexNormalization {
                     &item.id,
                     ItemEvent::Tool {
                         event: forge_provider_api::tool::ToolItemEvent::Changes(
-                            snapshot.change.clone(),
+                            snapshot.change,
                         ),
                     },
                 ));
             }
-            if let Some(status) = snapshot.status {
-                let outcome = match status {
-                    ToolStatus::Running => None,
-                    ToolStatus::Succeeded => Some(ToolOutcome::Succeeded),
-                    ToolStatus::Cancelled => Some(ToolOutcome::Cancelled),
-                    ToolStatus::Interrupted => Some(ToolOutcome::Interrupted),
-                    ToolStatus::Failed => Some(ToolOutcome::Failed {
-                        diagnostic: ToolDiagnostic {
-                            kind: ProviderFailureKind::Unknown,
-                            message: SanitizedMessage::new("Provider tool failed")
-                                .expect("static text"),
-                        },
-                    }),
-                    ToolStatus::Denied => Some(declined_outcome),
-                };
-                if let Some(outcome) = outcome {
-                    let signature = serde_json::to_string(&(
-                        &outcome,
-                        &descriptor,
-                        &snapshot.output,
-                        &snapshot.change,
-                    ))?;
-                    if item.completed.as_ref().is_some_and(|old| old != &signature) {
-                        return Err(protocol_error().into());
-                    }
-                    if item.completed.is_none() {
-                        let event =
-                            finish_tool(&address, item, outcome, Some(descriptor), snapshot.output);
-                        item.completed = Some(signature);
-                        events.push(event);
-                    }
-                }
+            if let Some((outcome, signature)) = completion {
+                let descriptor = item.descriptor.clone();
+                let event = finish_tool(&address, item, outcome, descriptor, final_output);
+                item.completed = Some(signature);
+                events.push(event);
             }
         } else if let Some(update) = normalize_checklist_update(method, params) {
             self.replay_sensitive = true;
@@ -1512,7 +1449,7 @@ impl CodexNormalization {
                                     definition: None,
                                     nickname: None,
                                     task: native.task,
-                                },
+                                }.into(),
                                 state: AgentActiveState::Starting,
                             },
                         },
@@ -1555,16 +1492,16 @@ impl CodexNormalization {
             let lifecycle = match native.status {
                 NativeAgentStatus::Active(state) if first_lifecycle => {
                     AgentLifecycleEvent::Started {
-                        agent: description,
+                        agent: description.into(),
                         state,
                     }
                 }
                 NativeAgentStatus::Active(state) => AgentLifecycleEvent::Updated {
-                    agent: description,
+                    agent: description.into(),
                     state,
                 },
                 NativeAgentStatus::Finished(outcome) => AgentLifecycleEvent::Finished {
-                    agent: description,
+                    agent: description.into(),
                     outcome,
                 },
             };
@@ -1605,68 +1542,70 @@ impl CodexNormalization {
         if self.abandoned_drafts.contains(&key) {
             return Ok(());
         }
-        let first = !self.items.contains_key(&key);
-        if first && self.terminal.contains_key(&address.turn_id) {
-            return Err(protocol_error().into());
-        }
-        let item = self.items.entry(key).or_insert_with(|| NativeItem {
-            id: new_item_id(),
-            start: start.clone(),
-            text: String::new(),
-            completed: None,
-            lifetime: NativeItemLifetime::Foreground,
-            descriptor: None,
-            output: String::new(),
-            changes: Default::default(),
-        });
-        let same_kind = matches!(
-            (&item.start, &start),
-            (ItemStart::UserMessage(_), ItemStart::UserMessage(_))
-                | (ItemStart::AgentMessage(_), ItemStart::AgentMessage(_))
-                | (ItemStart::Reasoning(_), ItemStart::Reasoning(_))
-        );
-        if !same_kind {
-            return Err(protocol_error().into());
-        }
-        if let (ItemStart::AgentMessage(old), ItemStart::AgentMessage(incoming)) =
-            (&item.start, &start)
-            && incoming.classification != MessageClassification::Unclassified
-            && incoming.classification != old.classification
-            && (old.classification != MessageClassification::Unclassified
-                || item.completed.is_some())
-        {
-            return Err(protocol_error().into());
-        }
-        if item.completed.is_some() {
-            if completed && text.is_some_and(|text| text == item.text) {
-                return Ok(());
+        let incoming = match &start {
+            ItemStart::UserMessage(_) => NativeItemKind::UserMessage,
+            ItemStart::AgentMessage(message) => NativeItemKind::AgentMessage(message.classification),
+            ItemStart::Reasoning(_) => NativeItemKind::Reasoning,
+            ItemStart::CommandExecution(_) | ItemStart::FileChange(_) | ItemStart::ToolCall(_) => {
+                unreachable!("message observation requires a message start")
             }
-            return Err(protocol_error().into());
-        }
-        if first {
-            events.push(item_event(
-                address,
-                &item.id,
-                ItemEvent::Started(start.clone()),
-            ));
-        }
-        if let (ItemStart::AgentMessage(old), ItemStart::AgentMessage(incoming)) =
-            (&mut item.start, start)
-            && incoming.classification != MessageClassification::Unclassified
-            && incoming.classification != old.classification
-        {
-            if old.classification != MessageClassification::Unclassified {
-                return Err(protocol_error().into());
+        };
+        let item = match self.items.entry(key) {
+            Entry::Vacant(entry) => {
+                if self.terminal.contains_key(&address.turn_id) {
+                    return Err(protocol_error().into());
+                }
+                let item = entry.insert(NativeItem {
+                    id: new_item_id(),
+                    kind: incoming,
+                    text: String::new(),
+                    completed: None,
+                    lifetime: NativeItemLifetime::Foreground,
+                    descriptor: None,
+                    changes: Default::default(),
+                });
+                events.push(item_event(address, &item.id, ItemEvent::Started(start)));
+                item
             }
-            old.classification = incoming.classification;
-            events.push(item_event(
-                address,
-                &item.id,
-                ItemEvent::Message {
-                    event: MessageItemEvent::Classified(incoming.classification),
-                },
-            ));
-        }
+            Entry::Occupied(entry) => {
+                let item = entry.into_mut();
+                let same_kind = matches!(
+                    (item.kind, incoming),
+                    (NativeItemKind::UserMessage, NativeItemKind::UserMessage)
+                        | (NativeItemKind::AgentMessage(_), NativeItemKind::AgentMessage(_))
+                        | (NativeItemKind::Reasoning, NativeItemKind::Reasoning)
+                );
+                if !same_kind {
+                    return Err(protocol_error().into());
+                }
+                if let (
+                    NativeItemKind::AgentMessage(old),
+                    NativeItemKind::AgentMessage(incoming),
+                ) = (&mut item.kind, incoming)
+                    && incoming != MessageClassification::Unclassified
+                    && incoming != *old
+                {
+                    if *old != MessageClassification::Unclassified || item.completed.is_some() {
+                        return Err(protocol_error().into());
+                    }
+                    *old = incoming;
+                    events.push(item_event(
+                        address,
+                        &item.id,
+                        ItemEvent::Message {
+                            event: MessageItemEvent::Classified(incoming),
+                        },
+                    ));
+                }
+                if item.completed.is_some() {
+                    if completed && text.is_some_and(|text| text == item.text) {
+                        return Ok(());
+                    }
+                    return Err(protocol_error().into());
+                }
+                item
+            }
+        };
         if completed {
             if let Some(text) = text {
                 item.text = text.to_owned();
@@ -1785,7 +1724,7 @@ impl CodexNormalization {
         for (key, item) in &mut self.items {
             if key.0 == address.turn_id
                 && item.completed.is_none()
-                && matches!(item.start, ItemStart::AgentMessage(_))
+                && matches!(item.kind, NativeItemKind::AgentMessage(_))
             {
                 events.push(finish_message(address, item, MessageOutcome::Interrupted));
                 self.abandoned_drafts.insert(key.clone());
@@ -1801,15 +1740,15 @@ fn finish_message(
     outcome: MessageOutcome,
 ) -> AdapterActivity {
     let completion = MessageCompletion {
-        text: item.text.clone(),
+        text: item.text.clone().into(),
         outcome,
     };
     item.completed = Some(item.text.clone());
-    let completion = match item.start {
-        ItemStart::UserMessage(_) => ItemCompletion::UserMessage(completion),
-        ItemStart::AgentMessage(_) => ItemCompletion::AgentMessage(completion),
-        ItemStart::Reasoning(_) => ItemCompletion::Reasoning(completion),
-        ItemStart::CommandExecution(_) | ItemStart::FileChange(_) | ItemStart::ToolCall(_) => {
+    let completion = match item.kind {
+        NativeItemKind::UserMessage => ItemCompletion::UserMessage(completion),
+        NativeItemKind::AgentMessage(_) => ItemCompletion::AgentMessage(completion),
+        NativeItemKind::Reasoning => ItemCompletion::Reasoning(completion),
+        NativeItemKind::Tool(_) => {
             unreachable!("text completion only applies to message items")
         }
     };
@@ -1828,14 +1767,14 @@ fn finish_tool(
         outcome,
         descriptor,
         output,
-        changes: item.changes.clone(),
+        changes: std::mem::take(&mut item.changes),
     };
     item.completed = Some(String::new());
-    let completion = match item.start {
-        ItemStart::CommandExecution(_) => ItemCompletion::CommandExecution(completion),
-        ItemStart::FileChange(_) => ItemCompletion::FileChange(completion),
-        ItemStart::ToolCall(_) => ItemCompletion::ToolCall(completion),
-        ItemStart::UserMessage(_) | ItemStart::AgentMessage(_) | ItemStart::Reasoning(_) => {
+    let completion = match item.kind {
+        NativeItemKind::Tool(NativeToolKind::Command) => ItemCompletion::CommandExecution(completion),
+        NativeItemKind::Tool(NativeToolKind::FileChange) => ItemCompletion::FileChange(completion),
+        NativeItemKind::Tool(NativeToolKind::ToolCall) => ItemCompletion::ToolCall(completion),
+        NativeItemKind::UserMessage | NativeItemKind::AgentMessage(_) | NativeItemKind::Reasoning => {
             unreachable!("tool completion only applies to tool items")
         }
     };
@@ -1890,6 +1829,115 @@ mod tests {
         Ok(())
     }
 
+    /// Refine an admitted message in place and reject conflicting terminal replays.
+    #[test]
+    fn retained_message_refines_once_and_checks_terminal_replay() -> Result<()> {
+        let scope =
+            InvocationScope::new(forge_provider_api::testing::root_thread("session"), "one");
+        let mut normalization = CodexNormalization::default();
+        normalization.admit_turn("native", "turn", &scope)?;
+        let notification = |method: &str, phase: Option<&str>, text: Option<&str>| {
+            json!({"method":method,"params":{"threadId":"native","turnId":"turn",
+                "item":{"type":"agentMessage","id":"message","phase":phase,"text":text}}})
+        };
+
+        let started = normalization.activities(&notification("item/started", None, None), "")?;
+        let [AdapterActivity::Item {
+            item_id,
+            event: ItemEvent::Started(ItemStart::AgentMessage(start)),
+            ..
+        }] = started.as_slice()
+        else {
+            panic!("first observation admits one message: {started:?}");
+        };
+        assert_eq!(start.classification, MessageClassification::Unclassified);
+
+        let refined = normalization.activities(
+            &notification("item/started", Some("commentary"), None),
+            "",
+        )?;
+        assert!(matches!(refined.as_slice(), [AdapterActivity::Item {
+            item_id: refined_id,
+            event: ItemEvent::Message {
+                event: MessageItemEvent::Classified(MessageClassification::Known(
+                    AgentMessageRole::Commentary,
+                )),
+            },
+            ..
+        }] if refined_id == item_id));
+
+        let completion = notification("item/completed", Some("commentary"), Some("authoritative"));
+        let completed = normalization.activities(&completion, "")?;
+        assert!(matches!(completed.as_slice(), [AdapterActivity::Item {
+            item_id: completed_id,
+            event: ItemEvent::Completed(ItemCompletion::AgentMessage(message)),
+            ..
+        }] if completed_id == item_id && message.text.as_str() == "authoritative"));
+        assert!(normalization.activities(&completion, "")?.is_empty());
+        assert!(normalization
+            .activities(&notification("item/completed", Some("final_answer"), Some("authoritative")), "")
+            .is_err());
+        assert!(normalization.activities(&completion, "")?.is_empty());
+        Ok(())
+    }
+
+    /// Sparse output keeps the original descriptor and final output replaces all earlier text.
+    #[test]
+    fn tool_output_delta_retains_descriptor_and_terminal_output_is_authoritative() -> Result<()> {
+        let scope =
+            InvocationScope::new(forge_provider_api::testing::root_thread("session"), "one");
+        let mut normalization = CodexNormalization::default();
+        normalization.admit_turn("native", "turn", &scope)?;
+        let start = normalization.activities(
+            &json!({"method":"item/started","params":{"threadId":"native","turnId":"turn",
+                "item":{"type":"commandExecution","id":"shell","command":"echo old","cwd":".",
+                    "status":"inProgress"}}}),
+            "",
+        )?;
+        let [AdapterActivity::Item {
+            item_id: original,
+            event: ItemEvent::Started(ItemStart::CommandExecution(descriptor)),
+            ..
+        }, AdapterActivity::Item {
+            event: ItemEvent::Tool { event: ToolItemEvent::ExecutionStarted },
+            ..
+        }] = start.as_slice() else {
+            panic!("expected command start and execution timing, got {start:?}");
+        };
+
+        let delta = normalization.activities(
+            &json!({"method":"item/commandExecution/outputDelta","params":{
+                "threadId":"native","turnId":"turn","itemId":"shell","delta":"old"}}),
+            "",
+        )?;
+        assert!(matches!(delta.as_slice(), [AdapterActivity::Item {
+            item_id,
+            event: ItemEvent::Tool { event: ToolItemEvent::Output(TextUpdate::Append(text)) },
+            ..
+        }] if item_id == original && text == "old"), "{delta:?}");
+
+        let terminal = json!({"method":"item/completed","params":{"threadId":"native",
+            "turnId":"turn","item":{"type":"commandExecution","id":"shell","status":"completed",
+                "aggregatedOutput":""}}});
+        let completed = normalization.activities(&terminal, "")?;
+        assert!(matches!(completed.as_slice(), [
+            AdapterActivity::Item {
+                item_id: replacement,
+                event: ItemEvent::Tool { event: ToolItemEvent::Output(TextUpdate::Replace(text)) },
+                ..
+            },
+            AdapterActivity::Item {
+                item_id,
+                event: ItemEvent::Completed(ItemCompletion::CommandExecution(completion)),
+                ..
+            },
+        ] if replacement == original && item_id == original && text.is_empty()
+            && completion.descriptor.as_ref() == Some(descriptor)
+            && completion.output.as_deref() == Some("")), "{completed:?}");
+        assert!(normalization.activities(&terminal, "")?.is_empty());
+        Ok(())
+    }
+
     /// Codex abandons the answer it is streaming when a steer reaches the turn and never
     /// records it, so the steer's native user message ends that draft as interrupted at once,
     /// and a late fragment of the abandoned draft is ignored rather than rejected.
@@ -1925,7 +1973,7 @@ mod tests {
                         text,
                     })),
                     ..
-                } if text == "A Bloom filter answers")
+                } if text.as_str() == "A Bloom filter answers")
             })
             .count();
         assert_eq!(interrupted, 1, "{:#?}", output.event);

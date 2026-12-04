@@ -84,9 +84,77 @@ pub(crate) fn to_value<Value: Serialize>(
     ))
 }
 
+/// Compare serialized JSON without building value trees for the byte-identical case.
+///
+/// JSON object order can differ between equivalent runtime records. Compare their
+/// canonical values when the streamed representation differs.
+pub(crate) fn json_eq<Value: Serialize + ?Sized>(
+    previous: &Value,
+    next: &Value,
+) -> Result<bool, serde_json::Error> {
+    struct Compare<'bytes> {
+        remaining: &'bytes [u8],
+        differs: bool,
+    }
+
+    impl std::io::Write for Compare<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let Some(remaining) = self.remaining.strip_prefix(bytes) else {
+                self.differs = true;
+                return Err(std::io::ErrorKind::InvalidData.into());
+            };
+            self.remaining = remaining;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let bytes = to_vec(previous)?;
+    let mut compare = Compare {
+        remaining: &bytes,
+        differs: false,
+    };
+    match to_writer(&mut compare, next) {
+        Ok(()) if compare.remaining.is_empty() => Ok(true),
+        Err(error) if !compare.differs => Err(error),
+        _ => {
+            drop(bytes);
+            Ok(to_value(previous)? == to_value(next)?)
+        }
+    }
+}
+
 /// Decode a retained JSON value with the same stack behavior as persisted bytes.
 pub(crate) fn from_value<Value: DeserializeOwned>(
     source: serde_json::Value,
 ) -> Result<Value, serde_json::Error> {
     Value::deserialize(serde_stacker::Deserializer::new(source))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_equality_ignores_object_order_and_compares_complete_values()
+    -> Result<(), serde_json::Error> {
+        struct OrderedObject([(&'static str, &'static str); 2]);
+
+        impl Serialize for OrderedObject {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_map(self.0)
+            }
+        }
+
+        let previous = OrderedObject([("first", "a"), ("second", "日本語")]);
+        let reordered = OrderedObject([("second", "日本語"), ("first", "a")]);
+        let changed = OrderedObject([("first", "a"), ("second", "日本")]);
+        assert!(json_eq(&previous, &previous)?);
+        assert!(json_eq(&previous, &reordered)?);
+        assert!(!json_eq(&previous, &changed)?);
+        Ok(())
+    }
 }

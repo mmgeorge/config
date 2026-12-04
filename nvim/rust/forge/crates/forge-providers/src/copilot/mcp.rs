@@ -11,9 +11,9 @@ use std::sync::Arc;
 ///
 /// These are bounded native configuration calls, so they run under the open deadline; failure to
 /// enforce the selected server set rejects the session.
-pub async fn exclude_unselected(
+pub async fn exclude_unselected<'a>(
     session: &Arc<super::handle::CopilotSession>,
-    launch: &[(String, serde_json::Map<String, Value>)],
+    selected: impl Iterator<Item = &'a str> + Clone,
 ) -> Result<()> {
     let session = &session.inner;
     super::operation::wait(async {
@@ -27,7 +27,9 @@ pub async fn exclude_unselected(
         for server in loaded
             .servers
             .iter()
-            .filter(|server| server.enabled && !launch.iter().any(|(name, _)| name == &server.name))
+            .filter(|server| {
+                server.enabled && !selected.clone().any(|name| name == server.name.as_str())
+            })
         {
             session
                 .rpc()
@@ -50,7 +52,7 @@ pub async fn exclude_unselected(
             .context("verify excluded Copilot MCP servers")?;
         anyhow::ensure!(
             verified.servers.iter().all(
-                |server| !server.enabled || launch.iter().any(|(name, _)| name == &server.name)
+                |server| !server.enabled || selected.clone().any(|name| name == server.name.as_str())
             ),
             "Copilot retained an unselected enabled MCP server"
         );
@@ -76,10 +78,14 @@ pub fn start_selected(
     binding: Arc<super::handle::CopilotSession>,
     launch: Vec<(String, serde_json::Map<String, Value>)>,
 ) -> impl std::future::Future<Output = Result<HashMap<String, String>>> + Send + 'static {
-    let mut startup = launch
+    let selected = launch
         .iter()
-        .map(|(name, payload)| launch_request(name, &Value::Object(payload.clone())))
-        .map(|request| {
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
+    let mut startup = launch
+        .into_iter()
+        .map(|(name, payload)| {
+            let request = launch_request(name, payload);
             let session = binding.inner.clone();
             async move {
                 let name = request.server_name.clone();
@@ -102,14 +108,14 @@ pub fn start_selected(
     }
     async move {
         settled.extend(startup.collect::<Vec<_>>().await);
-        settle_selected(&binding, &launch, settled).await
+        settle_selected(&binding, &selected, settled).await
     }
 }
 
 /// Combine startup results with the verified native status of every selected server.
 async fn settle_selected(
     binding: &Arc<super::handle::CopilotSession>,
-    launch: &[(String, serde_json::Map<String, Value>)],
+    selected: &[String],
     settled: Vec<(String, Result<()>)>,
 ) -> Result<HashMap<String, String>> {
     let session = &binding.inner;
@@ -120,7 +126,7 @@ async fn settle_selected(
         }
     }
     // Startup can re-enable servers natively; enforce the selected set again before reading status.
-    exclude_unselected(binding, launch).await?;
+    exclude_unselected(binding, selected.iter().map(String::as_str)).await?;
     let verified = super::operation::wait(
         session
             .rpc()
@@ -131,7 +137,7 @@ async fn settle_selected(
     .await
     .context("Copilot MCP status inspection timed out")?
     .context("inspect Copilot MCP status")?;
-    for (name, _) in launch {
+    for name in selected {
         match verified.servers.iter().find(|server| &server.name == name) {
             Some(server) if server.enabled && server.live.status == McpServerStatus::Connected => {
                 failure.remove(name);
@@ -165,13 +171,28 @@ async fn settle_selected(
 }
 
 /// Create one selected server's startup request with an explicit default tool set.
-pub fn launch_request(name: &str, payload: &Value) -> McpStartServerRequest {
-    let mut config = payload.clone();
-    if config.get("tools").is_none() {
-        config["tools"] = json!(["*"]);
-    }
+fn launch_request(name: String, mut payload: serde_json::Map<String, Value>) -> McpStartServerRequest {
+    payload.entry("tools").or_insert_with(|| json!(["*"]));
     McpStartServerRequest {
-        server_name: name.to_owned(),
-        config: Some(config),
+        server_name: name,
+        config: Some(Value::Object(payload)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_defaults_to_all_tools_and_retains_explicit_tools() {
+        let mut config = serde_json::Map::new();
+        config.insert("command".into(), "server".into());
+        let implicit = launch_request("sample".into(), config.clone());
+        assert_eq!(implicit.server_name, "sample");
+        assert_eq!(implicit.config, Some(json!({"command": "server", "tools": ["*"]})));
+
+        config.insert("tools".into(), json!(["search"]));
+        let explicit = launch_request("sample".into(), config);
+        assert_eq!(explicit.config, Some(json!({"command": "server", "tools": ["search"]})));
     }
 }

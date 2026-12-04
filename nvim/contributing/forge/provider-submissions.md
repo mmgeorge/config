@@ -10,6 +10,11 @@ For an uncertain delivery, correlate `provider.acceptance_uncertain` with the ex
 
 `provider/submission.rs` owns `provider-submissions.sqlite3` under the current Harness `state/vN/` directory, using WAL and FULL synchronous commits and retaining that version's lifetime lease. It keeps its own connection and commit path, separate from the history writer that serves `harness.sqlite3`. It stays enabled when tracing is disabled. Root admission saves the complete typed input before acknowledging the composer, and live steering saves its input before entering the active-turn queue. Child and Background requests use the same journal with their own owner identity.
 
+The journal publishes each committed record to its live submission and shares
+that record with diagnostics. For grouped acceptance, one transaction commits
+the current submission and its included inputs. The journal publishes the
+current record followed by the included records before waking any waiter.
+
 Owner-targeted steering is registered with the shared session execution engine before dispatch. The adapter returns direct `InputAcceptance` from `turn_start` or typed steering acceptance from `turn_steer`, independently of the later canonical `Turn.Completed` event. Its 30-second acknowledgment deadline produces an uncertain-delivery error; it never silently queues another copy. Cancelling the owning turn still interrupts delivery.
 
 The foreground owner admits user steers in queue order. It releases the next input after tracked transport handoff or after the current delivery settles. Antigravity reports handoff when its local ACP writer takes ownership, so the next send can proceed while the first still awaits its native reply. An unsent steer releases the slot only after the owner has handled its disposition.

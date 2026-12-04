@@ -72,7 +72,7 @@ impl PlanReviewStore {
                 .get_mut(&input.document)
                 .context("plan review document is closed")?;
             admission.check()?;
-            review.validate_input(input.clone())?;
+            review.validate_input(input)?;
             let total = review.walkthrough.len();
             if total == 0 {
                 return Ok(serde_json::json!({}));
@@ -612,15 +612,14 @@ impl PlanReviewStore {
             .get_mut(&input.document)
             .context("plan review document is closed")?;
         admission.check()?;
-        let action = input.action.clone();
-        if matches!(action.as_str(), "viewed" | "unviewed") {
-            let block = input.block.clone();
-            document.validate_input(input)?;
+        let action = input.action.as_str();
+        if matches!(action, "viewed" | "unviewed") {
+            document.validate_input(&input)?;
             let cursor_file;
             let selected = match selected_files {
                 Some(files) => files,
                 None => {
-                    let Some(file) = document.change_file(&block) else {
+                    let Some(file) = document.change_file(&input.block) else {
                         return Ok(serde_json::json!({}));
                     };
                     cursor_file = BlockId(file.to_owned());
@@ -661,7 +660,7 @@ impl PlanReviewStore {
                 .and_then(|block| block.text.row(input.position.row))
                 .unwrap_or("")
                 .to_owned();
-            let anchor = document.action(input)?;
+            let anchor = document.action(&input)?;
             return if action == "rename_entity" {
                 document
                     .editable()?
@@ -671,11 +670,11 @@ impl PlanReviewStore {
             };
         }
         if let Some(id) = action.strip_prefix("reveal_reference:") {
-            document.validate_input(input)?;
+            document.validate_input(&input)?;
             return document.reveal_reference(id);
         }
         if action == "schema" {
-            document.validate_input(input)?;
+            document.validate_input(&input)?;
             let text = crate::plan::codec::to_string_pretty(&document.source.document)?;
             let text = forge_buffer::text::BufferText::from_rows(text.lines())?;
             let snapshot = BufferDocument::new(
@@ -689,20 +688,19 @@ impl PlanReviewStore {
             .snapshot();
             return Ok(serde_json::json!({"schema":snapshot}));
         }
-        let filter_toggle = match action.as_str() {
+        let filter_toggle = match action {
             "toggle_visibility" => Some(FilterToggle::Public),
             "toggle_tests" => Some(FilterToggle::Tests),
             "toggle_imports" => Some(FilterToggle::Imports),
             _ => None,
         };
         if let Some(toggle) = filter_toggle {
-            document.validate_input(input)?;
+            document.validate_input(&input)?;
             return document.toggle_visibility(toggle);
         }
         if action == "toggle_declaration" {
-            let owner = input.block.clone();
-            document.validate_input(input)?;
-            return document.toggle_declaration(&owner);
+            document.validate_input(&input)?;
+            return document.toggle_declaration(&input.block);
         }
         let column = input.position.column;
         let row = document
@@ -711,8 +709,8 @@ impl PlanReviewStore {
             .and_then(|block| block.text.row(input.position.row))
             .unwrap_or("")
             .to_owned();
-        let anchor = document.action(input)?;
-        document.describe(anchor, &action, &row, column)
+        let anchor = document.action(&input)?;
+        document.describe(anchor, action, &row, column)
     }
 
     pub(crate) fn view(
@@ -878,7 +876,7 @@ impl EditablePlanReview<'_> {
 
     fn submission(self, input: DocumentInput) -> Result<serde_json::Value> {
         let document = self.0;
-        document.validate_input(input)?;
+        document.validate_input(&input)?;
         Ok(
             serde_json::json!({"plan_id":document.source.document.plan_id,
             "digest":super::digest(&crate::plan::codec::to_vec(&document.source.document)?),
@@ -2641,7 +2639,7 @@ impl ReadOnlyPlanReview {
         &self.source.saved_digest
     }
 
-    pub(crate) fn action(&mut self, input: DocumentInput) -> Result<PlanNavigationAnchor> {
+    fn action(&mut self, input: &DocumentInput) -> Result<PlanNavigationAnchor> {
         let target = self
             .validate_input(input)?
             .context("plan review input has no source target")?;
@@ -2694,8 +2692,8 @@ impl ReadOnlyPlanReview {
         Ok(target)
     }
 
-    fn validate_input(&mut self, input: DocumentInput) -> Result<Option<TargetId>> {
-        let target = self.check_input(&input)?;
+    fn validate_input(&mut self, input: &DocumentInput) -> Result<Option<TargetId>> {
+        let target = self.check_input(input)?;
         *self
             .view
             .get_mut(&input.view)
@@ -2912,47 +2910,45 @@ impl ReadOnlyPlanReview {
         view: ViewId,
         width: Option<WidthProfile>,
     ) -> Result<serde_json::Value> {
-        let mut views = self.view_width.clone();
-        if let Some(width) = &width {
-            views.open(view.clone(), width.clone())?;
-        } else {
-            views.close(&view);
-        }
-        let profile = views
-            .profile()
-            .cloned()
-            .unwrap_or_else(|| self.width.clone());
-        let patch = if profile != self.width {
+        let opening = width.is_some();
+        let change = match width {
+            Some(width) => self.view_width.prepare_open(view.clone(), width)?,
+            None => self.view_width.prepare_close(&view),
+        };
+        let projection = if let Some(profile) = self
+            .view_width
+            .profile_after(&change)
+            .filter(|profile| *profile != &self.width)
+        {
             let revision = self
                 .document
-                .snapshot()
-                .block
-                .iter()
+                .blocks(self.document.revision(), 0..self.document.block_count())?
                 .flat_map(|block| &block.metadata.editable_region)
                 .map(|region| (region.id.0.clone(), (region.revision, region.sequence)))
                 .collect();
             let (block, target) = super::review_projection::project(
                 &self.source,
-                &profile,
+                profile,
                 &[],
                 &revision,
                 self.focused_annotation.as_deref(),
             )?;
-            let patch = self
-                .document
-                .splice(0..self.document.block_count(), block)?;
-            self.target = target;
-            self.width = profile;
-            Some(patch)
+            let patch = self.document.splice(0..self.document.block_count(), block)?;
+            Some((profile.clone(), patch, target))
         } else {
             None
         };
-        if width.is_some() {
+        self.view_width.apply(change)?;
+        let patch = projection.map(|(profile, patch, target)| {
+            self.width = profile;
+            self.target = target;
+            patch
+        });
+        if opening {
             self.view.entry(view).or_insert(InputSequence(0));
         } else {
             self.view.remove(&view);
         }
-        self.view_width = views;
         let source_edit = self.source_edit();
         Ok(
             serde_json::json!({"patch":patch, "source_edit":source_edit, "annotation":self.annotation.annotation()}),

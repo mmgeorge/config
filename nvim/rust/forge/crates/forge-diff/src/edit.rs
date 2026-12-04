@@ -411,43 +411,43 @@ impl EditSelection {
             return Err(EditError::DifferentSource);
         }
         let mut replacement = Vec::new();
-        for selected in &self.replacement {
-            let mut offset: isize = 0;
-            let mut duplicate = false;
-            for previous in &applied.selection.replacement {
-                if selected.range == previous.range
-                    && selected.source.bytes()[selected.replacement.clone()]
-                        == previous.source.bytes()[previous.replacement.clone()]
-                {
-                    duplicate = true;
+        let mut previous = applied.selection.replacement.iter().peekable();
+        let mut offset: isize = 0;
+        'selected: for selected in &self.replacement {
+            // Sorted ranges let later selections reuse the completed prefix's byte shift.
+            while let Some(&next) = previous.peek() {
+                if selected.range == next.range {
+                    if selected.source.bytes()[selected.replacement.clone()]
+                        == next.source.bytes()[next.replacement.clone()]
+                    {
+                        continue 'selected;
+                    }
+                    return Err(EditError::Overlap);
+                }
+                if next.range.end <= selected.range.start {
+                    offset += next.replacement.len() as isize - next.range.len() as isize;
+                    previous.next();
+                } else if selected.range.end > next.range.start {
+                    return Err(EditError::Overlap);
+                } else {
                     break;
                 }
-                if previous.range.is_empty()
-                    && selected.range.is_empty()
-                    && previous.range.start == selected.range.start
-                {
-                    return Err(EditError::Overlap);
-                }
-                if previous.range.end <= selected.range.start {
-                    offset += previous.replacement.len() as isize - previous.range.len() as isize;
-                } else if selected.range.end > previous.range.start {
-                    return Err(EditError::Overlap);
-                }
             }
-            if !duplicate {
-                let mut selected = selected.clone();
-                selected.range = selected
-                    .range
-                    .start
-                    .checked_add_signed(offset)
-                    .ok_or(EditError::Overlap)?
-                    ..selected
-                        .range
-                        .end
-                        .checked_add_signed(offset)
-                        .ok_or(EditError::Overlap)?;
-                replacement.push(selected);
-            }
+            let start = selected
+                .range
+                .start
+                .checked_add_signed(offset)
+                .ok_or(EditError::Overlap)?;
+            let end = selected
+                .range
+                .end
+                .checked_add_signed(offset)
+                .ok_or(EditError::Overlap)?;
+            replacement.push(ByteReplacement {
+                range: start..end,
+                source: selected.source.clone(),
+                replacement: selected.replacement.clone(),
+            });
         }
         Ok(Self {
             before: applied.after.clone(),
@@ -937,6 +937,45 @@ mod tests {
             second.apply().unwrap().after().bytes()
         );
         assert!(first.rebase_over(&applied).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rebase_accumulates_byte_shifts_across_duplicates_and_touching_ranges() {
+        let version = |text: &str| {
+            SourceVersion::new(text.as_bytes().to_vec(), Representation::GitCanonical).unwrap()
+        };
+        let before = version("abcdefg");
+        let edit = |range, text: &str| ByteReplacement {
+            range,
+            source: version(text),
+            replacement: 0..text.len(),
+        };
+        let applied = EditSelection {
+            before: before.clone(),
+            replacement: vec![edit(1..1, "++"), edit(3..4, "D"), edit(5..6, "")],
+        }
+        .apply()
+        .unwrap();
+        let selected = EditSelection {
+            before: before.clone(),
+            replacement: vec![
+                edit(1..1, "++"),
+                edit(2..3, "CC"),
+                edit(3..4, "D"),
+                edit(4..5, "EE"),
+                edit(6..6, "!"),
+            ],
+        };
+        let rebased = selected.rebase_over(&applied).unwrap();
+        assert_eq!(rebased.apply().unwrap().after().text(), "a++bCCDEE!g");
+        let conflicting = EditSelection {
+            before,
+            replacement: vec![edit(1..1, "-")],
+        };
+        assert!(matches!(
+            conflicting.rebase_over(&applied),
+            Err(EditError::Overlap)
+        ));
     }
 
     #[test]

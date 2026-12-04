@@ -2,6 +2,7 @@ use anyhow::{Context, Result, ensure};
 use forge_provider_api::*;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Retain native child associations independently of their parent's prompt lifetime.
 #[derive(Default)]
@@ -17,7 +18,7 @@ struct ChildTurn {
     address: TurnAddress,
     parent: String,
     agent_id: AgentId,
-    description: AgentDescription,
+    description: Arc<AgentDescription>,
     outcome: Option<AgentOutcome>,
 }
 
@@ -139,7 +140,7 @@ impl AcpChildren {
                         address,
                         parent: parent.into(),
                         agent_id,
-                        description,
+                        description: description.into(),
                         outcome: None,
                     },
                 );
@@ -151,15 +152,20 @@ impl AcpChildren {
             .context("ACP child state has no known child")?
             .clone();
         ensure!(child.parent == parent, "ACP child parent changed");
-        if let Some(name) = update["name"].as_str() {
-            child.description.definition = Some(name.into());
-            child.description.nickname = Some(name.into());
+        if let Some(name) = update["name"].as_str()
+            && (child.description.definition.as_deref() != Some(name)
+                || child.description.nickname.as_deref() != Some(name))
+        {
+            let description = Arc::make_mut(&mut child.description);
+            description.definition = Some(name.into());
+            description.nickname = Some(name.into());
         }
         if let Some(task) = update["task"]
             .as_str()
             .or_else(|| update["prompt"].as_str())
+            && child.description.task.as_deref() != Some(task)
         {
-            child.description.task = Some(task.into());
+            Arc::make_mut(&mut child.description).task = Some(task.into());
         }
         let (event, outcome) = if starts {
             let event = if previously_known {

@@ -74,6 +74,7 @@ pub struct Agent {
     /// Retains independent child tuning and the effective access policy.
     pub selection: Option<super::AgentSelection>,
     /// Preserves informational messages across interruption and process restart.
+    #[serde(default)]
     pub inbox: Vec<super::AgentMessage>,
     pub state: AgentState,
     /// Point to the stopped original task without duplicating its native outcome.

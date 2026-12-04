@@ -3139,7 +3139,7 @@ async fn run_prompt_inner(
             turn_id: turn.turn_id.clone(),
             item_id,
             event: ItemEvent::Completed(ItemCompletion::UserMessage(MessageCompletion {
-                text: input.text.clone(),
+                text: input.text.clone().into(),
                 outcome: MessageOutcome::Completed,
             })),
         })
@@ -3228,7 +3228,7 @@ async fn run_prompt_inner(
                     turn_id: turn.turn_id.clone(),
                     item_id,
                     event: ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                        text,
+                        text: text.into(),
                         classification: MessageClassification::Unclassified,
                     })),
                 })
@@ -3263,7 +3263,7 @@ async fn run_prompt_inner(
                         event: MessageItemEvent::Classified(MessageClassification::Known(role)),
                     },
                     ItemEvent::Completed(ItemCompletion::AgentMessage(MessageCompletion {
-                        text: text.clone(),
+                        text: text.into(),
                         outcome: MessageOutcome::Completed,
                     })),
                 ] {
@@ -3304,25 +3304,26 @@ async fn run_prompt_inner(
             TestPromptStep::Message { content, text } => {
                 let item_id = ItemId::new(uuid::Uuid::new_v4().to_string())
                     .expect("allocated item ID is nonempty");
+                let text = Arc::new(text);
                 let start = match content {
                     TestMessageContent::Reasoning(forge_provider_api::ReasoningKind::Full) => {
                         ItemStart::Reasoning(ReasoningStart {
-                            text: text.clone(),
+                            text: text.as_ref().clone(),
                             kind: ReasoningKind::Full,
                         })
                     }
                     TestMessageContent::Reasoning(forge_provider_api::ReasoningKind::Summary) => {
                         ItemStart::Reasoning(ReasoningStart {
-                            text: text.clone(),
+                            text: text.as_ref().clone(),
                             kind: ReasoningKind::Summary,
                         })
                     }
                     TestMessageContent::Commentary => ItemStart::AgentMessage(AgentMessageStart {
-                        text: text.clone(),
+                        text: Arc::clone(&text),
                         classification: MessageClassification::Known(AgentMessageRole::Commentary),
                     }),
                     TestMessageContent::Response => ItemStart::AgentMessage(AgentMessageStart {
-                        text: text.clone(),
+                        text: Arc::clone(&text),
                         classification: MessageClassification::Known(AgentMessageRole::Response),
                     }),
                 };
@@ -3765,7 +3766,7 @@ async fn run_native_subagent(
         turn_id: child_scope.turn_id().map_err(|_| protocol())?,
         scope: child_scope,
     };
-    let agent = AgentDescription {
+    let agent = Arc::new(AgentDescription {
         parent_agent_id: None,
         delegation: Some(AgentDelegation {
             parent_thread_id: turn.thread_id.clone(),
@@ -3776,7 +3777,7 @@ async fn run_native_subagent(
         definition: Some(name.clone()),
         nickname: Some(name),
         task: None,
-    };
+    });
     sink.send_wait(AdapterActivity::Agent {
         agent_id: agent_id.clone(),
         event: AgentEvent::Lifecycle {
@@ -3864,13 +3865,14 @@ async fn run_native_subagent(
     }
     let item_id =
         ItemId::new(uuid::Uuid::new_v4().to_string()).expect("allocated item ID is nonempty");
+    let text = Arc::new(text);
     writer
         .send_wait(AdapterActivity::Item {
             thread_id: child.thread_id.clone(),
             turn_id: child.turn_id.clone(),
             item_id: item_id.clone(),
             event: ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                text: text.clone(),
+                text: Arc::clone(&text),
                 classification: MessageClassification::Known(AgentMessageRole::Response),
             })),
         })
@@ -3881,7 +3883,7 @@ async fn run_native_subagent(
             turn_id: child.turn_id.clone(),
             item_id,
             event: ItemEvent::Completed(ItemCompletion::AgentMessage(MessageCompletion {
-                text: text.clone(),
+                text,
                 outcome: MessageOutcome::Completed,
             })),
         })
@@ -3992,14 +3994,12 @@ async fn run_file_write(
             outcome: ToolOutcome::Succeeded,
             descriptor: None,
             output: None,
-            changes: ProviderChangeSet {
-                file: vec![ProviderFileChange {
-                    path,
-                    move_path: None,
-                    kind,
-                    diff: String::new(),
-                }],
-            },
+            changes: ProviderChangeSet::from(vec![ProviderFileChange {
+                path,
+                move_path: None,
+                kind,
+                diff: String::new(),
+            }]),
         })),
     })
     .await?;
@@ -4120,7 +4120,7 @@ async fn run_tool_call(
                         id: control::ToolCallId::new(item_id.as_str())
                             .expect("allocated tool identity is nonempty"),
                         name: name.into(),
-                        arguments,
+                        arguments: arguments.into(),
                     },
                 )
                 .await

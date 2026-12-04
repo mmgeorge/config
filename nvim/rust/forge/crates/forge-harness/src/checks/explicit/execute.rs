@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::{path::{Path, PathBuf}, sync::Arc};
 
 use super::{Definition, Invocation, ScopeBinding};
 use crate::checks::{
@@ -11,11 +11,11 @@ use crate::checks::{
 
 /// Publish optional execution observations without changing the execution outcome.
 pub(in crate::checks) trait ProgressSink: Send + Sync {
-    fn publish(&self, update: TestProgress);
+    fn publish(&self, update: Arc<TestProgress>);
 }
 
-impl ProgressSink for tokio::sync::watch::Sender<Option<TestProgress>> {
-    fn publish(&self, update: TestProgress) {
+impl ProgressSink for tokio::sync::watch::Sender<Option<Arc<TestProgress>>> {
+    fn publish(&self, update: Arc<TestProgress>) {
         self.send_replace(Some(update));
     }
 }

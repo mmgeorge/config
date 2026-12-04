@@ -1,4 +1,4 @@
-use forge_provider_api::input::{FileAttachment, MessageInput};
+use forge_provider_api::input::FileAttachment;
 use forge_provider_api::{
     CoveredInput, InvocationScope, ProviderError, ProviderFailureKind, ProviderOperation,
 };
@@ -55,29 +55,24 @@ impl DeliveryTrace {
 }
 
 /// Encode explicitly admitted files without discovering attachments in prompt text.
-pub fn message(input: MessageInput) -> MessageOptions {
-    let MessageInput {
-        prompt,
-        attachments,
-    } = input;
+pub fn message<'attachment>(
+    prompt: String,
+    attachments: impl IntoIterator<Item = &'attachment FileAttachment>,
+) -> MessageOptions {
     let message = MessageOptions::new(prompt)
         .with_agent_mode(github_copilot_sdk::types::AgentMode::Interactive);
+    let attachments: Vec<_> = attachments
+        .into_iter()
+        .map(|attachment| Attachment::File {
+            path: attachment.path.clone(),
+            display_name: Some(attachment.label.clone()),
+            line_range: None,
+        })
+        .collect();
     if attachments.is_empty() {
         return message;
     }
-    message.with_attachments(
-        attachments
-            .into_iter()
-            .map(|attachment| {
-                let FileAttachment { path, label, .. } = attachment;
-                Attachment::File {
-                    path,
-                    display_name: Some(label),
-                    line_range: None,
-                }
-            })
-            .collect(),
-    )
+    message.with_attachments(attachments)
 }
 
 /// Hand one tracked native input to the SDK writer before waiting for its acknowledgement.

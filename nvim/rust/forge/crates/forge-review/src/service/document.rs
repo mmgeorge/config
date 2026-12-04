@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use anyhow::{Context, Result, ensure};
 use forge_buffer::block::{
     BlockAnchor, BlockMetadata, BufferBlock, Decoration, EditableRegion, FoldRange, Gutter,
@@ -15,7 +17,7 @@ use forge_diff::presentation::title_block;
 use forge_diff::workers::{WorkBudget, WorkPriority};
 use serde::Serialize;
 
-use super::ReviewService;
+use super::{ReviewService, thread_projection::ReviewTarget};
 use crate::edit::RegionEdit;
 use crate::review::ReviewDocument;
 
@@ -58,6 +60,11 @@ struct RegionPresentation {
     editable: bool,
 }
 
+struct BodyCapture<Rows> {
+    rows: Rows,
+    targets: BTreeMap<TargetId, ReviewTarget>,
+}
+
 impl ReviewService {
     pub async fn materialize(
         &self,
@@ -79,7 +86,7 @@ impl ReviewService {
             section_revision,
             mut section,
             mut file,
-            commits,
+            mut commits,
             owner_width,
             repository,
             mode,
@@ -131,24 +138,22 @@ impl ReviewService {
                 region,
                 document.section_revision,
                 document.section.clone(),
-                document
-                    .file
-                    .iter()
-                    .filter_map(|(path, file)| {
-                        let current = document
-                            .section
-                            .get(&super::ReviewSectionKind::Overview)
-                            .and_then(|section| section.item.first())
-                            .and_then(|item| item.comparison.as_ref());
-                        (current == Some(&file.identity)).then(|| {
-                            (
-                                path.clone(),
-                                (file.block.clone(), file.summary.more, file.target.clone()),
-                            )
-                        })
+                document.file.iter().filter(|(_, file)| document.comparison() == Some(&file.identity))
+                    .map(|(path, file)| {
+                        let projection = document.projection.as_ref();
+                        let start = projection.and_then(|projection| projection.block_index(&super::file::file_anchor(path))).map(|index| index + 1);
+                        Ok((path.clone(), BodyCapture {
+                            rows: file.rows.capture(projection, start)?,
+                            targets: (*file.target).clone(),
+                        }))
                     })
-                    .collect::<std::collections::BTreeMap<_, _>>(),
-                document.commit_view.clone(),
+                    .collect::<Result<BTreeMap<_, _>>>()?,
+                document.commit_view.iter().map(|(commit, view)| {
+                    Ok((commit.clone(), BodyCapture {
+                        rows: view.capture_rows(document.projection.as_ref())?,
+                        targets: view.targets().map(|(id, action)| (id.clone(), action.clone())).collect(),
+                    }))
+                }).collect::<Result<BTreeMap<_, _>>>()?,
                 owner_width,
                 document.target.repository.repository_name(),
                 document.mode,
@@ -197,7 +202,7 @@ impl ReviewService {
             + section.values().map(|state| state.bytes).sum::<usize>()
             + file
                 .values()
-                .flat_map(|(block, _, _)| block)
+                .flat_map(|capture| &capture.rows)
                 .map(|block| {
                     block.text.byte_count()
                         + (block.metadata.decoration.len()
@@ -218,6 +223,8 @@ impl ReviewService {
                 let mut reviewer_block = None;
                 let mut link = std::collections::BTreeMap::new();
                 let mut target = std::collections::BTreeMap::new();
+                let mut published_file = BTreeMap::new();
+                let mut published_commit = BTreeMap::new();
                 for region in region {
                     let region_id = region.region.0.clone();
                     let mut body_block = region_block(region, &width, &mut link)?;
@@ -485,14 +492,12 @@ impl ReviewService {
                                 &mut target,
                             )?);
                             if let Some(commit) = item.commit.as_ref()
-                                && let Some(view) = commits.get(&commit.sha)
+                                && let Some(capture) = commits.remove(&commit.sha)
                             {
-                                block.extend(view.block.iter().cloned());
-                                target.extend(
-                                    view.target
-                                        .iter()
-                                        .map(|(id, target)| (id.clone(), target.clone())),
-                                );
+                                let counts = capture.rows.iter().map(Vec::len).collect();
+                                block.extend(capture.rows.into_iter().flatten());
+                                target.extend(capture.targets);
+                                published_commit.insert(commit.sha.clone(), counts);
                             }
                             continue;
                         }
@@ -590,12 +595,10 @@ impl ReviewService {
                             )?);
                         }
                         if let Some(source) = &item.source {
-                            if let Some((rows, more, targets)) = file.remove(&source.path) {
-                                block.extend(rows);
-                                target.extend(targets);
-                                if more {
-                                    block.push(super::file::continuation_block(&source.path)?);
-                                }
+                            if let Some(capture) = file.remove(&source.path) {
+                                published_file.insert(source.path.clone(), capture.rows.len());
+                                block.extend(capture.rows);
+                                target.extend(capture.targets);
                             }
                             block.push(title_block(format!("{identity}:deferred"), "")?);
                         }
@@ -678,7 +681,7 @@ impl ReviewService {
                     block.push(title_block("space:description".into(), "")?);
                     block.append(&mut description);
                 }
-                Ok::<_, anyhow::Error>((block, link, target))
+                Ok::<_, anyhow::Error>((block, link, target, published_file, published_commit, file, commits))
             })();
             let _ = sender.send(result);
         });
@@ -686,7 +689,7 @@ impl ReviewService {
             .await
             .context("review analysis ended without a result");
         ticket.completed().await;
-        let (block, link, target) = completed??;
+        let (block, link, target, mut published_file, mut published_commit, mut detached_file, mut detached_commit) = completed??;
         let analysis_us = analysis_started.elapsed().as_micros() as u64;
         let publication_started = std::time::Instant::now();
         let _publication = owner.publication.lock().await;
@@ -706,39 +709,18 @@ impl ReviewService {
         document.projection_link = link;
         document.projection_target = target;
         document.projection_width = Some(projection_width);
-        let comparison = document
-            .section
-            .get(&super::ReviewSectionKind::Overview)
-            .and_then(|section| section.item.first())
-            .and_then(|item| item.comparison.clone());
-        for file in document.file.values_mut() {
-            file.projected_blocks = if comparison.as_ref() == Some(&file.identity) {
-                file.block.len() + usize::from(file.summary.more)
-            } else {
-                0
-            };
+        for (path, file) in &mut document.file {
+            if let Some(count) = published_file.remove(path) {
+                file.rows.publish(count);
+            } else if let Some(capture) = detached_file.remove(path) {
+                file.rows.detach(capture.rows);
+            }
         }
-        let projection = document.projection.as_ref().expect("published projection");
-        let commit_counts = document
-            .commit_view
-            .iter()
-            .map(|(commit, view)| {
-                (
-                    commit.clone(),
-                    if projection.block_index(&view.anchor).is_some() {
-                        view.block.len()
-                    } else {
-                        0
-                    },
-                )
-            })
-            .collect::<Vec<_>>();
-        for (commit, count) in commit_counts {
-            document
-                .commit_view
-                .get_mut(&commit)
-                .expect("retained commit")
-                .projected_blocks = count;
+        for (commit, view) in &mut document.commit_view {
+            view.adopt_reflow(
+                published_commit.remove(commit).unwrap_or_default(),
+                detached_commit.remove(commit).map(|capture| capture.rows),
+            );
         }
         Ok(ReviewMaterialization {
             diff_view: document.diff_view.committed(),

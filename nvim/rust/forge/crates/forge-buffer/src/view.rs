@@ -30,7 +30,71 @@ pub struct DocumentViews {
     next_admission: u64,
 }
 
+/// One validated membership or width change under the document's layout owner.
+pub struct DocumentViewChange {
+    id: ViewId,
+    profile: Option<WidthProfile>,
+}
+
 impl DocumentViews {
+    /// Prepare an open or resize while leaving view membership and demands untouched.
+    pub fn prepare_open(
+        &self,
+        id: ViewId,
+        profile: WidthProfile,
+    ) -> Result<DocumentViewChange, ContractError> {
+        id.validate()?;
+        profile.validate()?;
+        if !self.view.contains_key(&id) {
+            self.next_admission
+                .checked_add(1)
+                .ok_or(ContractError("view admission identity exhausted"))?;
+        }
+        Ok(DocumentViewChange { id, profile: Some(profile) })
+    }
+
+    /// Prepare a close without removing the current width owner.
+    pub fn prepare_close(&self, id: &ViewId) -> DocumentViewChange {
+        DocumentViewChange { id: id.clone(), profile: None }
+    }
+
+    /// Borrow the width that would own the layout after this change.
+    pub fn profile_after<'view>(&'view self, change: &'view DocumentViewChange) -> Option<&'view WidthProfile> {
+        match &change.profile {
+            Some(profile) if self.owner.as_ref().is_none_or(|owner| owner == &change.id) => {
+                Some(profile)
+            }
+            None if self.owner.as_ref() == Some(&change.id) => self
+                .view
+                .iter()
+                .filter(|(id, _)| *id != &change.id)
+                .min_by_key(|(_, entry)| entry.admission)
+                .map(|(_, entry)| &entry.profile),
+            Some(_) | None => self.profile(),
+        }
+    }
+
+    /// Check whether the change affects width ownership or the width owner's profile.
+    pub fn changes_profile(&self, change: &DocumentViewChange) -> bool {
+        match &change.profile {
+            Some(profile) if self.owner.as_ref().is_none_or(|owner| owner == &change.id) => {
+                self.profile() != Some(profile)
+            }
+            Some(_) => false,
+            None => self.owner.as_ref() == Some(&change.id),
+        }
+    }
+
+    /// Apply the change after layout preparation while still holding layout ownership.
+    pub fn apply(&mut self, change: DocumentViewChange) -> Result<(), ContractError> {
+        if let Some(profile) = change.profile {
+            self.open(change.id, profile)?;
+        } else {
+            self.close(&change.id);
+        }
+        Ok(())
+    }
+
     pub fn open(&mut self, id: ViewId, profile: WidthProfile) -> Result<bool, ContractError> {
         id.validate()?;
         profile.validate()?;

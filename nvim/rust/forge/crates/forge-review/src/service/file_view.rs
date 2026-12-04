@@ -117,53 +117,27 @@ impl ReviewService {
                         );
                         if let Some(projection) = projection.as_mut()
                             && let Some(changed) =
-                                file_patch(projection, file, previous.projected_blocks)?
+                                file_patch(projection, file, previous.rows.published_count)?
                         {
                             patch.push(changed);
                         }
                     }
                     for (commit, view) in &mut prepared_commit {
-                        let previous = document
-                            .commit_view
-                            .get(commit)
-                            .context("commit diff disappeared")?;
-                        if let Some(projection) = projection.as_mut()
-                            && let Some(changed) = super::commit::commit_patch(
-                                projection,
-                                view,
-                                previous.projected_blocks,
-                            )?
-                        {
-                            patch.push(changed);
+                        ensure!(document.commit_view.contains_key(commit), "commit diff disappeared");
+                        if let Some(projection) = projection.as_mut() {
+                            patch.extend(super::commit::commit_patches(projection, view)?);
                         }
                     }
                     for (commit, view) in prepared_commit {
-                        if let Some(previous) = document.commit_view.get(&commit) {
-                            let targets = previous.target.keys().cloned().collect::<Vec<_>>();
-                            for target in targets {
-                                document.projection_target.remove(&target);
-                            }
-                        }
-                        document.projection_target.extend(
-                            view.target
-                                .iter()
-                                .map(|(id, target)| (id.clone(), target.clone())),
+                        let document = &mut *document;
+                        view.update_targets(
+                            document.commit_view.get(&commit),
+                            &mut document.projection_target,
                         );
                         document.commit_view.insert(commit, view);
                     }
                     for file in prepared {
-                        if let Some(previous) = document.file.get(&file.summary.path) {
-                            let previous = previous.target.keys().cloned().collect::<Vec<_>>();
-                            for target in previous {
-                                document.projection_target.remove(&target);
-                            }
-                        }
-                        document.projection_target.extend(
-                            file.target
-                                .iter()
-                                .map(|(id, target)| (id.clone(), target.clone())),
-                        );
-                        document.file.insert(file.summary.path.clone(), file);
+                        super::file::publish_file_targets(&mut document, file);
                     }
                     document.projection = projection;
                     document.section_revision = next_revision;

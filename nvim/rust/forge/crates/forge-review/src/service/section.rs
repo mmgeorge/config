@@ -494,7 +494,7 @@ impl ReviewService {
                                 for commit in
                                     std::mem::take(&mut document.commit_view).into_values()
                                 {
-                                    for target in commit.target.keys() {
+                                    for (target, _) in commit.targets() {
                                         document.projection_target.remove(target);
                                     }
                                 }

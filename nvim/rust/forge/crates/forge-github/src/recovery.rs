@@ -312,6 +312,11 @@ impl RecoveryLease {
         &self.record
     }
 
+    /// Release operation ownership and transfer the record without changing the saved journal.
+    pub(crate) fn into_record(self) -> RecoveryRecord {
+        self.record
+    }
+
     /// Persists possible dispatch before the caller invokes the remote mutation.
     pub fn dispatch_possible(&mut self) -> Result<()> {
         ensure!(

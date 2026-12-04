@@ -50,6 +50,12 @@ becomes visible in the same commit. A later fold toggle reuses the retained
 file source. Views with mounted inline discussion cards still use their
 annotation-aware document renderer.
 
+Diff controls prepare replacement bodies before acquiring every linked view's
+document lock. The owner validates each requested option, inventory revision,
+source pair, and body revision before adopting the bodies and publishing the
+per-view option deltas. A standalone source buffer applies its prepared blocks
+directly as an atomic splice after rechecking admission.
+
 When staging publishes a predicted index before its syntax is ready, the immediate body can use the line matcher. The background syntax task computes the supported declaration comparison before adopting the new body and counts under the document lock. Adoption verifies the file generation and both source identities. A hunk keeps its identity when both matchers produce the same edit.
 
 Status lists files marked `filter=lfs` but does not inspect their contents. Count collection checks attributes before consulting its cache or reading sources. Expanding an LFS file shows a notice instead of loading either the pointer or the payload. Whole-file stage and unstage pass paths to Git, including when a section contains both ordinary and LFS files. Git applies its configured clean filter when staging. LFS files expose no line or hunk targets, and discard still rejects an LFS selection before writing.
@@ -145,6 +151,9 @@ Staging an already-staged selection, or unstaging an already-unstaged selection,
 
 For Visual stage and unstage, Lua submits each selected visible body row. The
 captured body maps changed rows to a raw hunk and a line on its old or new side.
+Status shares the published raw-hunk and changed-row indexes with the captured
+selection. It reads block identities and target ranges directly from the
+addressed body revision.
 Context and diff headings carry no line edits. A selected file heading represents
 the whole file when its body is absent from the selection. The journal captures
 line edits against the same source as hunk edits, preserving exact removal
@@ -160,6 +169,11 @@ Each action has its own precondition:
 Every policy observes cancellation, deadlines, and HEAD validation. Metadata sampling cannot detect edits that preserve every sampled field.
 
 The writer sends adjacent compatible targets in one command regardless of file count. An unfiltered whole-section stage or unstage keeps its intent while queued. After earlier writes settle, replay updates its targets without converting it into a file selection. With a HEAD and no conflicts or Forge ignore markers, the writer can use the worktree root (`-- .`). Just before running Git it checks that the command would not include another changed path. Otherwise it sends the captured paths through stdin as NUL-delimited literals. The root command follows normal Git semantics if another process edits the checkout after that check.
+
+Queued replay borrows the journal's verified path and source records. It stages
+index predictions and edit transitions in queue order, then installs both once
+the write intent validates the surviving targets. A partial edit carries its
+existing selection through replay when its baseline already matches the index.
 
 After a successful root stage or unstage, the writer confirms the index change
 with one whole-worktree status enumeration and one metadata sample. HEAD,

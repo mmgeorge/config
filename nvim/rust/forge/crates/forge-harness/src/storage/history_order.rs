@@ -1160,7 +1160,7 @@ mod tests {
             let admitted = exchange.observe_provider_evidence(
                 &scope,
                 &with_item(ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                    text: "Read".into(),
+                    text: "Read".to_owned().into(),
                     classification: MessageClassification::Known(AgentMessageRole::Commentary),
                 }))),
                 41,
@@ -1269,7 +1269,7 @@ mod tests {
         let response = ItemId::new("response")?;
         let prose = |text: &str, role| {
             ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                text: text.into(),
+                text: text.to_owned().into(),
                 classification: MessageClassification::Known(role),
             }))
         };

@@ -695,13 +695,13 @@ mod tests {
                 matches!(&reasoning[0].1,
                     ItemEvent::Started(ItemStart::Reasoning(start))
                         if start.kind == ReasoningKind::Summary
-                            && start.text == if streamed { "Inspecting" } else { "Inspecting the status adapter." }
+                            && start.text.as_str() == if streamed { "Inspecting" } else { "Inspecting the status adapter." }
                 ),
                 "concise reasoning cannot reach the summary-only status renderer: {reasoning:?}"
             );
             assert!(matches!(&reasoning[1].1,
                 ItemEvent::Completed(ItemCompletion::Reasoning(completion))
-                    if completion.text == "Inspecting the status adapter."
+                    if completion.text.as_str() == "Inspecting the status adapter."
             ));
         }
         Ok(())

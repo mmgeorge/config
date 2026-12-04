@@ -3,7 +3,7 @@ use crate::agent::AgentState;
 use crate::exchange::{Exchange, ExchangeState};
 use crate::turn::{TurnOutcome, TurnState};
 use anyhow::Result;
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{TransactionBehavior, params};
 
 impl SqliteStore {
     /// Settle execution that has no runtime owner before publishing a restored session.
@@ -83,34 +83,15 @@ impl SqliteStore {
         for payload in agent {
             let mut agent: crate::agent::Agent = serde_json::from_str(&payload)?;
             super::agent_policy::validate(&transaction, &agent)?;
-            let mut changed = false;
             if agent.state.is_open() && !agent.is_primary() {
                 agent.state = AgentState::Closed;
-                changed = true;
-            }
-            for message in &mut agent.inbox {
-                if message.delivery != crate::agent::MessageDelivery::Attached {
-                    continue;
-                }
-                let Some(task_id) = message.task_id.as_ref() else {
-                    continue;
-                };
-                let unfinished: bool = transaction.query_row(
-                    "SELECT json_extract(payload,'$.completed_at_ms') IS NULL FROM agent_task_record WHERE id=?1 AND session_id=?2",
-                    params![task_id,session_id], |row| row.get(0)).optional()?.unwrap_or(false);
-                if unfinished {
-                    message.delivery = crate::agent::MessageDelivery::Queued;
-                    message.task_id = None;
-                    changed = true;
-                }
-            }
-            if changed {
                 transaction.execute(
                     "UPDATE agent_run_record SET payload=?2 WHERE id=?1",
-                    params![agent.id, serde_json::to_string(&agent)?],
+                    params![agent.id, super::agent_message::encode_header(&agent)?],
                 )?;
             }
         }
+        super::agent_message::recover(&transaction, session_id)?;
         let child_task = {
             let mut statement =
                 transaction.prepare("SELECT payload FROM agent_task_record WHERE session_id=?1")?;

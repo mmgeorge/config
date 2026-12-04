@@ -148,9 +148,9 @@ pub(crate) fn delta(before: &crate::StatusSnapshot, after: &crate::StatusSnapsho
         section: Vec::new(),
         section_edit,
         pending: after.pending.clone(),
-        head: (before.head != after.head).then_some(after.head.clone()),
+        head: (before.head != after.head).then(|| after.head.clone()),
         context: (before.context != after.context)
-            .then_some(after.context.clone())
+            .then(|| after.context.clone())
             .flatten(),
     }
 }

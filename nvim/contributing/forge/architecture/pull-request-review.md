@@ -26,6 +26,8 @@ Typing sends no request. `<C-s>` or `:w` captures the exact native field text as
 
 Opening a PR keeps the current buffer until the title, metadata, and description are ready. Files, checks, conversation, and commits then load concurrently, and a failed section shows its diagnostic without hiding the others. Lua keeps at most eight PR documents with their buffers. Reopening shows retained text immediately and refreshes clean fields while keeping local edits.
 
+Diff workers prepare owned blocks and transfer them into the canonical document. Each retained file records its published block count and keeps prepared rows when its heading is unavailable. A full reflow captures those rows or reads the published range from the document. This preserves expanded files and their action targets across section or width changes.
+
 Commentable PR files use the line matcher. GitHub interprets inline targets against its patch for the reviewed revision. A declaration comparison could display a moved line as a removal and offer a left-side target where the remote patch treats that line as context. Changing the PR matcher would require validating the side and line of each target against that revision's remote patch.
 
 Rust validates reviewer names before any field write, so a bad reviewer request cannot cause a partial save. GitHub has no reviewer-operation identity, so recovery closes the unknown operation after observing the current reviewer set.
@@ -67,3 +69,5 @@ Navigation selects the step in Lua and asks `github.review.document.walkthrough.
 ## Commit details
 
 Commit detail reads resolve a full SHA to its first parent, and expansion compares those two commits. A root commit shows an explicit unavailable state. `CommitDiffStore` keeps at most 64 records and 16 MiB for reuse, and a larger diff still renders completely from its response.
+
+Commit details retain each file's range and action targets separately. An expansion replaces only the selected file's range. Diff option changes prepare affected files together, then apply their ranges to a staged document before adopting the new options.

@@ -324,7 +324,7 @@ impl HarnessBroker {
             ForegroundSignal::AgentChanged => self.poll_foreground_agents(transaction),
             ForegroundSignal::AgentDelivery(delivery) => {
                 let (task, result) = *delivery;
-                self.apply_foreground_agent_result(transaction, task, result)
+                self.apply_foreground_agent_result(transaction, &task, result)
             }
             ForegroundSignal::AgentResultDelivered {
                 flight,
@@ -332,7 +332,7 @@ impl HarnessBroker {
                 result,
             } => {
                 // Release the deferred native result only after acknowledgement is recorded.
-                let applied = self.apply_foreground_agent_result(transaction, *task, result);
+                let applied = self.apply_foreground_agent_result(transaction, &task, result);
                 drop(flight);
                 applied
             }
@@ -614,14 +614,16 @@ impl HarnessBroker {
         &mut self,
         transaction: &mut ForegroundTransaction,
     ) -> Result<ForegroundAction> {
-        let snapshot = self.questions.snapshot()?;
         let exchange = &mut transaction.state.interaction;
-        let awaited = snapshot
-            .questions
+        let questions = self.questions.exchange_questions(&exchange.id)?;
+        let required_input_stop = questions.iter().any(|question| {
+            question.requirement == crate::question::QuestionRequirement::Required
+                && question.delivery == crate::question::QuestionDelivery::Message
+        });
+        let awaited = questions
             .iter()
             .filter(|question| {
-                question.exchange_id == exchange.id
-                    && question.pending()
+                question.pending()
                     && (question.delivery == crate::question::QuestionDelivery::ToolResult
                         || question.requirement == crate::question::QuestionRequirement::Required)
             })
@@ -636,12 +638,12 @@ impl HarnessBroker {
                 )
             },
         )?;
-        if !snapshot.required_in_exchange(&transaction.state.interaction.id) {
+        if !required_input_stop {
             if !waits_changed {
                 return Ok(ForegroundAction::Wait);
             }
             let exchange = &transaction.state.interaction;
-            let questions = crate::question::QuestionRows::for_exchange(exchange, &snapshot)?;
+            let questions = crate::question::QuestionRows::for_exchange(exchange, &questions)?;
             let applied = self.prepare_live_interaction(
                 publication::LiveUpdate::QuestionWaitChanged(questions),
                 exchange,

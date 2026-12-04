@@ -60,7 +60,10 @@ admitted exchange and reads only the historical fields it sends to the editor.
 Explicit session snapshots still reconstruct the timeline and continuation
 choices for internal consumers.
 
-Periodic execution scans update task progress. Child-wait count updates
+Periodic execution scans update task progress. The phase resolver borrows the
+execution record and retains display progress only in the working phase. A
+paused execution still supplies the pause state when the session is idle.
+Child-wait count updates
 change the parent status without a history write. Starting or ending a child
 wait commits its blocker membership and activity timing together. The
 retained root applies the occupancy change and refreshes its heading and
@@ -251,15 +254,20 @@ and looks up each tool by its turn and tool identity within the selected nodes.
 
 Full timeline reconciliation matches top-level entries through the identity
 index. It removes moved and retired rows in descending position order before
-inserting the new order. Unmoved entries reuse cached equality values when
-possible. Inserted exchange entries defer serialization until a later
-comparison needs it.
+inserting the new order. The stream caches comparison values for status and
+check rows, whose regular updates reuse them. History rows compare when
+reconciliation keeps their position. The comparison accepts identical
+serialized bytes and checks JSON values when object field order may differ.
+Equal visible entries keep their revision while adopting recovered runtime state.
 
-The question projection uses indexed asking calls and delivered replies to
-prepare rows at stored-node boundaries. The timeline applies an answer or
+Live question projection reads the owning exchange's current question records.
+It uses indexed asking calls and delivered replies to prepare rows at
+stored-node boundaries. The timeline applies an answer or
 discussion revision directly to the presented exchange. It updates existing
 rows in place when their identities and anchors match. An insertion, removal,
-or move merges question rows with the source sequence once.
+or move merges question rows with the source sequence once. Full exchange
+replacement shares retained question payloads and frozen check evidence
+while it validates anchors and check ownership.
 
 `TimelineProjector` combines interactions, plan lifecycle records, and executions into one ordered presentation, placing plan events by their `ExchangeAnchor`. An anchor counts only stored nodes: `ExchangeNode::is_derived` excludes plan events, timeline events, and the question rows `question::project` inserts, so a projected question never shifts a plan event. The live path rebuilds an exchange through `plan::event::replacement_exchange`, which applies current question rows when available and otherwise carries them after their previous source nodes. It inserts plan events at their anchors, so a live update and a snapshot order the same rows identically. Before both rules held, a revision's `Plan submitted` row moved above its artifact on every live update and back on the next snapshot. After `plan_submit` commits, the live timeline appends the optional comment resolution, artifact, and `Plan submitted` event to the retained exchange when its source boundary agrees. The lifecycle record is stored beside the exchange, and the live and reopened timelines use the same conversion to place its row at the committed source boundary. Receipt replay or a source boundary mismatch uses reconciliation. `ExchangeLayout` keeps provider activity inside the activity fold and renders artifacts, plan submissions, verification results, and checkpoint changes before the final response of the turn that produced them, including a plan submission recorded after that response. Once a later turn of the same exchange begins, as in a continued plan revision or a resumed interruption, its results stay in source order after the earlier response, so a revision never appears above the answer that preceded it. An execution transition or resolution recorded after the response's turn ended, such as a plan revision the user accepted between two turns, is no result of that turn: `ExchangePlanEvent::occurred_at_ms`, copied from the durable record, tells it apart from a submission at the same source boundary, and it stays after the response. A check run has one owner in the transcript. The runs that commentary of the first response's turn owns are drawn once beneath the activity fold, as the exchange's results, and `ExchangeContentView::take_checks` removes them from that commentary, so an expanded live Thought shows no second `Checks` row; a later turn's commentary draws its own runs where they ran, before that turn's response. Check runs and session events get a `TimelineOwner` at creation, either the session or an exchange position, and that owner never changes.
 
@@ -398,7 +406,15 @@ Skill-read and instruction-read events remain siblings of commentary. `Transcrip
 
 Live status uses the configured check name for exact-case runs and the same progress formatter as a full suite. It shows build progress first, then the runner's finished/total counts, without listing the requested case IDs. The IDs remain available in check details. `append_checks` renders one row per selected command and appends progress and failure details to that row. The check tree reaches its height when the run starts, and each row updates in place. A row wider than the window still wraps.
 
-File writes in one activity section share a `Changed N files` node that composes reported hunks into an original-to-final diff, without reading the workspace. Expanding a diff node replaces its body with saved diff rows that carry no transcript nesting, so `replace_tree` in `buffer/session/diff_view.rs` places them one level under the heading they belong to, wherever that heading sits. Copilot reports a created file with one added row per newline-separated segment of its content, so `copilot/file_change.rs` drops the empty final row that follows the content's last newline; without that the node counts one line more than the checkpoint comparison does. Failed and interrupted edits keep their diagnostic but never count as changes. Commands, formatters, and generators stay ordinary tools, because their filesystem effects come only from checkpoint comparison.
+File writes in one activity section share a `Changed N files` node that composes reported hunks into an original-to-final diff from the recorded changes. Copilot reports a created file with one added row per newline-separated segment of its content, so `copilot/file_change.rs` drops the empty final row that follows the content's last newline. Failed and interrupted edits keep their diagnostic. Commands, formatters, and generators stay ordinary tools because checkpoint comparison attributes their filesystem effects.
+
+Expanding a captured diff borrows its source and model handles before preparing
+an independent candidate outside the presentation lock. The transcript owner
+checks the source and request again at commit, nests each prepared body below
+its heading, and publishes the affected ranges with their rebased fold endpoints
+in one canonical edit. The loaded projection refreshes those branches using its
+existing expansion and page choices. Later layout refreshes can reuse the
+canonical body at the same nesting depth.
 
 Running file-change metadata can refresh the operation placeholder by its
 tool address. Appended provider output stays with that call while its running
@@ -459,6 +475,12 @@ Approval-timeout continuations keep their original request reason, target detail
 A committed conversation rollback publishes `interaction_rolled_back` together with the `document_changed` patch that removes the rolled-back exchanges; the event alone only refreshes session state. The patch removes the session rows recorded during those exchanges too: a task finish, configuration failure, or compaction row is a session-owned event, so the rollback commit re-owns each one created since the first rolled-back exchange began to that exchange, and `TimelineEntry::build` drops events whose owner is retired. Without that step a rolled-back goal left its `Goal completed` row behind. The rollback itself records no `Goal cleared` row when it removes a goal whose start it rolled back.
 
 Tool descriptor refinements update the same item without changing its family. Final descriptor and output snapshots replace prior content only when supplied. Output appends and replacements remain distinct, and repeated final snapshots must agree. Display identities use structured turn/item addresses; late output and verification links cannot be rebound through a concatenated key or the newest turn.
+
+The tool store shares one descriptor between the original start evidence and
+the current execution until the provider changes its fields. The store and live
+projection share retained completion evidence. Reported file operations share
+their payload with the display projection while replay still compares values
+against the original evidence.
 
 `TimelineEntry::ObservedAgent` renders native child summaries, their independently owned exchanges, and nested native children. `TimelineProjector::with_observed_agents` attaches a native child whose delegating exchange has a top-level entry to that entry's `agent_by_id`, and the exchange draws it at the end of its Thought section, so the row stays where the child ran, before the answer, while the turn runs and after it settles. A child whose delegating exchange has no top-level entry remains a top-level entry ordered by its creation time. A rollback keeps the exchanges it removes as rolled-back history that the timeline does not draw, so `with_observed_agents` also receives the session's exchanges and drops a native child, with its nested children, whose delegating exchange is no longer current; without that check a rolled-back subagent stayed behind as a top-level row after the last kept exchange. It retains explicit public native parent IDs separately from host execution-owner IDs. Unknown ancestry remains unresolved rather than being assigned to the current parent. An unavailable observation shows its last native state and retained history without a running timer or a fabricated successful end. Native child entries have no managed-agent control action.
 

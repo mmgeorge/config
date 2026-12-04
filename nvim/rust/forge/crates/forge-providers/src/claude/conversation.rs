@@ -206,8 +206,6 @@ impl ClaudeConversation {
             launch_conversation(&*launcher, &state, &options, start, &unstarted, cleanup).await?;
         state
             .update_catalog(|catalog| {
-                catalog.models = live.initialized.models.clone();
-                catalog.version = live.initialized.claude_code_version.clone();
                 if catalog.selected_model.is_none() {
                     catalog.selected_model = options.model.clone().or(Some("default".into()));
                 }
@@ -249,11 +247,9 @@ impl ClaudeConversation {
 
     /// Write one user input frame.
     pub(crate) async fn write(&self, input: &UserInput) -> Result<(), ProviderError> {
-        let frame = serde_json::to_value(input)
-            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
         self.transport()
             .await
-            .send(&frame)
+            .send(input)
             .await
             .map_err(|error| transport_error(ProviderOperation::TurnStart, error))
     }
@@ -484,7 +480,7 @@ impl ClaudeConversation {
 
     /// Get the models the CLI offers.
     pub(crate) async fn models(&self) -> Vec<ProviderModel> {
-        let selected = self.state.catalog().await.selected_model;
+        let selected = self.state.selected_model().await;
         provider_models(
             &self.live.read().await.initialized,
             selected.as_deref().unwrap_or("default"),
@@ -667,10 +663,8 @@ pub(crate) async fn fork_session(
     let delivered = state.track_command(&note_id, false).await;
     let result = async {
         let mut delivered = delivered?;
-        let frame = serde_json::to_value(&note)
-            .map_err(|_| failure(ProviderOperation::ThreadFork, ProviderFailureKind::Protocol))?;
         live.transport
-            .send(&frame)
+            .send(&note)
             .await
             .map_err(|error| transport_error(ProviderOperation::ThreadFork, error))?;
         wait_command(
@@ -838,6 +832,7 @@ pub(crate) fn transport_error(
     tracing::error!(target: "forge::provider", event_name = "provider.failure",
         provider = "claude", operation = ?operation, error = %error);
     let (kind, disposition) = match error {
+        TransportFailure::Encode => return failure(operation, ProviderFailureKind::Protocol),
         TransportFailure::Rejected { code, .. } => (
             match code.as_deref() {
                 Some("not_found") => ProviderFailureKind::SessionMissing,
@@ -865,7 +860,7 @@ fn initialization_failure(error: TransportFailure) -> ProviderError {
     let kind = match error {
         TransportFailure::Rejected { .. } => ProviderFailureKind::Initialization,
         TransportFailure::Closed | TransportFailure::Write => ProviderFailureKind::Initialization,
-        TransportFailure::Decode(_) => ProviderFailureKind::Protocol,
+        TransportFailure::Decode(_) | TransportFailure::Encode => ProviderFailureKind::Protocol,
     };
     ProviderError::Failure(
         ProviderFailure::new(ProviderOperation::ThreadOpen, kind)
@@ -888,12 +883,12 @@ pub(crate) fn input_blocks(
         blocks.push(InputBlock::Text {
             text: attachment.context.clone(),
         });
-        if attachment.media_type.starts_with("image/") {
+        if let Some(contents) = attachment.image_bytes() {
             blocks.push(InputBlock::Image {
                 source: super::wire::content::ImageSource {
                     kind: "base64",
                     media_type: attachment.media_type.clone(),
-                    data: base64::engine::general_purpose::STANDARD.encode(&attachment.contents),
+                    data: base64::engine::general_purpose::STANDARD.encode(contents),
                 },
             });
         }

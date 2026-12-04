@@ -26,7 +26,7 @@ impl AdapterResult {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "category", rename_all = "snake_case")]
 pub enum AdapterProgress {
-    Tests(TestProgress),
+    Tests(std::sync::Arc<TestProgress>),
     Diagnostics(DiagnosticProgress),
     Format(FormatProgress),
 }

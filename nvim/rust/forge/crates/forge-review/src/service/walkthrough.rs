@@ -543,16 +543,12 @@ fn resolve(file: &RetainedFile, entry: AuthoredComment) -> Result<WalkthroughSte
 
 /// Report whether the file's published blocks include a row or heading inside the step's rows.
 fn displays(file: &RetainedFile, step: &WalkthroughStep) -> bool {
-    file.block.iter().any(|block| {
-        block
-            .metadata
-            .source_anchor
-            .as_ref()
-            .and_then(|anchor| match step.side {
-                WalkthroughSide::Before => anchor.before.as_ref(),
-                WalkthroughSide::After => anchor.after.as_ref(),
-            })
-            .is_some_and(|rows| rows.start <= step.last && step.first < rows.end)
+    file.source_anchor.iter().any(|anchor| {
+        let rows = match step.side {
+            WalkthroughSide::Before => anchor.before.as_ref(),
+            WalkthroughSide::After => anchor.after.as_ref(),
+        };
+        rows.is_some_and(|rows| rows.start <= step.last && step.first < rows.end)
     })
 }
 

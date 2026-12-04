@@ -1419,20 +1419,22 @@ impl HarnessBroker {
         let mut output = match &finalization.outcome {
             Ok(output) => output.clone(),
             Err(ProviderError::Cancelled | ProviderError::Interrupted) => {
+                let native = forge_provider_api::completion::ProviderCompletion {
+                    provider_session_id: self
+                        .session
+                        .provider_session_id
+                        .clone()
+                        .map(TryInto::try_into)
+                        .transpose()?
+                        .or_else(|| transaction.request.provider_session_id.clone()),
+                    capability: self.capability.clone(),
+                    ..Default::default()
+                };
                 let mut output = ProviderCompletion::default();
-                output.native.provider_session_id = self
-                    .session
-                    .provider_session_id
-                    .clone()
-                    .map(TryInto::try_into)
-                    .transpose()?
-                    .or_else(|| transaction.request.provider_session_id.clone());
-                output.native.capability = self.capability.clone();
-                let native = output.native.clone();
                 for batch in finalization.settlement.batches()? {
                     output.merge_execution(batch.completion);
                 }
-                // Host-effect batches may carry default transport metadata; cancellation keeps the advertised binding capabilities.
+                // Keep the advertised binding metadata and accumulate evidence from the host batches.
                 output.merge_native(native);
                 output
             }

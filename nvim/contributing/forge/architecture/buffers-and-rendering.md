@@ -26,6 +26,14 @@ identity for text changes. A visibility or role transition reprojects the
 containing transcript entry, using the selected child exchange as its source
 when a child transcript is open.
 
+The canonical document records inserted and removed entry identities for the
+loaded section owner. That owner resolves changed entries by index and applies
+their projections in source order. If a block transfers between entries, the
+owner removes its old loaded entry first, then projects the changed entries
+with the block in its new location. An explicit scope replacement reads the
+source order by reference and resolves retained positions through the loaded
+entry index.
+
 For a tool lifecycle update in an existing conversation section, the transcript
 finds the tool's source node between the indexed follow-up boundaries. When
 the retained group and its fold still belong to that section, it updates the
@@ -62,6 +70,11 @@ When a text edit keeps a block's row count and presentation metadata, the host
 sends only the text edit. The replica reuses that block's metadata and
 revalidates its boundaries against the updated rows.
 
+A subtree splice checks for unchanged blocks before consuming the replacement.
+The document moves each changed run into its transaction alongside any
+enclosing fold updates. It validates their combined ranges and identities
+before advancing the revision.
+
 The transcript's Tree-sitter highlighter uses the installed Markdown highlight query with its `conceal_lines` directives removed (`render/harness/markdown.lua`). A highlighter whose query hides whole lines answers each visible row's concealment by parsing synchronously inside the buffer edit, which made every transcript edit wait on Tree-sitter. render-markdown hides fence rows itself.
 
 The writer captures every attached window's cursor and viewport immediately before that commit and restores them in the same commit, so movement during preparation is included, and no snapshot crosses an asynchronous boundary. In Visual or Select mode it also captures the anchor and restores both endpoints with their type and direction, clamping each independently, so a replacement cannot extend a selection into appended rows. A replica with `preserve_topline` retains the top row's source identity separately from the cursor. Harness uses it so removing progress below the top row does not move an unchanged prompt down with the cursor.
@@ -79,6 +92,10 @@ prompt at the top otherwise. Both decisions use current focus and geometry, neve
 a saved cursor or viewport. See [Timeline](timeline.md#transcript-window-and-pickers).
 
 A displayed transcript synchronizes on every `document_changed` wake, with one request in flight and one trailing refresh for wakes that arrive mid-update. The host's 16 ms output window ([Timeline](timeline.md)) is the only pacer of streamed text; an editor timer only added latency, and on Windows `vim.defer_fn` rounds a sub-tick delay up to the 15.6 ms system tick, so a nominal 17 ms wait measured about 31 ms. A transcript that no window of the current tab page shows synchronizes once a second instead, which keeps it inside the host's retained patch history without spending the displayed session's main-loop time. `TabEnter` or `BufWinEnter` synchronizes it at once, and so does any wake that arrives once it is displayed. A composer text edit notifies the composer geometry observer only when it changes the composer height, and the winbar and tabline are rewritten only when their text differs. Closing the view cancels its timer, and host replacement cancels preparation before publication.
+
+The sync handler serializes a contiguous patch chain directly from the
+presentation's retained history. A revision gap produces a full transcript
+snapshot. Each sync leaves the retained patches available to other views.
 
 The live transcript retains completed rows when Markdown preserves the source
 text. Appends to headings, emphasis, tables, and ordinary code fences update
@@ -123,11 +140,17 @@ Stable-block patches share complete changed row pages with their source and
 copy only selections that cut through a page. A loaded message preview
 refreshes from its own fold when the fold remains present, leaving sibling
 blocks in the same exchange in place.
+The preview resolves its visible boundary before building annotations. It
+copies the retained targets and decorations with their clipped ranges and
+preserves the message node's identity.
 The three-display-row fold preview reuses a proven boundary across appends.
 Unicode measurements read progressively larger UTF-8 prefixes of a
 fragmented row until a completed word or grapheme establishes the cutoff.
 An unfinished word whose width decides prewrap still needs an exact
 measurement. A proved cutoff survives later bytes on that row.
+Nested renderers reduce the available columns for their margins while
+borrowing the viewport's character widths and tab stops. A retained paging
+quota keeps the immutable display profile available for later rendering.
 
 ## Editable regions
 

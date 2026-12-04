@@ -46,6 +46,7 @@ pub use catalog::{
     CatalogCapability, McpDefinition, McpStatus, McpToolDefinition, ProviderCatalogRequest,
     ProviderInput, ResourceScope, SkillDefinition,
 };
+pub(crate) use catalog::ResourceCatalogScope;
 mod thread_owner;
 pub use execution::{
     AgentId, EventScope, ExchangeId, InvocationScope, ScopeOwner, SessionId, TaskId, ThreadOwner,

@@ -169,6 +169,11 @@ impl Task {
         self.lifecycle.snapshot().clone()
     }
 
+    /// Move an owned task into its editable snapshot.
+    pub(super) fn into_snapshot(self) -> TaskSnapshot {
+        self.lifecycle.into_snapshot()
+    }
+
     /// Validate a complete candidate before replacing the current task value.
     pub(crate) fn edit<Output>(
         &mut self,
@@ -176,6 +181,19 @@ impl Task {
     ) -> Result<Output> {
         let mut draft = self.draft();
         let output = edit(&mut draft)?;
+        *self = Self::try_from(draft)?;
+        Ok(output)
+    }
+
+    /// Apply an observation and renew admission if it changes the task contract.
+    pub(super) fn observe<Output>(
+        &mut self,
+        now_ms: i64,
+        edit: impl FnOnce(&mut TaskSnapshot) -> Result<Output>,
+    ) -> Result<Output> {
+        let mut draft = self.draft();
+        let output = edit(&mut draft)?;
+        draft.record_observation(self, now_ms);
         *self = Self::try_from(draft)?;
         Ok(output)
     }
@@ -693,7 +711,7 @@ impl TaskSnapshot {
     }
 
     pub fn kind(&self) -> super::TaskKind {
-        match self.workflow.clone() {
+        match &self.workflow {
             WorkflowSnapshot::Goal { .. } => super::TaskKind::Goal,
             WorkflowSnapshot::Plan { .. } => super::TaskKind::Plan,
             WorkflowSnapshot::Implement { .. } => super::TaskKind::Implement,
@@ -731,6 +749,15 @@ impl TaskSnapshot {
                     && execution.record.resume_after_review == other.record.resume_after_review
             }
             _ => false,
+        }
+    }
+
+    /// Record observation time and renew a changed contract that still has its prior revision.
+    pub(super) fn record_observation(&mut self, previous: &Self, now_ms: i64) {
+        if self.revision == previous.revision && !self.same_contract(previous) {
+            self.renew(now_ms);
+        } else {
+            self.updated_at_ms = now_ms;
         }
     }
 

@@ -705,7 +705,7 @@ impl Exchange {
         node: ExchangeNode,
         anchor: Option<SourceHandle>,
         before: Option<SourceHandle>,
-    ) {
+    ) -> SourceHandle {
         let handle = if let Some(anchor) = anchor {
             let previous = &self.node_list[anchor];
             let position = self.node_list.position(anchor);
@@ -736,6 +736,7 @@ impl Exchange {
             self.node_list.handle_at(index).expect("newly inserted input")
         };
         self.index_admitted_node(handle);
+        handle
     }
 
     /// Move a consumed input and its entry to the tail of the retained order.
@@ -2547,7 +2548,7 @@ mod tests {
             complete,
             checks: Vec::new(),
         };
-        let delivery = exchange.append_input(
+        let delivery_id = exchange.append_input(
             InputIntent::User {
                 content: crate::input::UserInputContent::CheckResult {
                     result: Box::new(result("build", true)),
@@ -2556,10 +2557,10 @@ mod tests {
             },
             "Received check results".into(),
             32,
-        )?;
-        assert_eq!(dependent_text(&exchange, &delivery.id), ["Answer", "Draft"]);
+        )?.id.clone();
+        assert_eq!(dependent_text(&exchange, &delivery_id), ["Answer", "Draft"]);
         assert!(exchange.check_delivery_changes_previous_boundary(&exchange.node_list[
-            exchange.content_node_handle(&delivery.id).expect("first delivery")
+            exchange.content_node_handle(&delivery_id).expect("first delivery")
         ]));
 
         let classify = |item, role| {
@@ -2579,16 +2580,16 @@ mod tests {
         };
         exchange.observe_provider_evidence(&scope, &event, 34, vec!["test".into()])?;
         assert_eq!(
-            dependent_text(&exchange, &delivery.id),
+            dependent_text(&exchange, &delivery_id),
             ["Answer", "Later answer"]
         );
 
         exchange.observe_event(&test_support::message_completed(&address, "answer", ""), 35)?;
-        assert_eq!(dependent_text(&exchange, &delivery.id), ["Later answer"]);
+        assert_eq!(dependent_text(&exchange, &delivery_id), ["Later answer"]);
         let reopened: Exchange = serde_json::from_value(serde_json::to_value(&exchange)?)?;
-        assert_eq!(dependent_text(&reopened, &delivery.id), ["Later answer"]);
+        assert_eq!(dependent_text(&reopened, &delivery_id), ["Later answer"]);
 
-        let next_delivery = exchange.append_input(
+        let next_delivery_id = exchange.append_input(
             InputIntent::User {
                 content: crate::input::UserInputContent::CheckResult {
                     result: Box::new(result("lint", true)),
@@ -2597,8 +2598,8 @@ mod tests {
             },
             "Received more results".into(),
             36,
-        )?;
-        for input in [delivery.id, next_delivery.id] {
+        )?.id.clone();
+        for input in [delivery_id, next_delivery_id] {
             let handle = exchange.content_node_handle(&input).expect("retained delivery");
             assert!(!exchange.check_delivery_changes_previous_boundary(&exchange.node_list[handle]));
         }

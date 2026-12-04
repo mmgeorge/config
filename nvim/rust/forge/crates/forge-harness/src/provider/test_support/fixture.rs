@@ -2073,7 +2073,7 @@ pub async fn call_tool(
                 id: forge_provider_api::control::ToolCallId::new(uuid::Uuid::new_v4().to_string())
                     .expect("fixture call identity is nonempty"),
                 name: name.to_owned(),
-                arguments,
+                arguments: arguments.into(),
             },
         )
         .await?;

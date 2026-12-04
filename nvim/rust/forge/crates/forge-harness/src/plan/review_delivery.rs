@@ -166,14 +166,13 @@ impl PlanRecord {
     /// has no rows for.
     pub(crate) fn retire_delivered_review(
         &mut self,
-        delivery: &ReviewDelivery,
+        mut delivery: ReviewDelivery,
         unplaced: Vec<String>,
     ) {
-        let mut delivered = delivery.edits.clone();
         self.manual_changes.retain(|edit| {
-            match delivered.iter().position(|candidate| candidate == edit) {
+            match delivery.edits.iter().position(|candidate| candidate == edit) {
                 Some(index) => {
-                    delivered.remove(index);
+                    delivery.edits.remove(index);
                     false
                 }
                 None => true,
@@ -331,7 +330,7 @@ mod tests {
             .prepare_entry("session", "Document a plan.".into(), None, 1)
             .unwrap()
             .record;
-        plan.manual_changes = vec![rename("delivered"), rename("later")];
+        plan.manual_changes = vec![rename("delivered"), rename("later"), rename("delivered")];
         plan.unplaced_review_comments = vec!["sent".into(), "unsent".into()];
         let delivery = ReviewDelivery {
             model_revision: plan.model_revision,
@@ -339,8 +338,8 @@ mod tests {
             unplaced: vec!["sent".into()],
             ..Default::default()
         };
-        plan.retire_delivered_review(&delivery, vec!["new".into()]);
-        assert_eq!(plan.manual_changes, [rename("later")]);
+        plan.retire_delivered_review(delivery, vec!["new".into()]);
+        assert_eq!(plan.manual_changes, [rename("later"), rename("delivered")]);
         assert_eq!(plan.unplaced_review_comments, ["unsent", "new"]);
     }
 }

@@ -1596,7 +1596,7 @@ impl SessionExecution {
     }
     /// Get immutable registration identity for host-authored journal entries.
     pub(crate) fn provider_id(&self) -> crate::provider::ProviderId {
-        self.provider.descriptor().kind
+        self.provider.descriptor().kind.clone()
     }
     /// Check whether the retained driver can still accept work.
     pub(crate) async fn is_healthy(&self) -> bool {
@@ -2245,7 +2245,7 @@ impl SessionExecution {
             let submission = match request.submission.take() {
                 Some(submission) => submission,
                 None => store
-                    .prepare(&request, self.provider.descriptor().kind)
+                    .prepare(&request, self.provider.descriptor().kind.clone())
                     .map_err(|_| protocol("submission preparation failed"))?,
             };
             submission
@@ -2601,7 +2601,7 @@ impl Driver {
                     scope.clone(),
                     provider_event,
                 );
-                if let Err(error) = self.provider.record_core_event(&self.owner, &core) {
+                if let Err(error) = self.provider.record_core_event(&self.owner, core) {
                     self.refuse_native_event(
                         native.as_ref(),
                         ObservationFailure::LifecycleUnavailable,
@@ -3943,12 +3943,13 @@ impl Driver {
                 event: ProviderConnectionEvent::Unavailable(unavailable),
             } = boxed_native_event.as_ref()
         {
-            self.idle_event(event.clone());
+            let failure = unavailable.failure;
+            self.idle_event(event);
             self.state
                 .unavailable(ObservationFailure::LifecycleUnavailable);
             self.fail_observation_with_origin(
                 ObservationFailure::LifecycleUnavailable,
-                FailureOrigin::Error(ProviderError::Failure(unavailable.failure)),
+                FailureOrigin::Error(ProviderError::Failure(failure)),
             );
             return;
         }
@@ -4086,7 +4087,7 @@ impl Driver {
                             event: forge_provider_api::tool::ToolItemEvent::Changes(changes),
                         } => {
                             invocation.native_metadata.evidence.workspace_changed |=
-                                !changes.file.is_empty();
+                                !changes.is_empty();
                         }
                         ItemEvent::Tool { .. } => {}
                     }
@@ -4807,6 +4808,8 @@ impl Delivery {
 
 /// Preserve provider event order across foreground and idle presentation sinks.
 async fn deliver(mut pending: mpsc::Receiver<Delivery>) -> Result<(), ProviderError> {
+    use crate::provider::events::{EventDeliveryError, ObservationDeliveryError};
+
     while let Some(delivery) = pending.recv().await {
         let result = match delivery {
             Delivery::Inbox { inbox, event } => {
@@ -4820,22 +4823,14 @@ async fn deliver(mut pending: mpsc::Receiver<Delivery>) -> Result<(), ProviderEr
                 sink,
                 event,
                 fallback,
-            } => {
-                let event = *event;
-                match fallback {
-                    Some(observer) => match sink.send_observation(event.clone()).await {
-                        Ok(()) => Ok(()),
-                        Err(crate::provider::events::EventDeliveryError::Closed) => {
-                            observer.retain(event).await
-                        }
-                        Err(error) => Err(error.into()),
-                    },
-                    None => sink
-                        .send_observation(event)
-                        .await
-                        .map_err(ProviderError::from),
-                }
-            }
+            } => match sink.try_send_observation(*event) {
+                Ok(()) => Ok(()),
+                Err(ObservationDeliveryError::Closed(observation)) => match fallback {
+                    Some(observer) => observer.retain(*observation).await,
+                    None => Err(EventDeliveryError::Closed.into()),
+                },
+                Err(ObservationDeliveryError::Rejected(error)) => Err(error.into()),
+            },
             Delivery::Complete { reply, result } => {
                 let _ = reply.send(*result);
                 Ok(())
@@ -4934,6 +4929,81 @@ mod tests {
 
     use crate::provider::{PromptMode, ProviderLaunch};
     use anyhow::Context;
+
+    #[tokio::test]
+    async fn foreground_delivery_moves_original_observation() -> anyhow::Result<()> {
+        use crate::provider::events::NativeEventSource;
+        use forge_provider_api::{BindingId, EventScope, EventSequence, InstructionRead};
+
+        let owner = ThreadOwner::root("delivery-owner");
+        let scope = InvocationScope::new(owner.clone(), "exchange");
+        let binding_id = BindingId::new("original-binding")?;
+        let sequence = EventSequence::new(39);
+        for foreground_closed in [false, true] {
+            let (foreground, foreground_stream) = crate::provider::events::channel(scope.clone());
+            let (idle, mut idle_stream) = crate::provider::events::channel(EventScope::Binding {
+                thread_id: owner.thread_id(),
+            });
+            let foreground_stream = if foreground_closed {
+                drop(foreground_stream);
+                None
+            } else {
+                Some(foreground_stream)
+            };
+            let event = Box::new(NativeEvent::Turn {
+                thread_id: owner.thread_id(),
+                turn_id: scope.turn_id()?,
+                event: TurnEvent::InstructionRead(InstructionRead {
+                    path: "nested/AGENTS.md".into(),
+                    file_name: "AGENTS.md".into(),
+                }),
+            });
+            let original = std::ptr::from_ref(event.as_ref());
+            let (commands, deliveries) = mpsc::channel(1);
+            assert!(
+                commands
+                    .try_send(Delivery::Event {
+                        sink: foreground,
+                        event: Box::new(OwnerObservation::Event(HarnessEvent::Native {
+                            scope: scope.clone().into(),
+                            source: NativeEventSource {
+                                binding_id: binding_id.clone(),
+                                sequence,
+                            },
+                            event,
+                        })),
+                        fallback: Some(SessionObserver::Stream(Box::new(idle))),
+                    })
+                    .is_ok()
+            );
+            drop(commands);
+            deliver(deliveries).await?;
+
+            let observation = if let Some(mut foreground_stream) = foreground_stream {
+                assert!(idle_stream.try_next()?.is_none());
+                let observation = foreground_stream.try_recv()?;
+                assert!(foreground_stream.try_next()?.is_none());
+                observation
+            } else {
+                let observation = idle_stream.try_recv()?;
+                assert!(idle_stream.try_next()?.is_none());
+                observation
+            };
+            let OwnerObservation::Event(HarnessEvent::Native {
+                source,
+                scope: received_scope,
+                event,
+            }) = observation
+            else {
+                anyhow::bail!("expected the original native observation");
+            };
+            assert_eq!(received_scope.invocation(), Some(&scope));
+            assert_eq!(source.binding_id, binding_id);
+            assert_eq!(source.sequence, sequence);
+            assert_eq!(std::ptr::from_ref(event.as_ref()), original);
+        }
+        Ok(())
+    }
 
     /// Receipts prevent repeated edits, reject changed documents, and distinguish validation failure.
     #[test]

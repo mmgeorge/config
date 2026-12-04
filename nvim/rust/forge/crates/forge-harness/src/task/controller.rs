@@ -139,14 +139,8 @@ impl SessionTaskController {
             document,
             |active| {
                 let task = active.as_mut().context("session has no active task")?;
-                task.edit(|draft| {
-                    let previous = draft.clone();
+                task.observe(now_ms, |draft| {
                     Self::apply_event(draft, event, now_ms)?;
-                    if !draft.same_contract(&previous) && draft.revision == previous.revision {
-                        draft.renew(now_ms);
-                    } else {
-                        draft.updated_at_ms = now_ms;
-                    }
                     Ok(((), effects))
                 })
             },
@@ -388,16 +382,7 @@ impl SessionTaskController {
             |active| {
                 let task = active.as_mut().context("session has no active task")?;
                 permit.validate(Some(task))?;
-                task.edit(|draft| {
-                    let previous = draft.clone();
-                    let output = change(draft)?;
-                    if !draft.same_contract(&previous) && draft.revision == previous.revision {
-                        draft.renew(now_ms);
-                    } else {
-                        draft.updated_at_ms = now_ms;
-                    }
-                    Ok(output)
-                })
+                task.observe(now_ms, change)
             },
         )
     }
@@ -517,14 +502,9 @@ impl SessionTaskController {
                 |active| {
                     let current = active.as_ref().context("session has no active task")?;
                     permit.validate(Some(current))?;
-                    let previous = current.draft();
-                    let mut draft = previous.clone();
+                    let mut draft = current.draft();
                     let (output, mut effects) = change(&mut draft)?;
-                    if !draft.same_contract(&previous) && draft.revision == previous.revision {
-                        draft.renew(now_ms);
-                    } else {
-                        draft.updated_at_ms = now_ms;
-                    }
+                    draft.record_observation(current, now_ms);
                     if retire_completed && draft.status() == TaskStatus::Completed {
                         let terminal = outcome_effect(
                             &self.session_id,
@@ -777,26 +757,24 @@ impl SessionTaskController {
         store
             .commit_task_observation(&self.session_id, permit, now_ms, |active| {
                 permit.validate_observation(active.as_ref())?;
-                let mut candidate = active
-                    .as_ref()
-                    .context("session has no active task")?
-                    .draft();
-                let task = &mut candidate;
+                let current = active.as_ref().context("session has no active task")?;
                 ensure!(
-                    task.entry_accepted(),
+                    current.entry_accepted(),
                     "task entry has not been acknowledged by the provider"
                 );
-                if task
+                if current
                     .observed_turn
                     .as_ref()
                     .is_some_and(|observed| observed >= &completed_turn)
                 {
                     return Ok((
-                        (goal_view(task)?, crate::goal::ContinuationDecision::Stop),
+                        (goal_view(current)?, crate::goal::ContinuationDecision::Stop),
                         crate::storage::TaskEffects::default(),
                     ));
                 }
-                let previous = task.clone();
+                let created_at_ms = current.created_at_ms;
+                let mut candidate = current.draft();
+                let task = &mut candidate;
                 let observed_turn = format!(
                     "{}:{}",
                     completed_turn.exchange_ordinal, completed_turn.turn_ordinal
@@ -845,11 +823,7 @@ impl SessionTaskController {
                     }
                 };
                 let goal = goal_view(task)?;
-                if task.same_contract(&previous) {
-                    task.updated_at_ms = now_ms;
-                } else {
-                    task.renew(now_ms);
-                }
+                task.record_observation(current, now_ms);
                 let continuation = match (&task.workflow, decision) {
                     (
                         WorkflowSnapshot::Implement { .. },
@@ -946,7 +920,7 @@ impl SessionTaskController {
                                 objective: goal.objective.clone(),
                                 state: goal.state,
                                 continuation: goal.continuation.clone(),
-                                created_at_ms: previous.created_at_ms,
+                                created_at_ms,
                                 updated_at_ms: now_ms,
                             },
                         ))?,
@@ -1270,7 +1244,7 @@ impl SessionTaskController {
         };
         let committed = store.commit_task_observation(&self.session_id, permit, now_ms, |active| {
             let current = active.as_ref().ok_or(TaskCommandFailure::MissingTask)?;
-            let previous = current.clone();
+            let was_terminal = current.status().terminal();
             let change = match command {
                 TaskCommand::EditPlan(_)
                 | TaskCommand::Resume(_)
@@ -1284,7 +1258,7 @@ impl SessionTaskController {
                 | TaskCommand::Replan(_) => {
                     unreachable!("task creation commits its prepared replacement")
                 }
-                TaskCommand::Pause(_) if current.status().terminal() => TaskChange::Preserve,
+                TaskCommand::Pause(_) if was_terminal => TaskChange::Preserve,
                 TaskCommand::Pause(_) => TaskChange::Pause,
                 TaskCommand::Clear(_) => TaskChange::Clear,
                 TaskCommand::SetAutoAccept(policy) => {
@@ -1295,7 +1269,7 @@ impl SessionTaskController {
                     TaskChange::SetPlanAcceptance(policy.enabled)
                 }
             };
-            Self::apply_change(active, change, now_ms)?;
+            let previous = Self::apply_change(active, change, now_ms)?;
             let outcome = match command {
                 TaskCommand::EditPlan(_)
                 | TaskCommand::Resume(_)
@@ -1311,7 +1285,7 @@ impl SessionTaskController {
                 }
                 TaskCommand::Pause(_) => {
                     let task = active.as_ref().ok_or(TaskCommandFailure::MissingTask)?;
-                    if previous.status().terminal() {
+                    if was_terminal {
                         TaskCommandOutcome::Unchanged {
                             task: TaskSelection::capture(task),
                         }
@@ -1332,7 +1306,7 @@ impl SessionTaskController {
                 },
             };
             let mut effects =
-                clear_effect(&self.session_id, Some(&previous), active.as_ref(), now_ms);
+                clear_effect(&self.session_id, previous.as_ref(), active.as_ref(), now_ms);
             effects.retire_questions = matches!(command, TaskCommand::Clear(_));
             effects.owner_task_commit = Some(match command {
                 TaskCommand::EditPlan(_)
@@ -1448,8 +1422,7 @@ impl SessionTaskController {
             } else if active.is_some() {
                 return Err(TaskCommandFailure::Changed.into());
             }
-            let previous = active.clone();
-            Self::apply_change(active, TaskChange::Install(Box::new(task)), now_ms)?;
+            let previous = Self::apply_change(active, TaskChange::Install(Box::new(task)), now_ms)?;
             let task = active
                 .as_ref()
                 .ok_or(TaskCommandFailure::StateUnavailable)?;
@@ -1561,8 +1534,7 @@ impl SessionTaskController {
                 return Err(TaskCommandFailure::Changed.into());
             }
             let installing = matches!(&change, TaskChange::Install(_));
-            let previous = active.clone();
-            Self::apply_change(active, change, now_ms)?;
+            let previous = Self::apply_change(active, change, now_ms)?;
             if installing {
                 let terminal =
                     clear_effect(&self.session_id, previous.as_ref(), active.as_ref(), now_ms);
@@ -1683,12 +1655,11 @@ impl SessionTaskController {
                 None if active.is_none() => {}
                 None => return Err(TaskCommandFailure::Changed.into()),
             }
-            let previous = active.clone();
             let finite = matches!(intent, TaskCommand::EditPlan(_))
                 || matches!(intent, TaskCommand::CancelPlan(_))
                     && matches!(&change, TaskChange::Preserve);
             let installing = matches!(&change, TaskChange::Install(_));
-            Self::apply_change(active, change, now_ms)?;
+            let previous = Self::apply_change(active, change, now_ms)?;
             if installing {
                 let terminal =
                     clear_effect(&self.session_id, previous.as_ref(), active.as_ref(), now_ms);
@@ -1973,12 +1944,11 @@ impl SessionTaskController {
         );
         store
             .commit_task_effects(&self.session_id, expected, now_ms, |active| {
-                let previous = active.clone();
-                let changed = Self::apply_change(active, change, now_ms)?;
+                let previous = Self::apply_change(active, change, now_ms)?;
                 let mut effects =
                     clear_effect(&self.session_id, previous.as_ref(), active.as_ref(), now_ms);
                 effects.retire_questions = retire_questions;
-                Ok((changed, effects))
+                Ok((active.clone(), effects))
             })?
             .context("task change unexpectedly reused a command")
     }
@@ -1996,15 +1966,14 @@ impl SessionTaskController {
             TaskChange::Install(_) | TaskChange::Clear | TaskChange::ResumeWithEntry(_)
         );
         store.commit_task_effects(&self.session_id, expected, now_ms, |active| {
-            let previous = active.clone();
-            let changed = Self::apply_change(active, change, now_ms)?;
+            let previous = Self::apply_change(active, change, now_ms)?;
             let terminal =
                 clear_effect(&self.session_id, previous.as_ref(), active.as_ref(), now_ms);
             effects.event.extend(terminal.event);
             effects.plan.extend(terminal.plan);
             effects.execution.extend(terminal.execution);
             effects.retire_questions |= retire_questions;
-            Ok((changed, effects))
+            Ok(((), effects))
         })?;
         self.current()
     }
@@ -2019,16 +1988,21 @@ impl SessionTaskController {
         execution.continuation.reset();
     }
 
+    /// Apply a validated transition and return the displaced task for terminal effects.
     fn apply_change(
         active: &mut Option<Task>,
         change: TaskChange,
         now_ms: i64,
     ) -> Result<Option<Task>> {
+        if matches!(&change, TaskChange::Preserve) {
+            return Ok(None);
+        }
+        let current = active.as_deref();
         // An execution update that keeps its generation leaves the running turn's work valid,
         // such as a review decision on the revision that turn submitted, so it keeps the turn's
         // observation authority.
         let keeps_generation = matches!(&change, TaskChange::Update(next)
-        if active.as_ref().is_some_and(|current| match (&current.workflow, &next.workflow) {
+        if current.is_some_and(|current| match (&current.workflow, &next.workflow) {
             (
                 WorkflowSnapshot::Implement { execution: previous },
                 WorkflowSnapshot::Implement { execution: proposed },
@@ -2047,20 +2021,28 @@ impl SessionTaskController {
                     | TaskChange::Update(_)
                     | TaskChange::Install(_)
             );
-        let mut draft = active.as_ref().map(Task::draft);
-        Self::apply_draft_change(&mut draft, change, now_ms)?;
+        let mut draft = match &change {
+            TaskChange::Update(_) | TaskChange::Install(_) | TaskChange::Clear => None,
+            TaskChange::SetPlanAcceptance(_)
+            | TaskChange::ResumeWithEntry(_)
+            | TaskChange::Pause
+            | TaskChange::Resume => active.as_ref().map(Task::draft),
+            TaskChange::Preserve => unreachable!("preserve returns before drafting"),
+        };
+        Self::apply_draft_change(current, &mut draft, change, now_ms)?;
         if invalidate_observation && let Some(task) = &mut draft {
             task.observation_revision = TaskRevision::fresh();
         }
-        *active = draft.map(Task::try_from).transpose()?;
-        Ok(active.clone())
+        let next = draft.map(Task::try_from).transpose()?;
+        Ok(std::mem::replace(active, next))
     }
 
     fn apply_draft_change(
+        previous: Option<&super::active::TaskSnapshot>,
         active: &mut Option<super::active::TaskSnapshot>,
         change: TaskChange,
         now_ms: i64,
-    ) -> Result<Option<super::active::TaskSnapshot>> {
+    ) -> Result<()> {
         match change {
             TaskChange::Preserve => {}
             TaskChange::SetPlanAcceptance(enabled) => {
@@ -2097,8 +2079,8 @@ impl SessionTaskController {
                 task.updated_at_ms = now_ms;
             }
             TaskChange::Update(next) => {
-                let mut next = Box::new(next.draft());
-                let current = active.as_ref().context("session has no active task")?;
+                let mut next = next.into_snapshot();
+                let current = previous.context("session has no active task")?;
                 ensure!(
                     current.id == next.id,
                     "task updates cannot replace task identity"
@@ -2125,19 +2107,19 @@ impl SessionTaskController {
                 } else {
                     next.updated_at_ms = now_ms;
                 }
-                *active = Some(*next);
+                *active = Some(next);
             }
             TaskChange::ResumeWithEntry(instruction) => {
-                Self::apply_draft_change(active, TaskChange::Resume, now_ms)?;
+                Self::apply_draft_change(previous, active, TaskChange::Resume, now_ms)?;
                 active
                     .as_mut()
                     .context("session has no active task")?
                     .request_resume_entry(instruction, now_ms)?;
             }
             TaskChange::Install(next) => {
-                let mut next = Box::new(next.draft());
+                let mut next = next.into_snapshot();
                 ensure!(!next.status().terminal(), "cannot install a terminal task");
-                if let Some(previous) = active.as_ref().filter(|previous| previous.id == next.id) {
+                if let Some(previous) = previous.filter(|previous| previous.id == next.id) {
                     let (
                         WorkflowSnapshot::Plan { plan },
                         WorkflowSnapshot::Implement { execution },
@@ -2155,10 +2137,10 @@ impl SessionTaskController {
                     );
                 }
                 next.renew(now_ms);
-                *active = Some(*next);
+                *active = Some(next);
             }
             TaskChange::Clear => {
-                ensure!(active.is_some(), "session has no active task");
+                ensure!(previous.is_some(), "session has no active task");
                 *active = None;
             }
             TaskChange::Pause => {
@@ -2216,7 +2198,7 @@ impl SessionTaskController {
                 task.renew(now_ms);
             }
         }
-        Ok(active.clone())
+        Ok(())
     }
 }
 
@@ -2414,6 +2396,34 @@ mod tests {
     use super::*;
 
     use crate::session::{HarnessSession, SessionStore, continuation::ContinuationBudget};
+
+    #[test]
+    fn task_transition_moves_snapshots_only_after_validation() -> Result<()> {
+        let mut active = Some(Task::goal("First goal".into(), ContinuationBudget::default(), 1));
+        let prior_title = active.as_ref().unwrap().title().as_ptr();
+        assert!(SessionTaskController::apply_change(&mut active, TaskChange::Preserve, 2)?.is_none());
+        assert_eq!(active.as_ref().unwrap().updated_at_ms, 1);
+        assert_eq!(active.as_ref().unwrap().title().as_ptr(), prior_title);
+
+        let different_goal = || Task::goal("Replacement goal".into(), ContinuationBudget::default(), 2);
+        assert!(SessionTaskController::apply_change(
+            &mut active,
+            TaskChange::Update(Box::new(different_goal())),
+            2,
+        ).is_err());
+        assert_eq!(active.as_ref().unwrap().title().as_ptr(), prior_title);
+
+        let replacement = different_goal();
+        let replacement_title = replacement.title().as_ptr();
+        let displaced = SessionTaskController::apply_change(
+            &mut active,
+            TaskChange::Install(Box::new(replacement)),
+            3,
+        )?.expect("the first goal was displaced");
+        assert_eq!(displaced.title().as_ptr(), prior_title);
+        assert_eq!(active.as_ref().unwrap().title().as_ptr(), replacement_title);
+        Ok(())
+    }
 
     #[test]
     fn approval_timeout_continuation_retains_display_separately_after_reload() -> Result<()> {

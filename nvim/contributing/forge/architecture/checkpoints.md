@@ -71,4 +71,6 @@ An in-progress finalization may change its intended outcome to Failed when captu
 
 Restoration covers file content only. Git's index, branches, commits, and ignored output stay outside its scope, and because it never writes the index, staging changes do not invalidate a preview.
 
+Preparing a reversal transfers the rollback worker's loaded preview into a new recovery preview. The new preview links to the original journal ID and captures current file contents before reversing the targets. The original on-disk journal remains available until the reversal settles.
+
 The checkpoint store has no legacy decoder. Opening it removes sessions that own old-format checkpoint records, and keeps preferences, prompt history, and provider-owned sessions.

@@ -43,7 +43,7 @@ impl CommandQueue {
     /// Append safe core evidence through this queue's existing durable journal owner.
     pub(super) fn append_core(
         &mut self,
-        record: &super::core_log::CoreRecord,
+        record: super::core_log::CoreRecord,
     ) -> Result<u64, CommandJournalError> {
         self.journal.append_core(record)
     }
@@ -216,12 +216,20 @@ impl CommandQueue {
                 return;
             }
         }
-        let record = self
-            .journal
-            .lookup(&request.id)
-            .and_then(|record| record.ok_or(CommandJournalError::NotActive));
-        match record {
-            Ok(record) => {
+        match self.journal.lookup_progress(&request.id) {
+            Ok((sequence, state)) => {
+                let record = CommandRecord {
+                    request,
+                    sequence,
+                    state,
+                };
+                let id = &record.request.id;
+                let response_log = CommandResponseLog {
+                    id,
+                    trace,
+                    session,
+                    step,
+                };
                 if let Some(outcome) = record.completion() {
                     self.respond(
                         response_log,
@@ -231,8 +239,8 @@ impl CommandQueue {
                     return;
                 }
                 let destination = match active {
-                    Some(active) if active.record.request.id == request.id => Some(active),
-                    _ => self.pending.get_mut(&request.id),
+                    Some(active) if &active.record.request.id == id => Some(active),
+                    _ => self.pending.get_mut(id),
                 };
                 if let Some(command) = destination {
                     command.waiters.push(reply);
@@ -243,8 +251,10 @@ impl CommandQueue {
                     return;
                 }
                 trace.record(session, "exchange.command.queued", serde_json::json!({
-                    "command_id":request.id.as_str(),"sequence":record.sequence,"revision":record.state.revision(),"update_step":step,
+                    "command_id":id.as_str(),"sequence":record.sequence,"revision":record.state.revision(),"update_step":step,
                 }));
+                self.order.push_back(id.clone());
+                let id = id.clone();
                 let command = QueuedCommand {
                     record,
                     stop_target,
@@ -252,8 +262,7 @@ impl CommandQueue {
                     admitted_at: tokio::time::Instant::now(),
                     task_admission,
                 };
-                self.order.push_back(request.id.clone());
-                self.pending.insert(request.id, command);
+                self.pending.insert(id, command);
             }
             Err(error) => self.storage_failed(error, reply, response_log),
         }
@@ -313,9 +322,8 @@ impl CommandQueue {
             .pending
             .remove(&id)
             .expect("FIFO entries retain their command and resolvers");
-        match self.journal.start(&command.record) {
-            Ok(record) => {
-                command.record = record;
+        match self.journal.start(&mut command.record) {
+            Ok(()) => {
                 command.admitted_at = tokio::time::Instant::now();
                 trace.record(session, "exchange.command.started", serde_json::json!({
                     "command_id":id.as_str(),"sequence":command.record.sequence,"revision":command.record.state.revision(),"command":command.record.request.command.name(),"update_step":step,
@@ -658,7 +666,7 @@ impl CommandResponseLog<'_> {
         reply: CommandReply,
         result: Result<CommandResult, ExecuteCommandError>,
     ) -> Result<(), CommandJournalError> {
-        let persisted = journal.append_core(&CoreRecord::CommandResponded {
+        let persisted = journal.append_core(CoreRecord::CommandResponded {
             command: self.id.clone(),
             outcome: CoreOutcome::response(&result),
         });

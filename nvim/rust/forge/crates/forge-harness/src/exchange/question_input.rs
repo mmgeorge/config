@@ -219,18 +219,27 @@ impl QuestionInputs {
 /// and before acknowledging the change. The redraw keeps the retained session status and takes
 /// no broker lock, because a caller may hold the broker while it waits for the acknowledgement.
 pub(super) fn present_question_change(services: &OwnerServices) -> anyhow::Result<()> {
-    let questions = services.questions.snapshot()?;
+    let exchange_id = {
+        let presentation = services.presentation.lock()
+            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+        let Some(presented) = presentation.unfinished_exchange() else {
+            return Ok(());
+        };
+        presented.id.clone()
+    };
+    let questions = services.questions.exchange_questions(&exchange_id)?;
     let mut presentation = services
         .presentation
         .lock()
         .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
-    let Some(presented) = presentation.unfinished_exchange() else {
+    let Some(presented) = presentation.unfinished_exchange()
+        .filter(|exchange| exchange.id == exchange_id)
+    else {
         return Ok(());
     };
     let Some(rows) = crate::question::QuestionRows::for_exchange(presented, &questions)? else {
         return Ok(());
     };
-    let exchange_id = presented.id.clone();
     presentation.update_question_rows(&exchange_id, rows)
 }
 

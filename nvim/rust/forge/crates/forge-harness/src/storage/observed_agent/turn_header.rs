@@ -192,12 +192,9 @@ pub(super) fn decode_turn_header(
 }
 
 pub(super) fn encode_turn_header(turn: &Turn) -> Result<Value> {
-    let mut value = crate::codec::to_value(turn)?;
-    let object = value
-        .as_object_mut()
-        .context("invalid observed turn header")?;
-    object.remove("item");
-    object.remove("message");
-    ledger::strip_turn(object);
-    Ok(value)
+    #[derive(serde::Serialize)]
+    #[serde(transparent)]
+    struct TurnHeader<'a>(#[serde(with = "crate::turn::TurnHeader")] &'a Turn);
+
+    Ok(crate::codec::to_value(&TurnHeader(turn))?)
 }

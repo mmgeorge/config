@@ -231,7 +231,7 @@ mod tests {
             })
         };
         let completed = |text: &str| MessageCompletion {
-            text: text.into(),
+            text: text.to_owned().into(),
             outcome: MessageOutcome::Completed,
         };
         apply(
@@ -249,7 +249,7 @@ mod tests {
             item(
                 "response",
                 ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                    text: "Original response".into(),
+                    text: "Original response".to_owned().into(),
                     classification: MessageClassification::Known(AgentMessageRole::Response),
                 })),
             )?,

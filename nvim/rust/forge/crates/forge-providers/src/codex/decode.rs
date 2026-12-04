@@ -7,7 +7,7 @@ use forge_provider_api::{
     ProviderFileChange, ProviderOperation, ProviderPhase,
 };
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{borrow::Cow, path::Path, time::Duration};
 
 #[derive(serde::Deserialize)]
 struct DynamicToolCall {
@@ -19,13 +19,13 @@ struct DynamicToolCall {
 
 /// Decode the app-server dynamic-tool request into the normalized host call.
 pub(super) fn dynamic_tool_call(
-    value: &Value,
+    value: Value,
 ) -> Result<forge_provider_api::control::ToolCall, serde_json::Error> {
-    let call: DynamicToolCall = serde_json::from_value(value.clone())?;
+    let call: DynamicToolCall = serde_json::from_value(value)?;
     Ok(forge_provider_api::control::ToolCall {
         id: call.id,
         name: call.tool,
-        arguments: call.arguments,
+        arguments: call.arguments.into(),
     })
 }
 
@@ -46,16 +46,23 @@ pub(super) enum NativeToolKind {
     ToolCall,
 }
 
-pub(super) struct CodexToolSnapshot {
+/// Carry normalized native tool observations before resolving retained descriptor fields.
+pub(super) struct CodexToolSnapshot<'native> {
     pub id: String,
     pub kind: NativeToolKind,
-    pub name: String,
-    pub arguments: Value,
-    pub title: String,
+    pub descriptor: CodexToolDescriptor<'native>,
     pub output: Option<String>,
     pub status: Option<forge_provider_api::ToolStatus>,
     pub change: ProviderChangeSet,
     pub output_delta: bool,
+}
+
+/// Borrow supplied native arguments until a changed descriptor needs ownership.
+pub(super) struct CodexToolDescriptor<'native> {
+    pub name: &'native str,
+    pub title: String,
+    pub arguments: Cow<'native, Value>,
+    pub arguments_supplied: bool,
 }
 
 /// Name the collaboration tool recorded by Codex app-server `collabAgentToolCall` items.
@@ -530,11 +537,12 @@ pub fn normalize_checklist_update(method: &str, params: &Value) -> Option<Provid
     })
 }
 
-pub(super) fn normalize_tool_activity(
+/// Decode one native item update while borrowing its argument and name fields.
+pub(super) fn normalize_tool_activity<'native>(
     method: &str,
-    params: &Value,
+    params: &'native Value,
     workspace: &str,
-) -> Result<Option<CodexToolSnapshot>> {
+) -> Result<Option<CodexToolSnapshot<'native>>> {
     let envelope = params.get("update").unwrap_or(params);
     let item = envelope.get("item").unwrap_or(envelope);
     let Some(id) = [
@@ -667,28 +675,32 @@ pub(super) fn normalize_tool_activity(
         });
     let status = status.as_deref().map(parse_tool_status).transpose()?;
     Ok(Some(CodexToolSnapshot {
-        name: item
-            .get("tool")
-            .or_else(|| item.get("name"))
-            .or_else(|| item.get("toolName"))
-            .or_else(|| item.get("tool_name"))
-            .or_else(|| item.get("type"))
-            .and_then(Value::as_str)
-            .unwrap_or("tool")
-            .into(),
-        arguments: item.get("arguments").cloned().unwrap_or_else(|| {
-            if kind == NativeToolKind::Command {
-                json!({
+        descriptor: CodexToolDescriptor {
+            name: item
+                .get("tool")
+                .or_else(|| item.get("name"))
+                .or_else(|| item.get("toolName"))
+                .or_else(|| item.get("tool_name"))
+                .or_else(|| item.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool"),
+            title,
+            arguments: if let Some(arguments) = item.get("arguments") {
+                Cow::Borrowed(arguments)
+            } else if kind == NativeToolKind::Command {
+                Cow::Owned(json!({
                     "command": item.get("command").or_else(|| envelope.get("command")),
                     "cwd": item.get("cwd").or_else(|| envelope.get("cwd")),
-                })
+                }))
             } else {
-                Value::Null
-            }
-        }),
+                Cow::Borrowed(&Value::Null)
+            },
+            arguments_supplied: ["arguments", "command", "cwd"]
+                .iter()
+                .any(|field| item.get(field).is_some() || envelope.get(field).is_some()),
+        },
         id,
         kind,
-        title,
         output,
         status,
         change: normalize_file_change_set(item, envelope, workspace),
@@ -723,7 +735,7 @@ fn normalize_file_change_set(item: &Value, envelope: &Value, workspace: &str) ->
     let Some(change_list) = change_list else {
         return ProviderChangeSet::default();
     };
-    let file = change_list
+    let file: Vec<_> = change_list
         .iter()
         .filter_map(|change| {
             let path = change
@@ -773,7 +785,7 @@ fn normalize_file_change_set(item: &Value, envelope: &Value, workspace: &str) ->
             })
         })
         .collect();
-    ProviderChangeSet { file }
+    ProviderChangeSet::from(file)
 }
 
 /// Separate a trailing move annotation from complete patch content.
@@ -1016,7 +1028,7 @@ mod tests {
     /// Match the installed app-server schema rather than an MCP response envelope.
     #[test]
     fn dynamic_tool_wire_contract_uses_tool_and_content_items() {
-        let call = super::dynamic_tool_call(&serde_json::json!({
+        let call = super::dynamic_tool_call(serde_json::json!({
             "tool":"repository_status", "arguments":{"offset":0},
             "callId":"call", "threadId":"thread", "turnId":"turn"
         }))
@@ -1024,14 +1036,14 @@ mod tests {
         assert_eq!(call.name, "repository_status");
         assert_eq!(call.id.as_str(), "call");
         assert!(
-            super::dynamic_tool_call(&serde_json::json!({
+            super::dynamic_tool_call(serde_json::json!({
                 "tool":"repository_status", "arguments":{}, "callId":""
             }))
             .is_err()
         );
-        assert_eq!(call.arguments, serde_json::json!({"offset":0}));
+        assert_eq!(call.arguments.as_ref(), &serde_json::json!({"offset":0}));
         assert!(
-            super::dynamic_tool_call(&serde_json::json!({
+            super::dynamic_tool_call(serde_json::json!({
                 "name":"repository_status", "arguments":{}
             }))
             .is_err()
