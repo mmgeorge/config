@@ -1805,6 +1805,10 @@ PlanReview has three independent filters. `ov` switches between All and Public d
 Configure the keys through `keymaps.diff.toggle_visibility`, `keymaps.plan_review.toggle_tests`,
 and `keymaps.plan_review.toggle_imports`.
 
+The PlanReview winbar shows the number of requested changes next to `? help` when
+there is at least one `C` comment. Draft and saved comments both count, including
+follow-ups. `A` questions, answers, and walkthrough cards do not count.
+
 Inside PlanReview, `ol` shows the captured definition of the entity under the
 cursor, and `os` shows the canonical plan document as JSON. Both open read-only
 popups. Configure them through `keymaps.plan_review.entity_info` and

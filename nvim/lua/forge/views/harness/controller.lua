@@ -489,9 +489,6 @@ function M.refresh_winbar()
   if active_id and state.session and state.session.id == active_id and not state.initial_snapshot_pending then
     M.activate_for_editor(state)
   end
-  local review = state.plan_review
-  if review and review.refresh_winbar then review.refresh_winbar() end
-
   vim.api.nvim_create_autocmd("User", {
     group = vim.api.nvim_create_augroup("ForgeHarnessActiveWinbars", { clear = true }),
     pattern = "ForgeActiveSessionChanged",

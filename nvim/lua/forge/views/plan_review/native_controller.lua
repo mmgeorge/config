@@ -134,25 +134,22 @@ end
 
 
 local function refresh_winbar(review)
-  if not vim.api.nvim_win_is_valid(review.win) or vim.api.nvim_win_get_buf(review.win) ~= review.buf then return end
+  if not review.command_set or not vim.api.nvim_win_is_valid(review.win)
+    or vim.api.nvim_win_get_buf(review.win) ~= review.buf then return end
   local plan = review.plan
-  local detail = plan.historical_revision and ("Revision " .. plan.historical_revision .. " • historical • read-only")
+  local state = plan.historical_revision and ("Revision " .. plan.historical_revision .. " • historical • read-only")
     or plan.state == "accepted" and "Accepted plan • read-only projection"
     or plan.state ~= "awaiting_review" and ("Revision " .. tostring(plan.model_revision or "?") .. " • "
       .. tostring(plan.state or "unavailable"):gsub("_", " ") .. " • decisions unavailable")
-    or "Awaiting review"
-  detail = detail .. " • Showing: " .. (review.public_only and "Public" or "All")
+  local detail = (state and state .. " • " or "") .. "Showing: " .. (review.public_only and "Public" or "All")
   if review.owner.show_tests then detail = detail .. " • Tests" end
   if review.owner.show_imports then detail = detail .. " • Imports" end
-  local walkthrough = review.owner.walkthrough
-  if walkthrough and walkthrough.total > 0 then
-    detail = detail .. (" • Walkthrough %d/%d"):format(walkthrough.step, walkthrough.total)
+  local count = review.owner.change_request_count
+  local right_status
+  if count and count > 0 then
+    right_status = { { text = ("%d %s requested"):format(count, count == 1 and "change" or "changes"), group = "ForgeStatusHint" } }
   end
-  local harness = review.harness
-  if harness.session and harness.session.id == review.session_id and harness.session.provider then
-    detail = detail .. " • " .. require("forge.views.harness.controller").session_model_status(harness)
-  end
-  keymaps.apply_view_winbar(review.win, "PlanReview", "plan_review", review.command_set, detail)
+  keymaps.apply_view_winbar(review.win, "PlanReview", "plan_review", review.command_set, detail, nil, right_status)
 end
 
 local function adopt_revision(review, result)
@@ -225,7 +222,6 @@ local function action(review, name)
       if type(result.jump) == "table" then
         effect(review, captured, { kind = "cursor", jump = true, block = result.jump.block, position = result.jump.position })
       end
-      refresh_winbar(review)
     elseif name == "toggle_declaration" then
       if result.jump then
         effect(review, captured, { kind = "cursor", block = result.jump.block, position = result.jump.position, viewport = result.viewport })
@@ -492,6 +488,7 @@ function M.open(plan, options)
       previous.tab = vim.api.nvim_get_current_tabpage()
       previous.owner.refresh_views()
       if not window then require("forge.draft_comments").fold_all_threads(previous.buf) end
+      refresh_winbar(previous)
       return
     end
     if not previous.owner.closed then
@@ -556,6 +553,7 @@ function M.open(plan, options)
   keymaps.apply_view_winbar(window, "PlanReview", "plan_review", loading_commands, "Loading review")
   review.owner = require("forge.views.plan_review.document").attach({ plan = plan, session_id = review.session_id,
     harness = session.harness,
+    on_change_request_count = function() refresh_winbar(review) end,
     open_started = open_started, retained_buffer = retained,
     buffer = native_buffer, window = window, recovery = recovery, rebase = rebase, notice = notice,
     recovery_provider = recovery and not rebase and function() return assert(previous).owner.recovery() end or nil }, function(owner, failure)
@@ -575,7 +573,6 @@ function M.open(plan, options)
     review.public_only = owner.public_only
     local set = commands(review)
     review.command_set = set
-    review.refresh_winbar = function() refresh_winbar(review) end
     keymaps.setup_view_keymaps(native_buffer, "plan_review", set)
     refresh_winbar(review)
   end)

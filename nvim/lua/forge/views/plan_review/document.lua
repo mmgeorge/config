@@ -493,6 +493,14 @@ function M.attach(options, callback)
     local function paint(_, _, projection)
       owner.source_generation = (owner.source_generation or 0) + 1
       owner.projection = projection
+      local count = 0
+      for _, item in ipairs(annotation) do
+        if (item.kind == nil or item.kind == "comment") and not item.transient and not item.readonly then count = count + 1 end
+      end
+      if owner.change_request_count ~= count then
+        owner.change_request_count = count
+        if options.on_change_request_count then options.on_change_request_count() end
+      end
       require("forge.shared.comment_highlights").source(options.buffer, namespace, owner.optimistic_source or source, projection)
       if owner.comment_state and options.configure_view then options.configure_view(owner.view, owner) end
       local ranges = require("forge.views.plan_review.markdown").ranges(source, projection, owner.replica.projection.choice)

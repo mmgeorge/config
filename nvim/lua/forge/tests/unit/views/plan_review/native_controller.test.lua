@@ -96,10 +96,10 @@ T["walkthrough keys reveal deferred files and show the active step"] = function(
   local review = assert(state.plan_review)
   local replica = review.owner.replica
   local nodes = require("forge.nodes")
-  local function winbar(number)
-    assert(vim.wo[review.win].winbar:find(("Walkthrough %d/3"):format(number), 1, true))
+  local function expect_no_walkthrough_status()
+    assert(not vim.wo[review.win].winbar:find("Walkthrough", 1, true), vim.wo[review.win].winbar)
   end
-  winbar(0)
+  expect_no_walkthrough_status()
   assert(nodes.closed(replica, file_a) and nodes.closed(replica, file_b))
   eq(keymap.get("z").callback, keymap.get("]w").callback)
   eq(keymap.get("y").callback, keymap.get("[w").callback)
@@ -110,7 +110,7 @@ T["walkthrough keys reveal deferred files and show the active step"] = function(
   loaded.reveal = { block = first_declaration, position = position }
   pending.callback(loaded)
   eq(vim.api.nvim_get_current_line(), "╭─ 1/3 Walkthrough ─╮")
-  winbar(1)
+  expect_no_walkthrough_status()
   assert(not nodes.closed(replica, file_a) and nodes.closed(replica, file_b))
 
   local _, third = replica.sequence:position(step(3))
@@ -121,7 +121,7 @@ T["walkthrough keys reveal deferred files and show the active step"] = function(
   pending.callback({ jump = { block = step(2), position = position },
     reveal = { block = declaration, position = position }, walkthrough = { step = 2, total = 3 } })
   eq(vim.api.nvim_get_current_line(), "╭─ 2/3 Register ─╮")
-  winbar(2)
+  expect_no_walkthrough_status()
   assert(not nodes.closed(replica, file_a) and not nodes.closed(replica, file_b))
   assert(not nodes.closed(replica, hunk))
 end
@@ -511,6 +511,36 @@ local function save(scene)
   vim.cmd("write")
 end
 
+T["winbar counts draft and saved change requests before help"] = function()
+  local scene = question_review()
+  local function winbar()
+    local window = scene.review.win
+    return vim.api.nvim_eval_statusline(vim.wo[window].winbar, { winid = window, use_winbar = true }).str
+  end
+  assert(not winbar():find("changes requested", 1, true), winbar())
+  add_message(scene, "C", "Keep this change request.")
+  assert(winbar():match("1 change requested.*%? help$"), winbar())
+
+  focus_source(scene)
+  add_message(scene, "A", "Who owns this behavior?")
+  add_message(scene, "C", "Add this follow-up change.")
+  assert(winbar():match("2 changes requested.*%? help$"), winbar())
+  save(scene)
+  scene.host.answer(1, "The caller owns it.")
+  keymap.invoke("q", { buffer = scene.review.buf })
+  scene.review = scene.host.open()
+  assert(winbar():match("2 changes requested.*%? help$"), winbar())
+
+  assert(scene.comments.focus(scene.review.buf, scene.host.annotation[3].id))
+  keymap.invoke("J", { buffer = scene.review.buf })
+  assert(winbar():match("1 change requested.*%? help$"), winbar())
+  assert(scene.comments.focus(scene.review.buf, scene.host.annotation[1].id))
+  keymap.invoke("J", { buffer = scene.review.buf })
+  assert(not winbar():find("change requested", 1, true), winbar())
+  assert(not winbar():find("Awaiting review", 1, true), winbar())
+  assert(winbar():find("Showing: All", 1, true), winbar())
+end
+
 T["review effort keys follow the plan session's jumplist"] = function()
   local scene = question_review(true)
   local session = require("forge.session")
@@ -551,18 +581,18 @@ T["review effort keys follow the plan session's jumplist"] = function()
   local window, buf = scene.review.win, scene.review.buf
   local tick = vim.api.nvim_buf_get_changedtick(buf)
   keymap.invoke("<M-.>", { buffer = buf })
-  assert(vim.wo[window].winbar:find("second low*", 1, true), vim.wo[window].winbar)
+  assert(not vim.wo[window].winbar:find("second low", 1, true), vim.wo[window].winbar)
   local superseded = settle
   keymap.invoke("<M-,>", { buffer = buf })
   superseded()
   eq(configure, nil)
-  assert(vim.wo[window].winbar:find("first high", 1, true), vim.wo[window].winbar)
+  assert(not vim.wo[window].winbar:find("first high", 1, true), vim.wo[window].winbar)
   keymap.invoke("<C-.>", { buffer = buf })
   settle()
   eq(configure.session_id, harness.session.id)
   eq(configure.params, { model = "second", effort = "low", service_tier = "fast", context_window = "large" })
   configured(nil, "The model is unavailable")
-  assert(vim.wo[window].winbar:find("first high", 1, true), vim.wo[window].winbar)
+  assert(not vim.wo[window].winbar:find("first high", 1, true), vim.wo[window].winbar)
   eq(session.active_session_status().model_status, "first low")
   eq(session.harness, other)
   eq(vim.api.nvim_buf_get_changedtick(buf), tick)
