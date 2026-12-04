@@ -1,3 +1,13 @@
+use std/util "path add"
+if (which bob | is-not-empty) {
+  let selected = (^bob which | complete)
+  let executable = ($selected.stdout | str trim)
+  if $selected.exit_code == 0 and ($executable | is-not-empty) and ($executable | path type) == "file" {
+    path add ($executable | path dirname)
+  }
+}
+
+
 const dotfiles_root = path self ..
 if "XDG_CONFIG_HOME" not-in ($env | columns) { $env.XDG_CONFIG_HOME = $dotfiles_root }
 if "XDG_BASE" not-in ($env | columns) { $env.XDG_BASE = ($env.XDG_CONFIG_HOME | path dirname) }
@@ -7,7 +17,10 @@ $env.XDG_STATE_HOME = $env.XDG_BASE  | path join ".local/state"
 $env.BIN_HOME = $env.XDG_BASE  | path join ".bin"
 # Problem for nvim:
 # $env.SHELL = "nu"
-$env.EDITOR = "nvim"
+if (which nvim | is-not-empty) {
+  $env.EDITOR = "nvim"
+  $env.config.buffer_editor = "nvim"
+}
 $env.PAGER = "delta"
 $env.ZELLIJ_CONFIG_FILE = $env.XDG_BASE  | path join "config" "zellij" "config.kdl"
 $env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = 64000
@@ -16,6 +29,9 @@ if $nu.os-info.name == "windows" {
 }
 # $env.CODEX_HOME = $env.XDG_CONFIG_HOME | path join "codex"
 # $env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS = $env.XDG_CONFIG_HOME | path join "copilot"
+ 
+
+
 
 alias mux = zellij
 alias cls = clear
@@ -910,7 +926,6 @@ $env.config.table = {
   }
 }
 
-$env.config.buffer_editor = "nvim"
 
 $env.config.color_config.shape_datetime = "white"
 $env.config.color_config.datetime = "white"
@@ -959,6 +974,8 @@ $env.config.menus ++= [
 ]
 
 use ($nu.config-path | path dirname | path join 'completions/uv-completions.nu') *
+const bob_completions = $nu.cache-dir | path join 'bob-completions.nu'
+source (if ($bob_completions | path exists) { $bob_completions } else { null })
 source ~/.zoxide.nu
 const config_path = ("~/.config.nu" | path expand)
 const optional_config = (if ($config_path | path exists) { $config_path } else { null })

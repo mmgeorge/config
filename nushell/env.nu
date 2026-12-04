@@ -26,3 +26,15 @@ carapace _carapace nushell | save --force $"($nu.cache-dir)/carapace.nu"
 
 mkdir ($nu.config-path | path dirname | path join 'completions')
 uv generate-shell-completion nushell | save --force ($nu.config-path | path dirname | path join 'completions/uv-completions.nu')
+
+let bob_completions = ($nu.cache-dir | path join 'bob-completions.nu')
+if (which bob | is-not-empty) {
+  let generated = (^bob complete nushell | complete)
+  if $generated.exit_code == 0 {
+    $generated.stdout | save --force $bob_completions
+  } else {
+    print --stderr $"Bob completions unavailable: ($generated.stderr | str trim)"
+  }
+} else if ($bob_completions | path exists) {
+  rm $bob_completions
+}
