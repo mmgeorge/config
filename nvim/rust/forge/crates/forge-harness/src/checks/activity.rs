@@ -1,5 +1,8 @@
-use super::{CheckRun, CheckState};
 use serde::Serialize;
+
+use super::explicit::{CaseAddress, Selector};
+use super::{CheckRun, CheckState};
+use crate::buffer::check_display::FILE_LABEL;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 /// Active check progress independent of the provider or plan phase.
@@ -75,15 +78,17 @@ impl CheckActivity {
                     |context| match &context.selection {
                         super::CheckSelection::Tests { .. } => context.name.clone(),
                         super::CheckSelection::Explicit { invocation } => {
-                            use super::explicit::{CaseAddress, Selector};
                             match &invocation.select {
+                                Selector::File { .. } => format!("{} · {FILE_LABEL}", context.name),
                                 Selector::Case(CaseAddress::Ids { ids }) => {
                                     format!("{} · case · {}", context.name, ids.len())
                                 }
                                 Selector::Case(CaseAddress::InFile { .. }) => {
                                     format!("{} · case · 1", context.name)
                                 }
-                                _ => context.label(),
+                                Selector::All
+                                | Selector::Package { .. }
+                                | Selector::Filter { .. } => context.label(),
                             }
                         }
                         _ => context.label(),
@@ -95,6 +100,15 @@ impl CheckActivity {
                     };
                     let count = tests.ids.len();
                     (count > 1).then(|| format!("{count} tests selected"))
+                }),
+                file: command.context.as_ref().and_then(|context| {
+                    if let super::CheckSelection::Explicit { invocation } = &context.selection
+                        && let Selector::File { path } = &invocation.select
+                    {
+                        Some(path.clone())
+                    } else {
+                        None
+                    }
                 }),
                 started_at_ms: command.started_at_ms,
                 completed_at_ms: command.completed_at_ms,
@@ -128,11 +142,14 @@ impl CheckActivity {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 /// One selected command within the current check run.
 pub struct CheckCommandActivity {
-    /// Configured check name, file selection, or normalized command text.
+    /// Configured check name with selector label, or normalized command text.
     pub title: String,
     /// Count of explicitly selected items when several were requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection: Option<String>,
+    /// Full path of an explicit file selector, for width-aware display.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     /// Command execution interval used by the status timer.
     pub started_at_ms: Option<i64>,
     /// Terminal execution boundary, which freezes the displayed duration.
@@ -197,11 +214,17 @@ mod tests {
     /// Keep explicit selector scope visible before the adapter discovers tests.
     #[test]
     fn explicit_selector_is_visible_during_build() {
-        for (selector, title) in [
-            (serde_json::json!({"type":"all"}), "rust-test · all"),
+        for (selector, title, file) in [
+            (serde_json::json!({"type":"all"}), "rust-test · all", None),
+            (
+                serde_json::json!({"type":"file","path":"src/tests/fixture.rs"}),
+                "rust-test · File",
+                Some("src/tests/fixture.rs"),
+            ),
             (
                 serde_json::json!({"type":"case","ids":["forge-harness tests::first", "forge-harness tests::second"]}),
                 "rust-test · case · 2",
+                None,
             ),
         ] {
             let mut run = running_run(Some(0));
@@ -218,6 +241,7 @@ mod tests {
             );
             let activity = CheckActivity::from_run(&run).unwrap();
             assert_eq!(activity.command_list[0].title, title);
+            assert_eq!(activity.command_list[0].file.as_deref(), file);
         }
     }
 }

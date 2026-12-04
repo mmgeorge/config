@@ -6217,6 +6217,7 @@ mod test {
                 command_list: [("first", first), ("second", second)]
                     .into_iter()
                     .map(|(title, state)| CheckCommandActivity {
+                        file: None,
                         title: title.into(),
                         selection: None,
                         state,

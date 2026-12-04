@@ -7602,6 +7602,7 @@ mod tests {
     fn running_check_labels_change_at_every_second_boundary() -> Result<()> {
         use crate::checks::{CheckActivity, CheckCommandActivity, CheckState};
         let command = |title: &str, state, started_at_ms, completed_at_ms| CheckCommandActivity {
+            file: None,
             title: title.into(),
             selection: None,
             started_at_ms: Some(started_at_ms),

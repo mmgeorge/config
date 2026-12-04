@@ -171,6 +171,54 @@ impl LayoutWidth<'_> {
         Ok(text.to_owned())
     }
 
+    /// Fit a slash-delimited path, preserving its longest whole-component suffix.
+    ///
+    /// If the filename alone is too wide, keep its final graphemes instead.
+    /// Reject tabs, line breaks, and NUL, which must be escaped by the caller.
+    pub fn clip_path_tail(&self, path: &str) -> Result<String, ContractError> {
+        self.validate()?;
+        if path.contains(['\t', '\r', '\n', '\0']) {
+            return Err(ContractError(
+                "clipped path requires escaped control characters",
+            ));
+        }
+        let cells = |text| self.profile.measure_cells(text, 0);
+        let path_cells = cells(path)?;
+        if path_cells <= self.columns {
+            return Ok(path.to_owned());
+        }
+        let marker_cells = cells("…")?;
+        if marker_cells > self.columns {
+            return Ok(String::new());
+        }
+        let mut removed_cells = 0;
+        let mut filename = path;
+        let prefix_cells = cells("…/")?;
+        for component in path.split_inclusive('/') {
+            if !component.ends_with('/') {
+                break;
+            }
+            filename = &filename[component.len()..];
+            removed_cells += cells(component)?;
+            if prefix_cells + path_cells.saturating_sub(removed_cells) <= self.columns {
+                return Ok(format!("…/{filename}"));
+            }
+        }
+        if cells(filename)? <= self.columns {
+            return Ok(filename.to_owned());
+        }
+        let mut width = marker_cells;
+        let mut start = filename.len();
+        for (index, grapheme) in filename.grapheme_indices(true).rev() {
+            width += cells(grapheme)?;
+            if width > self.columns {
+                break;
+            }
+            start = index;
+        }
+        Ok(format!("…{}", &filename[start..]))
+    }
+
     /// Measure a row preview from its source fragments with enough lookahead to fix the boundary.
     pub fn wrapped_row_preview(
         &self,
@@ -411,6 +459,26 @@ impl WidthProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clip_path_tail_keeps_nearest_directories() -> Result<(), ContractError> {
+        let path = "packages/core/src/layers/ParquetLayer.spec.ts";
+        for (columns, input, expected) in [
+            (60, path, path),
+            (34, path, "…/src/layers/ParquetLayer.spec.ts"),
+            (15, path, "…tLayer.spec.ts"),
+            (8, "src/👩‍💻界.spec", "…界.spec"),
+        ] {
+            let profile = WidthProfile {
+                columns,
+                ..WidthProfile::default()
+            };
+            let width = LayoutWidth::from(&profile);
+            assert_eq!(width.clip_path_tail(input)?, expected);
+            assert!(width.cells(expected, 0)? <= columns);
+        }
+        Ok(())
+    }
 
     #[test]
     fn layout_margin_keeps_custom_widths_and_tab_stops() -> Result<(), ContractError> {

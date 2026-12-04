@@ -65,7 +65,7 @@ in `.forge/checks.json`.
 
 ## Checks during Implement
 
-Plan review carries the selected checks, test scope and planned cases into the Implement task. Run the relevant checks with `check_run` and record which passed, failed, or were skipped. The plan can also include manual actions. `plan_complete` compares implemented declarations and configuration with the accepted revision. Check outcomes and manual observations remain available as separate evidence.
+Plan review lists automated checks by **Stage**, **Name**, and **Select**. A file selector lists its path as a bullet below **File**. Run the relevant checks with `check_run` and record which passed, failed, or were skipped. The plan can also include manual actions. `plan_complete` compares implemented declarations and configuration with the accepted revision. Check outcomes and manual observations remain available as separate evidence.
 
 The live row shows the requested scope while the adapter builds or discovers tests. A full invocation shows `all`. A case invocation shows `case · N` and the individual case IDs remain in the run details.
 
@@ -85,6 +85,8 @@ The status area shows the check name and its selector, including `all` for a
 full run and `case · N` for N selected cases. Elapsed time follows that label,
 before the outcome or progress details. The spinner marks running checks. During Nextest's build
 phase, the progress detail shows `Building` and the latest built package name.
+
+File selectors show an indented path bullet below the check in live status. Both status and plan review show the full path when it fits. On narrower views, `…/` marks omitted leading directories so the filename and as many parent directories as possible stay visible. This does not change the path used for execution.
 
 ```json
 {

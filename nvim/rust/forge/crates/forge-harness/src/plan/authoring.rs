@@ -1427,10 +1427,13 @@ mod tests {
     /// render of the edited document, so the review captured from the draft opens again.
     #[tokio::test]
     async fn deleted_test_leaves_a_draft_review_that_opens() -> Result<()> {
+        use super::super::design_review::{self, ReviewAnnotationView, ReviewSelection};
+        use forge_buffer::width::WidthProfile;
+
         let temporary = tempfile::tempdir()?;
         fs::write(
             temporary.path().join(".forge.json"),
-            r#"{"checks":[{"name":"test","builtin":"rust-nextest"}]}"#,
+            r#"{"checks":[{"name":"test","builtin":"rust-nextest"},{"name":"vitest","builtin":"vitest"}]}"#,
         )?;
         let files = PlanFileStore::new(temporary.path().join("storage"), temporary.path())?;
         let prepared = files.prepare_entry("session", "Document a plan.".into(), None, 1)?;
@@ -1446,7 +1449,11 @@ mod tests {
         )?;
         fs::write(
             directory.join("docs/checks.md"),
-            r#"{"check":"test","operation":"run","select":{"type":"all"}}"#,
+            concat!(
+                r#"{"check":"test","operation":"run","select":{"type":"all"}}"#,
+                "\n",
+                r#"{"check":"vitest","operation":"run","select":{"type":"file","path":"packages/core-packages/core/tests/integration/src/layers/ParquetLayer.spec.ts"}}"#,
+            ),
         )?;
         let original = files.read_working_document("session", &plan_id)?;
         let mut document = files.authoring_import("session", &original)?;
@@ -1458,6 +1465,49 @@ mod tests {
             .await?;
         document.design = Some(validated.into_design());
         assert!(document.design.as_ref().unwrap().check_preview_current()?);
+        let project_checks = |columns| -> Result<Vec<String>> {
+            let (blocks, _) = design_review::project(
+                &document,
+                &WidthProfile {
+                    columns,
+                    ..WidthProfile::default()
+                },
+                ReviewAnnotationView {
+                    annotation: &[],
+                    revision: &Default::default(),
+                    focused: None,
+                },
+                &Default::default(),
+                None,
+                None,
+                ReviewSelection {
+                    filter: Default::default(),
+                    revealed: &Default::default(),
+                    body: None,
+                },
+            )?;
+            Ok(blocks
+                .iter()
+                .filter(|block| block.id.0.starts_with("plan:configured-checks:"))
+                .flat_map(|block| block.text.wire_rows())
+                .map(str::to_owned)
+                .collect())
+        };
+        let narrow = project_checks(68)?;
+        assert_eq!(
+            narrow[0].split('│').map(str::trim).collect::<Vec<_>>(),
+            ["Stage", "Name", "Select"]
+        );
+        assert_eq!(narrow[2], "Test  │ test   │ All");
+        assert_eq!(narrow[3], "Test  │ vitest │ File");
+        assert_eq!(
+            narrow[4],
+            "      │        │   • …/integration/src/layers/ParquetLayer.spec.ts"
+        );
+        let wide = project_checks(120)?;
+        assert!(wide[4].ends_with(
+            "• packages/core-packages/core/tests/integration/src/layers/ParquetLayer.spec.ts"
+        ));
         let (_, _, checksum) = files.submit_validated_document_revision_if_unchanged(
             "session",
             &plan_id,

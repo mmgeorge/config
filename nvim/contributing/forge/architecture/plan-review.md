@@ -8,6 +8,8 @@ A review that drifts from the submitted revision, or loses comments when a reque
 
 Submission validates the plan and saves its Markdown and navigation index. PlanReview loads these artifacts for the selected revision, verifies their identity, and projects the review into one compact block snapshot. The submitted overview appears in the author's order, followed by the generated Flows, declaration changes, Tests, and Checks sections where applicable. Manual checks appear where the author placed them in the overview.
 
+The editor projects the Checks table from typed invocations at the attached view's width. It replaces the saved check blocks without changing their identities or the canonical text and line index used to verify a revision.
+
 Modified files contribute changed chunks and enclosing declaration boundaries through the shared diff presentation. Later revisions send disjoint block patches compared by stable block identity. When tests are shown, Rust test declarations follow the visibility of the declaration and its enclosing module.
 
 PlanReview hides behavior headings and opens `Algorithm` and `Change` bodies in full. A callable's fold hides every pseudocode row and leaves its signature visible. The review highlights pseudocode in both block types, using identifier coloring for abstract operations and repository calls. It parses `Change` prefixes into standard diff gutter signs and row highlights, then displays the statement with its pseudocode indentation. Shared rows use context styling, and elisions use comment highlighting. A row deleted from a previous plan revision uses the removal gutter and tint. Saved prose `Change` blocks remain readable with best-effort styling.

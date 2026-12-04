@@ -8,7 +8,7 @@ use forge_buffer::block::{
 };
 use forge_buffer::identity::{BlockId, EditSequence, FoldId, RegionRevision, TargetId};
 use forge_buffer::text::BufferText;
-use forge_buffer::width::WidthProfile;
+use forge_buffer::width::{LayoutWidth, WidthProfile};
 use forge_diff::display::{DisplayRow, DisplaySource, RowCoordinates, RowKind};
 use forge_diff::file_header::FileChange;
 use forge_diff::intraline::{IntralineResult, compare_replacement};
@@ -23,6 +23,11 @@ use super::review_annotation::ReviewAnnotation;
 use super::review_source::ReviewTrace;
 use super::{
     PlanDocument, PlanNavigationAnchor, PlanNavigationIndex, PlanReviewTarget, RenderedPlan,
+};
+use crate::buffer::check_display::{FILE_LABEL, file_bullet, file_bullet_width, path_text};
+use crate::checks::{
+    CheckScope,
+    explicit::{CaseAddress, Selector},
 };
 
 pub(super) struct ReviewAnnotationView<'view> {
@@ -232,7 +237,7 @@ pub(super) fn project(
         mut walkthrough,
     } = rows(document, syntax, true, trace, files, selection)?;
     let check_rows = if body.is_none() {
-        review_checks(document.design.as_ref(), Some(width))?
+        review_checks(document.design.as_ref(), width)?
     } else {
         Vec::new()
     };
@@ -1673,7 +1678,7 @@ fn append_checks(
         text: BufferText::from_rows([""])?,
         metadata: BlockMetadata::default(),
     });
-    let lines = review_checks(Some(design), None)?;
+    let lines = saved_checks(Some(design))?;
     let check_ids = design
         .check_preview
         .iter()
@@ -1711,8 +1716,220 @@ fn append_checks(
 
 fn review_checks(
     design: Option<&super::DeclarationDesign>,
-    width: Option<&WidthProfile>,
+    width: &WidthProfile,
 ) -> Result<Vec<BufferBlock>> {
+    let snapshot = design.and_then(|design| design.check_configuration.as_ref());
+    let mut table = vec![CheckSummaryRow {
+        stage: "Stage",
+        name: "Name",
+        selection: "Select".into(),
+        file: None,
+    }];
+    if let Some(design) = design
+        && design.check_preview_current()?
+    {
+        let explicit = snapshot.is_some_and(|snapshot| snapshot.explicit.is_some());
+        for (index, preview) in design.check_preview.iter().enumerate() {
+            if !preview.selected && !preview.pending {
+                continue;
+            }
+            let (selection, file) = if explicit {
+                let invocation = design
+                    .document
+                    .check_invocations
+                    .get(index)
+                    .filter(|invocation| invocation.check == preview.id)
+                    .context("planned check preview has no matching invocation")?;
+                match &invocation.select {
+                    Selector::All => ("All".into(), None),
+                    Selector::File { path } => (FILE_LABEL.into(), Some(path.as_str())),
+                    Selector::Package { package } => (format!("Package · {package}"), None),
+                    Selector::Filter { filter } => (format!("Filter · {filter}"), None),
+                    Selector::Case(CaseAddress::Ids { ids }) => {
+                        (format!("Case · {}", ids.join(", ")), None)
+                    }
+                    Selector::Case(CaseAddress::InFile { path, name }) => {
+                        (format!("Case · {name}"), Some(path.as_str()))
+                    }
+                }
+            } else {
+                (scope_label(preview.scope).into(), None)
+            };
+            let name = snapshot
+                .filter(|_| !explicit)
+                .and_then(|snapshot| {
+                    snapshot
+                        .config
+                        .definitions
+                        .iter()
+                        .find(|check| check.id == preview.id)
+                })
+                .map_or(preview.id.as_str(), |check| check.name.as_str());
+            table.push(CheckSummaryRow {
+                stage: stage_label(preview.category),
+                name,
+                selection,
+                file,
+            });
+        }
+    } else if let Some(snapshot) =
+        snapshot.filter(|snapshot| !snapshot.config.definitions.is_empty())
+    {
+        for index in snapshot.config.order()? {
+            let check = &snapshot.config.definitions[index];
+            table.push(CheckSummaryRow {
+                stage: stage_label(check.category),
+                name: &check.name,
+                selection: scope_label(check.scope).into(),
+                file: None,
+            });
+        }
+    } else {
+        return saved_configured_checks(snapshot);
+    }
+    render_check_summary(&table, width)
+}
+
+fn stage_label(category: crate::checks::CheckCategory) -> &'static str {
+    use crate::checks::CheckCategory::*;
+    match category {
+        Format => "Format",
+        Lint => "Lint",
+        TypeCheck => "Typecheck",
+        Test => "Test",
+        Build => "Build",
+        Custom => "Custom",
+    }
+}
+
+fn scope_label(scope: CheckScope) -> &'static str {
+    match scope {
+        CheckScope::All => "All",
+        CheckScope::Paths => "Changed paths",
+        CheckScope::Tests => "Affected tests",
+    }
+}
+
+struct CheckSummaryRow<'a> {
+    stage: &'static str,
+    name: &'a str,
+    selection: String,
+    file: Option<&'a str>,
+}
+
+impl CheckSummaryRow<'_> {
+    fn cells(&self) -> impl Iterator<Item = (usize, &str)> {
+        [self.stage, self.name, &self.selection]
+            .into_iter()
+            .enumerate()
+    }
+}
+
+fn render_check_summary(
+    table: &[CheckSummaryRow<'_>],
+    width: &WidthProfile,
+) -> Result<Vec<BufferBlock>> {
+    let layout = LayoutWidth::from(width);
+    let separator = " │ ";
+    let separators = 2 * layout.cells(separator, 0)?;
+    let mut widths = [0; 3];
+    for row in table {
+        for (column, text) in row.cells() {
+            widths[column] = widths[column].max(layout.cells(&path_text(text), 0)?);
+        }
+        if let Some(path) = row.file {
+            widths[2] = widths[2].max(file_bullet_width(layout, path)?);
+        }
+    }
+    let min_name = layout.cells("Name", 0)?;
+    let min_select = layout.cells("Select", 0)?;
+    let available = width
+        .columns
+        .saturating_sub(widths[0] + separators)
+        .max(min_name + min_select);
+    let name_budget = (available / 2)
+        .max(available.saturating_sub(widths[2]))
+        .clamp(min_name, available - min_select);
+    widths[1] = widths[1].min(name_budget);
+    widths[2] = widths[2].min(available - widths[1]);
+    let profile = widths.map(|columns| WidthProfile {
+        columns,
+        ..width.clone()
+    });
+
+    let mut blocks = Vec::new();
+    for (index, row) in table.iter().enumerate() {
+        let mut cells = Vec::new();
+        for (column, text) in row.cells() {
+            let cell_layout = LayoutWidth::from(&profile[column]);
+            let mut rows = cell_layout.wrap_plain(&path_text(text), 0)?;
+            if column == 2
+                && let Some(path) = row.file
+            {
+                rows.push(file_bullet(cell_layout, path)?);
+            }
+            cells.push(rows);
+        }
+        let height = cells.iter().map(Vec::len).max().unwrap_or_default();
+        let mut lines = Vec::new();
+        let mut metadata = BlockMetadata::default();
+        for line_index in 0..height {
+            let mut line = String::new();
+            for (column, rows) in cells.iter().enumerate() {
+                if column != 0 {
+                    line.push_str(separator);
+                }
+                let text = rows.get(line_index).map(String::as_str).unwrap_or_default();
+                let emphasis = if index == 0 || column == 1 {
+                    text
+                } else if column == 2 && row.file.is_some() && line_index + 1 == rows.len() {
+                    text.rsplit('/')
+                        .next()
+                        .unwrap_or(text)
+                        .trim_start_matches("  • ")
+                } else {
+                    ""
+                };
+                if !emphasis.trim().is_empty() {
+                    let start = line.len() + text.len() - emphasis.len();
+                    metadata.decoration.push(Decoration {
+                        range: TextRange {
+                            start: TextPosition {
+                                row: line_index,
+                                column: start,
+                            },
+                            end: TextPosition {
+                                row: line_index,
+                                column: start + emphasis.trim_end().len(),
+                            },
+                        },
+                        capture: "ForgeStatusHeader".into(),
+                        priority: 100,
+                    });
+                }
+                line.push_str(text);
+                line.push_str(&" ".repeat(widths[column].saturating_sub(layout.cells(text, 0)?)));
+            }
+            lines.push(line.trim_end().to_owned());
+        }
+        blocks.push(BufferBlock {
+            id: BlockId(format!("plan:configured-checks:{}", blocks.len())),
+            text: BufferText::from_rows(lines)?,
+            metadata,
+        });
+        if index == 0 {
+            blocks.push(BufferBlock {
+                id: BlockId("plan:configured-checks:1".into()),
+                text: BufferText::from_rows([widths.map(|width| "─".repeat(width)).join("─┼─")])?,
+                metadata: BlockMetadata::default(),
+            });
+        }
+    }
+    Ok(blocks)
+}
+
+/// Keep saved plan text and line indexes reproducible across editor presentation changes.
+fn saved_checks(design: Option<&super::DeclarationDesign>) -> Result<Vec<BufferBlock>> {
     if let Some(design) = design
         && design.check_preview_current()?
     {
@@ -1737,19 +1954,15 @@ fn review_checks(
                 .into(),
             ]);
         }
-        return render_check_table(table, width);
+        return render_saved_check_table(table);
     }
-    configured_checks(
-        design.and_then(|design| design.check_configuration.as_ref()),
-        width,
-    )
+    saved_configured_checks(design.and_then(|design| design.check_configuration.as_ref()))
 }
 
-fn configured_checks(
+fn saved_configured_checks(
     snapshot: Option<&crate::checks::ConfigSnapshot>,
-    width: Option<&WidthProfile>,
 ) -> Result<Vec<BufferBlock>> {
-    use crate::checks::{CheckScope, CheckTrigger};
+    use crate::checks::CheckTrigger;
 
     let message = match snapshot {
         None => Some("Unconfigured · enable /checks edit on and request configuration in chat."),
@@ -1773,11 +1986,6 @@ fn configured_checks(
     let mut table = vec![["Stage", "Command", "Scope", "Triggers", "Requires"].map(str::to_owned)];
     for index in snapshot.config.order()? {
         let check = &snapshot.config.definitions[index];
-        let scope = match check.scope {
-            CheckScope::All => "All",
-            CheckScope::Paths => "Changed paths",
-            CheckScope::Tests => "Affected tests",
-        };
         let trigger = if !check.auto {
             "Explicit runs only".into()
         } else {
@@ -1804,7 +2012,7 @@ fn configured_checks(
                 if check.enabled { "" } else { " (disabled)" }
             ),
             commands[check.id.as_str()].to_owned(),
-            scope.to_owned(),
+            scope_label(check.scope).to_owned(),
             trigger,
             if requires.is_empty() {
                 "—".into()
@@ -1813,14 +2021,11 @@ fn configured_checks(
             },
         ]);
     }
-    render_check_table(table, width)
+    render_saved_check_table(table)
 }
 
-fn render_check_table(
-    table: Vec<[String; 5]>,
-    width: Option<&WidthProfile>,
-) -> Result<Vec<BufferBlock>> {
-    let profile = width.cloned().unwrap_or_default();
+fn render_saved_check_table(table: Vec<[String; 5]>) -> Result<Vec<BufferBlock>> {
+    let profile = WidthProfile::default();
     let mut widths = [0; 5];
     for row in &table {
         for (column, cell) in row.iter().enumerate() {
@@ -1830,28 +2035,7 @@ fn render_check_table(
         }
     }
     let mut lines = Vec::new();
-    if width.is_some() {
-        let minimum = [5, 7, 5, 8, 8];
-        while widths.iter().sum::<usize>() + 12 >= profile.columns {
-            let Some(column) = (0..5)
-                .filter(|column| widths[*column] > minimum[*column])
-                .max_by_key(|column| widths[*column])
-            else {
-                break;
-            };
-            widths[column] -= 1;
-        }
-    }
     for (index, row) in table.iter().enumerate() {
-        // Direct check invocations use PowerShell-compatible quoting in their display form.
-        let highlights = if index > 0 && width.is_some() {
-            crate::permissions::shell::highlights(
-                &row[1],
-                crate::permissions::shell::CommandShell::PowerShell,
-            )
-        } else {
-            Vec::new()
-        };
         let wrapped = row
             .iter()
             .enumerate()
@@ -1863,8 +2047,6 @@ fn render_check_table(
             .collect::<Result<Vec<_>, _>>()?;
         let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
         let mut rendered = Vec::new();
-        let mut metadata = BlockMetadata::default();
-        let mut command_offset = 0;
         for row_index in 0..height {
             let mut line = String::new();
             for (column, rows) in wrapped.iter().enumerate() {
@@ -1872,34 +2054,6 @@ fn render_check_table(
                     line.push_str(" │ ");
                 }
                 let cell = rows.get(row_index).map(String::as_str).unwrap_or_default();
-                if column == 1 {
-                    for highlight in &highlights {
-                        let start = highlight.range.start.max(command_offset);
-                        let end = highlight.range.end.min(command_offset + cell.len());
-                        if start < end {
-                            metadata.decoration.push(Decoration {
-                                range: TextRange {
-                                    start: TextPosition {
-                                        row: row_index,
-                                        column: line.len() + start - command_offset,
-                                    },
-                                    end: TextPosition {
-                                        row: row_index,
-                                        column: line.len() + end - command_offset,
-                                    },
-                                },
-                                capture: highlight.group.clone(),
-                                priority: 100u16.saturating_add(
-                                    highlight.priority.try_into().unwrap_or(u16::MAX),
-                                ),
-                            });
-                        }
-                    }
-                    command_offset += cell.len();
-                    if row[1].as_bytes().get(command_offset) == Some(&b'\n') {
-                        command_offset += 1;
-                    }
-                }
                 line.push_str(cell);
                 line.push_str(&" ".repeat(widths[column].saturating_sub(profile.cells(cell, 0)?)));
             }
@@ -1908,7 +2062,7 @@ fn render_check_table(
         lines.push(BufferBlock {
             id: BlockId(format!("plan:configured-checks:{}", lines.len())),
             text: BufferText::from_rows(rendered)?,
-            metadata,
+            metadata: BlockMetadata::default(),
         });
         if index == 0 {
             lines.push(BufferBlock {

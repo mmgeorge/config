@@ -6,8 +6,9 @@ use forge_buffer::document::BufferDocument;
 use forge_buffer::identity::{BlockId, DocumentId, DocumentRevision, TargetId};
 use forge_buffer::patch::BufferSnapshot;
 use forge_buffer::text::BufferText;
-use forge_buffer::width::WidthProfile;
+use forge_buffer::width::{LayoutWidth, WidthProfile};
 
+use super::check_display::file_bullet;
 use super::duration::elapsed_label;
 use super::projection::TranscriptAction;
 use super::transcript::TranscriptRenderer;
@@ -518,13 +519,9 @@ fn bind_action(
     action
 }
 
-/// Render one row per selected command, with live progress and failure causes on that row.
+/// Render selected commands with live progress and failure causes on their heading rows.
 ///
-/// The run selects its commands when it starts, so the check tree reaches its height in one
-/// step and each command changes its text in place as it starts, reports progress, and finishes.
-/// Detail rows below each command once appeared and disappeared with every start and pass, and
-/// the status split changed height several times a second, scrolling the transcript beside it.
-/// A row wider than the window still wraps, so no detail is lost.
+/// File selectors reserve a bullet from the start, independently of command progress.
 fn append_checks(
     block: &mut BufferBlock,
     width: &WidthProfile,
@@ -641,6 +638,13 @@ fn append_checks(
             "{branch} {marker} {}{elapsed}{outcome}{details}",
             command.title
         ));
+        if let Some(path) = &command.file {
+            let stem = if last { "   " } else { "│  " };
+            let layout = LayoutWidth::from(width);
+            // The editor adds a two-cell inset to every status row.
+            let bullet = file_bullet(layout.inset(2 + layout.cells(stem, 0)?), path)?;
+            lines.push(format!("{stem}{bullet}"));
+        }
     }
     let rendered = TranscriptRenderer::new(width)?.literal(
         BlockId(format!("{}:checks", block.id.0)),
@@ -894,6 +898,53 @@ mod tests {
     };
     use std::path::Path;
 
+    #[test]
+    fn file_selector_keeps_the_path_bullet_in_check_status() -> Result<()> {
+        let mut checks = CheckActivity {
+            run_id: "run".into(),
+            duration_ms: 0,
+            started_at_ms: Some(0),
+            completed_count: 0,
+            total_count: 1,
+            command_list: vec![CheckCommandActivity {
+                title: "vitest · File".into(),
+                selection: None,
+                file: Some("packages/core-packages/core/tests/layers/ParquetLayer.spec.ts".into()),
+                started_at_ms: None,
+                completed_at_ms: None,
+                state: CheckState::Pending,
+                output_line: None,
+                progress: None,
+            }],
+        };
+        for (state, heading) in [
+            (CheckState::Pending, "└─ ○ vitest · File · queued"),
+            (CheckState::Running, "└─ ⠋ vitest · File"),
+            (CheckState::Passed, "└─ ✓ vitest · File · passed"),
+        ] {
+            checks.command_list[0].state = state;
+            let rendered = StatusView {
+                id: "status",
+                status: &SessionPhase::Idle,
+                agents: &[],
+                status_thoughts: false,
+                checks: Some(&checks),
+            }
+            .render(
+                &WidthProfile {
+                    columns: 39,
+                    ..WidthProfile::default()
+                },
+                0,
+            )?;
+            assert_eq!(
+                &rendered.block.unwrap().text.wire_rows()[1..],
+                [heading, "     • …/layers/ParquetLayer.spec.ts"]
+            );
+        }
+        Ok(())
+    }
+
     /// Keep the check tree at one height while its commands start, report progress, and finish.
     ///
     /// Detail rows under each command appeared when it started and disappeared when it passed,
@@ -903,6 +954,7 @@ mod tests {
         let command = |title: &str, state: CheckState| CheckCommandActivity {
             title: title.into(),
             selection: None,
+            file: None,
             started_at_ms: (state != CheckState::Pending).then_some(0),
             completed_at_ms: matches!(state, CheckState::Passed | CheckState::Failed)
                 .then_some(1_000),
@@ -1062,6 +1114,7 @@ mod tests {
                 completed_count: 0,
                 total_count: 1,
                 command_list: vec![CheckCommandActivity {
+                    file: None,
                     title: "Formatting".into(),
                     selection: None,
                     started_at_ms: Some(0),
@@ -1111,6 +1164,7 @@ mod tests {
             completed_count: 0,
             total_count: 1,
             command_list: vec![CheckCommandActivity {
+                file: None,
                 title: "Run Rust tests".into(),
                 selection: None,
                 started_at_ms: Some(0),
@@ -1473,6 +1527,7 @@ mod tests {
             completed_count: 0,
             total_count: 1,
             command_list: vec![CheckCommandActivity {
+                file: None,
                 title: "format".into(),
                 selection: None,
                 started_at_ms: Some(0),
