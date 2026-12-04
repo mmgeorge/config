@@ -245,7 +245,7 @@ async fn finish_startup(controller: &Arc<SessionController>) -> Result<Option<St
 }
 
 #[tokio::test]
-async fn provider_startup_retains_saved_history_until_first_use_with_exchange() -> Result<()> {
+async fn provider_startup_reports_missing_saved_history_without_replacing_it() -> Result<()> {
     provider_startup_retains_saved_history_case(None, true).await
 }
 
@@ -291,10 +291,9 @@ async fn provider_startup_retains_saved_history_case(
         let controller = SessionController::new(broker).await?;
         let provider = Arc::new(StartupProvider::new(false, 2));
         let _provider_fixture = install_startup_provider(&controller, &provider).await?;
-        // Missing native history surfaces when the first input resumes it, not at startup.
-        assert_eq!(finish_startup(&controller).await?, None);
-        assert!(controller.provider_ready().await);
-        assert_eq!(provider.calls.load(Ordering::Acquire), 0);
+        assert!(finish_startup(&controller).await?.is_some());
+        assert!(!controller.provider_ready().await);
+        assert_eq!(provider.calls.load(Ordering::Acquire), 1);
         let persisted = SqliteStore::read_only(&controller.data_root)?
             .load_session(&session.id)?
             .unwrap();
@@ -316,13 +315,9 @@ async fn provider_startup_retains_saved_history_case(
     Ok(())
 }
 
-/// Retain the history identity that a lazy first open reports only in its result.
-///
-/// Codex, Copilot, and ACP report a new conversation's identity in the open result rather than
-/// as `Thread.IdentityResolved`, so a restart must still resume the conversation the first
-/// input created.
+/// Open the conversation before input and retain that same binding for the first prompt.
 #[tokio::test]
-async fn first_input_retains_history_reported_only_by_open_result() -> Result<()> {
+async fn provider_startup_opens_without_a_prompt_and_first_input_reuses_binding() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     crate::checks::configure_fixture(fixture.path());
     let descriptor = forge_providers::registry::descriptor(
@@ -345,13 +340,31 @@ async fn first_input_retains_history_reported_only_by_open_result() -> Result<()
         "id":"mock-model", "reasoning":["low","medium","high"],
         "context_window":[], "vision":false, "is_default":true,
     }))?]);
+    let opens = Arc::new(AtomicUsize::new(0));
+    native.with_session_open({
+        let opens = opens.clone();
+        move |_| {
+            opens.fetch_add(1, Ordering::AcqRel);
+            async { Ok(()) }
+        }
+    });
     let provider_fixture = ProviderTestSession::from_native(native)?;
     let parameters = json!({
         "workspace":fixture.path(), "data_root":fixture.path().join("data"),
-        "client_id":"lazy-identity-fixture", "provider":{"kind":"mock","command":[]},
+        "client_id":"interactive-open-fixture", "provider":{"kind":"mock","command":[]},
     });
     let mut broker = HarnessBroker::initialize(serde_json::from_value(parameters)?)?;
     broker.set_provider_for_test(provider_fixture.provider_handle());
+    let id = broker.snapshot()?.session.id;
+    let preview = broker
+        .dispatch(Request {
+            id: 1,
+            method: "session.preview".into(),
+            params: json!({"session_id": id}),
+        })
+        .await;
+    assert!(preview.response.error().is_none());
+    assert_eq!(opens.load(Ordering::Acquire), 0);
     let controller = SessionController::new(broker).await?;
     let (sink, mut output) = forge_protocol::outbound::channel();
     let reader = tokio::spawn(async move {
@@ -359,15 +372,25 @@ async fn first_input_retains_history_reported_only_by_open_result() -> Result<()
         Ok::<(), anyhow::Error>(())
     });
     controller.start_provider(&sink).await;
-    async {
-        while !controller.provider_ready().await {
-            tokio::task::yield_now().await;
-        }
-    }
-    .await;
-    assert_eq!(
-        controller.observer.snapshot()?.session.provider_session_id,
-        None
+    controller
+        .provider_startup
+        .lock()
+        .await
+        .as_mut()
+        .unwrap()
+        .await?;
+    assert!(controller.provider_ready().await);
+    let catalog = controller.catalog_request.read().await.clone();
+    let opened = controller.provider_handle().query_context(&catalog).await?;
+    assert!(matches!(
+        opened,
+        forge_provider_api::QueryContext::Binding(_)
+    ));
+    let session = controller.observer.session_id().to_owned();
+    assert!(
+        SqliteStore::read_only(&controller.data_root)?
+            .list_exchange(&session)?
+            .is_empty()
     );
     controller.attach_input(&sink).await?;
     super::prompt::apply(
@@ -380,12 +403,16 @@ async fn first_input_retains_history_reported_only_by_open_result() -> Result<()
         &sink,
     )
     .await?;
-    let session = controller.observer.session_id().to_owned();
     let retained = async {
         loop {
-            if let Some(history) = SqliteStore::read_only(&controller.data_root)?
-                .load_session(&session)?
-                .and_then(|session| session.provider_session_id)
+            let store = SqliteStore::read_only(&controller.data_root)?;
+            if store
+                .list_exchange(&session)?
+                .iter()
+                .any(|exchange| exchange.is_finished())
+                && let Some(history) = store
+                    .load_session(&session)?
+                    .and_then(|session| session.provider_session_id)
             {
                 return Ok::<_, anyhow::Error>(history);
             }
@@ -393,6 +420,11 @@ async fn first_input_retains_history_reported_only_by_open_result() -> Result<()
         }
     }
     .await?;
+    assert_eq!(opens.load(Ordering::Acquire), 1);
+    assert_eq!(
+        controller.provider_handle().query_context(&catalog).await?,
+        opened
+    );
     assert_eq!(
         controller
             .observer

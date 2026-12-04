@@ -1,8 +1,4 @@
-//! Prepare provider observation through a weak service callback and commit it in the owner.
-//!
-//! Startup never allocates a native conversation. An interactive session attaches its
-//! observation listener and registers its root owner, then `ProviderBridge::turn_start` opens
-//! or resumes the native conversation under admission when the first input needs it.
+//! Open the interactive provider binding through a weak service callback without starting a turn.
 
 use std::{future::Future, pin::Pin, sync::Arc};
 
@@ -38,8 +34,8 @@ impl ProviderLifecycle {
 pub(crate) enum ProviderInitialization {
     /// This session purpose has no persistent interactive native conversation.
     NotRequired { provider: Arc<Provider> },
-    /// Observation is attached; the native conversation opens on first provider work.
-    Deferred { provider: Arc<Provider> },
+    /// Observation is attached and the native conversation opened or resumed.
+    Ready { provider: Arc<Provider> },
 }
 
 impl ProviderInitialization {
@@ -48,7 +44,7 @@ impl ProviderInitialization {
         self,
         broker: &crate::broker::HarnessBroker,
     ) -> Result<(), ProviderLifecycleFailure> {
-        let (Self::NotRequired { provider } | Self::Deferred { provider }) = &self;
+        let (Self::NotRequired { provider } | Self::Ready { provider }) = &self;
         if !Arc::ptr_eq(provider, &broker.provider_handle()) {
             return Err(ProviderLifecycleFailure::GenerationChanged);
         }

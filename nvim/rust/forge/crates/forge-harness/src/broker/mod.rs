@@ -3217,16 +3217,13 @@ impl HarnessBroker {
         })
     }
 
-    /// Identify the interactive conversation owner whose native history opens on first use.
-    ///
-    /// Startup registers this owner so the first lazy open can publish into it. The bridge opens
-    /// or resumes the native conversation under input admission, and `retain_session_identity`
-    /// commits the identity that the open publishes.
-    pub(crate) fn interactive_owner(&self) -> Option<crate::provider::ThreadOwner> {
+    /// Capture the current configuration for a native conversation without submitting input.
+    pub(crate) fn interactive_open_request(&self) -> Result<Option<ProviderRequest>> {
         (self.session.background.is_none()
             && self.session.purpose == crate::session::SessionPurpose::Conversation
             && self.provider_fork_state() == crate::session::ProviderForkState::Ready)
-            .then(|| crate::provider::ThreadOwner::root(&self.session.id))
+            .then(|| self.provider_request(ProviderInput::from_user_text(""), PromptMode::Chat))
+            .transpose()
     }
 
     fn control_turn_context(&self, mode: PromptMode) -> Result<crate::tools::ControlTurnContext> {
@@ -9167,8 +9164,7 @@ impl HarnessBroker {
                 == crate::provider::NativeBindingStatus::Active
         {
             self.apply_effective_capabilities(manifest.clone())?;
-            // The first input opens the native conversation lazily; retaining its reported
-            // history here lets a restart or fork resume that conversation instead of a new one.
+            // Some providers report the conversation ID only in the open result.
             if let Some(history) = history
                 && self.session.provider_session_id.as_deref() != Some(history.as_str())
             {

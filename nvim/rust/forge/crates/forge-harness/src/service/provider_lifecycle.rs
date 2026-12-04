@@ -52,11 +52,7 @@ impl SessionController {
         })
     }
 
-    /// Prepare one exact published generation without allocating a native conversation.
-    ///
-    /// An interactive session needs its observation listener and root owner before the first
-    /// lazy open publishes into them. The native conversation itself opens or resumes inside
-    /// `ProviderBridge::turn_start`, so settings changes before the first input stay local.
+    /// Open the interactive binding after its observation listener and root owner are ready.
     async fn prepare_provider_initialization(
         self: &Arc<Self>,
         provider: Arc<crate::provider::Provider>,
@@ -70,21 +66,31 @@ impl SessionController {
             return Err(ProviderLifecycleFailure::StateUnavailable);
         }
         let revision = self.mcp_revision.load(Ordering::Acquire);
-        let (owner, registry) = {
+        let (request, registry) = {
             let mut broker = self.broker.lock().await;
             if !Arc::ptr_eq(&provider, &broker.provider_handle()) {
                 return Err(ProviderLifecycleFailure::GenerationChanged);
             }
-            (broker.interactive_owner(), broker.execution_registry())
+            (
+                broker
+                    .interactive_open_request()
+                    .map_err(|_| ProviderLifecycleFailure::StateUnavailable)?,
+                broker.execution_registry(),
+            )
         };
-        let Some(owner) = owner else {
+        let Some(request) = request else {
             return Ok(ProviderInitialization::NotRequired { provider });
         };
         self.attach_provider_events(&provider, sink).await?;
         registry
-            .owner(owner)
+            .owner(
+                request
+                    .owner()
+                    .map_err(|_| ProviderLifecycleFailure::StateUnavailable)?,
+            )
             .await
             .map_err(ProviderLifecycleFailure::Provider)?;
+        provider.thread_open(request).await?;
         if self.input_stopping.load(Ordering::Acquire) {
             return Err(ProviderLifecycleFailure::ControllerClosed);
         }
@@ -93,11 +99,15 @@ impl SessionController {
         {
             return Err(ProviderLifecycleFailure::GenerationChanged);
         }
-        Ok(ProviderInitialization::Deferred { provider })
+        Ok(ProviderInitialization::Ready { provider })
     }
 
     /// Retain startup work while the owner alone commits its initialized native identity.
     pub(super) async fn start_provider(self: &Arc<Self>, sink: &MessageSender) {
+        // A pending fork must obtain its copied history before opening the child binding.
+        if !self.provider_fork_ready.load(Ordering::Acquire) {
+            return;
+        }
         self.resolve_inherited_model_settings(sink);
         let mut startup = self.provider_startup.lock().await;
         if let Some(task) = startup.as_ref() {
@@ -138,8 +148,6 @@ impl SessionController {
                 ) {
                     return;
                 }
-                // Startup never resumes native history, so a missing saved conversation surfaces
-                // as the first input's turn failure rather than here.
                 let message = format!("Provider initialization failed: {error}");
                 *controller
                     .provider_startup_error

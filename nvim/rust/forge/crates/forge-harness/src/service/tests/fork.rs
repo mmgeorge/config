@@ -11,6 +11,30 @@ use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Wait for the fork's own startup task, without opening the provider from the test.
+async fn assert_child_connected(child: &SessionController) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !child
+            .provider_startup
+            .lock()
+            .await
+            .as_ref()
+            .context("fork did not start its provider")?
+            .is_finished()
+        {
+            tokio::task::yield_now().await;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    let catalog = child.catalog_request.read().await.clone();
+    assert!(matches!(
+        child.provider_handle().query_context(&catalog).await?,
+        forge_provider_api::QueryContext::Binding(_)
+    ));
+    Ok(())
+}
+
 /// Persist a fork child directly, as a host does before its native fork task starts.
 ///
 /// Resolving the child records the fork as interrupted, which leaves a `Failed` child holding the
@@ -64,7 +88,7 @@ async fn fork_of_a_first_turn_opens_fresh_provider_history() -> Result<()> {
         snapshot.session.provider_fork_state,
         crate::session::ProviderForkState::Ready
     );
-    assert_eq!(snapshot.session.provider_session_id, None);
+    assert_child_connected(&child).await?;
     let timeline = serde_json::to_string(&snapshot.timeline)?;
     assert!(
         !timeline.contains("Keep this transcript through configuration"),
@@ -347,6 +371,7 @@ async fn fork_of_a_running_session_stops_at_its_last_finished_exchange() -> Resu
     let fixture = RunningSourceFixture::start().await?;
     let scenario = async {
         let (child, child_id) = fixture.fork().await?;
+        assert_child_connected(&child).await?;
 
         let source_checkpoints = fixture.native_checkpoints(&fixture.session_id).await?;
         assert_eq!(source_checkpoints.len(), 1);
@@ -786,9 +811,11 @@ async fn fork_of_a_session_that_ran_no_turn_opens_fresh_provider_history() -> Re
                 session.provider_fork_state,
                 crate::session::ProviderForkState::Ready
             );
-            assert_eq!(
-                session.provider_session_id, None,
-                "the fork asked the provider to copy a conversation that does not exist"
+            assert_child_connected(&fork).await?;
+            assert!(
+                crate::storage::SqliteStore::read_only(&fork.data_root)?
+                    .list_exchange(&session.id)?
+                    .is_empty()
             );
             source_id = session.id;
             forks.push(fork);

@@ -2582,6 +2582,9 @@ fn spawn_provider_fork(
                 readiness = Err(format!("persist provider fork outcome: {error:#}"));
             }
         }
+        if readiness.is_ok() {
+            child_controller.start_provider(&message_sink).await;
+        }
         gate.complete(readiness).await;
         let mut provider_fork_by_id = registry.provider_fork_by_id.write().await;
         if provider_fork_by_id
@@ -3445,6 +3448,9 @@ async fn start_session_fork(
         })
         .await?;
     let _ = announced.send(());
+    if !provider_pending {
+        child_result.start_provider(message_sink).await;
+    }
     Ok((child_result, gate_result))
 }
 

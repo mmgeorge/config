@@ -51,9 +51,12 @@ Run `/deactivate` from any Harness composer to clear it. Deleting the selected
 session, clearing Harness history, or exiting Neovim also clears the selection.
 The bottom bar leaves the indicator blank until a session is active.
 
-Opening, creating, or resuming a Harness conversation starts its Codex or Copilot
-provider session in the background. The editor remains usable while the provider
-and MCP servers initialize. This sends no prompt and starts no model turn.
+Opening, creating, or resuming an interactive conversation starts its provider
+in the background for Claude, Copilot, Codex, and Antigravity. Highlighting a
+row in `/sessions` only previews its saved transcript. Pressing Enter resumes
+the selected chat. `/new` starts a fresh provider session, and `/fork` starts
+the child's session once its history is ready. This sends no prompt and starts
+no model turn.
 `/mcp` reports connection progress without requiring a first message. The first
 prompt reuses the initialized provider thread. Startup failures appear as session
 errors and remain available through `/mcp`. When a provider supplies an error
