@@ -23,6 +23,7 @@ pub enum SelectorType {
     File,
     Package,
     Case,
+    Filter,
 }
 
 /// Own one check definition independently of the execution backend.
@@ -117,6 +118,9 @@ pub(super) struct Mappings {
 struct Mapping {
     #[serde(rename = "type")]
     selector: SelectorType,
+    /// Meaning of the filter string for this check, required for filter mappings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
     argv: Vec<String>,
 }
 
@@ -196,7 +200,7 @@ pub(super) fn definitions(document: &serde_json::Value) -> Result<Vec<Definition
 pub(super) trait ScopeBinding {
     fn selector_type(&self) -> SelectorType;
     fn validate(&self) -> Result<()>;
-    fn bindings(&self) -> BTreeMap<&'static str, &str>;
+    fn bindings(&self) -> BTreeMap<&'static str, Vec<&str>>;
     fn nextest_selection(
         &self,
     ) -> Result<super::adapter::TestSelection, super::adapter::AdapterError>;
@@ -210,6 +214,7 @@ impl ScopeBinding for Selector {
             Self::File { .. } => SelectorType::File,
             Self::Package { .. } => SelectorType::Package,
             Self::Case(_) => SelectorType::Case,
+            Self::Filter { .. } => SelectorType::Filter,
         }
     }
 
@@ -219,7 +224,11 @@ impl ScopeBinding for Selector {
             Self::All => Ok(()),
             Self::File { path } => super::config::relative_path(path).map(drop),
             Self::Package { package } => nonblank(package, "package"),
-            Self::Case(CaseAddress::Id { id }) => nonblank(id, "case id"),
+            Self::Filter { filter } => nonblank(filter, "filter"),
+            Self::Case(CaseAddress::Ids { ids }) => {
+                ensure!(!ids.is_empty(), "case ids must not be empty");
+                ids.iter().try_for_each(|id| nonblank(id, "case id"))
+            }
             Self::Case(CaseAddress::InFile { path, name }) => {
                 super::config::relative_path(path)?;
                 nonblank(name, "case name")
@@ -227,14 +236,17 @@ impl ScopeBinding for Selector {
         }
     }
 
-    fn bindings(&self) -> BTreeMap<&'static str, &str> {
+    fn bindings(&self) -> BTreeMap<&'static str, Vec<&str>> {
         match self {
             Self::All => BTreeMap::new(),
-            Self::File { path } => BTreeMap::from([("{path}", path.as_str())]),
-            Self::Package { package } => BTreeMap::from([("{package}", package.as_str())]),
-            Self::Case(CaseAddress::Id { id }) => BTreeMap::from([("{id}", id.as_str())]),
+            Self::File { path } => BTreeMap::from([("{path}", vec![path.as_str()])]),
+            Self::Package { package } => BTreeMap::from([("{package}", vec![package.as_str()])]),
+            Self::Filter { filter } => BTreeMap::from([("{filter}", vec![filter.as_str()])]),
+            Self::Case(CaseAddress::Ids { ids }) => {
+                BTreeMap::from([("{ids}", ids.iter().map(String::as_str).collect())])
+            }
             Self::Case(CaseAddress::InFile { path, name }) => {
-                BTreeMap::from([("{path}", path.as_str()), ("{name}", name.as_str())])
+                BTreeMap::from([("{path}", vec![path.as_str()]), ("{name}", vec![name.as_str()])])
             }
         }
     }
@@ -247,18 +259,22 @@ impl ScopeBinding for Selector {
         let id = match self {
             Self::All => return Ok(TestSelection::default()),
             Self::Package { package } => format!("package:{package}"),
-            Self::Case(CaseAddress::Id { id }) => {
-                if id.split_once(' ').is_none_or(|(binary, case)| {
-                    binary.is_empty() || case.is_empty() || case.ends_with("::")
-                }) || id.starts_with("package:")
-                {
-                    return Err(AdapterError::Selection(
-                        "nextest case requires an exact binary-and-case ID".into(),
-                    ));
+            Self::Case(CaseAddress::Ids { ids }) => {
+                let mut selected = Vec::new();
+                for id in ids {
+                    if id.split_once(' ').is_none_or(|(binary, case)| {
+                        binary.is_empty() || case.is_empty() || case.ends_with("::")
+                    }) || id.starts_with("package:")
+                    {
+                        return Err(AdapterError::Selection(
+                            "nextest case requires an exact binary-and-case ID".into(),
+                        ));
+                    }
+                    selected.push(TestItemId::try_from(id.clone())?);
                 }
-                id.clone()
+                return Ok(TestSelection { ids: selected, affected: Vec::new() });
             }
-            Self::File { .. } | Self::Case(CaseAddress::InFile { .. }) => {
+            Self::Filter { .. } | Self::File { .. } | Self::Case(CaseAddress::InFile { .. }) => {
                 return Err(AdapterError::Selection(
                     "nextest does not support this selector".into(),
                 ));
@@ -381,10 +397,12 @@ impl Definition {
                             invocation.select,
                             Selector::File { .. } | Selector::Case(CaseAddress::InFile { .. })
                         ),
-                    "{}: rust-nextest supports run.all, run.package, and run.case by exact ID",
+                    "{}: rust-nextest supports run.all, run.package, run.filter, and run.case by exact IDs",
                     self.name
                 );
-                invocation.select.nextest_selection()?;
+                if !matches!(invocation.select, Selector::Filter { .. }) {
+                    invocation.select.nextest_selection()?;
+                }
             }
         }
         Ok(())
@@ -407,12 +425,12 @@ impl Definition {
             match bindings.get(arg.as_str()) {
                 Some(path) if arg == "{path}" => {
                     args.push(
-                        confined(workspace, path, true)?
+                        confined(workspace, path[0], true)?
                             .to_string_lossy()
                             .into_owned(),
                     );
                 }
-                Some(value) => args.push((*value).to_owned()),
+                Some(values) => args.extend(values.iter().map(|value| (*value).to_owned())),
                 None => args.push(arg.clone()),
             }
         }
@@ -433,8 +451,12 @@ impl Definition {
                     .operations()
                     .map(|(operation, mappings)| {
                         (operation, mappings.select.iter().map(|mapping| {
-                        json!({"type":mapping.selector,"fields":mapping.placeholders().into_iter()
-                            .map(|field| field.trim_matches(['{', '}'])).collect::<Vec<_>>()})
+                        let mut info = json!({"type":mapping.selector,"fields":mapping.placeholders().into_iter()
+                            .map(|field| field.trim_matches(['{', '}'])).collect::<Vec<_>>()});
+                        if let Some(description) = &mapping.description {
+                            info["description"] = json!(description);
+                        }
+                        info
                     }).collect::<Vec<_>>())
                     })
                     .collect::<BTreeMap<_, _>>(),
@@ -443,7 +465,8 @@ impl Definition {
             Backend::Builtin {
                 builtin: Builtin::RustNextest,
             } => json!({
-                "run":[{"type":"all","fields":[]},{"type":"package","fields":["package"]},{"type":"case","fields":["id"]}]
+                "run":[{"type":"all","fields":[]},{"type":"package","fields":["package"]},{"type":"case","fields":["ids"]},
+                {"type":"filter","fields":["filter"],"description":"Match fully qualified Rust test names by case-sensitive literal substring across test binaries. Example: checks::owner::. Does not match file paths."}]
             }),
         }
     }
@@ -506,8 +529,8 @@ impl Mappings {
                 mapping.selector
             );
             ensure!(
-                category == CheckCategory::Test || mapping.selector != SelectorType::Case,
-                "case requires a test command"
+                category == CheckCategory::Test || !matches!(mapping.selector, SelectorType::Case | SelectorType::Filter),
+                "case and filter require a test command"
             );
             mapping.validate()?;
         }
@@ -551,8 +574,16 @@ impl Mapping {
             SelectorType::All => placeholders.is_empty(),
             SelectorType::File => placeholders == BTreeSet::from(["{path}"]),
             SelectorType::Package => placeholders == BTreeSet::from(["{package}"]),
+            SelectorType::Filter => {
+                nonblank(self.description.as_deref().context("filter requires a description of what it matches")?, "filter description")?;
+                placeholders == BTreeSet::from(["{filter}"])
+            }
             SelectorType::Case => {
-                placeholders == BTreeSet::from(["{id}"])
+                ensure!(
+                    !placeholders.contains("{id}"),
+                    "the single-ID case binding {{id}} was replaced by {{ids}}. Update the command to accept one argv element per exact case ID"
+                );
+                placeholders == BTreeSet::from(["{ids}"])
                     || placeholders == BTreeSet::from(["{path}", "{name}"])
             }
         };
@@ -672,10 +703,34 @@ mod tests {
         let args = operation.args.unwrap();
         assert_eq!(args[0], "--");
         assert_eq!(Path::new(&args[1]).file_name().unwrap(), "two words");
-        request.select = Selector::Case(CaseAddress::Id {
-            id: "unknown".into(),
+        request.select = Selector::Case(CaseAddress::Ids {
+            ids: vec!["unknown".into()],
         });
         assert!(definition.bind(root.path(), &request).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn case_ids_and_check_specific_filters_bind_literal_arguments() -> Result<()> {
+        let declaration = json!({"checks":[{"name":"tests","command":{"type":"test","run":{
+            "select":[{"type":"all","argv":["tool"]},{"type":"file","argv":["tool","{path}"]},
+                      {"type":"case","argv":["tool","{ids}"]},
+                      {"type":"filter","argv":["tool","--filter","{filter}"],"description":"Match spec paths."}]
+        }}}]});
+        let definition = definitions(&declaration)?.pop().unwrap();
+        let info = definition.capabilities();
+        assert_eq!(info["run"][3]["description"], "Match spec paths.");
+        let args = |select| -> Result<_> {
+            let request = serde_json::from_value(json!({"check":"tests","operation":"run","select":select}))?;
+            Ok(definition.bind(Path::new("."), &request)?.unwrap().args.unwrap())
+        };
+        assert_eq!(args(json!({"type":"case","ids":["a test","b"]}))?, ["a test","b"]);
+        assert_eq!(args(json!({"type":"filter","filter":"some path"}))?, ["--filter","some path"]);
+        assert!(args(json!({"type":"case","ids":[]})).is_err());
+        assert!(args(json!({"type":"filter","filter":"  "})).is_err());
+        let mut missing = declaration;
+        missing["checks"][0]["command"]["run"]["select"][3].as_object_mut().unwrap().remove("description");
+        assert!(definitions(&missing).is_err());
         Ok(())
     }
 }

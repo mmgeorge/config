@@ -34,6 +34,8 @@ Forge uses a local `process-wrap` patch for cancellation-safe Tokio collection. 
 
 On Windows, each test adapter CLI runs in its own job. When the CLI exits, Forge preserves its exit status, terminates the remaining job members, collects the job, and drains the output pipes. This applies to test discovery and execution. Case counts and protocol completion events describe test progress. The CLI's exit triggers cleanup.
 
+Adapter process output defaults to text. An adapter can declare `json` or `jsonl` when it starts a process whose stdout has that format. The process owner streams that stdout into a format-specific file beside the command log, leaving the combined log and the original stdout and stderr captures unchanged. After collection the supervisor records the file's path and byte length. The timeline uses that reference without scanning the log directory. Older records without it point to the combined log. Nextest opts in for execution, not for discovery or Cargo metadata.
+
 Each running check has a 60-second inactivity deadline, including the interval after the last case reports its result. Nonempty stdout or stderr and adapter progress refresh the deadline. Status queries and empty event-file polls leave it in place. On expiry, Forge stops and collects the command, reports a critical timeout, and retains the results received so far. The absolute execution deadline still applies during sustained output.
 
 Windows shell and Git launchers create their kill-on-close job before spawning and pass it through `PROC_THREAD_ATTRIBUTE_JOB_LIST`. The job handle is not inheritable. This removes their separate suspended-spawn/assignment interval; it does not register the job in the repository journal. Abrupt-launcher-death coverage checks that a child exits after its launcher is forcibly terminated, separately from normal cancellation.
@@ -52,6 +54,13 @@ Diagnostic timeline rows preserve one-based UTF-8 byte columns in file actions. 
 
 ## Explicit selection and execution
 
+The `/checks` ignore toggle routes directly to the check configuration writer
+without acquiring the session execution permit or a source-write reservation.
+Definition edits share a per-workspace configuration lock and validate the
+editor's revision before atomically replacing `.forge.json`. An admitted run
+keeps its existing definition. Agent check tools reload the saved definitions
+on their next request and omit ignored entries.
+
 The agent tool and the plan checks artifact both admit `checks::explicit::Invocation`.
 The editor catalog keeps every saved definition. Agent discovery and
 `ConfigSnapshot` omit definitions with `"ignore": true`, so a request naming
@@ -61,6 +70,10 @@ admission, even when the plan selected the check earlier. The editor saves
 Agent configuration replacements preserve ignored entries.
 
 The validated definition selects a fixed CLI template or the nextest builtin.
+Test command definitions advertise their own filter semantics. The nextest builtin
+lists matching compiled cases before execution, rejects incomplete exact-ID
+selections, and translates a name filter as literal text rather than a raw
+nextest expression.
 The supervisor freezes the working directory and selection under the requesting
 exchange and retains the process owner through cancellation and log collection.
 Each admitted run has its own cancellation handle and repository reservation.

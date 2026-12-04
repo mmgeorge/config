@@ -19,7 +19,7 @@ pub use interface::{
     AdapterContext, BuildAdapter, CheckAdapter, FormatAdapter, LintAdapter, TestAdapter,
     TypeCheckAdapter,
 };
-pub use process::{AdapterProcess, AdapterProcesses, ProcessSpec};
+pub use process::{AdapterProcess, AdapterProcesses, OutputFormat, ProcessSpec};
 pub use result::{AdapterProgress, AdapterResult};
 pub use rust_format::{RustFormatAdapter, RustFormatOptions};
 pub use rust_nextest::{RustNextestAdapter, RustNextestOptions};

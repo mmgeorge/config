@@ -469,17 +469,46 @@ impl HarnessBroker {
             Some(crate::exchange::ExchangeOpening::TaskStarted { start }) => start.title.as_str(),
             _ => admitted_prompt,
         };
-        let (mut interaction, new_interaction, events, mut effects) = self
-            .stage_interaction_for_turn(
+        // A provider can yield while its checks still own the next response.
+        // Join only ordinary user input, never a new task or an explicit continuation.
+        let waiting = if selected.is_none()
+            && matches!(self.input_purpose, crate::input::InputPurpose::User)
+            && let Some(ExchangeAdmission {
+                opening: crate::exchange::ExchangeOpening::User { content },
+                automatic_owner: None,
+                plan_event_id: None,
+                agent_run_id: None,
+                check_owner: None,
+                ..
+            }) = admission
+            && let Some(mut previous) = self.store.latest_exchange(&self.session.id)?
+            && previous.state() == ExchangeState::Complete
+            && previous.disposition() == crate::exchange::HistoryDisposition::Current
+            && !self.check_runner.pending_exchange_checks(&previous)?.is_empty()
+        {
+            previous.continue_check_result(now_ms)?;
+            let (intent, label) = content.exchange_input();
+            previous.append_input(intent, label, now_ms)?;
+            Some(previous)
+        } else {
+            None
+        };
+        let joined = waiting.is_some();
+        let (mut interaction, new_interaction, events, mut effects) = match waiting {
+            Some(exchange) => (exchange, false, Vec::new(), Vec::new()),
+            None => self.stage_interaction_for_turn(
                 admitted_prompt,
                 session_title,
                 admission.is_some() && !automatic_repair,
                 now_ms,
                 selected,
-            )?;
+            )?,
+        };
         // Internal continuations have their own journal record but no new user input identity.
         // Keep the originating input link when they resume the same retained exchange.
-        interaction.input_message_id = input_message_id.or(interaction.input_message_id);
+        if !joined {
+            interaction.input_message_id = input_message_id.or(interaction.input_message_id);
+        }
         interaction.approval_mode = Some(self.session.approval_mode);
         if new_interaction && let Some(admission) = admission {
             interaction.opening = admission.opening.clone();

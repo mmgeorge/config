@@ -537,17 +537,17 @@ fn append_checks(
         let last = last_group && command_index + 1 == checks.command_list.len();
         let branch = if last { "└─" } else { "├─" };
         let (marker, outcome) = match command.state {
-            CheckState::Pending => ("○", "queued"),
-            CheckState::Running => ("⠋", "running"),
-            CheckState::Passed => ("✓", "passed"),
-            CheckState::Failed => ("✗", "failed"),
-            CheckState::Blocked => ("!", "blocked"),
-            CheckState::Interrupted => ("!", "interrupted"),
-            CheckState::Skipped => ("−", "skipped"),
-            CheckState::ConfigurationError => ("✗", "configuration error"),
-            CheckState::ExecutionError => ("✗", "execution error"),
-            CheckState::Stale => ("!", "stale"),
-            CheckState::Stopped => ("!", "stopped"),
+            CheckState::Pending => ("○", " · queued"),
+            CheckState::Running => ("⠋", ""),
+            CheckState::Passed => ("✓", " · passed"),
+            CheckState::Failed => ("✗", " · failed"),
+            CheckState::Blocked => ("!", " · blocked"),
+            CheckState::Interrupted => ("!", " · interrupted"),
+            CheckState::Skipped => ("−", " · skipped"),
+            CheckState::ConfigurationError => ("✗", " · configuration error"),
+            CheckState::ExecutionError => ("✗", " · execution error"),
+            CheckState::Stale => ("!", " · stale"),
+            CheckState::Stopped => ("!", " · stopped"),
         };
         let elapsed = command
             .elapsed_ms(now_ms)
@@ -632,7 +632,7 @@ fn append_checks(
             .map(|detail| format!(" · {detail}"))
             .collect();
         lines.push(format!(
-            "{branch} {marker} {} · {outcome}{elapsed}{details}",
+            "{branch} {marker} {}{elapsed}{outcome}{details}",
             command.title
         ));
     }
@@ -1087,7 +1087,7 @@ mod tests {
                 block.text.wire_rows(),
                 [
                     "Working · 2s · 0/1 checks finished".to_owned(),
-                    format!("└─ ⠋ Formatting · running · 2s{expected}"),
+                    format!("└─ ⠋ Formatting · 2s{expected}"),
                 ]
             );
         }
@@ -1125,9 +1125,9 @@ mod tests {
             (
                 TestEvent::Phase {
                     name: TestPhase::Build,
-                    message: Some("Built forge-diff".into()),
+                    message: Some("forge-diff".into()),
                 },
-                " · Building · Built forge-diff",
+                " · Building · forge-diff",
             ),
             (
                 TestEvent::Plan {
@@ -1135,7 +1135,7 @@ mod tests {
                     widened: None,
                     items: Vec::new(),
                 },
-                " · Building · Built forge-diff",
+                " · Building · forge-diff",
             ),
             (
                 TestEvent::Phase {
@@ -1160,7 +1160,7 @@ mod tests {
                 rendered.block.unwrap().text.wire_rows(),
                 [
                     "Working · 27s · 0/1 checks finished".to_owned(),
-                    format!("└─ ⠋ Run Rust tests · running · 27s{expected}"),
+                    format!("└─ ⠋ Run Rust tests · 27s{expected}"),
                 ]
             );
         }
@@ -1196,16 +1196,16 @@ mod tests {
         let mut events = TestEventSink::new(TestSelection::default(), Path::new("unused-output"))?;
         events.accept(TestEvent::Phase {
             name: TestPhase::Build,
-            message: Some("Built test targets".into()),
+            message: Some("test targets".into()),
         })?;
         run.commands[2].adapter_progress = Some(AdapterProgress::Tests(events.progress()));
         run.commands[3].context = Some(serde_json::from_value(serde_json::json!({
             "purpose":"verify", "definition_id":"lua-host-test", "name":"Lua host tests",
             "area":"tests", "reason":"explicit selection", "matched_files":[],
             "category":"test", "directory":".", "depends_on":[], "resolved":null,
-            "selection":{"kind":"tests", "tests":{"ids":[
+            "selection":{"kind":"explicit", "invocation":{"check":"lua-host-test","operation":"run","select":{"type":"case","ids":[
                 "nvim/lua/forge/tests/integration/views/harness/harness.test.lua::skill_marker_aligns_with_commentary"
-            ], "affected":[]}}
+            ]}}}
         }))?);
         let checks = CheckActivity::from_run(&run).unwrap();
         assert_eq!(checks.total_count, 4);
@@ -1245,9 +1245,9 @@ mod tests {
             &block.text.wire_rows()[..5],
             &[
                 "Working · 18s · 2/4 checks finished",
-                "├─ ✓ format · passed · 1s",
-                "├─ ✗ lint · failed · 2s · unknown field",
-                "├─ ⠋ tests · running · 15s · Building · Built test targets · Running session tests",
+                "├─ ✓ format · 1s · passed",
+                "├─ ✗ lint · 2s · failed · unknown field",
+                "├─ ⠋ tests · 15s · Building · test targets · Running session tests",
                 "└─ ○ Lua host tests · queued",
             ]
         );
@@ -1298,10 +1298,10 @@ mod tests {
         );
         assert_eq!(
             rows.last().copied(),
-            Some("└─ ⠋ Lua host tests · running · 3s · 1/1 tests · 1 failed"),
+            Some("└─ ⠋ Lua host tests · 3s · 1/1 tests · 1 failed"),
         );
         assert!(
-            text.contains("├─ ⠋ tests · running · 15s · Building · Built test targets"),
+            text.contains("├─ ⠋ tests · 15s · Building · test targets"),
             "{rows:#?}"
         );
         let markers = block
@@ -1333,21 +1333,21 @@ mod tests {
         .unwrap();
         assert_eq!(
             block.text.wire_rows().last().copied(),
-            Some("└─ ✗ Lua host tests · failed · 3s · 1/1 tests · 1 failed"),
+            Some("└─ ✗ Lua host tests · 3s · failed · 1/1 tests · 1 failed"),
         );
         let context = run.commands[3].context.as_mut().unwrap();
-        let crate::checks::CheckSelection::Tests { tests } = &mut context.selection else {
-            unreachable!("fixture selects tests")
+        let crate::checks::CheckSelection::Explicit { invocation } = &mut context.selection else {
+            unreachable!("fixture selects an explicit case")
         };
-        tests
-            .ids
-            .push("other.test.lua::another_case".to_owned().try_into()?);
+        let forge_protocol::checks::Selector::Case(forge_protocol::checks::CaseAddress::Ids { ids }) =
+            &mut invocation.select
+        else {
+            unreachable!("fixture selects exact IDs")
+        };
+        ids.push("other.test.lua::another_case".into());
         let checks = CheckActivity::from_run(&run).unwrap();
         assert_eq!(checks.command_list[3].title, "Lua host tests");
-        assert_eq!(
-            checks.command_list[3].selection.as_deref(),
-            Some("2 tests selected")
-        );
+        assert_eq!(checks.command_list[3].selection, None);
         Ok(())
     }
 
@@ -1498,7 +1498,7 @@ mod tests {
             block.text.wire_rows(),
             [
                 "Working · 3s · 0/1 checks finished",
-                "├─ ⠋ format · running · 3s",
+                "├─ ⠋ format · 3s",
                 "└─ Agents · 1 running",
                 "   └─ ⠋ 2s explorer · codex · gpt-6-luna + │ 1/1 tools · 2s",
             ]

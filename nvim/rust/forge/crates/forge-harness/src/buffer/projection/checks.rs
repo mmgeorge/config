@@ -1062,7 +1062,10 @@ impl TimelineRenderer<'_> {
                 check.error.as_deref().unwrap_or("The check did not start."),
             )
         } else {
-            ToolOutputView::file(call_id, check.output.clone(), check.output_bytes)
+            let (path, bytes) = check.structured_log.clone().unwrap_or_else(|| {
+                (check.output.clone(), check.output_bytes)
+            });
+            ToolOutputView::check_log(call_id, path, bytes)
         };
         output.heading(&heading, crate::turn::ToolInstant::wall(self.now_ms));
         output.group = leaf.group.clone();
@@ -1096,7 +1099,11 @@ impl TimelineRenderer<'_> {
         );
         if expanded {
             for chunk in 0..output.inline_prefix_chunks(limit)? {
-                self.push(renderer.tool_body(&call_id, &output, true, chunk)?)?;
+                let block = renderer.tool_body(&call_id, &output, true, chunk)?;
+                for target in &block.metadata.target {
+                    self.action.insert(target.id.clone(), TranscriptAction::Tool { call_id });
+                }
+                self.push(block)?;
             }
             self.push(renderer.tool_hidden(&call_id, &output, true)?)?;
         } else {
@@ -1149,7 +1156,9 @@ impl TimelineRenderer<'_> {
         }
         self.fold(start, &format!("{call_id}:tool"), true, NodeKind::Tool);
         if let Some(node) = &mut self.block[start].metadata.node {
-            node.more = expanded && output.has_unloaded_output();
+            node.more = expanded
+                && (output.has_unloaded_output()
+                    || output.inline_prefix_chunks(limit)? < output.inline_chunks()?);
         }
         self.tool.insert(call_id, output);
         Ok(())
@@ -1660,6 +1669,110 @@ mod tests {
             assert!(text.contains(expected), "{text}");
         }
         assert!(projected.action.values().any(|action| matches!(action, TranscriptAction::File { path, line:1, .. } if path == "src/main.rs")));
+        Ok(())
+    }
+
+    /// Expand one capped log from the same file that activation opens.
+    #[test]
+    fn structured_stdout_renders_lazily_in_one_capped_log() -> Result<()> {
+        use crate::checks::adapter::OutputFormat;
+
+        let scratch = tempfile::tempdir()?;
+        let log = scratch.path().join("command.log");
+        let stdout = "{\"count\":2}\n";
+        let combined = format!("runner stderr\n{stdout}");
+        std::fs::write(&log, &combined)?;
+        let preview_path = OutputFormat::Jsonl.preview_path(&log).unwrap();
+        let run: CheckRun = serde_json::from_value(json!({
+            "id":"run","owner":{"kind":"session","session_id":"session"},"revision":0,
+            "shell":"system","executable":null,"workspace":".","environment_digest":"test",
+            "started_at_ms":1,"completed_at_ms":11,"state":"passed",
+            "progress":crate::plan::execution::SemanticProgress::default(),
+            "workspace_identity":null,"workspace_digest":{},
+            "commands":[{"id":"command","command":"test","state":"passed","started_at_ms":1,"completed_at_ms":11,
+                "exit_code":0,"error":null,"stdout":"unused","stderr":"unused","output":log,"output_bytes":combined.len(),"preview":"",
+                "context":{"purpose":"verify","definition_id":"tests","name":"Tests","area":".","reason":"selected","matched_files":[],"category":"test","directory":".","selection":{"kind":"all"},"resolved":null,"depends_on":[]}}]
+        }))?;
+        let mut entry = TimelineEntry::Checks {
+            id: run.id.clone(),
+            created_at_ms: 1,
+            run: run.into(),
+        };
+        let mut registry = crate::buffer::identity::DisplayRegistry::default();
+        let mut render = |entry: &TimelineEntry, expansion: &HashMap<String, bool>| {
+            project(
+                entry,
+                &WidthProfile::default(),
+                FIXTURE_NOW_MS,
+                false,
+                expansion,
+                &HashMap::new(),
+                &mut registry,
+            )
+        };
+        let legacy = render(&entry, &HashMap::new())?;
+        let (legacy_id, legacy_log) = legacy.tool.iter().next().context("missing legacy log")?;
+        assert_eq!(legacy_log.check_log_path().as_deref(), Some(log.as_path()));
+        let legacy_expanded = render(&entry, &HashMap::from([(format!("{legacy_id}:tool"), true)]))?;
+        let legacy_body = legacy_expanded.entry.block.iter().find(|block| {
+            block.text.wire_rows().iter().any(|row| row.contains("{\"count\":2}"))
+        }).context("missing plain legacy output")?;
+        assert!(legacy_body.metadata.decoration.iter().all(|span| !span.capture.ends_with(".json")));
+        std::fs::write(&preview_path, stdout.repeat(110))?;
+        let TimelineEntry::Checks { run, .. } = &mut entry else { unreachable!() };
+        run.commands[0].structured_log =
+            Some((preview_path.clone(), std::fs::metadata(&preview_path)?.len()));
+        let collapsed = render(&entry, &HashMap::new())?;
+        assert_eq!(collapsed.tool.len(), 1);
+        assert_eq!(
+            collapsed.tool.values().next().unwrap().check_log_path(),
+            Some(preview_path)
+        );
+        let mut expansion = HashMap::new();
+        for id in collapsed.tool.keys() {
+            expansion.insert(format!("{id}:tool"), true);
+        }
+        let expanded = render(&entry, &expansion)?;
+        let text = expanded
+            .entry
+            .block
+            .iter()
+            .flat_map(|block| block.text.wire_rows())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("\"count\": 2"), "{text}");
+        assert!(!text.contains("runner stderr"));
+        assert!(!text.contains("Stdout · JSONL"));
+        assert!(!text.contains("{\"count\":2}"));
+        let body = expanded
+            .entry
+            .block
+            .iter()
+            .find(|block| {
+                block
+                    .metadata
+                    .decoration
+                    .iter()
+                    .any(|span| span.capture == "@number.json")
+            })
+            .context("missing JSON syntax highlighting")?;
+        assert_eq!(body.text.row_count(), 100);
+        assert!(body.metadata.target.iter().any(|target| {
+            matches!(expanded.action.get(&target.id), Some(TranscriptAction::Tool { .. }))
+        }));
+        assert!(
+            expanded
+                .entry
+                .block
+                .iter()
+                .all(|block| { block.metadata.node.as_ref().is_none_or(|node| !node.more) })
+        );
+        assert!(
+            collapsed
+                .tool
+                .values()
+                .all(|tool| tool.preview(true).unwrap().row.is_empty())
+        );
         Ok(())
     }
 

@@ -850,6 +850,7 @@ impl CheckSupervisor {
                 stderr: directory.join(format!("{position}.stderr")),
                 output: directory.join(format!("{position}.output")),
                 output_bytes: 0,
+                structured_log: None,
                 preview: String::new(),
                 result: None,
                 adapter_progress: None,
@@ -1520,6 +1521,7 @@ impl CheckSupervisor {
                 command.stderr = previous.stderr;
                 command.output = previous.output;
                 command.output_bytes = previous.output_bytes;
+                command.structured_log = previous.structured_log;
                 command.preview = previous.preview;
                 command.result = previous.result;
                 command.adapter_progress = previous.adapter_progress;
@@ -2094,6 +2096,7 @@ impl CheckSupervisor {
         check.adapter_progress = progress.borrow().clone().map(AdapterProgress::Tests);
         let result = outcome?;
         check.output = result.log;
+        check.structured_log = processes.structured_log().await?;
         use forge_protocol::checks::ProcessOutcome;
         command.outcome = match &result.outcome {
             Outcome::Exited(exit) => exit.code.map(|code| ProcessOutcome::Exited { code }),
@@ -2477,6 +2480,7 @@ impl CheckSupervisor {
                 run.commands[index].result = Some(AdapterResult::Format(result));
             }
         }
+        run.commands[index].structured_log = processes.structured_log().await?;
         if let Ok(metadata) = tokio::fs::metadata(&run.commands[index].output).await {
             run.commands[index].output_bytes = metadata.len();
         }

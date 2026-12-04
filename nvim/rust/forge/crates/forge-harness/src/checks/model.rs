@@ -66,6 +66,9 @@ pub struct CommandCheck<CommandContext = Option<CheckCommand>> {
     pub stderr: PathBuf,
     pub output: PathBuf,
     pub output_bytes: u64,
+    /// Full structured stdout file and byte length, when the adapter produced one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_log: Option<(PathBuf, u64)>,
     pub preview: String,
     /// Validated structured outcome of the adapter's category contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -442,7 +445,8 @@ impl CheckCommand {
                 Selector::All => "all".into(),
                 Selector::File { path } => format!("file {path}"),
                 Selector::Package { package } => format!("package {package}"),
-                Selector::Case(CaseAddress::Id { id }) => format!("case {id}"),
+                Selector::Case(CaseAddress::Ids { ids }) => format!("case {}", ids.join(", ")),
+                Selector::Filter { filter } => format!("filter {filter}"),
                 Selector::Case(CaseAddress::InFile { path, name }) => {
                     format!("case {name} in {path}")
                 }
@@ -646,6 +650,7 @@ impl<CommandContext> CommandCheck<CommandContext> {
             stderr: self.stderr,
             output: self.output,
             output_bytes: self.output_bytes,
+            structured_log: self.structured_log,
             preview: self.preview,
             result: self.result,
             adapter_progress: self.adapter_progress,

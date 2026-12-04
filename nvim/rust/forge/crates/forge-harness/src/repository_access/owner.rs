@@ -569,6 +569,20 @@ fn lock(file: &File, workspace: &Path, mode: SourceLock) -> Result<(), Repositor
     }
 }
 
+/// Serialize check definition edits without reserving the repository's source.
+pub(crate) fn lock_check_config(workspace: &Path) -> anyhow::Result<File> {
+    let workspace = canonical_workspace(workspace)?;
+    let identity = workspace
+        .to_str()
+        .ok_or(RepositoryAccessError::Unavailable("repository identity is not valid UTF-8"))?;
+    let directory = reservation_directory()?;
+    std::fs::create_dir_all(&directory)?;
+    let key = crate::plan::digest(identity.as_bytes());
+    let file = lock_file(&directory.join(format!("{key}.check-config.lock")))?;
+    lock(&file, &workspace, SourceLock::Exclusive)?;
+    Ok(file)
+}
+
 /// Select a shared per-user namespace independently of disposable session state.
 fn reservation_directory() -> Result<PathBuf, RepositoryAccessError> {
     if let Some(directory) = std::env::var_os("FORGE_REPOSITORY_RESERVATIONS_DIR") {

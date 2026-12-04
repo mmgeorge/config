@@ -33,9 +33,9 @@ fn plan_invocations_keep_scope_and_order() -> Result<()> {
     )?;
     let runner = make_runner(workspace.path(), data.path());
     let requests = serde_json::from_value::<Vec<explicit::Invocation>>(serde_json::json!([
-        {"check":"unit","operation":"run","select":{"type":"case","id":"crate a"}},
+        {"check":"unit","operation":"run","select":{"type":"case","ids":["crate a"]}},
         {"check":"build","operation":"run","select":{"type":"all"}},
-        {"check":"unit","operation":"run","select":{"type":"case","id":"crate b"}}
+        {"check":"unit","operation":"run","select":{"type":"case","ids":["crate b"]}}
     ]))?;
     let snapshot = ConfigSnapshot::load(workspace.path())?;
     let run = runner.prepare_explicit_plan(

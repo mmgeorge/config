@@ -3183,7 +3183,11 @@ async fn route_request(
     }
 
     let (event_sink, mut event_stream) = crate::broker::publication::channel();
-    let (mut broker, _admission) = acquire_request_broker(&controller, method).await?;
+    let broker = if method == RuntimeMethod::SessionCheckIgnoreSet {
+        None
+    } else {
+        Some(acquire_request_broker(&controller, method).await?)
+    };
     let message_sink_for_event = message_sink.clone();
     let routed_session_id = session_id.clone();
     let event_forwarder = tokio::spawn(async move {
@@ -3198,6 +3202,20 @@ async fn route_request(
         Ok::<(), anyhow::Error>(())
     });
     let shutdown = method == RuntimeMethod::HostShutdown;
+    let Some((mut broker, _admission)) = broker else {
+        let result = controller
+            .checks
+            .set_definition_ignore(request.params, &event_sink)
+            .await;
+        drop(event_sink);
+        event_forwarder.await??;
+        let response = match result {
+            Ok(catalog) => Response::success(request.id, catalog)?,
+            Err(error) => Response::failure(request.id, "harness_error", error.to_string()),
+        };
+        message_sink.send_response(response).await?;
+        return Ok(());
+    };
     let mut result = if method == RuntimeMethod::SessionCheckComplete {
         check_completion::drive(&controller, broker, request, event_sink, message_sink).await
     } else {

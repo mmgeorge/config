@@ -101,6 +101,8 @@ async fn check_ignore_updates_disk_and_execution_catalog() -> Result<()> {
     let session_id = opened.result().context("session result missing")?["session"]["id"]
         .as_str()
         .context("session id missing")?;
+    let controller = service.registry().await?.resolve(session_id).await?;
+    let execution = controller.coordinator.execution.clone().try_acquire_owned()?;
     let (sink, mut output) = forge_protocol::outbound::channel();
     let mut revision = crate::plan::digest(&serde_json::to_vec(&expected)?);
     for (request_id, ignore) in [(2, true), (3, false), (4, true)] {
@@ -131,6 +133,7 @@ async fn check_ignore_updates_disk_and_execution_catalog() -> Result<()> {
         let saved: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
         assert_eq!(saved, expected);
     }
+    drop(execution);
     service.shutdown(Duration::from_secs(5)).await?;
     Ok(())
 }

@@ -1309,6 +1309,20 @@ impl SessionPresentation {
             .action(target)
             .or_else(|| open.action.get(target).cloned())
             .context("transcript target is not actionable")?;
+        if let TranscriptAction::Tool { call_id } = &action
+            && let Some(path) = open
+                .sections
+                .nodes
+                .tool
+                .get(call_id)
+                .and_then(super::tool::ToolOutputView::check_log_path)
+        {
+            return Ok(TranscriptAction::File {
+                path: path.to_string_lossy().into_owned(),
+                line: 1,
+                column: None,
+            });
+        }
         if let TranscriptAction::SourceLine { url, prefix } = action {
             let block = open
                 .sections
@@ -3647,19 +3661,19 @@ mod tests {
             [
                 (
                     "Working · 0s · 1/2 checks finished".to_owned(),
-                    "└─ ⠋ ESLint · running · 0s".to_owned()
+                    "└─ ⠋ ESLint · 0s".to_owned()
                 ),
                 (
                     "Working · 1s · 1/2 checks finished".to_owned(),
-                    "└─ ⠋ ESLint · running · 0s".to_owned()
+                    "└─ ⠋ ESLint · 0s".to_owned()
                 ),
                 (
                     "Working · 2s · 1/2 checks finished".to_owned(),
-                    "└─ ⠋ ESLint · running · 1s".to_owned()
+                    "└─ ⠋ ESLint · 1s".to_owned()
                 ),
                 (
                     "Working · 3s · 1/2 checks finished".to_owned(),
-                    "└─ ⠋ ESLint · running · 2s".to_owned()
+                    "└─ ⠋ ESLint · 2s".to_owned()
                 ),
             ]
         );

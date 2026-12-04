@@ -13,6 +13,15 @@ pub(super) struct DiscoveryFilters {
     pub widened: Option<String>,
 }
 
+/// Match a literal substring of a test name rather than interpreting caller text as a filterset.
+pub(super) fn name_substring(value: &str) -> Result<DiscoveryFilters, AdapterError> {
+    Ok(DiscoveryFilters {
+        expressions: chunks([format!("test(~{})", escape(value))])?,
+        complete_inventories: false,
+        widened: None,
+    })
+}
+
 /// Compile opaque item selections only inside the nextest adapter.
 pub(super) fn compile(
     selection: &TestSelection,

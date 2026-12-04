@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use super::{Definition, Invocation, ScopeBinding};
 use crate::checks::{
     adapter::{
-        AdapterContext, AdapterError, ProcessSpec, RunExit, RustNextestAdapter, TestAdapter,
+        AdapterContext, AdapterError, ProcessSpec, RunExit, RustNextestAdapter,
         events::{TestEventSink, TestProgress, TestRunResult},
     },
     invocation::CheckInvocation,
@@ -110,12 +110,15 @@ impl CheckAdapter for NextestAdapter<'_> {
         context: &ExecutionContext<'_>,
         request: &Invocation,
     ) -> Result<ExecutionResult, AdapterError> {
-        let selection = request.select.nextest_selection()?;
+        let selection = match &request.select {
+            super::Selector::Filter { .. } => Default::default(),
+            selector => selector.nextest_selection()?,
+        };
         let mut events =
             TestEventSink::new(selection.clone(), &context.adapter.scratch.join("cases"))?;
         let mut progress = events.progress_subscribe();
         let result = {
-            let run = self.1.run(&context.adapter, &selection, &mut events);
+            let run = self.1.run_selected(&context.adapter, &selection, Some(&request.select), &mut events);
             tokio::pin!(run);
             loop {
                 tokio::select! {

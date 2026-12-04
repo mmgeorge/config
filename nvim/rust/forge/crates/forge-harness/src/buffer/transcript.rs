@@ -92,6 +92,41 @@ impl<'profile> TranscriptRenderer<'profile> {
         } else {
             format!("{call_id}:output:{chunk}")
         };
+        if expanded && output.is_check_log() {
+            let source: Vec<_> = output
+                .inline_chunk(chunk)?
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let rows = if source.is_empty() {
+                vec!["└  no output".into()]
+            } else {
+                source
+                    .iter()
+                    .enumerate()
+                    .map(|(index, text)| {
+                        let prefix = if index == 0 { "└  " } else { "   " };
+                        format!("{prefix}{text}")
+                    })
+                    .collect()
+            };
+            let mut block = self.output_block(BlockId(id), rows)?;
+            let structured_rows = output.structured_rows().min(source.len());
+            if structured_rows > 0 {
+                let mut decorations =
+                    super::tool::json_decorations(&source[..structured_rows], 0, 3);
+                for decoration in &mut decorations {
+                    if decoration.range.start.row == 0 {
+                        decoration.range.start.column += "└".len() - 1;
+                    }
+                    if decoration.range.end.row == 0 {
+                        decoration.range.end.column += "└".len() - 1;
+                    }
+                }
+                block.metadata.decoration.extend(decorations);
+            }
+            return Ok(block);
+        }
         let rows = if expanded {
             let source = output.inline_chunk(chunk)?;
             let mut rows = if chunk == 0 {

@@ -328,6 +328,14 @@ impl CheckSupervisor {
         ) {
             return Ok(Vec::new());
         }
+        self.pending_exchange_checks(exchange)
+    }
+
+    /// Get admitted checks whose complete results have not reached their exchange.
+    pub(crate) fn pending_exchange_checks(
+        &self,
+        exchange: &crate::exchange::Exchange,
+    ) -> anyhow::Result<Vec<String>> {
         Ok(self
             .result_sources(Some(&exchange.id))?
             .into_iter()

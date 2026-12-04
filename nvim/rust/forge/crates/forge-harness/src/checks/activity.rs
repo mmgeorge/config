@@ -74,6 +74,11 @@ impl CheckActivity {
                     },
                     |context| match &context.selection {
                         super::CheckSelection::Tests { .. } => context.name.clone(),
+                        super::CheckSelection::Explicit { invocation }
+                            if matches!(
+                                invocation.select,
+                                super::explicit::Selector::Case(_)
+                            ) => context.name.clone(),
                         _ => context.label(),
                     },
                 ),

@@ -8,7 +8,10 @@ pub(super) fn definition() -> ControlToolDefinition {
     ControlToolDefinition {
         name: NAME,
         description: "Start one saved check with one operation and one selector. Discover supported \
-                combinations with check_definition_list. For example, \
+                combinations with check_definition_list. Before using select:{type:\"filter\",filter:\"...\"}, \
+                consult check_definition_list or check_definition_details for this check's filter description. \
+                What a filter matches varies by check. Never assume it matches names, paths, or regex. \
+                Use select:{type:\"case\",ids:[...]} for one or more exact IDs when advertised. For example, \
                 {check:\"rust-format\",operation:\"check\",select:{type:\"file\",path:\"src/lib.rs\"}}. \
                 Paths are repository-relative. Forge rejects unsupported scopes without widening. \
                 Returns run_id immediately. Harness delivers check_result after collection.",

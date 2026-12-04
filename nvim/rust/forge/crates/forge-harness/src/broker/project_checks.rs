@@ -174,26 +174,17 @@ impl HarnessBroker {
         Ok((result, Vec::new()))
     }
 
-    /// Publish an editor action through the shared check configuration writer.
-    pub(super) async fn edit_check(
+    /// Delete one definition through the shared check configuration writer.
+    pub(super) async fn delete_check(
         &mut self,
-        method: RuntimeMethod,
         params: Value,
     ) -> Result<(Value, Vec<SessionEvent>)> {
-        use crate::checks::UserDefinitionChange;
-        let change = match method {
-            RuntimeMethod::SessionCheckDelete => UserDefinitionChange::Delete,
-            RuntimeMethod::SessionCheckIgnoreSet => UserDefinitionChange::SetIgnore(
-                params["ignore"].as_bool().context("ignore must be a boolean")?,
-            ),
-            _ => anyhow::bail!("unknown check configuration operation"),
-        };
         let result = self
             .check_runner
             .edit_definition(
                 required_text(&params, "check_id")?,
                 required_text(&params, "expected_revision")?,
-                change,
+                crate::checks::UserDefinitionChange::Delete,
                 self.event_sink.as_ref(),
             )
             .await?;

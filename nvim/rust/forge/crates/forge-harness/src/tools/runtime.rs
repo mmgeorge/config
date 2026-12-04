@@ -1363,7 +1363,7 @@ mod test {
             ("plan:overview.md", "# Deferred selection\n"),
             (
                 "plan:checks.md",
-                r#"{"check":"unit","operation":"run","select":{"type":"case","id":"tests unknown_case"}}"#,
+                r#"{"check":"unit","operation":"run","select":{"type":"case","ids":["tests unknown_case"]}}"#,
             ),
             (
                 "plan:tests.md",

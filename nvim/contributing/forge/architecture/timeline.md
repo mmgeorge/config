@@ -32,6 +32,12 @@ This also handles a provider that streams its reply before Harness records
 acceptance of the turn's prompt. A provisional response keeps subsequent
 steering in the same conversation section.
 
+An ordinary user prompt arriving between provider turns also belongs to the
+latest exchange if it still owns an admitted check whose complete result has
+not arrived. Foreground admission records the prompt as steering and starts
+its turn under that exchange rather than opening a second one. A partial
+result does not release ownership. An explicit Stop retires the check receipts.
+
 Provider compaction tied to a native turn appears in that exchange's Thinking
 section, even if the notification arrives after the turn settles.
 
@@ -68,11 +74,19 @@ A managed child never renders inside its parent's activity, because a live child
 
 Skill-read and instruction-read events remain siblings of commentary. `TranscriptRenderer::heading_marker` places their `≡` icon in the shared marker column, so their rows align with commentary while tool groups remain nested beneath their owning commentary. Instruction rows display paths relative to the working directory when possible, home-relative paths with `~` next, and absolute paths otherwise; the file-navigation action retains the full source path. Lua opens absolute source paths directly and resolves workspace-relative source actions against the session workspace. Enter opens the instruction file in a tab, and `,` in that file returns to the timeline path captured when it opened. Their persisted `ExchangeNode::InstructionRead` identity includes the original turn and full path, so files with equal names remain distinct and repeated observations of one path in a turn render once. Wrapped labels use the same event-fold handling as other timeline notices. Disposable state version 64 adds the normalized instruction-read event and timeline node; persistent settings remain outside the version namespace.
 
-Live check headings keep the configured check title separate from explicit test selection. A single selected test appears using only its name; multiple IDs show a selected-test count. The complete IDs remain unchanged in execution and check details. `append_checks` renders one row per selected command and appends the selection, live progress, and the latest failure output to that row, separated by ` · `. A run selects its commands when it starts, so the check tree reaches its height in one step and each row changes its text in place as its command starts, reports progress, and finishes. Detail rows under each command once appeared when it started and disappeared when it passed, and the status split changed height several times within a second of checks starting, scrolling the transcript beside it. A row wider than the window still wraps, so no detail is dropped.
+Live status uses the configured check name for exact-case runs and the same progress formatter as a full suite. It shows build progress first, then the runner's finished/total counts, without listing the requested case IDs. The IDs remain available in check details. `append_checks` renders one row per selected command and appends progress and failure details to that row. The check tree reaches its height when the run starts, and each row updates in place. A row wider than the window still wraps.
 
 File writes in one activity section share a `Changed N files` node that composes reported hunks into an original-to-final diff, without reading the workspace. Expanding a diff node replaces its body with saved diff rows that carry no transcript nesting, so `replace_tree` in `buffer/session/diff_view.rs` places them one level under the heading they belong to, wherever that heading sits. Copilot reports a created file with one added row per newline-separated segment of its content, so `copilot/file_change.rs` drops the empty final row that follows the content's last newline; without that the node counts one line more than the checkpoint comparison does. Failed and interrupted edits keep their diagnostic but never count as changes. Commands, formatters, and generators stay ordinary tools, because their filesystem effects come only from checkpoint comparison.
 
 ## Node state and paging
+
+The Markdown math handler verifies that an injected LaTeX root matches a
+delimited `latex_block` in the Markdown inline tree before reading its text.
+An unmatched root leaves the Markdown unchanged. With render-markdown's
+`log_level = "debug"` or `"trace"`, `MathSpanRejected` records the buffer,
+change tick, root coordinates, and active Markdown regions at most once per
+buffer every ten seconds. The preceding `Update` entry for that buffer names
+the redraw trigger. Neither the rejection nor its diagnostic includes source text.
 
 The host retains Markdown link destinations as transcript actions and projects
 their label ranges separately from surrounding prose. The editor applies the
@@ -128,6 +142,8 @@ A response followed by an internal check-result input remains inside the exchang
 An active check is status, not history. `TimelineStream::update_checks` replaces only the status during a run, and it removes the status atomically when it inserts the final result. Completed results form one Checks root that groups runs by Formatting, Lint, Type checking, Tests, Builds, and Custom. Tests and Builds list executions directly in recorded order; other categories group by source file or target.
 
 Each build run owns its log, parsed diagnostics, quickfix action, and artifacts. Each test run owns its log, runner failure, and case groups. Case groups compress single-child ancestry from adapter metadata without merging different case IDs. The renderer puts failed and incomplete cases first and folds passed and skipped cases by default.
+
+Check logs load on expansion and display at most 100 lines without a paging action. The renderer uses the saved file extension to format and highlight JSON or JSONL within the read budget. Activating the heading or a preview line opens that same file. Check details still expose the separate stderr and combined captures.
 
 The root and category summaries count distinct definition IDs using each definition's latest executed command state, independently of selection paths and case rows. Case totals use the latest reported outcome for each definition-and-case identity. Missing and unfinished cases remain visible in their run but do not replace earlier outcomes in the summary. Runs count every executed command, including prerequisites and failed executions, while pending and skipped commands count as no execution. The supervisor reads an optional generic JSON report from callbacks and never parses runner output itself.
 

@@ -14,6 +14,39 @@ const READ_SIZE: usize = 8192;
 const LINE_LIMIT: usize = 8 * 1024 * 1024;
 const STDERR_LIMIT: usize = 16 * 1024;
 
+/// Display format declared by the adapter for a process's stdout.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum OutputFormat {
+    /// Opaque text with no structured preview.
+    #[default]
+    Text,
+    /// One JSON document for the command.
+    Json,
+    /// One independent JSON value per stdout line.
+    Jsonl,
+}
+
+impl OutputFormat {
+    /// Get the format recorded in a retained log's extension.
+    pub(crate) fn for_path(path: &Path) -> Self {
+        match path.extension().and_then(std::ffi::OsStr::to_str) {
+            Some("json") => Self::Json,
+            Some("jsonl") => Self::Jsonl,
+            _ => Self::Text,
+        }
+    }
+
+    /// Locate the retained stdout dedicated to a structured preview.
+    pub(crate) fn preview_path(self, log: &Path) -> Option<PathBuf> {
+        let extension = match self {
+            Self::Text => return None,
+            Self::Json => "preview.json",
+            Self::Jsonl => "preview.jsonl",
+        };
+        Some(log.with_extension(extension))
+    }
+}
+
 /// Launch child trees with one command's cancellation, absolute deadline, and log.
 pub struct AdapterProcesses {
     pub(in crate::checks) watchdog: crate::checks::watchdog::CheckWatchdog,
@@ -21,6 +54,7 @@ pub struct AdapterProcesses {
     cancelled: watch::Receiver<bool>,
     deadline: Instant,
     log: PathBuf,
+    structured_log: std::sync::OnceLock<PathBuf>,
     owner: Option<std::sync::Arc<dyn forge_shell::process::ProcessOwner>>,
 }
 
@@ -38,6 +72,7 @@ impl AdapterProcesses {
             cancelled,
             deadline,
             log,
+            structured_log: Default::default(),
             owner: None,
         }
     }
@@ -65,8 +100,29 @@ impl AdapterProcesses {
         log.flush().await.map_err(AdapterError::Storage)
     }
 
+    /// Collect the path and length of structured stdout without rereading its contents.
+    pub(in crate::checks) async fn structured_log(&self) -> Result<Option<(PathBuf, u64)>, AdapterError> {
+        let Some(path) = self.structured_log.get() else {
+            return Ok(None);
+        };
+        let bytes = tokio::fs::metadata(path).await.map_err(AdapterError::Storage)?.len();
+        Ok((bytes > 0).then(|| (path.clone(), bytes)))
+    }
+
     /// Start an owned process with concurrent stdin delivery and stdout/stderr drainage.
     pub async fn spawn(&self, spec: ProcessSpec<'_>) -> Result<AdapterProcess, AdapterError> {
+        self.spawn_with_stdout_format(spec, OutputFormat::default())
+            .await
+    }
+
+    /// Start a process and retain its stdout separately for the declared display format.
+    ///
+    /// Use JSON for one document per command. Multiple JSONL processes may contribute records.
+    pub async fn spawn_with_stdout_format(
+        &self,
+        spec: ProcessSpec<'_>,
+        format: OutputFormat,
+    ) -> Result<AdapterProcess, AdapterError> {
         self.active()?;
         let mut log = tokio::fs::OpenOptions::new()
             .create(true)
@@ -86,6 +142,21 @@ impl AdapterProcesses {
             .open(self.log.with_extension("stderr"))
             .await
             .map_err(AdapterError::Storage)?;
+        let mut preview_log = match format.preview_path(&self.log) {
+            Some(path) => {
+                let file = tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .await
+                    .map_err(AdapterError::Storage)?;
+                if self.structured_log.get_or_init(|| path.clone()) != &path {
+                    return Err(AdapterError::Protocol("conflicting stdout formats for a check log".into()));
+                }
+                Some(tokio::io::BufWriter::new(file))
+            }
+            None => None,
+        };
         let mut command = crate::process::command(spec.program, spec.args);
         command
             .current_dir(spec.directory)
@@ -172,6 +243,9 @@ impl AdapterProcesses {
                                 watchdog.update();
                                 stdout_log.write_all(&stdout_buffer[..count]).await.map_err(AdapterError::Storage)?;
                                 if log_stdout { log.write_all(&stdout_buffer[..count]).await.map_err(AdapterError::Storage)?; }
+                                if let Some(preview) = &mut preview_log {
+                                    preview.write_all(&stdout_buffer[..count]).await.map_err(AdapterError::Storage)?;
+                                }
                                 pending = Some(stdout_buffer[..count].to_vec());
                             }
                         }
@@ -190,6 +264,9 @@ impl AdapterProcesses {
                 log.flush().await.map_err(AdapterError::Storage)?;
                 stdout_log.flush().await.map_err(AdapterError::Storage)?;
                 stderr_log.flush().await.map_err(AdapterError::Storage)?;
+                if let Some(preview) = &mut preview_log {
+                    preview.flush().await.map_err(AdapterError::Storage)?;
+                }
                 let status = status.expect("process exit collected before loop finishes");
                 Ok(ProcessOutput {
                     exit: RunExit {
@@ -205,6 +282,9 @@ impl AdapterProcesses {
                 child.start_kill().map_err(AdapterError::Process)?;
                 child.wait().await.map_err(AdapterError::Process)?;
                 let _ = log.flush().await;
+                if let Some(preview) = &mut preview_log {
+                    let _ = preview.flush().await;
+                }
             }
             drop(owner);
             result

@@ -21,14 +21,16 @@ pub enum Selector {
     All,
     File { path: String },
     Package { package: String },
+    /// Runner-specific search. Consult the saved check's filter description before use.
+    Filter { filter: String },
     Case(CaseAddress),
 }
 
-/// Identify a single case by opaque ID or by its exact name within a file.
+/// Select exact cases by their IDs or a single named case within a file.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum CaseAddress {
-    Id { id: String },
+    Ids { ids: Vec<String> },
     InFile { path: String, name: String },
 }
 

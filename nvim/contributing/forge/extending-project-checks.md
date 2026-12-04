@@ -21,6 +21,11 @@ legacy-format errors, replacement without a restart, inspection, refusal of
 unsupported selectors, single-file mutation, and passing and failing exact
 nextest selections. It does not use a running editor or a live provider.
 
+When adding a test filter mapping, describe the runner's matching semantics in
+`description` and bind `{filter}` as one argv element. For example, a Vitest
+path filter and a nextest test-name filter accept the same input shape but
+search different things. Verify a hit and a miss without widening either run.
+
 ## Source map
 
 Host paths are relative to `nvim/rust/forge/crates/forge-harness/src/`.

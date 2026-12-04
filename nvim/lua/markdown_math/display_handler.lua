@@ -19,12 +19,14 @@ local conversion_count = 0
 local pending_input = {}
 local waiting_buffer = {}
 local render_lifetime = {}
+local rejected_at = {}
 
 --- Revokes pending conversion effects when a generated document releases its buffer.
 ---@param buffer integer
 function module.invalidate(buffer)
   render_lifetime[buffer] = (render_lifetime[buffer] or 0) + 1
   waiting_buffer[buffer] = nil
+  rejected_at[buffer] = nil
 end
 
 ---@param buffer integer
@@ -202,13 +204,46 @@ function module.parse(context)
   return builtin
 end
 
+---An injected root can cover unrelated buffer rows. Only its owning Markdown
+---math node authorizes reading those bytes, not the LaTeX tree's bounding box.
+---@param context MarkdownMathHandlerContext
+---@return boolean
+local function verified_span(context)
+  local range = { context.root:range() }
+  local parser = vim.treesitter.get_parser(context.buf, "markdown", { error = false })
+  local inline = parser and parser:children().markdown_inline
+  local node = inline and inline:named_node_for_range(range)
+  while node and node:type() ~= "latex_block" do node = node:parent() end
+  if node and vim.deep_equal(range, { node:range() }) then
+    local first, left, last, right = unpack(range)
+    if right > 0 and (first < last or right - left >= 3) then
+      local opening = vim.api.nvim_buf_get_text(context.buf, first, left, first, left + 1, {})
+      local closing = vim.api.nvim_buf_get_text(context.buf, last, right - 1, last, right, {})
+      if opening[1] == "$" and closing[1] == "$" then return true end
+    end
+  end
+
+  local level = require("render-markdown.state").log_level
+  if level == "debug" or level == "trace" then
+    local now = vim.uv.now()
+    if not rejected_at[context.buf] or now - rejected_at[context.buf] >= 10000 then
+      rejected_at[context.buf] = now
+      require("render-markdown.core.log").add("debug", "MathSpanRejected", {
+        buf = context.buf, changedtick = vim.api.nvim_buf_get_changedtick(context.buf),
+        root = range, markdown_regions = parser and parser:included_regions() or {},
+      })
+    end
+  end
+  return false
+end
+
 --- Renders injected math from the same asynchronous converter as physical display blocks.
 module.latex = {
   ---@param context MarkdownMathHandlerContext
   ---@return render.md.Mark[]
   parse = function(context)
     local request = RequestContext.get(context.buf)
-    if not request or not request.config.latex.enabled then return {} end
+    if not request or not request.config.latex.enabled or not verified_span(context) then return {} end
     local first, _, after, column = context.root:range()
     local enclosing = block_store.get(context.buf, math.max(0, first - 1),
       math.min(vim.api.nvim_buf_line_count(context.buf), after + 2))

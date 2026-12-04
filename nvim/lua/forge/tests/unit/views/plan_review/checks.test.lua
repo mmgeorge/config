@@ -146,8 +146,8 @@ end
 
 T["explicit_selection_removes_only_the_selected_invocation"] = function()
   local picker = require("forge.views.picker")
-  local first = { check = "tests", operation = "run", select = { type = "case", id = "crate first" } }
-  local second = { check = "tests", operation = "run", select = { type = "case", id = "crate second" } }
+  local first = { check = "tests", operation = "run", select = { type = "case", ids = { "crate first" } } }
+  local second = { check = "tests", operation = "run", select = { type = "case", ids = { "crate second" } } }
   local review = {
     win = vim.api.nvim_get_current_win(), plan = { state = "awaiting_review" },
     owner = { document = "explicit-review", checks = {

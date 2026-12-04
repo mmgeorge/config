@@ -830,11 +830,14 @@ impl CheckSupervisor {
         change: UserDefinitionChange,
         sink: Option<&crate::broker::publication::SessionUpdateSink>,
     ) -> Result<Value> {
-        let reservation = super::CheckReservation::acquire(
-            &self.data_root,
-            &self.workspace,
-            super::CheckPurpose::Prepare,
-        )?;
+        let reservation = match change {
+            UserDefinitionChange::SetIgnore(_) => None,
+            UserDefinitionChange::Delete => Some(super::CheckReservation::acquire(
+                &self.data_root,
+                &self.workspace,
+                super::CheckPurpose::Prepare,
+            )?),
+        };
         let result = self
             .publish_definitions(
                 self.session_owner(),
@@ -848,8 +851,33 @@ impl CheckSupervisor {
                 None,
             )
             .await?;
-        reservation.published()?;
+        if let Some(reservation) = reservation {
+            reservation.published()?;
+        }
         Ok(result)
+    }
+
+    /// Apply a check picker toggle without waiting for provider or check execution.
+    pub(crate) async fn set_definition_ignore(
+        &self,
+        params: Value,
+        sink: &crate::broker::publication::SessionUpdateSink,
+    ) -> Result<Value> {
+        let text = |name| {
+            params[name]
+                .as_str()
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_owned)
+                .with_context(|| format!("{name} must be a nonempty string"))
+        };
+        let ignore = params["ignore"].as_bool().context("ignore must be a boolean")?;
+        self.edit_definition(
+            text("check_id")?,
+            text("expected_revision")?,
+            UserDefinitionChange::SetIgnore(ignore),
+            Some(sink),
+        )
+        .await
     }
 
     async fn publish_definitions(
@@ -870,10 +898,16 @@ impl CheckSupervisor {
         );
         crate::storage::writer::HistoryWriter::lease_for(&self.data_root)?
             .validate_timeline_owner(&owner)?;
-        ensure!(
-            self.active()?.is_none(),
-            "check setup cannot change an active run"
-        );
+        if !matches!(
+            &edit,
+            DefinitionEdit::EditOne { change: UserDefinitionChange::SetIgnore(_), .. }
+        ) {
+            ensure!(
+                self.active()?.is_none(),
+                "check setup cannot change an active run"
+            );
+        }
+        let config_lock = crate::repository_access::lock_check_config(&self.workspace)?;
         let original = super::config::read_document(&self.workspace)?;
         let expected_revision = match &edit {
             DefinitionEdit::Replace(request) => &request.expected_revision,
@@ -1031,6 +1065,7 @@ impl CheckSupervisor {
             Some(authority) => authority.commit(publication)?,
             None => publication()?,
         }
+        drop(config_lock);
         let snapshot = ConfigSnapshot::load(&self.workspace)?;
         let mut run = self.prepare(
             snapshot,

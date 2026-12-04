@@ -769,6 +769,7 @@ mod tests {
             stderr: command.stderr,
             output: command.output,
             output_bytes: command.output_bytes,
+            structured_log: command.structured_log,
             preview: command.preview,
             result: command.result,
             adapter_progress: command.adapter_progress,

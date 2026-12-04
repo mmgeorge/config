@@ -76,14 +76,21 @@ def main [] {
     let crate = $workspace | path join nvim rust forge
     mkdir ($crate | path join src)
     "[package]\nname='fixture'\nversion='0.1.0'\nedition='2024'\n" | save ($crate | path join Cargo.toml)
-    '#[test] fn exact() {} #[test] fn neighbor() { panic!("should only run when selected"); }' | save ($crate | path join src lib.rs)
+    '#[test] fn exact() {} #[test] fn exact_two() {} #[test] fn neighbor() { panic!("should only run when selected"); }' | save ($crate | path join src lib.rs)
     let lock = do { cd $crate; ^cargo generate-lockfile --offline } | complete
     assert equal $lock.exit_code 0 $lock.stderr
-    let passed = run_check rust-test run {type: case, id: 'fixture exact'}
+    let passed = run_check rust-test run {type: case, ids: ['fixture exact', 'fixture exact_two']}
     assert equal $passed.state passed ($passed | to json --raw)
     let selected = $passed.commands | where selected == true | first
-    assert equal ($selected.result.cases | get id) ['fixture exact']
-    let failed = run_check rust-test run {type: case, id: 'fixture neighbor'}
+    assert equal ($selected.result.cases | get id | sort) ['fixture exact', 'fixture exact_two']
+    let filtered = run_check rust-test run {type: filter, filter: exact}
+    assert equal $filtered.state passed ($filtered | to json --raw)
+    assert equal (($filtered.commands | where selected == true | first).result.cases | get id | sort) ['fixture exact', 'fixture exact_two']
+    let absent = run_check rust-test run {type: filter, filter: not_found}
+    assert ($absent.state != 'passed')
+    let partial = run_check rust-test run {type: case, ids: ['fixture exact', 'fixture missing']}
+    assert ($partial.state != 'passed')
+    let failed = run_check rust-test run {type: case, ids: ['fixture neighbor']}
     assert equal $failed.state failed
     let failure = $failed.commands | where selected == true | first
     assert equal ($failure.result.cases | get id) ['fixture neighbor']

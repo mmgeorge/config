@@ -9,6 +9,7 @@ use serde::Serialize;
 
 const INLINE_CHUNK_BYTES: usize = 16 * 1024;
 pub(super) const INITIAL_INLINE_BYTES: usize = 64 * 1024;
+const CHECK_LOG_LINES: usize = 100;
 
 #[derive(Debug, Serialize)]
 pub struct ToolOutputPreview<'a> {
@@ -29,6 +30,8 @@ pub struct ToolOutputBatch {
 pub struct ToolOutputView {
     call_id: super::identity::DisplayId,
     file: Option<(PathBuf, u64, u64)>,
+    check_log: bool,
+    structured_rows: usize,
     database: Option<StoredOutput>,
     saved: Arc<String>,
     parsed: OnceLock<std::result::Result<ParsedOutput, String>>,
@@ -177,7 +180,37 @@ impl ToolOutputView {
         source
     }
 
+    /// Create a fixed-size display of a check log without changing its raw capture.
+    pub(super) fn check_log(
+        call_id: super::identity::DisplayId,
+        path: PathBuf,
+        bytes: u64,
+    ) -> Self {
+        let mut source = Self::file(call_id, path, bytes);
+        source.check_log = true;
+        source
+    }
+
+    /// Identify check logs that use a fixed preview instead of paging.
+    pub(super) fn is_check_log(&self) -> bool {
+        self.check_log
+    }
+
+    /// Get the retained file to open for a check log.
+    pub(super) fn check_log_path(&self) -> Option<PathBuf> {
+        let (path, _, _) = self.file.as_ref().filter(|_| self.check_log)?;
+        Some(path.clone())
+    }
+
+    /// Get the number of preview rows eligible for JSON highlighting.
+    pub(super) fn structured_rows(&self) -> usize {
+        self.structured_rows
+    }
+
     pub(super) fn has_unloaded_output(&self) -> bool {
+        if self.check_log {
+            return false;
+        }
         self.database
             .as_ref()
             .is_some_and(|source| source.total.is_none_or(|total| source.loaded < total))
@@ -188,6 +221,9 @@ impl ToolOutputView {
     }
 
     pub(super) fn load_prefix(&mut self, limit: usize) -> Result<()> {
+        if self.check_log {
+            return self.load_check_log();
+        }
         if let Some(mut source) = self.database.clone() {
             let store = crate::storage::HistoryReader::current(&source.root)?;
             let wanted = (limit as u64).saturating_sub(source.loaded);
@@ -242,6 +278,49 @@ impl ToolOutputView {
         };
         self.append(&String::from_utf8_lossy(&bytes[..length]))?;
         self.file = Some((path, total, loaded + length as u64));
+        Ok(())
+    }
+
+    /// Load the first display lines from the same file that activation opens.
+    fn load_check_log(&mut self) -> Result<()> {
+        let Some((path, total, loaded)) = &self.file else {
+            return Ok(());
+        };
+        if total == loaded {
+            return Ok(());
+        }
+        let read = |file: File| -> Result<(String, bool)> {
+            let mut bytes = Vec::new();
+            file.take(INITIAL_INLINE_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            let complete = bytes.len() <= INITIAL_INLINE_BYTES;
+            bytes.truncate(INITIAL_INLINE_BYTES);
+            if !complete
+                && let Err(error) = std::str::from_utf8(&bytes)
+                && error.error_len().is_none()
+            {
+                bytes.truncate(error.valid_up_to());
+            }
+            Ok((String::from_utf8_lossy(&bytes).into_owned(), complete))
+        };
+        let (raw, complete) = read(
+            File::open(path).with_context(|| format!("open check output {}", path.display()))?,
+        )?;
+        let format = crate::checks::adapter::OutputFormat::for_path(path);
+        let (preview, structured) = Self::structured_preview(format, &raw, complete);
+        self.structured_rows = if structured {
+            preview.lines().count().min(CHECK_LOG_LINES)
+        } else {
+            0
+        };
+        self.parsed.take();
+        self.saved = Arc::new(
+            preview
+                .split_inclusive('\n')
+                .take(CHECK_LOG_LINES)
+                .collect(),
+        );
+        self.file = Some((path.clone(), *total, *total));
         Ok(())
     }
 
@@ -328,6 +407,9 @@ impl ToolOutputView {
 
     /// Keeps the parser and saved bytes while adopting newly projected heading ownership.
     pub(super) fn retain(&mut self, replacement: &Self) -> bool {
+        if self.check_log != replacement.check_log {
+            return false;
+        }
         if let (Some(source), Some(next)) = (&self.database, &replacement.database) {
             if source.root != next.root
                 || source.exchange != next.exchange
@@ -361,6 +443,9 @@ impl ToolOutputView {
 
     /// Counts independent inline chunks without walking retained output rows.
     pub(super) fn inline_chunks(&self) -> Result<usize> {
+        if self.check_log {
+            return Ok(1);
+        }
         Ok(self
             .parsed()?
             .inline_bytes()
@@ -383,6 +468,11 @@ impl ToolOutputView {
     /// Borrows at most one byte window with UTF-8 boundaries retained across appends.
     pub(super) fn inline_chunk(&self, index: usize) -> Result<Vec<&str>> {
         let parsed = self.parsed()?;
+        if self.check_log {
+            return Ok(parsed.display[..parsed.inline_bytes()]
+                .split_terminator('\n')
+                .collect());
+        }
         let bytes = parsed.inline_bytes();
         let boundary = |offset: usize| {
             let mut offset = offset.min(bytes);
@@ -401,6 +491,8 @@ impl ToolOutputView {
         Self {
             call_id,
             file: None,
+            check_log: false,
+            structured_rows: 0,
             database: None,
             saved: Arc::new(saved.to_owned()),
             parsed: OnceLock::new(),
@@ -409,6 +501,54 @@ impl ToolOutputView {
             group: String::new(),
             outcome: None,
             heading_state: None,
+        }
+    }
+
+    /// Format only declared JSON and leave invalid complete input visible as text.
+    fn structured_preview(
+        format: crate::checks::adapter::OutputFormat,
+        text: &str,
+        complete: bool,
+    ) -> (std::borrow::Cow<'_, str>, bool) {
+        use crate::checks::adapter::OutputFormat;
+        use std::borrow::Cow;
+
+        let pretty = |value: &str| {
+            let value = serde_json::from_str::<serde_json::Value>(value).ok()?;
+            serde_json::to_string_pretty(&value).ok()
+        };
+        match format {
+            OutputFormat::Text => (Cow::Borrowed(text), false),
+            OutputFormat::Json if complete => pretty(text)
+                .map_or((Cow::Borrowed(text), false), |value| {
+                    (Cow::Owned(value), true)
+                }),
+            OutputFormat::Json => (Cow::Borrowed(text), false),
+            OutputFormat::Jsonl => {
+                // A byte-limited prefix can end in the middle of a record.
+                let end = if complete {
+                    text.len()
+                } else {
+                    text.rfind('\n').map_or(0, |index| index + 1)
+                };
+                let mut display = String::new();
+                let mut structured = false;
+                for line in text[..end].split_inclusive('\n') {
+                    if let Some(record) = pretty(line) {
+                        structured = true;
+                        display.push_str(&record);
+                        if line.ends_with('\n') {
+                            display.push('\n');
+                        }
+                    } else {
+                        display.push_str(line);
+                    }
+                    if display.lines().count() >= CHECK_LOG_LINES {
+                        break;
+                    }
+                }
+                (Cow::Owned(display), structured)
+            }
         }
     }
 
@@ -556,6 +696,64 @@ impl ToolOutputSnapshot {
     }
 }
 
+/// Highlight JSON tokens in the structured portion of a bounded log preview.
+pub(super) fn json_decorations(
+    rows: &[String],
+    start_row: usize,
+    prefix_bytes: usize,
+) -> Vec<forge_buffer::block::Decoration> {
+    use forge_buffer::block::{Decoration, TextPosition, TextRange};
+
+    let source = rows.join("\n");
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&forge_diff::syntax::SyntaxLanguage::Json.grammar())
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(&source, None) else {
+        return Vec::new();
+    };
+    let mut decorations = Vec::new();
+    let mut pending = vec![tree.root_node()];
+    while let Some(node) = pending.pop() {
+        let capture = match node.kind() {
+            "string"
+                if node
+                    .parent()
+                    .and_then(|pair| pair.child_by_field_name("key"))
+                    == Some(node) =>
+            {
+                "@property.json"
+            }
+            "string" => "@string.json",
+            "number" => "@number.json",
+            "true" | "false" => "@boolean.json",
+            "null" => "@constant.builtin.json",
+            "{" | "}" | "[" | "]" => "@punctuation.bracket.json",
+            ":" | "," => "@punctuation.delimiter.json",
+            _ => {
+                pending.extend(node.children(&mut node.walk()));
+                continue;
+            }
+        };
+        let position = |point: tree_sitter::Point| TextPosition {
+            row: start_row + point.row,
+            column: prefix_bytes + point.column,
+        };
+        decorations.push(Decoration {
+            range: TextRange {
+                start: position(node.start_position()),
+                end: position(node.end_position()),
+            },
+            capture: capture.into(),
+            priority: 110,
+        });
+    }
+    decorations
+}
+
 pub struct OwnedToolExport {
     file: Option<File>,
     path: Option<PathBuf>,
@@ -634,6 +832,44 @@ impl Drop for OwnedToolExport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keep text unchanged and format only complete, declared JSON input.
+    #[test]
+    fn structured_stdout_formats_only_declared_complete_values() {
+        use crate::checks::adapter::OutputFormat;
+
+        let json = r#"{"count":2}"#;
+        let pretty = "{\n  \"count\": 2\n}";
+        let structured_preview = |format, text: &str, complete| {
+            let (preview, structured) = ToolOutputView::structured_preview(format, text, complete);
+            (preview.into_owned(), structured)
+        };
+        assert_eq!(
+            structured_preview(OutputFormat::Text, json, true),
+            (json.into(), false)
+        );
+        assert_eq!(
+            structured_preview(OutputFormat::Json, json, true),
+            (pretty.into(), true)
+        );
+        assert_eq!(
+            structured_preview(OutputFormat::Json, json, false),
+            (json.into(), false)
+        );
+        assert_eq!(
+            structured_preview(OutputFormat::Json, "not JSON", true),
+            ("not JSON".into(), false)
+        );
+        let jsonl = format!("{json}\nnot JSON\n{json}");
+        assert_eq!(
+            structured_preview(OutputFormat::Jsonl, &jsonl, false),
+            (format!("{pretty}\nnot JSON\n"), true),
+        );
+        assert_eq!(
+            structured_preview(OutputFormat::Jsonl, &jsonl, true),
+            (format!("{pretty}\nnot JSON\n{pretty}"), true),
+        );
+    }
 
     #[test]
     fn append_preserves_fragmented_ansi_partial_rows_and_trailing_blanks() {

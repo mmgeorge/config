@@ -10,7 +10,7 @@ pub(super) fn definition() -> ControlToolDefinition {
     ControlToolDefinition {
         name: NAME,
         description: "Inspect one named check's argv templates or builtin identity, working directory, \
-                supported operations, and selector fields without launching it.",
+                supported operations, selector fields, and what its filter string matches without launching it.",
         input_schema: strict_object_input_schema(vec![("check", string_schema())], &["check"]),
     }
 }

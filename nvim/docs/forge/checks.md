@@ -7,6 +7,14 @@ Configure `.forge.json` with a `checks` list. Each definition names one
 operation and selector. Forge captures stdout, stderr, and exit status. A
 repository command does not need to implement a Forge event protocol.
 
+Expand `Log` to see up to 100 lines, with no option to load more in the
+timeline. Forge formats and highlights previews from `.json` and `.jsonl`
+files and shows other logs as text. Press `Enter` on `Log` or its preview to
+open the full file. For a structured log, `check_detail` still provides the
+separate stderr and combined captures.
+Older runs with only a combined log remain readable as text. New `rust-test`
+runs save Nextest's stdout as `.jsonl`.
+
 Use `check_definition_list` for supported operations and selectors and
 `check_definition_details({check})` for the working directory and argv template.
 Start one invocation with:
@@ -15,7 +23,10 @@ Start one invocation with:
 {"check":"rust-format","operation":"check","select":{"type":"file","path":"nvim/rust/forge/src/lib.rs"}}
 ```
 
-`all`, `file`, `package`, and `case` are separate selectors. Forge rejects an
+`all`, `file`, `package`, `case`, and `filter` are separate selectors. Before
+using `filter`, look up the check with `check_definition_list` or
+`check_definition_details` and read its `operations.run` filter description.
+One check might match paths while another matches test names. Forge rejects an
 unsupported combination without widening it. Only a declared `fix` operation can
 apply format or lint fixes. There is no change-triggered scheduling, discovery
 tool, or automatic retry. Saved automatic-check and timing preferences are
@@ -44,7 +55,13 @@ Set `"ignore": true` on a check to hide it from the agent's check catalog and
 exclude it from plan selection and execution. Omit `ignore` or set it to `false`
 to make the check available. `/checks` still lists ignored definitions. Press
 `Space` on a row to write the opposite value directly to `.forge.json`, without
-deleting the check or enabling `/checks edit on`.
+deleting the check or enabling `/checks edit on`. You can toggle it while the
+session or a check is active. Already-admitted runs continue unchanged. The
+new setting applies to subsequent agent catalog, lookup, and run requests.
+
+In the status area, elapsed time follows the check name, before the outcome or
+progress details. The spinner marks running checks. During Nextest's build
+phase, the progress detail shows `Building` and the latest built package name.
 
 ```json
 {
@@ -62,19 +79,34 @@ deleting the check or enabling `/checks edit on`.
 `fix`. `lint.fix` is optional too. `test`, `build`, and `custom` use `run`.
 Each declared operation requires `all`. A command-based `format` or `test` also
 requires `file` for each operation. `package` is optional. Only `test` can
-declare `case`, and a test check is usable without it.
+declare `case` or `filter`. Both are optional.
 
 The executable is fixed. Bind a whole argv element to `{path}`, `{package}`,
-`{id}`, or the pair `{path}` and `{name}` for a case identified by file and
+`{ids}`, `{filter}`, or the pair `{path}` and `{name}` for a case identified by file and
 exact name. Forge resolves a file from the workspace before setting the check
 directory. A filename containing spaces remains one argument. To inspect or fix
 several files, send separate calls. Unknown selectors do not select the whole
 project.
 
-The `rust-nextest` builtin supports `run.all`, `run.package`, and `run.case`
-by exact binary-and-case ID. It does not claim file coverage for generated
-tests without source locations. For a CLI-only test check, zero exit indicates
-command success, not proof that any particular case ran.
+`case.ids` is a nonempty array. A command mapping uses `{ids}` where it wants
+one argument per ID, preserving spaces inside each ID. Replace an old `{id}`
+mapping only if the command accepts multiple exact IDs. A filter mapping needs
+a `description` of what it matches and a `{filter}` argument. Forge passes the
+nonblank filter string as one argument. The command must report its own
+no-match failures. A CLI-only check's exit code does not establish case counts.
+
+The `rust-nextest` builtin supports `all`, `package`, exact case IDs, and
+case-sensitive literal substrings of fully qualified Rust test names. Its filter
+does not match source paths or interpret the string as a regex. Missing exact
+IDs or a filter matching no eligible cases fail before tests start.
+
+```json
+{"check":"rust-test","operation":"run","select":{"type":"case","ids":["forge-harness checks::owner::tests::queued_fix_preserves_start_order"]}}
+```
+
+```json
+{"check":"rust-test","operation":"run","select":{"type":"filter","filter":"checks::owner::"}}
+```
 
 ## Edit and inspect
 

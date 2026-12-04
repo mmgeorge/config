@@ -2734,6 +2734,43 @@ mod tests {
     use super::*;
     use crate::session::SessionStore;
 
+    /// Keep a follow-up between provider turns under its still-pending check request.
+    #[test]
+    fn pending_check_owns_the_next_user_prompt() -> Result<()> {
+        let workspace = super::super::test::repository();
+        let data = tempfile::tempdir()?;
+        let mut broker =
+            super::super::test::planning_question_broker(workspace.path(), data.path(), false);
+        broker.checkpoint = None;
+        let original =
+            super::super::test::completed_interaction("original", &broker.session.id, Vec::new());
+        broker.store.save_exchange(&original)?;
+        let receipts = broker.check_runner.root.join("owner-receipts");
+        std::fs::create_dir_all(&receipts)?;
+        let scope = crate::provider::InvocationScope::new(
+            crate::provider::ThreadOwner::root(&broker.session.id),
+            original.id.clone(),
+        );
+        std::fs::write(receipts.join("run.json"), crate::codec::to_vec(&json!({
+            "scope":scope, "call_id":"call", "request":crate::checks::RunRequest::default(),
+            "run_id":"run", "state":"admitted"
+        }))?)?;
+        let (sink, _stream) = publication::channel();
+        let TurnTransaction::Admitting(mut admission) = broker.begin_foreground_dispatch(
+            Request { id: 1, method: "session.prompt.submit".into(), params: json!({"text":"follow up"}) },
+            sink,
+        )? else { unreachable!() };
+        let staged = broker.normalize_foreground_interaction(&mut admission)?;
+        assert_eq!(staged.exchange.id, original.id);
+        assert_eq!(staged.exchange.prompt, original.prompt);
+        assert!(!staged.new_runtime);
+        assert!(staged.exchange.node_list.iter().any(|node| matches!(
+            node, ExchangeNode::ExchangeInput { prompt } if prompt.text == "follow up"
+        )));
+        assert_eq!(staged.exchange.conversation_exchanges().count(), 1);
+        Ok(())
+    }
+
     /// Resume the requesting exchange even after a newer user exchange exists.
     #[test]
     fn check_result_keeps_its_original_exchange_and_typed_input() -> Result<()> {

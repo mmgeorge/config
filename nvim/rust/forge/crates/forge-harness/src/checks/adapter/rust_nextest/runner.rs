@@ -1,6 +1,6 @@
 use super::super::{
     AdapterContext, AdapterError, CheckAdapter, DiscoverMode, DiscoverRequest, Discovery,
-    ProcessSpec, RunExit, TestAdapter, TestSelection,
+    OutputFormat, ProcessSpec, RunExit, TestAdapter, TestSelection,
     events::{TestEvent, TestEventSink, TestPhase},
     process::ProcessOutput,
 };
@@ -428,6 +428,20 @@ impl TestAdapter for RustNextestAdapter {
         selection: &TestSelection,
         events: &mut TestEventSink,
     ) -> Result<RunExit, AdapterError> {
+        self.run_selected(context, selection, None, events).await
+    }
+}
+
+impl RustNextestAdapter {
+    /// Validate explicit selectors against compiled inventory before executing any group.
+    pub(in crate::checks) async fn run_selected(
+        &self,
+        context: &AdapterContext<'_>,
+        selection: &TestSelection,
+        selector: Option<&forge_protocol::checks::Selector>,
+        events: &mut TestEventSink,
+    ) -> Result<RunExit, AdapterError> {
+        use forge_protocol::checks::{CaseAddress, Selector};
         // Publish the exact case set before starting any test execution.
         events.accept(TestEvent::Phase {
             name: TestPhase::Build,
@@ -435,10 +449,24 @@ impl TestAdapter for RustNextestAdapter {
         })?;
         let workspace = self.workspace(context).await?;
         let version = self.installed_version(context).await?;
-        let filter = filter::compile(selection, &workspace, context.workspace)?;
+        let filter = match selector {
+            Some(Selector::Filter { filter }) => filter::name_substring(filter)?,
+            _ => filter::compile(selection, &workspace, context.workspace)?,
+        };
         let ExactPlan { items, groups } = self
             .exact(context, &version, &workspace, &filter, Some(events))
             .await?;
+        if let Some(Selector::Case(CaseAddress::Ids { ids })) = selector {
+            let found: BTreeSet<_> = items.iter().filter(|item| item.case).map(|item| item.id.as_str()).collect();
+            if let Some(missing) = ids.iter().find(|id| !found.contains(id.as_str())) {
+                return Err(AdapterError::Selection(format!("unknown or ineligible nextest case: {missing}")));
+            }
+        }
+        if let Some(Selector::Filter { filter }) = selector
+            && !items.iter().any(|item| item.case)
+        {
+            return Err(AdapterError::Selection(format!("no nextest cases match filter {filter:?}")));
+        }
         events.accept(TestEvent::Plan {
             cases: items
                 .iter()
@@ -475,14 +503,17 @@ impl TestAdapter for RustNextestAdapter {
             let env = [("NEXTEST_EXPERIMENTAL_LIBTEST_JSON".into(), "1".into())];
             let mut process = context
                 .processes
-                .spawn(ProcessSpec {
-                    program: &args[0],
-                    args: &args[1..],
-                    directory: context.directory,
-                    env: &env,
-                    stdin: None,
-                    log_stdout: true,
-                })
+                .spawn_with_stdout_format(
+                    ProcessSpec {
+                        program: &args[0],
+                        args: &args[1..],
+                        directory: context.directory,
+                        env: &env,
+                        stdin: None,
+                        log_stdout: true,
+                    },
+                    OutputFormat::Jsonl,
+                )
                 .await
                 .map_err(|error| launch_error(&args[0], error))?;
             let translated = async {

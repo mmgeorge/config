@@ -6,9 +6,9 @@
       "id": "status",
       "text": [
         "Working · 18s · 2/4 checks finished",
-        "├─ ✓ format · passed · 1s",
-        "├─ ✗ lint · failed · 2s · unknown field",
-        "├─ ⠋ tests · running · 15s · Building · Built test targets · Running session tests",
+        "├─ ✓ format · 1s · passed",
+        "├─ ✗ lint · 2s · failed · unknown field",
+        "├─ ⠋ tests · 15s · Building · test targets · Running session tests",
         "└─ ○ Lua host tests · queued",
         "Reviewing the remaining diagnostics and checking 界界界 for a complete result"
       ],

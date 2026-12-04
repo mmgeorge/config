@@ -75,7 +75,7 @@ pub(super) fn consume(
             .unwrap_or(&target.name);
         events.accept(TestEvent::Phase {
             name: TestPhase::Build,
-            message: Some(format!("Built {package}")),
+            message: Some(package.into()),
         })?;
     }
     Ok(true)
@@ -108,7 +108,7 @@ mod tests {
         assert_eq!(progress.borrow().phase, Some(TestPhase::Build));
         assert_eq!(
             progress.borrow().message.as_deref(),
-            Some("Built forge-diff")
+            Some("forge-diff")
         );
         for line in [
             r#"{"reason":"compiler-artifact","package_id":"registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0","target":{"name":"serde"},"fresh":true}"#,
@@ -118,7 +118,7 @@ mod tests {
             assert!(consume(line, &workspace, Some(&mut events)).unwrap());
             assert_eq!(
                 progress.borrow().message.as_deref(),
-                Some("Built forge-diff")
+                Some("forge-diff")
             );
         }
         assert!(consume(
@@ -129,7 +129,7 @@ mod tests {
         .unwrap());
         assert_eq!(
             progress.borrow().message.as_deref(),
-            Some("Built tree-sitter")
+            Some("tree-sitter")
         );
         assert!(!consume(r#"{"rust-suites":{}}"#, &workspace, None).unwrap());
         assert!(!consume(r#"{"type":"suite","event":"started"}"#, &workspace, None).unwrap());
