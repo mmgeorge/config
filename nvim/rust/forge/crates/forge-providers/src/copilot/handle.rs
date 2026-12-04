@@ -164,14 +164,7 @@ impl CopilotClient {
             Ok(servers)
         }
         .await;
-        result.map_err(|error| {
-            tracing::error!(target: "forge::provider", event_name = "provider.catalog.failed",
-                provider = "copilot", operation = "mcp_list", error = %format_args!("{error:#}"));
-            native_failure(
-                forge_provider_api::error::ProviderOperation::TurnStart,
-                forge_provider_api::error::ProviderFailureKind::Transport,
-            )
-        })
+        result.map_err(mcp_query_failure)
     }
     pub async fn fork(
         &self,
@@ -632,12 +625,13 @@ impl CopilotSession {
                                 .collect(),
                             None,
                         ),
-                        Err(_) => (
+                        Err(error) => (
                             Vec::new(),
-                            forge_provider_api::diagnostic::SanitizedMessage::new(
-                                "MCP tool catalog is unavailable",
-                            )
-                            .ok(),
+                            super::mcp::rpc_error_detail(&error).or_else(|| {
+                                forge_provider_api::SanitizedMessage::mcp_detail(
+                                    &error.kind().to_string(),
+                                )
+                            }),
                         ),
                     }
                 } else {
@@ -658,17 +652,15 @@ impl CopilotSession {
                             "MCP transport is not supported by this provider",
                         )
                         .ok()
-                    } else if status_entry
-                        .and_then(|server| server.error.as_ref())
-                        .is_some()
-                        || startup_error.is_some()
-                    {
-                        forge_provider_api::diagnostic::SanitizedMessage::new(
-                            "MCP server reported a failure",
-                        )
-                        .ok()
                     } else {
-                        None
+                        status_entry
+                            .and_then(|server| server.error.as_deref())
+                            .and_then(forge_provider_api::SanitizedMessage::mcp_detail)
+                            .or_else(|| {
+                                startup_error.and_then(|error| {
+                                    forge_provider_api::SanitizedMessage::mcp_detail(error)
+                                })
+                            })
                     },
                     name: discovered.name,
                     transport: discovered.transport,
@@ -680,12 +672,7 @@ impl CopilotSession {
             Ok(definition_list)
         }
         .await;
-        result.map_err(|error| {
-            transport_failure(
-                forge_provider_api::error::ProviderOperation::TurnStart,
-                error.as_ref(),
-            )
-        })
+        result.map_err(mcp_query_failure)
     }
     pub async fn terminate_terminal(&self, id: &str) -> Result<(), ProviderError> {
         let result: Result<()> = async {
@@ -1344,6 +1331,23 @@ fn declined_compaction_reason(message: &str) -> Option<forge_provider_api::Sanit
         .split_once(" failed with message: ")
         .map_or(message, |(_, reason)| reason);
     forge_provider_api::SanitizedMessage::new(reason.trim()).ok()
+}
+
+fn mcp_query_failure(error: anyhow::Error) -> ProviderError {
+    let cause = transport_failure(
+        forge_provider_api::ProviderOperation::McpList,
+        error.as_ref(),
+    );
+    match error
+        .downcast_ref::<github_copilot_sdk::Error>()
+        .and_then(super::mcp::rpc_error_detail)
+    {
+        Some(explanation) => ProviderError::Explained {
+            cause: Box::new(cause),
+            explanation,
+        },
+        None => cause,
+    }
 }
 
 fn transport_failure(

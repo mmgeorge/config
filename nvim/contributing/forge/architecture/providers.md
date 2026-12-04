@@ -44,6 +44,13 @@ Copilot moves each selected MCP configuration into its native start request.
 The startup task keeps the selected names for post-start verification and
 exclusion while the runtime owns the request data.
 
+MCP catalog adapters keep native display messages separate from structured
+error data. A server connection error fills the row's status detail, and
+a tool-list error fills its tool detail. Harness also retains the diagnostic
+from a failed discovery request on the rows it was querying. Antigravity's
+ACP session notices carry startup errors in the session rather than in a
+per-server catalog.
+
 The provider boundary spans three crates. `forge-provider-api` defines the object-safe `Provider` interface, normalized requests, events, errors, models, and capabilities. `forge-providers` owns native protocol decoding, process runtimes, SDK handles, resource profiles, and session state; its native modules are private behind the registry. `forge-harness::provider::ProviderBridge` prepares host resources and binds normalized callbacks to tools, permissions, task authority, and durable submissions. The API and native implementation crates do not depend on Harness, and the interface has no Harness-associated types.
 
 Providers address conversations only by `ThreadId`. `InvocationScope`, `EventScope`, `TurnAddress`, `SessionRequest`, `ForkTarget`, permission callbacks, and test controls carry the thread, never the Harness session and agent that own it. Harness defines `SessionId` and `ThreadOwner` in `provider/thread_owner.rs` and derives each root thread identity from its owner, keeping the persisted `thread:<session, agent>` form. An adapter mints an observed child's thread with `ThreadId::child`, which keeps the parent's host namespace and adds the child's `AgentId`; `register_observed_turn` rejects a child thread outside the binding's namespace. Harness therefore resolves the owner of any admitted thread through `ThreadOwner::from_thread_id` (exposed on scopes by `ScopeOwner::owner`) without a second table that could disagree with the adapter, and maps owners back to threads for cancellation, permissions, and per-owner event subscriptions. Adapter-private state keyed by owner, such as Copilot's trace correlation label and terminal inventory key, uses the thread identity.

@@ -1,5 +1,6 @@
 use super::request::SdkRequest;
 use anyhow::{Context, Result};
+use forge_provider_api::SanitizedMessage;
 use futures_util::{FutureExt, StreamExt, stream};
 use github_copilot_sdk::rpc::{McpDisableRequest, McpStartServerRequest};
 use github_copilot_sdk::session_events::McpServerStatus;
@@ -24,13 +25,9 @@ pub async fn exclude_unselected<'a>(
             .trace_request("session.mcp.listConfigured")
             .await
             .context("inspect Copilot MCP selection")?;
-        for server in loaded
-            .servers
-            .iter()
-            .filter(|server| {
-                server.enabled && !selected.clone().any(|name| name == server.name.as_str())
-            })
-        {
+        for server in loaded.servers.iter().filter(|server| {
+            server.enabled && !selected.clone().any(|name| name == server.name.as_str())
+        }) {
             session
                 .rpc()
                 .mcp()
@@ -51,9 +48,8 @@ pub async fn exclude_unselected<'a>(
             .await
             .context("verify excluded Copilot MCP servers")?;
         anyhow::ensure!(
-            verified.servers.iter().all(
-                |server| !server.enabled || selected.clone().any(|name| name == server.name.as_str())
-            ),
+            verified.servers.iter().all(|server| !server.enabled
+                || selected.clone().any(|name| name == server.name.as_str())),
             "Copilot retained an unselected enabled MCP server"
         );
         Ok::<_, anyhow::Error>(())
@@ -77,7 +73,7 @@ pub async fn exclude_unselected<'a>(
 pub fn start_selected(
     binding: Arc<super::handle::CopilotSession>,
     launch: Vec<(String, serde_json::Map<String, Value>)>,
-) -> impl std::future::Future<Output = Result<HashMap<String, String>>> + Send + 'static {
+) -> impl std::future::Future<Output = HashMap<String, String>> + Send + 'static {
     let selected = launch
         .iter()
         .map(|(name, _)| name.clone())
@@ -96,8 +92,7 @@ pub fn start_selected(
                     .mcp()
                     .start_server(request)
                     .trace_request("session.mcp.startServer")
-                    .await
-                    .context("Copilot MCP startup failed");
+                    .await;
                 (name, result)
             }
         })
@@ -108,23 +103,37 @@ pub fn start_selected(
     }
     async move {
         settled.extend(startup.collect::<Vec<_>>().await);
-        settle_selected(&binding, &selected, settled).await
+        let mut failure = settled
+            .into_iter()
+            .filter_map(|(name, result)| {
+                let error = result.err()?;
+                let detail = rpc_error_detail(&error)
+                    .map(String::from)
+                    .unwrap_or_else(|| error.kind().to_string());
+                Some((name, detail))
+            })
+            .collect::<HashMap<_, _>>();
+        if let Err(error) = verify_selected(&binding, &selected, &mut failure).await {
+            let detail = error
+                .downcast_ref::<github_copilot_sdk::Error>()
+                .and_then(rpc_error_detail)
+                .map(String::from)
+                .unwrap_or_else(|| error.to_string());
+            for name in selected {
+                failure.entry(name).or_insert_with(|| detail.clone());
+            }
+        }
+        failure
     }
 }
 
-/// Combine startup results with the verified native status of every selected server.
-async fn settle_selected(
+/// Reconcile startup results with the verified native status of every selected server.
+async fn verify_selected(
     binding: &Arc<super::handle::CopilotSession>,
     selected: &[String],
-    settled: Vec<(String, Result<()>)>,
-) -> Result<HashMap<String, String>> {
+    failure: &mut HashMap<String, String>,
+) -> Result<()> {
     let session = &binding.inner;
-    let mut failure = HashMap::new();
-    for (name, result) in settled {
-        if result.is_err() {
-            failure.insert(name, "MCP server startup failed".to_owned());
-        }
-    }
     // Startup can re-enable servers natively; enforce the selected set again before reading status.
     exclude_unselected(binding, selected.iter().map(String::as_str)).await?;
     let verified = super::operation::wait(
@@ -155,9 +164,15 @@ async fn settle_selected(
                         | McpServerStatus::NotConfigured
                 ) =>
             {
-                failure
-                    .entry(name.clone())
-                    .or_insert_with(|| "MCP server reported a failed state".to_owned());
+                failure.entry(name.clone()).or_insert_with(|| {
+                    server
+                        .live
+                        .error
+                        .as_deref()
+                        .and_then(SanitizedMessage::mcp_detail)
+                        .map(String::from)
+                        .unwrap_or_else(|| "MCP server reported a failed state".to_owned())
+                });
             }
             None => {
                 failure
@@ -167,11 +182,24 @@ async fn settle_selected(
             _ => {}
         }
     }
-    Ok(failure)
+    Ok(())
+}
+
+/// Extract the SDK's display message without including the RPC code or response data.
+pub(super) fn rpc_error_detail(error: &github_copilot_sdk::Error) -> Option<SanitizedMessage> {
+    let message = error.message()?;
+    let reason = message
+        .strip_prefix("Request ")
+        .and_then(|request| request.split_once(" failed with message: "))
+        .map_or(message, |(_, reason)| reason);
+    SanitizedMessage::mcp_detail(reason)
 }
 
 /// Create one selected server's startup request with an explicit default tool set.
-fn launch_request(name: String, mut payload: serde_json::Map<String, Value>) -> McpStartServerRequest {
+fn launch_request(
+    name: String,
+    mut payload: serde_json::Map<String, Value>,
+) -> McpStartServerRequest {
     payload.entry("tools").or_insert_with(|| json!(["*"]));
     McpStartServerRequest {
         server_name: name,
@@ -184,15 +212,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mcp_rpc_detail_keeps_the_native_reason() {
+        let error = github_copilot_sdk::Error::with_message(
+            github_copilot_sdk::ErrorKind::Rpc { code: -32603 },
+            "Request session.mcp.startServer failed with message: handshake closed\nprocess exited",
+        );
+        assert_eq!(
+            rpc_error_detail(&error).unwrap().as_str(),
+            "handshake closed process exited"
+        );
+    }
+
+    #[test]
     fn launch_defaults_to_all_tools_and_retains_explicit_tools() {
         let mut config = serde_json::Map::new();
         config.insert("command".into(), "server".into());
         let implicit = launch_request("sample".into(), config.clone());
         assert_eq!(implicit.server_name, "sample");
-        assert_eq!(implicit.config, Some(json!({"command": "server", "tools": ["*"]})));
+        assert_eq!(
+            implicit.config,
+            Some(json!({"command": "server", "tools": ["*"]}))
+        );
 
         config.insert("tools".into(), json!(["search"]));
         let explicit = launch_request("sample".into(), config);
-        assert_eq!(explicit.config, Some(json!({"command": "server", "tools": ["search"]})));
+        assert_eq!(
+            explicit.config,
+            Some(json!({"command": "server", "tools": ["search"]}))
+        );
     }
 }

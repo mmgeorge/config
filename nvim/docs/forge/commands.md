@@ -35,7 +35,9 @@ provider session in the background. The editor remains usable while the provider
 and MCP servers initialize. This sends no prompt and starts no model turn.
 `/mcp` reports connection progress without requiring a first message. The first
 prompt reuses the initialized provider thread. Startup failures appear as session
-errors and remain available through `/mcp`.
+errors and remain available through `/mcp`. When a provider supplies an error
+message for a server or its tool list, `/mcp` shows that message. Providers that
+only report a session notice show the reason in the session instead.
 
 Harness agents can inspect configuration with `harness_config` and recall previous
 work through `harness_session_list`, `harness_session_search`,

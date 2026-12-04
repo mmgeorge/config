@@ -558,6 +558,14 @@ fn decode_result(
             Some(-32700 | -32601 | -32603) => ProviderFailureKind::Protocol,
             _ => ProviderFailureKind::Unknown,
         };
+        if operation == ProviderOperation::McpList
+            && let Some(explanation) = crate::error::mcp_error_detail(error)
+        {
+            return Err(ProviderError::Explained {
+                cause: Box::new(failure(operation, kind)),
+                explanation,
+            });
+        }
         return Err(failure(operation, kind));
     }
     Ok(message["result"].clone())
@@ -585,6 +593,26 @@ mod tests {
     use serde_json::json;
     use tokio::net::TcpListener;
     use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    #[test]
+    fn mcp_discovery_rejection_preserves_the_native_message() {
+        let error = decode_result(
+            &json!({"id": 17, "error": {
+                "code": -32602,
+                "message": "invalid MCP configuration",
+                "data": "private-native-payload"
+            }}),
+            ProviderOperation::McpList,
+            "mcpServerStatus/list",
+        )
+        .unwrap_err();
+        let ProviderError::Explained { cause, explanation } = error else {
+            panic!("discovery rejection must retain the native message");
+        };
+        assert_eq!(explanation.as_str(), "invalid MCP configuration");
+        assert!(matches!(*cause, ProviderError::Failure(failure)
+            if failure.kind() == ProviderFailureKind::Rejected));
+    }
 
     /// Prove a native writer rejection settles preparation without leaving cleanup work.
     #[test]

@@ -494,6 +494,8 @@ pub(crate) struct InitFrame {
 pub(crate) struct InitMcpServer {
     pub name: String,
     pub status: String,
+    #[serde(default)]
+    pub error: Option<Value>,
 }
 
 /// Run status, including the compaction phase of `/compact`.

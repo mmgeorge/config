@@ -5,6 +5,31 @@ use forge_provider_api::catalog::{
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_catalog_preserves_native_diagnostics() {
+        let rows = parse_mcp_catalog(
+            &json!({"data": [{
+                "name": "sample",
+                "error": {"message": "handshake closed", "data": {"private": "payload"}},
+                "toolsError": "tools/list timed out"
+            }]}),
+            &json!({}),
+        );
+        assert_eq!(
+            rows[0].status_detail.as_ref().unwrap().as_str(),
+            "handshake closed"
+        );
+        assert_eq!(
+            rows[0].tool_error.as_ref().unwrap().as_str(),
+            "tools/list timed out"
+        );
+    }
+}
+
 fn sanitized_diagnostic(message: &str) -> forge_provider_api::diagnostic::SanitizedMessage {
     forge_provider_api::diagnostic::SanitizedMessage::new(message)
         .expect("static diagnostic text is nonempty")
@@ -112,14 +137,22 @@ pub fn parse_mcp_catalog(result: &Value, config_result: &Value) -> Vec<McpDefini
                 .unwrap_or(!status_text.contains("disabled"));
             let tool_error = server
                 .get("toolsError")
+                .filter(|error| !error.is_null())
                 .or_else(|| server.get("toolError"))
-                .is_some_and(|error| !error.is_null())
-                .then(|| sanitized_diagnostic("Provider reported an MCP tool discovery error"));
+                .filter(|error| !error.is_null())
+                .map(|error| {
+                    crate::error::mcp_error_detail(error).unwrap_or_else(|| {
+                        sanitized_diagnostic("Provider reported an MCP tool discovery error")
+                    })
+                });
             let error = server
                 .get("error")
-                .is_some_and(|error| !error.is_null())
-                .then(|| sanitized_diagnostic("Provider reported an MCP server error"))
-                .or_else(|| tool_error.clone());
+                .filter(|error| !error.is_null())
+                .map(|error| {
+                    crate::error::mcp_error_detail(error).unwrap_or_else(|| {
+                        sanitized_diagnostic("Provider reported an MCP server error")
+                    })
+                });
             let tool_value = server.get("tools");
             let status = if !enabled || status_text.contains("disabled") {
                 McpStatus::Disabled

@@ -187,7 +187,7 @@ struct RecordedSteering {
 #[derive(Default)]
 pub(crate) struct SessionCatalog {
     pub selected_model: Option<String>,
-    mcp_status: HashMap<String, String>,
+    mcp_status: HashMap<String, (String, Option<SanitizedMessage>)>,
 }
 
 /// Own native observations and callback authority for one binding.
@@ -623,7 +623,12 @@ impl ClaudeSessionState {
 
     /// Close unfinished items, then retain the turn's routing for late collection.
     pub(crate) async fn finish(&self, outcome: turn::TurnOutcome) -> Result<(), ProviderError> {
-        let address = self.active.read().await.as_ref().map(|active| active.address.clone());
+        let address = self
+            .active
+            .read()
+            .await
+            .as_ref()
+            .map(|active| active.address.clone());
         let Some(address) = address else {
             return Ok(());
         };
@@ -914,7 +919,8 @@ impl ClaudeSessionState {
         use forge_provider_api::catalog::McpStatus;
         let catalog = self.catalog.read().await;
         for definition in definitions {
-            definition.status = match catalog.mcp_status.get(&definition.name).map(String::as_str) {
+            let observed = catalog.mcp_status.get(&definition.name);
+            definition.status = match observed.map(|(status, _)| status.as_str()) {
                 Some("connected") => McpStatus::Connected,
                 Some("disabled") => McpStatus::Disabled,
                 Some("needs-auth") => McpStatus::NeedsAuthentication,
@@ -922,6 +928,7 @@ impl ClaudeSessionState {
                 Some("pending") => McpStatus::Loading,
                 _ => McpStatus::Unavailable,
             };
+            definition.status_detail = observed.and_then(|(_, detail)| detail.clone());
         }
     }
 
@@ -1323,7 +1330,13 @@ impl ClaudeSessionState {
                 catalog.mcp_status = init
                     .mcp_servers
                     .into_iter()
-                    .map(|server| (server.name, server.status))
+                    .map(|server| {
+                        let detail = server
+                            .error
+                            .as_ref()
+                            .and_then(crate::error::mcp_error_detail);
+                        (server.name, (server.status, detail))
+                    })
                     .collect();
                 Ok(())
             }
@@ -1450,9 +1463,12 @@ impl ClaudeSessionState {
             }
             return Ok(());
         }
-        let active = self.active.read().await.as_ref().map(|active| {
-            (active.address.clone(), active.interrupting)
-        });
+        let active = self
+            .active
+            .read()
+            .await
+            .as_ref()
+            .map(|active| (active.address.clone(), active.interrupting));
         let Some((address, interrupting)) = active else {
             if result.unsolicited() {
                 return Err(ProviderError::Observation(
@@ -1617,18 +1633,31 @@ impl ClaudeSessionState {
                     && let Some(path) = input.get("file_path").and_then(Value::as_str)
                     && let Some(prompt_id) = input.get("prompt_id").and_then(Value::as_str)
                 {
-                    let authority = self.active.read().await.as_ref().filter(|active| {
-                        !active.revocation.is_cancelled()
-                            && active.commands.iter().any(|command| command == prompt_id)
-                    }).map(|active| (active.address.clone(), active.sink.activity_writer()));
+                    let authority = self
+                        .active
+                        .read()
+                        .await
+                        .as_ref()
+                        .filter(|active| {
+                            !active.revocation.is_cancelled()
+                                && active.commands.iter().any(|command| command == prompt_id)
+                        })
+                        .map(|active| (active.address.clone(), active.sink.activity_writer()));
                     if let Some((address, writer)) = authority {
                         self.observe_native_start(timestamp())
                             .await
                             .map_err(|error| error.to_string())?;
                         let workspace = self.instruction_workspace.read().await.clone();
-                        let read = self.instructions.lock().await.read(&address, path, &workspace);
+                        let read = self
+                            .instructions
+                            .lock()
+                            .await
+                            .read(&address, path, &workspace);
                         if let Some(read) = read {
-                            writer.send_wait(read).await.map_err(|error| error.to_string())?;
+                            writer
+                                .send_wait(read)
+                                .await
+                                .map_err(|error| error.to_string())?;
                         }
                     }
                 }
@@ -1692,8 +1721,7 @@ impl ClaudeSessionState {
             };
             let response = permissions.authorize(&address.scope, request).await;
             let current = self.active.read().await.as_ref().is_some_and(|current| {
-                Arc::ptr_eq(&current.generation, &generation)
-                    && !current.revocation.is_cancelled()
+                Arc::ptr_eq(&current.generation, &generation) && !current.revocation.is_cancelled()
             });
             if !current || !self.is_admitting() {
                 return Some(cancel());
@@ -1796,13 +1824,19 @@ impl ClaudeSessionState {
         }
         let (scope, provider_tools, revocation) = {
             let active = self.active.read().await;
-            let active = active.as_ref().ok_or_else(|| "No Forge turn is active".to_owned())?;
+            let active = active
+                .as_ref()
+                .ok_or_else(|| "No Forge turn is active".to_owned())?;
             let provider_tools = active
                 .provider_tools
                 .as_ref()
                 .cloned()
                 .ok_or_else(|| "The Forge turn no longer accepts tool calls".to_owned())?;
-            (active.address.scope.clone(), provider_tools, active.revocation.clone())
+            (
+                active.address.scope.clone(),
+                provider_tools,
+                active.revocation.clone(),
+            )
         };
         let _callback = self.callback_work.read().await;
         let id = control::ToolCallId::new(
@@ -2372,8 +2406,15 @@ mod tests {
             }] if text == "lan" && text.as_ptr() == source
         ));
 
-        let events =
-            complete_text(&mut decoder, &address, "message", 0, false, "élan 🍃".into()).unwrap();
+        let events = complete_text(
+            &mut decoder,
+            &address,
+            "message",
+            0,
+            false,
+            "élan 🍃".into(),
+        )
+        .unwrap();
         assert!(matches!(
             events.as_slice(),
             [AdapterActivity::Item {

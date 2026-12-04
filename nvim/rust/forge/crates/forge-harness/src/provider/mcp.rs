@@ -64,10 +64,10 @@ impl McpDiscovery {
             self.servers = match result {
                 Ok(observed) => merge_configured(self.configured.clone(), observed),
                 Err(ProviderError::Unsupported(_)) => without_observation(self.configured.clone()),
-                Err(_) => status_without_observation(
+                Err(error) => status_without_observation(
                     self.configured.clone(),
                     McpStatus::Failed,
-                    "MCP discovery failed",
+                    &error.to_string(),
                 ),
             };
             return Ok(self.servers.clone());
@@ -138,10 +138,10 @@ fn status_without_observation(
     status: McpStatus,
     detail: &str,
 ) -> Vec<McpDefinition> {
-    let detail = SanitizedMessage::new(detail).expect("static diagnostic is nonempty");
+    let detail = SanitizedMessage::mcp_detail(detail);
     for row in configured.iter_mut().filter(|row| can_observe(row)) {
         row.status = status;
-        row.status_detail = Some(detail.clone());
+        row.status_detail = detail.clone();
     }
     configured
 }

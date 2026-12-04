@@ -146,19 +146,10 @@ impl McpStartup {
         session
             .mcp_loading
             .store(true, std::sync::atomic::Ordering::Release);
-        let names = launch
-            .iter()
-            .map(|(name, _)| name.clone())
-            .collect::<Vec<_>>();
         let loading = session.clone();
         let startup = super::mcp::start_selected(session, launch);
         let task = tokio::spawn(async move {
-            let settled = startup.await.unwrap_or_else(|_| {
-                names
-                    .into_iter()
-                    .map(|name| (name, "Copilot MCP startup could not be verified".to_owned()))
-                    .collect()
-            });
+            let settled = startup.await;
             *recorded
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = settled;

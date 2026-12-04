@@ -17,6 +17,16 @@ impl SanitizedMessage {
         Ok(Self(value))
     }
 
+    /// Create a single-line diagnostic for an MCP catalog row from display text, not a wire payload.
+    pub fn mcp_detail(text: &str) -> Option<Self> {
+        let line = text
+            .split(|character: char| character.is_whitespace() || character.is_control())
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        Self::new(line).ok()
+    }
+
     /// Get the sanitized display text without parsing it as machine-readable state.
     pub fn as_str(&self) -> &str {
         &self.0

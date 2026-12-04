@@ -158,3 +158,12 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
         None => cause,
     }
 }
+/// Extract MCP display text without including structured error data.
+pub(crate) fn mcp_error_detail(
+    error: &serde_json::Value,
+) -> Option<forge_provider_api::SanitizedMessage> {
+    error
+        .as_str()
+        .or_else(|| error.get("message")?.as_str())
+        .and_then(forge_provider_api::SanitizedMessage::mcp_detail)
+}
