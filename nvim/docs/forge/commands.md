@@ -13,10 +13,11 @@ command or a provider request.
 
 Claude, Copilot, and Codex conversations show `Instruction · <path>` rows beside skill reads. Selecting a row opens its full source path. The first exchange includes confirmed startup instructions; later rows report native loads or successful explicit instruction-file reads. Conditional Copilot rules appear when their bodies load, and repeated reports of the same path within a turn produce one row. Codex's unreported internal reloads and Antigravity instruction tracking are not displayed.
 
-In a Copilot conversation, `/instructions` lists discovered sources. A filled
-circle means the file is eligible to load. An empty circle means your saved
-preference for this worktree excludes it. The picker does not report whether
-a rule has loaded.
+In a Copilot conversation, `/instructions` lists file names under **User** and
+**Workspace**. **Applies to** shows Copilot's file globs, or **Always** when no
+file match is required. Highlight a row to preview its source. A filled circle
+means the file is eligible to load. An empty circle means your saved preference
+for this worktree excludes it. The picker does not report whether a rule has loaded.
 Press Enter to open the selected file or Space to toggle its saved exclusion.
 The change applies on the next Copilot open or resume, without interrupting
 the current session. Other providers report that the command is unsupported.
@@ -57,8 +58,14 @@ row in `/sessions` only previews its saved transcript. Pressing Enter resumes
 the selected chat. `/new` starts a fresh provider session, and `/fork` starts
 the child's session once its history is ready. This sends no prompt and starts
 no model turn.
-`/mcp` reports connection progress without requiring a first message. The first
-prompt reuses the initialized provider thread. Startup failures appear as session
+`/mcp` refreshes each server's last reported status while the picker is open,
+without requiring a first message. Copilot reports connection changes, Codex
+reports startup progress, and Claude answers a native status query on each
+refresh. Antigravity does not report readiness. Enabled rows spin when starting
+or when status is unavailable. The Status column distinguishes those states.
+Expand a connected row with
+Tab to load its tools and any available token count. Other rows keep updating
+while that request runs. The first prompt reuses the initialized provider thread. Startup failures appear as session
 errors and remain available through `/mcp`. When a provider supplies an error
 message for a server or its tool list, `/mcp` shows that message. Providers that
 only report a session notice show the reason in the session instead.

@@ -2248,21 +2248,19 @@ impl MockProvider {
         query: catalog::McpQuery,
     ) -> Result<Vec<catalog::McpDefinition>, ProviderError> {
         operation.dispatch(ProviderOperation::McpList)?;
-        let context = match query {
-            catalog::McpQuery::Configured(context) | catalog::McpQuery::Observed(context) => {
-                context
-            }
-        };
-        let catalog::QueryContext::Binding(binding) = context else {
+        let catalog::QueryContext::Binding(binding) = query.context() else {
             return Ok(Vec::new());
         };
-        let session = self.binding(&binding, ProviderOperation::McpList).await?;
+        let session = self.binding(binding, ProviderOperation::McpList).await?;
         Ok(session
             .selection
             .lock()
             .await
             .mcp
             .iter()
+            .filter(
+                |launch| !matches!(&query, McpQuery::Details { name, .. } if name != &launch.name),
+            )
             .map(|launch| catalog::McpDefinition {
                 resource_id: None,
                 scope: None,

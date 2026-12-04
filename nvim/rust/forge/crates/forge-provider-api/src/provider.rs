@@ -296,9 +296,9 @@ pub trait Provider: Send + Sync + 'static {
         )))
     }
 
-    /// Read configured definitions promptly or observe readiness and tools on the explicit query target.
-    /// Configured mode never starts servers or waits for readiness. Observed mode may inspect an
-    /// existing runtime but cannot reconfigure active bindings. Unsupported modes reject before effects.
+    /// Read definitions, current readiness, or one server's tool details on the explicit target.
+    /// Status reads may await a native status reply but never request tool inventories.
+    /// Discovery cannot open or reconfigure a binding.
     async fn mcp_list(
         &self,
         context: OperationContext,

@@ -1,12 +1,114 @@
 use super::request::SdkRequest;
 use anyhow::{Context, Result};
-use forge_provider_api::SanitizedMessage;
+use forge_provider_api::{SanitizedMessage, catalog::McpStatus};
 use futures_util::{FutureExt, StreamExt, stream};
 use github_copilot_sdk::rpc::{McpDisableRequest, McpStartServerRequest};
 use github_copilot_sdk::session_events::McpServerStatus;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// Keep readiness with the native session that received the event, independent of turn intake.
+#[derive(Default)]
+pub(super) struct StatusMap {
+    rows: HashMap<String, (McpStatus, Option<SanitizedMessage>)>,
+}
+
+impl StatusMap {
+    /// Apply a native update to its server without replacing observations for other servers.
+    pub(super) fn observe(&mut self, kind: &str, data: &Value) {
+        if kind == "session.mcp_servers_loaded" {
+            if let Ok(loaded) = serde_json::from_value::<
+                github_copilot_sdk::session_events::SessionMcpServersLoadedData,
+            >(data.clone())
+            {
+                for server in loaded.servers {
+                    self.rows.insert(
+                        server.name,
+                        (
+                            readiness(&server.status),
+                            server
+                                .error
+                                .as_deref()
+                                .and_then(SanitizedMessage::mcp_detail),
+                        ),
+                    );
+                }
+            }
+            return;
+        }
+        let Some(name) = data.get("serverName").and_then(Value::as_str) else {
+            return;
+        };
+        let (status, error) = match kind {
+            "session.mcp_server_status_changed" => {
+                let Ok(change) = serde_json::from_value::<
+                    github_copilot_sdk::session_events::SessionMcpServerStatusChangedData,
+                >(data.clone()) else {
+                    return;
+                };
+                (
+                    readiness(&change.status),
+                    change
+                        .error
+                        .as_deref()
+                        .and_then(SanitizedMessage::mcp_detail),
+                )
+            }
+            "session.mcp_server_removed" => (McpStatus::Unavailable, None),
+            "session.mcp_server_needs_reconnect" => (
+                McpStatus::Unavailable,
+                SanitizedMessage::mcp_detail("Reconnect required"),
+            ),
+            _ => return,
+        };
+        self.rows.insert(name.to_owned(), (status, error));
+    }
+
+    /// Seed only missing rows so a list reply cannot undo an intervening status event.
+    fn seed(&mut self, name: String, status: McpServerStatus, error: Option<String>) {
+        self.rows.entry(name).or_insert_with(|| {
+            (
+                readiness(&status),
+                error.as_deref().and_then(SanitizedMessage::mcp_detail),
+            )
+        });
+    }
+
+    /// Get the last observed status, distinguishing absent evidence from a pending handshake.
+    pub(super) fn get(&self, name: &str) -> (McpStatus, Option<SanitizedMessage>) {
+        self.rows
+            .get(name)
+            .cloned()
+            .unwrap_or((McpStatus::Unavailable, None))
+    }
+
+    /// Keep a start request's rejection when the runtime did not emit a more specific state.
+    fn start_failed(&mut self, name: &str, detail: &str) {
+        let (status, error) = self.get(name);
+        if !matches!(
+            status,
+            McpStatus::Connected | McpStatus::NeedsAuthentication
+        ) && (status != McpStatus::Failed || error.is_none())
+        {
+            self.rows.insert(
+                name.to_owned(),
+                (McpStatus::Failed, SanitizedMessage::mcp_detail(detail)),
+            );
+        }
+    }
+}
+
+fn readiness(status: &McpServerStatus) -> McpStatus {
+    match status {
+        McpServerStatus::Connected => McpStatus::Connected,
+        McpServerStatus::Failed => McpStatus::Failed,
+        McpServerStatus::NeedsAuth => McpStatus::NeedsAuthentication,
+        McpServerStatus::Pending => McpStatus::Loading,
+        McpServerStatus::Disabled | McpServerStatus::NotConfigured => McpStatus::Disabled,
+        McpServerStatus::Stopped | McpServerStatus::Unknown => McpStatus::Unavailable,
+    }
+}
 
 /// Disable every enabled server outside the selected set before the binding is exposed.
 ///
@@ -16,6 +118,7 @@ pub async fn exclude_unselected<'a>(
     session: &Arc<super::handle::CopilotSession>,
     selected: impl Iterator<Item = &'a str> + Clone,
 ) -> Result<()> {
+    let statuses = &session.events.mcp;
     let session = &session.inner;
     super::operation::wait(async {
         let loaded = session
@@ -52,6 +155,10 @@ pub async fn exclude_unselected<'a>(
                 || selected.clone().any(|name| name == server.name.as_str())),
             "Copilot retained an unselected enabled MCP server"
         );
+        let mut statuses = statuses.lock().expect("MCP status lock poisoned");
+        for server in verified.servers {
+            statuses.seed(server.name, server.live.status, server.live.error);
+        }
         Ok::<_, anyhow::Error>(())
     })
     .await
@@ -73,7 +180,7 @@ pub async fn exclude_unselected<'a>(
 pub fn start_selected(
     binding: Arc<super::handle::CopilotSession>,
     launch: Vec<(String, serde_json::Map<String, Value>)>,
-) -> impl std::future::Future<Output = HashMap<String, String>> + Send + 'static {
+) -> impl std::future::Future<Output = ()> + Send + 'static {
     let selected = launch
         .iter()
         .map(|(name, _)| name.clone())
@@ -83,6 +190,7 @@ pub fn start_selected(
         .map(|(name, payload)| {
             let request = launch_request(name, payload);
             let session = binding.inner.clone();
+            let statuses = binding.events.mcp.clone();
             async move {
                 let name = request.server_name.clone();
                 // The first poll runs inside the open operation, whose deadline must not bound a
@@ -93,26 +201,27 @@ pub fn start_selected(
                     .start_server(request)
                     .trace_request("session.mcp.startServer")
                     .await;
-                (name, result)
+                result.err().map(|error| {
+                    let detail = rpc_error_detail(&error)
+                        .map(String::from)
+                        .unwrap_or_else(|| error.kind().to_string());
+                    statuses
+                        .lock()
+                        .expect("MCP status lock poisoned")
+                        .start_failed(&name, &detail);
+                    (name, detail)
+                })
             }
         })
         .collect::<stream::FuturesUnordered<_>>();
-    let mut settled = Vec::new();
+    let mut failure = HashMap::new();
     while let Some(Some(result)) = startup.next().now_or_never() {
-        settled.push(result);
+        failure.extend(result);
     }
     async move {
-        settled.extend(startup.collect::<Vec<_>>().await);
-        let mut failure = settled
-            .into_iter()
-            .filter_map(|(name, result)| {
-                let error = result.err()?;
-                let detail = rpc_error_detail(&error)
-                    .map(String::from)
-                    .unwrap_or_else(|| error.kind().to_string());
-                Some((name, detail))
-            })
-            .collect::<HashMap<_, _>>();
+        while let Some(result) = startup.next().await {
+            failure.extend(result);
+        }
         if let Err(error) = verify_selected(&binding, &selected, &mut failure).await {
             let detail = error
                 .downcast_ref::<github_copilot_sdk::Error>()
@@ -123,7 +232,10 @@ pub fn start_selected(
                 failure.entry(name).or_insert_with(|| detail.clone());
             }
         }
-        failure
+        let mut statuses = binding.events.mcp.lock().expect("MCP status lock poisoned");
+        for (name, detail) in failure {
+            statuses.start_failed(&name, &detail);
+        }
     }
 }
 
@@ -210,6 +322,28 @@ fn launch_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_status_events_publish_independently_and_win_over_the_seed() {
+        let mut statuses = StatusMap::default();
+        statuses.observe(
+            "session.mcp_servers_loaded",
+            &json!({"servers":[
+                {"name":"a","status":"pending"}, {"name":"b","status":"pending"}
+            ]}),
+        );
+        statuses.observe(
+            "session.mcp_server_status_changed",
+            &json!({"serverName":"a","status":"connected"}),
+        );
+        statuses.seed("a".into(), McpServerStatus::Pending, None);
+        assert_eq!(statuses.get("a"), (McpStatus::Connected, None));
+        assert_eq!(statuses.get("b"), (McpStatus::Loading, None));
+        statuses.start_failed("b", "handshake closed");
+        assert_eq!(statuses.get("b").0, McpStatus::Failed);
+        statuses.observe("session.mcp_server_removed", &json!({"serverName":"a"}));
+        assert_eq!(statuses.get("a").0, McpStatus::Unavailable);
+    }
 
     #[test]
     fn mcp_rpc_detail_keeps_the_native_reason() {

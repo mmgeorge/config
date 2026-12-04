@@ -2242,11 +2242,33 @@ impl CodexProvider {
         &self,
         query: McpQuery,
     ) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
-        let (observed, context) = match query {
-            McpQuery::Configured(context) => (false, context),
-            McpQuery::Observed(context) => (true, context),
+        let (rpc, workspace, session) = self.query_connection(query.context().clone()).await?;
+        if matches!(query, McpQuery::Observed(_))
+            && let Some(session) = &session
+        {
+            let statuses = rpc.mcp_status(session.history_id().as_str()).await;
+            return Ok(session.resources.lock().await.status_rows(&statuses));
+        }
+        let details = if let McpQuery::Details { name, .. } = &query {
+            let Some(session) = &session else {
+                return Err(failure(
+                    ProviderOperation::McpList,
+                    ProviderFailureKind::SessionMissing,
+                ));
+            };
+            Some(
+                session
+                    .resources
+                    .lock()
+                    .await
+                    .mcp_name(name)
+                    .ok_or_else(|| {
+                        failure(ProviderOperation::McpList, ProviderFailureKind::Rejected)
+                    })?,
+            )
+        } else {
+            None
         };
-        let (rpc, workspace, session) = self.query_connection(context).await?;
         let config = rpc
             .request(
                 "config/read",
@@ -2255,14 +2277,14 @@ impl CodexProvider {
             )
             .await?;
         let mut rows = Vec::new();
-        if observed {
+        let mut reconcile = None;
+        if let (Some(native_name), Some(session)) = (details, &session) {
+            let thread = session.history_id();
+            let before = rpc.mcp_status(thread.as_str()).await;
             let mut cursor = None::<String>;
             let mut seen = std::collections::HashSet::new();
             loop {
-                let mut params = json!({"detail":"toolsAndAuthOnly","cursor":cursor});
-                if let Some(session) = &session {
-                    params["threadId"] = json!(session.history_id().as_str());
-                }
+                let params = json!({"detail":"toolsAndAuthOnly","cursor":cursor,"serverName":native_name,"threadId":thread.as_str()});
                 let page = rpc
                     .request("mcpServerStatus/list", params, ProviderOperation::McpList)
                     .await?;
@@ -2285,10 +2307,27 @@ impl CodexProvider {
                 }
                 cursor = Some(next.to_owned());
             }
+            if rows
+                .iter()
+                .any(|row| row["name"] == native_name && row["runtimeStatus"].is_string())
+            {
+                reconcile = Some((thread, before, native_name));
+            }
         }
         let parsed = crate::codex::catalog::parse_mcp_catalog(&json!({"data":rows}), &config);
+        if let Some((thread, before, name)) = reconcile
+            && let Some(row) = parsed.iter().find(|row| row.name == name)
+        {
+            rpc.reconcile_mcp(thread.as_str(), &before, row).await;
+        }
         match session {
-            Some(session) => Ok(session.resources.lock().await.normalize_mcp(parsed)),
+            Some(session) => {
+                let mut rows = session.resources.lock().await.normalize_mcp(parsed);
+                if let McpQuery::Details { name, .. } = query {
+                    rows.retain(|row| row.name == name);
+                }
+                Ok(rows)
+            }
             None => Ok(parsed),
         }
     }

@@ -1,7 +1,9 @@
 use super::request::SdkRequest;
 use anyhow::{Context, Result, ensure};
-use forge_provider_api::catalog::InstructionSource as CatalogSource;
-use github_copilot_sdk::rpc::{InstructionSource, SessionUpdateOptionsParams};
+use forge_provider_api::catalog::{InstructionScope, InstructionSource as CatalogSource};
+use github_copilot_sdk::rpc::{
+    InstructionSource, InstructionSourceLocation, SessionUpdateOptionsParams,
+};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
@@ -94,10 +96,8 @@ pub(super) fn catalog(workspace: &Path, sources: Vec<InstructionSource>) -> Vec<
     let mut rows: Vec<_> = sources
         .into_iter()
         .filter_map(|source| {
-            if source.source_path.is_empty() {
-                return None;
-            }
             let path = Path::new(&source.source_path);
+            let file_name = path.file_name()?.to_string_lossy().into_owned();
             let absolute = if path.is_absolute() {
                 dunce::simplified(path).to_owned()
             } else if path
@@ -109,16 +109,27 @@ pub(super) fn catalog(workspace: &Path, sources: Vec<InstructionSource>) -> Vec<
                 dunce::canonicalize(workspace.join(path)).ok()?
             };
             let absolute = dunce::canonicalize(&absolute).unwrap_or(absolute);
-            let display = absolute.strip_prefix(&workspace).unwrap_or(&absolute);
             Some(CatalogSource {
                 id: source.id,
                 path: absolute.to_string_lossy().into_owned(),
-                display_path: display.to_string_lossy().replace('\\', "/"),
+                file_name,
+                scope: match source.location {
+                    InstructionSourceLocation::User => InstructionScope::User,
+                    InstructionSourceLocation::Repository
+                    | InstructionSourceLocation::WorkingDirectory
+                    | InstructionSourceLocation::Plugin
+                    | InstructionSourceLocation::Unknown => InstructionScope::Workspace,
+                },
+                apply_to: source.apply_to.unwrap_or_default(),
                 excluded: false,
             })
         })
         .collect();
-    rows.sort_by(|left, right| left.display_path.cmp(&right.display_path));
+    rows.sort_by(|left, right| {
+        left.file_name
+            .cmp(&right.file_name)
+            .then(left.path.cmp(&right.path))
+    });
     rows
 }
 
@@ -172,6 +183,38 @@ pub(super) async fn apply_exclusions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keep Copilot's discovery scope and path filters independent of the file's location.
+    #[test]
+    fn instruction_catalog_preserves_scope_and_filters() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let sources = serde_json::from_value(serde_json::json!([
+            {
+                "id": "workspace", "label": "Workspace", "content": "not catalog data",
+                "sourcePath": ".github/shared.instructions.md", "location": "repository",
+                "type": "path-specific", "applyTo": ["**/*.ts", "**/*.tsx"]
+            },
+            {
+                "id": "user", "label": "User", "content": "",
+                "sourcePath": "personal/shared.instructions.md", "location": "user",
+                "type": "home"
+            }
+        ]))?;
+        let rows = catalog(workspace.path(), sources);
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|row| row.file_name == "shared.instructions.md")
+        );
+        let workspace = rows.iter().find(|row| row.id == "workspace").unwrap();
+        let user = rows.iter().find(|row| row.id == "user").unwrap();
+        assert_eq!(workspace.scope, InstructionScope::Workspace);
+        assert_eq!(workspace.apply_to, ["**/*.ts", "**/*.tsx"]);
+        assert_eq!(user.scope, InstructionScope::User);
+        assert!(user.apply_to.is_empty());
+        assert_ne!(workspace.path, user.path);
+        Ok(())
+    }
 
     /// Reject a file as an include root without treating it as an exclusion exception.
     #[tokio::test]

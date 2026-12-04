@@ -61,6 +61,7 @@ enum TurnReceiveState {
 
 /// Own the session reader independently of each temporary foreground subscriber.
 pub(crate) struct SessionIntake {
+    pub(super) mcp: Arc<std::sync::Mutex<super::mcp::StatusMap>>,
     commands: mpsc::UnboundedSender<Command>,
     failure: watch::Receiver<Option<ObservationFailure>>,
     client: ClientGeneration,
@@ -86,6 +87,8 @@ impl SessionIntake {
         let native = client.clone();
         let observation_times = stream.observation_times();
         let observations = observation_times.clone();
+        let mcp = Arc::new(std::sync::Mutex::new(super::mcp::StatusMap::default()));
+        let statuses = mcp.clone();
         let task = tokio::spawn(async move {
             let mut state = IntakeState::Unbound(VecDeque::new());
             let mut retired: Vec<Arc<Mutex<TurnContext>>> = Vec::new();
@@ -141,6 +144,11 @@ impl SessionIntake {
                         },
                         event = stream.recv() => {
                             let event = event.map_err(|error| error.downcast::<ProviderError>().unwrap_or_else(|_| native_failure(ProviderOperation::ThreadClose, ProviderFailureKind::Transport)))?;
+                            if event.agent_id.is_none() && matches!(event.event_type.as_str(),
+                                "session.mcp_servers_loaded" | "session.mcp_server_status_changed" | "session.mcp_server_removed" | "session.mcp_server_needs_reconnect") {
+                                statuses.lock().expect("MCP status lock poisoned").observe(&event.event_type, &event.data);
+                                continue;
+                            }
                             if event.event_type == "session.error" && event.agent_id.is_none()
                                 && let Some(writer) = &binding_writer {
                                 publish_session_error(writer, &mut session_errors, &event).await?;
@@ -218,6 +226,7 @@ impl SessionIntake {
             }
         });
         Self {
+            mcp,
             commands,
             failure,
             client,

@@ -7,10 +7,24 @@ pub struct InstructionSource {
     pub id: String,
     /// Absolute path for opening the source.
     pub path: String,
-    /// Worktree-relative path when available, otherwise the absolute path.
-    pub display_path: String,
+    /// File name as discovered by the provider, before resolving the path.
+    pub file_name: String,
+    /// Source category in the instruction picker.
+    pub scope: InstructionScope,
+    /// Provider-reported file globs. Empty when the source has no path filter.
+    pub apply_to: Vec<String>,
     /// Whether workspace configuration excludes the source on the next open.
     pub excluded: bool,
+}
+
+/// Groups instruction sources by discovery scope, not by exclusion preference.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstructionScope {
+    /// Sources Copilot identifies as user-level.
+    User,
+    /// Other sources discovered for the current workspace.
+    Workspace,
 }
 
 /// Set a single instruction's saved exclusion without reconfiguring the binding.
@@ -178,6 +192,19 @@ pub enum QueryContext {
 pub enum McpQuery {
     /// Read configured definitions without starting or waiting for MCP servers.
     Configured(QueryContext),
-    /// Observe readiness and tools on an existing runtime without changing configuration.
+    /// Read the latest available readiness without fetching tools or context attribution.
     Observed(QueryContext),
+    /// Load tool details for one expanded server without holding up status reads.
+    Details { context: QueryContext, name: String },
+}
+
+impl McpQuery {
+    /// Get the discovery target without mixing workspace observations and live bindings.
+    pub fn context(&self) -> &QueryContext {
+        match self {
+            Self::Configured(context) | Self::Observed(context) | Self::Details { context, .. } => {
+                context
+            }
+        }
+    }
 }

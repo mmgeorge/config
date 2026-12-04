@@ -163,6 +163,7 @@ pub(crate) enum OutboundControl {
         server_name: String,
         message: Value,
     },
+    McpStatus {},
     GetContextUsage {},
 }
 
@@ -177,9 +178,37 @@ impl OutboundControl {
             Self::SetModel { .. } => "set_model",
             Self::ApplyFlagSettings { .. } => "apply_flag_settings",
             Self::McpMessage { .. } => "mcp_message",
+            Self::McpStatus {} => "mcp_status",
             Self::GetContextUsage {} => "get_context_usage",
         }
     }
+}
+
+/// Decode only displayable fields from the native status response, never server configuration.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct McpStatusResponse {
+    pub mcp_servers: Vec<McpServerObservation>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct McpServerObservation {
+    pub name: String,
+    pub status: McpConnectionStatus,
+    pub error: Option<Value>,
+    pub tools: Option<Vec<forge_provider_api::catalog::McpToolDefinition>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum McpConnectionStatus {
+    Connected,
+    Failed,
+    NeedsAuth,
+    Pending,
+    Disabled,
+    #[serde(other)]
+    Unknown,
 }
 
 /// Decode the CLI's application-level result inside a successful control response.

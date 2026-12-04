@@ -1141,7 +1141,6 @@ impl HarnessService {
                     controller.coordinator.submissions.changed.notify_one();
                     controller.stop_inherited_model_resolution();
                     controller.plan_review.close_all()?;
-                    *controller.mcp_discovery.lock().await = Default::default();
                     controller.exchange_owner.close().await;
                 }
                 for controller in &controllers {
@@ -1524,7 +1523,6 @@ struct SessionController {
     provider_lane: Arc<tokio::sync::RwLock<()>>,
     catalog_request: Arc<RwLock<crate::provider::ProviderCatalogRequest>>,
     mcp_revision: Arc<AtomicU64>,
-    mcp_discovery: Mutex<(u64, crate::provider::mcp::McpDiscovery)>,
     permission: Arc<crate::provider::approval::PermissionCoordinator>,
 }
 
@@ -1679,7 +1677,6 @@ impl SessionController {
             provider_lane: Arc::new(tokio::sync::RwLock::new(())),
             catalog_request: Arc::new(RwLock::new(catalog_request)),
             mcp_revision: Arc::new(AtomicU64::new(0)),
-            mcp_discovery: Mutex::new((0, crate::provider::mcp::McpDiscovery::default())),
             permission: broker.permission_coordinator(),
             broker: Arc::new(Mutex::new(broker)),
             exchange_owner,
@@ -3799,21 +3796,21 @@ async fn route_control_request(
             {
                 anyhow::bail!(error);
             }
-            let revision = controller.mcp_revision.load(Ordering::Acquire);
-            let mut discovery = controller.mcp_discovery.lock().await;
-            if discovery.0 != revision {
-                *discovery = (revision, Default::default());
+            #[derive(serde::Deserialize)]
+            struct McpListParams {
+                details: Option<String>,
             }
+            let params: McpListParams =
+                serde_json::from_value(std::mem::take(&mut request.params))?;
             let provider = controller.provider_handle();
             let (context, configured) = provider.configured_resources(&catalog_request).await?;
-            let server_list = discovery
-                .1
-                .snapshot(
-                    provider.clone(),
-                    context,
-                    configured.map(|resources| resources.mcp.clone()),
-                )
-                .await?;
+            let server_list = crate::provider::mcp::snapshot(
+                &provider,
+                context,
+                configured.map(|resources| resources.mcp.clone()),
+                params.details,
+            )
+            .await?;
             Some(Response::success(request.id, server_list)?)
         }
         _ => None,

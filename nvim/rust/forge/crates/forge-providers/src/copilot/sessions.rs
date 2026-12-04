@@ -111,26 +111,22 @@ struct SessionBinding<P> {
     repair: Option<HistoryRepair>,
     tool_schema: Vec<Value>,
     compaction: Option<CompactionMonitor>,
-    mcp_startup: McpStartup,
+    _mcp_startup: McpStartup,
     _profile: Option<Arc<P>>,
 }
 
 /// Own selected MCP server startup after the binding opens.
 ///
 /// Native startup waits on each server's handshake, so it runs outside the open deadline and is
-/// aborted with the binding. Failures become visible to catalog inspection once startup settles.
+/// aborted with the binding. Each server publishes failures to the session's status map.
 struct McpStartup {
-    failure: Arc<std::sync::Mutex<HashMap<String, String>>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl McpStartup {
     /// Represent a binding that selected no MCP servers.
     fn idle() -> Self {
-        Self {
-            failure: Arc::default(),
-            task: None,
-        }
+        Self { task: None }
     }
 
     /// Start the selected servers in the background and record their settled failures.
@@ -141,34 +137,18 @@ impl McpStartup {
         if launch.is_empty() {
             return Self::idle();
         }
-        let failure = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let recorded = failure.clone();
         session
             .mcp_loading
             .store(true, std::sync::atomic::Ordering::Release);
         let loading = session.clone();
         let startup = super::mcp::start_selected(session, launch);
         let task = tokio::spawn(async move {
-            let settled = startup.await;
-            *recorded
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = settled;
+            startup.await;
             loading
                 .mcp_loading
                 .store(false, std::sync::atomic::Ordering::Release);
         });
-        Self {
-            failure,
-            task: Some(task),
-        }
-    }
-
-    /// Copy the failures recorded so far; servers still starting report native live status.
-    fn failures(&self) -> HashMap<String, String> {
-        self.failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        Self { task: Some(task) }
     }
 }
 
@@ -417,7 +397,7 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
             repair,
             tool_schema,
             compaction,
-            mcp_startup: McpStartup::spawn(session.clone(), prepared.mcp.unwrap_or_default()),
+            _mcp_startup: McpStartup::spawn(session.clone(), prepared.mcp.unwrap_or_default()),
             _profile: profile,
         });
         self.provisional
@@ -469,17 +449,6 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
             .await
             .as_ref()
             .and_then(|binding| binding.repair.clone())
-    }
-
-    /// Get startup failures without exposing mutable native session state.
-    pub async fn mcp_failures(&self, key: &ThreadId) -> HashMap<String, String> {
-        self.slot(key)
-            .await
-            .lock()
-            .await
-            .as_ref()
-            .map(|binding| binding.mcp_startup.failures())
-            .unwrap_or_default()
     }
 
     /// Get the control lane shared by native prompt and cancellation operations.

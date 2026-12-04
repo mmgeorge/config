@@ -13,11 +13,13 @@ local instructions_generation = 0
 ---@class ForgeInstructionSource
 ---@field id string
 ---@field path string
----@field display_path string
+---@field file_name string
+---@field scope "user"|"workspace"
+---@field apply_to string[]
 ---@field excluded boolean
 
 ---@class ForgeInstructionPickerOptions
----@field host? {window_list: integer[], control_win: integer}
+---@field host? {window_list: integer[], control_win: integer, transcript_win: integer?}
 ---@field session_id string
 ---@field is_current fun(): boolean
 ---@field open_source fun(path: string)
@@ -51,11 +53,17 @@ local function token_label(value, estimated)
 end
 
 ---@param definition table
+---@return boolean
+local function mcp_status_spins(definition)
+  return definition.status == "loading" or (definition.enabled == true and definition.status == "unavailable")
+end
+
+---@param definition table
 ---@param loading_name string?
 ---@param animation_elapsed_ms integer
 ---@return string
 local function mcp_icon(definition, loading_name, animation_elapsed_ms)
-  if definition.name == loading_name or definition.status == "loading" then
+  if definition.name == loading_name or mcp_status_spins(definition) then
     return spinner.circle_frame_at(animation_elapsed_ms)
   end
   if not definition.enabled or definition.status == "disabled" then return "○" end
@@ -84,14 +92,17 @@ local function mcp_status_label(definition)
 end
 
 ---@param definition table
+---@param pending boolean
 ---@return string[]
-local function mcp_detail_lines(definition)
+local function mcp_detail_lines(definition, pending)
   local result = source_details(definition.source_path)
   if type(definition.status_detail) == "string" and definition.status_detail ~= "" then
     result[#result + 1] = "└ Status: " .. mcp_status_label(definition)
   end
   local tool_name_list = vim.tbl_map(function(tool) return tool.name end, definition.tools or {})
-  if #tool_name_list > 0 then
+  if pending then
+    result[#result + 1] = "└ Loading tools..."
+  elseif #tool_name_list > 0 then
     result[#result + 1] = "└ Tools: " .. table.concat(tool_name_list, ", ")
   elseif definition.tool_error then
     result[#result + 1] = "└ Tools unavailable: " .. definition.tool_error
@@ -136,20 +147,76 @@ function M.open_instructions(options)
   ---@type ForgeInstructionSource[]
   local sources = {}
   local pending, saved = true, false
+  local host_win = options.host and (options.host.transcript_win or options.host.window_list[1])
+    or vim.api.nvim_get_current_win()
+  local preview_win, preview_path
+  local preview_height = 1
+  local preview_revision = 0
 
   local function is_current()
     return picker.is_open(owner) and options.is_current()
   end
 
+  local function hide_preview()
+    if preview_win and vim.api.nvim_win_is_valid(preview_win) then vim.api.nvim_win_close(preview_win, true) end
+    preview_win = nil
+  end
+
+  local function preview_config()
+    return {
+      relative = "win", win = host_win, row = 0, col = 0,
+      width = vim.api.nvim_win_get_width(host_win),
+      height = math.min(preview_height, vim.api.nvim_win_get_height(host_win)),
+      style = "minimal", focusable = false, mouse = false, zindex = 60,
+    }
+  end
+
+  ---@param context ForgePickerSelectionContext
+  local function preview(context)
+    if not is_current() or not vim.api.nvim_win_is_valid(host_win) then return end
+    preview_height = context.preview_height
+    local path = context.option and context.option.value.path
+    if path == preview_path then
+      if preview_win and vim.api.nvim_win_is_valid(preview_win) then
+        vim.api.nvim_win_set_config(preview_win, preview_config())
+      end
+      return
+    end
+    preview_path = path
+    preview_revision = preview_revision + 1
+    local revision = preview_revision
+    hide_preview()
+    if not path then return end
+    local source = require("forge.lsp.source")
+    source.read(path, function(contents, failure)
+      if not is_current() or revision ~= preview_revision or not vim.api.nvim_win_is_valid(host_win) then return end
+      local buffer = vim.api.nvim_create_buf(false, true)
+      vim.bo[buffer].bufhidden = "wipe"
+      local lines = contents and source.rows(contents) or { "Cannot preview instruction: " .. (failure or path) }
+      vim.api.nvim_buf_set_lines(buffer, 0, -1, false, lines)
+      vim.bo[buffer].modifiable = false
+      preview_win = vim.api.nvim_open_win(buffer, false, preview_config())
+      vim.wo[preview_win].wrap = true
+      vim.wo[preview_win].linebreak = true
+    end)
+  end
+
   local refresh
   local function spec()
     local option_list = {}
-    for _, source in ipairs(sources) do
-      option_list[#option_list + 1] = {
-        id = source.id,
-        label = (source.excluded and "○  " or "●  ") .. source.display_path,
-        value = source,
-      }
+    for _, section in ipairs({ "User", "Workspace" }) do
+      for _, source in ipairs(sources) do
+        if (source.scope == "user") == (section == "User") then
+          local file = (source.excluded and "○  " or "●  ") .. source.file_name
+          option_list[#option_list + 1] = {
+            id = source.id,
+            section = section,
+            label = file,
+            columns = { file, #source.apply_to == 0 and "Always" or table.concat(source.apply_to, ", ") },
+            value = source,
+          }
+        end
+      end
     end
     return {
       owner = owner,
@@ -158,6 +225,9 @@ function M.open_instructions(options)
         id = "provider-instructions",
         title = "Instructions",
         subtitle = saved and "Changes apply when Copilot opens or resumes" or nil,
+        column_headers = { "File", "Applies to" },
+        flexible_column = 2,
+        wrap_column = 2,
         option_list = option_list,
         empty_text = pending and "Loading instructions..." or "Copilot reported no instruction sources.",
       } },
@@ -187,6 +257,8 @@ function M.open_instructions(options)
           end)
         end,
       } },
+      on_change = preview,
+      on_close = hide_preview,
       on_confirm = function(result)
         local source = result.option and result.option.value
         if not source or not is_current() then return false end
@@ -353,6 +425,7 @@ function M.open_mcp(options)
     end
     local current_mcp_list = mcp_list or {}
     local expanded_by_id = {}
+    local details_by_id = {}
     local loading_name = nil
     local animation_elapsed_ms = 0
     local animation_timer = nil
@@ -364,8 +437,25 @@ function M.open_mcp(options)
     local build_spec
     local start_animation
 
-    local function provider_is_loading()
-      return vim.iter(current_mcp_list):any(function(definition) return definition.status == "loading" end)
+    local function load_details(definition)
+      local id = definition.resource_id or definition.name
+      if definition.status ~= "connected" or not expanded_by_id[id] or details_by_id[id] then return end
+      local detail = { pending = true }
+      details_by_id[id] = detail
+      provider_catalog.mcp_details(definition.name, function(rows, failure)
+        if details_by_id[id] ~= detail or closed or not picker.is_open(owner)
+          or (options.is_current and not options.is_current()) then return end
+        detail.pending = false
+        for _, row in ipairs(rows or {}) do
+          if (row.resource_id or row.name) == id then
+            detail.tools, detail.tool_error = row.tools, row.tool_error
+            detail.token_count, detail.token_estimated = row.token_count, row.token_estimated
+            break
+          end
+        end
+        detail.tool_error = failure or detail.tool_error
+        picker.update(build_spec())
+      end)
     end
 
     local function stop_animation()
@@ -383,15 +473,23 @@ function M.open_mcp(options)
       refreshing = true
       provider_catalog.mcp(true, function(refreshed, refresh_error)
         refreshing = false
-        if closed or not picker.is_open(owner) then return end
+        if closed or not picker.is_open(owner) or (options.is_current and not options.is_current()) then return end
         if next(pending_by_id) then return end
-        stop_animation()
         if refresh_error then
           notifications.error(refresh_error, "Harness MCP")
           if picker.is_open(owner) then picker.update(build_spec()) end
           return
         end
+        stop_animation()
         current_mcp_list = refreshed or {}
+        local connected = {}
+        for _, row in ipairs(current_mcp_list) do
+          if row.status == "connected" then connected[row.resource_id or row.name] = true end
+        end
+        for id in pairs(details_by_id) do
+          if not connected[id] then details_by_id[id] = nil end
+        end
+        for _, row in ipairs(current_mcp_list) do load_details(row) end
         start_animation(nil)
         if picker.is_open(owner) then picker.update(build_spec()) end
       end)
@@ -408,7 +506,7 @@ function M.open_mcp(options)
           return
         end
         animation_elapsed_ms = animation_elapsed_ms + spinner.circle_frame_interval_ms
-        if loading_name or provider_is_loading() then picker.update(build_spec()) end
+        if loading_name or vim.iter(current_mcp_list):any(mcp_status_spins) then picker.update(build_spec()) end
         refresh_ticks = refresh_ticks + 1
         if refresh_ticks >= 17 and not next(pending_by_id) and not refreshing then
           refresh_ticks = 0
@@ -420,23 +518,31 @@ function M.open_mcp(options)
     build_spec = function()
       local option_list = {}
       for _, definition in ipairs(current_mcp_list) do
+        local id = definition.resource_id or definition.name
+        local details = details_by_id[id]
+        local tokens = token_label(
+          details and details.token_count or definition.token_count,
+          details and details.token_estimated or definition.token_estimated
+        )
         option_list[#option_list + 1] = {
           id = definition.resource_id or definition.name,
           value = definition,
           label = mcp_icon(definition, loading_name, animation_elapsed_ms) .. " " .. definition.name,
           detail = table.concat({
             definition.transport or "unknown",
-            token_label(definition.token_count, definition.token_estimated),
+            tokens,
             pending_by_id[definition.resource_id or definition.name] and "pending" or mcp_status_label(definition),
           }, "  "),
           columns = {
             mcp_icon(definition, loading_name, animation_elapsed_ms) .. " " .. definition.name,
             source_label(definition.scope),
             definition.transport or "unknown",
-            token_label(definition.token_count, definition.token_estimated),
+            tokens,
             pending_by_id[definition.resource_id or definition.name] and "pending" or mcp_status_label(definition),
           },
-          child_line_list = expanded_by_id[definition.resource_id or definition.name] and mcp_detail_lines(definition) or nil,
+          child_line_list = expanded_by_id[id] and mcp_detail_lines(
+            vim.tbl_extend("force", definition, details or {}), details and details.pending or false
+          ) or nil,
         }
       end
       return {
@@ -461,6 +567,7 @@ function M.open_mcp(options)
               if not definition or closed then return end
               if options.is_current and not options.is_current() then return end
               local id = definition.resource_id or definition.name
+              details_by_id[id] = nil
               local change = {}
               pending_by_id[id] = change
               local enabled = not definition.enabled
@@ -491,6 +598,7 @@ function M.open_mcp(options)
               if not definition then return end
               local id = definition.resource_id or definition.name
               expanded_by_id[id] = not expanded_by_id[id]
+              if expanded_by_id[id] then load_details(definition) else details_by_id[id] = nil end
               picker.update(build_spec())
             end,
           }, function(message)

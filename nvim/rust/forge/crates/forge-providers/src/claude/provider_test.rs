@@ -2570,6 +2570,77 @@ async fn a_refused_fork_reports_the_cli_reason() {
     provider.shutdown(operation_context()).await.unwrap();
 }
 
+/// Read each status reply before the first prompt, without substituting a cached init frame.
+#[tokio::test]
+async fn mcp_status_reads_the_native_reply_on_each_refresh() {
+    use forge_provider_api::catalog::{McpQuery, McpStatus, QueryContext};
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(|| {
+        let mut pending = true;
+        Box::new(move |frame| {
+            if frame["request"]["subtype"] != "mcp_status" {
+                return None;
+            }
+            let status = if std::mem::take(&mut pending) {
+                "pending"
+            } else {
+                "connected"
+            };
+            Some(vec![success(
+                frame["request_id"].clone(),
+                json!({"mcpServers":[
+                    {"name":"sample","status":status,"tools":[{"name":"search"}]},
+                    {"name":"inherited","status":"connected"}
+                ]}),
+            )])
+        })
+    });
+    let provider =
+        ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
+    let mut request = session_request(directory.path());
+    request
+        .configuration
+        .resources
+        .mcp
+        .push(forge_provider_api::McpLaunch {
+            name: "sample".into(),
+            transport: forge_provider_api::McpTransport::Http {
+                url: "https://example.invalid".into(),
+                headers: Default::default(),
+            },
+            timeout: None,
+            working_directory: None,
+            tools: None,
+        });
+    let opened = provider
+        .thread_open(operation_context(), request)
+        .await
+        .unwrap();
+    let context = QueryContext::Binding(opened.binding.id.clone());
+    for expected in [McpStatus::Loading, McpStatus::Connected] {
+        let rows = provider
+            .mcp_list(operation_context(), McpQuery::Observed(context.clone()))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, expected);
+        assert!(rows[0].tools.is_empty());
+    }
+    let rows = provider
+        .mcp_list(
+            operation_context(),
+            McpQuery::Details {
+                context,
+                name: "sample".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows[0].tools[0].name, "search");
+    assert!(launcher.frames("user").is_empty());
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
 /// MCP credentials reach the CLI through the session's private profile, never its command line.
 #[tokio::test]
 async fn mcp_credentials_stay_off_the_command_line() {

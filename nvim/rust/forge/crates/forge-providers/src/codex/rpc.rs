@@ -74,6 +74,64 @@ impl std::ops::Deref for RpcGuard {
 
 type RpcWaiters = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, ProviderError>>>>>;
 
+/// Keep startup observations scoped to their thread and the dispatcher that received them.
+pub(super) type McpStatuses = HashMap<
+    String,
+    (
+        forge_provider_api::catalog::McpStatus,
+        Option<forge_provider_api::SanitizedMessage>,
+    ),
+>;
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct McpStartup {
+    thread_id: Option<String>,
+    name: String,
+    status: StartupState,
+    error: Option<String>,
+    failure_reason: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum StartupState {
+    Starting,
+    Ready,
+    Failed,
+    Cancelled,
+    #[serde(other)]
+    Unknown,
+}
+
+impl McpStartup {
+    fn apply(self, threads: &mut HashMap<String, Arc<McpStatuses>>) {
+        use forge_provider_api::catalog::McpStatus;
+        // A server-wide notice with no thread identity cannot establish binding readiness.
+        let Some(thread) = self.thread_id else { return };
+        let status = match self.status {
+            StartupState::Starting => McpStatus::Loading,
+            StartupState::Ready => McpStatus::Connected,
+            StartupState::Failed
+                if self.failure_reason.as_deref() == Some("reauthenticationRequired") =>
+            {
+                McpStatus::NeedsAuthentication
+            }
+            StartupState::Failed => McpStatus::Failed,
+            StartupState::Cancelled | StartupState::Unknown => McpStatus::Unavailable,
+        };
+        Arc::make_mut(threads.entry(thread).or_default()).insert(
+            self.name,
+            (
+                status,
+                self.error
+                    .as_deref()
+                    .and_then(forge_provider_api::SanitizedMessage::mcp_detail),
+            ),
+        );
+    }
+}
+
 /// Carry the write's trace until the caller observes or abandons its reply.
 pub(super) struct PendingRequest {
     /// Native correlation ID used to retire an unobserved reply.
@@ -83,6 +141,7 @@ pub(super) struct PendingRequest {
 
 /// Own request correlation and continuously dispatch replies away from session notifications.
 pub(super) struct NativeRpc {
+    mcp: Arc<Mutex<HashMap<String, Arc<McpStatuses>>>>,
     connection: Arc<CodexConnection>,
     next_id: AtomicU64,
     waiters: RpcWaiters,
@@ -111,6 +170,8 @@ impl NativeRpc {
         let terminal_updates = terminal_changes.clone();
         let (closed_threads, _) = tokio::sync::watch::channel(std::collections::HashMap::new());
         let thread_updates = closed_threads.clone();
+        let mcp = Arc::new(Mutex::new(HashMap::new()));
+        let mcp_updates = mcp.clone();
         let reader = tokio::spawn(async move {
             loop {
                 let received = match reader_connection.receive().await {
@@ -164,10 +225,19 @@ impl NativeRpc {
                 if terminal_inventory_changed(value) {
                     terminal_updates.send_replace(());
                 }
+                if value["method"] == "mcpServer/startupStatus/updated" {
+                    if let Ok(update) =
+                        serde_json::from_value::<McpStartup>(value["params"].clone())
+                    {
+                        update.apply(&mut *mcp_updates.lock().await);
+                    }
+                    continue;
+                }
                 if value.get("method").and_then(Value::as_str) == Some("thread/closed")
                     && let Some(id) = value.pointer("/params/threadId").and_then(Value::as_str)
                     && let Ok(id) = forge_provider_api::ProviderSessionId::try_from(id.to_owned())
                 {
+                    mcp_updates.lock().await.remove(id.as_str());
                     thread_updates.send_modify(|closed| {
                         closed.insert(id, uuid::Uuid::new_v4());
                     });
@@ -179,6 +249,7 @@ impl NativeRpc {
             }
         });
         Self {
+            mcp,
             connection,
             next_id: AtomicU64::new(0),
             waiters,
@@ -188,6 +259,31 @@ impl NativeRpc {
             reader: Mutex::new(Some(reader)),
             terminal_changes,
             closed_threads,
+        }
+    }
+
+    /// Get observations from this thread's native connection, even before its first turn.
+    pub(super) async fn mcp_status(&self, thread: &str) -> Arc<McpStatuses> {
+        self.mcp
+            .lock()
+            .await
+            .entry(thread.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    /// Reconcile a detail reply only if no newer event or thread close superseded its read.
+    pub(super) async fn reconcile_mcp(
+        &self,
+        thread: &str,
+        before: &Arc<McpStatuses>,
+        row: &forge_provider_api::catalog::McpDefinition,
+    ) {
+        if let Some(current) = self.mcp.lock().await.get_mut(thread)
+            && Arc::ptr_eq(current, before)
+        {
+            Arc::make_mut(current)
+                .insert(row.name.clone(), (row.status, row.status_detail.clone()));
         }
     }
 
@@ -739,6 +835,27 @@ mod tests {
                 Err(ProviderError::Failure(failure)) if failure.kind() == ProviderFailureKind::Protocol)
             );
         }
+    }
+
+    #[test]
+    fn mcp_startup_updates_do_not_cross_thread_or_server_boundaries() {
+        use forge_provider_api::catalog::McpStatus;
+        let mut threads = HashMap::new();
+        for (thread, name, status) in [
+            (Some("first"), "a", "starting"),
+            (Some("first"), "b", "starting"),
+            (Some("first"), "a", "ready"),
+            (Some("other"), "a", "failed"),
+            (None, "b", "ready"),
+        ] {
+            let update: McpStartup =
+                serde_json::from_value(json!({"threadId":thread,"name":name,"status":status}))
+                    .unwrap();
+            update.apply(&mut threads);
+        }
+        assert_eq!(threads["first"]["a"].0, McpStatus::Connected);
+        assert_eq!(threads["first"]["b"].0, McpStatus::Loading);
+        assert_eq!(threads["other"]["a"].0, McpStatus::Failed);
     }
 
     #[tokio::test]

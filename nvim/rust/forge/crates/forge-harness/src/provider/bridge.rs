@@ -1907,12 +1907,8 @@ impl ProviderBridge {
     ) -> Result<Vec<super::McpDefinition>, ProviderError> {
         self.ensure_admission(ProviderOperation::McpList)?;
         let context = OperationControl::fresh(ProviderOperation::McpList)?.context();
-        match &query {
-            forge_provider_api::McpQuery::Configured(query)
-            | forge_provider_api::McpQuery::Observed(query) => {
-                self.register_query_operation(&context, query).await?
-            }
-        }
+        self.register_query_operation(&context, query.context())
+            .await?;
         let span = tracing::info_span!(
             "provider.catalog",
             operation_id = context.id().as_str(),

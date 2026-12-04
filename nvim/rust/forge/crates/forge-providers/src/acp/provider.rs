@@ -1560,10 +1560,7 @@ impl AcpProvider {
         &self,
         query: forge_provider_api::catalog::McpQuery,
     ) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
-        let request = match query {
-            forge_provider_api::catalog::McpQuery::Configured(context)
-            | forge_provider_api::catalog::McpQuery::Observed(context) => context,
-        };
+        let request = query.context().clone();
         let binding = match request {
             forge_provider_api::catalog::QueryContext::Binding(binding) => binding,
             forge_provider_api::catalog::QueryContext::Workspace(_) => {

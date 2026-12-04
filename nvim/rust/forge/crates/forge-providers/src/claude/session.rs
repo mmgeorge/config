@@ -183,11 +183,10 @@ struct RecordedSteering {
     text: String,
 }
 
-/// Retain live selection and MCP status while the conversation owns the model catalog.
+/// Retain live selection while the conversation owns the model catalog.
 #[derive(Default)]
 pub(crate) struct SessionCatalog {
     pub selected_model: Option<String>,
-    mcp_status: HashMap<String, (String, Option<SanitizedMessage>)>,
 }
 
 /// Own native observations and callback authority for one binding.
@@ -911,27 +910,6 @@ impl ClaudeSessionState {
         self.catalog.read().await.selected_model.clone()
     }
 
-    /// Apply the observed native status to each selected MCP definition.
-    pub(crate) async fn apply_mcp_status(
-        &self,
-        definitions: &mut [forge_provider_api::catalog::McpDefinition],
-    ) {
-        use forge_provider_api::catalog::McpStatus;
-        let catalog = self.catalog.read().await;
-        for definition in definitions {
-            let observed = catalog.mcp_status.get(&definition.name);
-            definition.status = match observed.map(|(status, _)| status.as_str()) {
-                Some("connected") => McpStatus::Connected,
-                Some("disabled") => McpStatus::Disabled,
-                Some("needs-auth") => McpStatus::NeedsAuthentication,
-                Some("failed") => McpStatus::Failed,
-                Some("pending") => McpStatus::Loading,
-                _ => McpStatus::Unavailable,
-            };
-            definition.status_detail = observed.and_then(|(_, detail)| detail.clone());
-        }
-    }
-
     pub(crate) async fn update_catalog(&self, update: impl FnOnce(&mut SessionCatalog)) {
         update(&mut *self.catalog.write().await);
     }
@@ -1325,21 +1303,7 @@ impl ClaudeSessionState {
 
     async fn system(&self, system: SystemFrame) -> Result<(), ProviderError> {
         match system {
-            SystemFrame::Init(init) => {
-                let mut catalog = self.catalog.write().await;
-                catalog.mcp_status = init
-                    .mcp_servers
-                    .into_iter()
-                    .map(|server| {
-                        let detail = server
-                            .error
-                            .as_ref()
-                            .and_then(crate::error::mcp_error_detail);
-                        (server.name, (server.status, detail))
-                    })
-                    .collect();
-                Ok(())
-            }
+            SystemFrame::Init(_) => Ok(()),
             SystemFrame::Status(status) => {
                 let mut operation = self.operation.lock().await;
                 let Some(operation) = operation.as_mut() else {

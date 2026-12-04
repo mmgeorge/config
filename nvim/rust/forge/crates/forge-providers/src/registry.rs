@@ -407,6 +407,7 @@ fn capability(id: &str) -> ProviderCapability {
                 tracked_submission: true,
                 native_agent_suppression: true,
                 mcp_runtime_status: true,
+                mcp_tool_catalog: true,
                 resource_target: Some("claudecode".into()),
                 ..Default::default()
             },

@@ -13,23 +13,27 @@ T["instructions shows saved exclusions and toggles the selected source"] = funct
   local picker = require("forge.views.picker")
   local picker_state = require("forge.views.picker.state")
   local provider_picker = require("forge.views.harness.provider_picker")
+  local source = require("forge.lsp.source")
+  local reads = {}
+  source.read = function(path, receive) reads[path] = receive end
   local enabled = {
     id = "shared", path = "/shared/general.instructions.md",
-    display_path = "/shared/general.instructions.md", excluded = false,
+    file_name = "general.instructions.md", scope = "user", apply_to = {}, excluded = false,
   }
   local excluded = {
-    id = "repo", path = "/checkout/.github/copilot-instructions.md",
-    display_path = ".github/copilot-instructions.md", excluded = true,
+    id = "repo", path = "/checkout/.github/general.instructions.md",
+    file_name = "general.instructions.md", scope = "workspace",
+    apply_to = { "**/*.ts", "**/*.tsx" }, excluded = true,
   }
   mock_client.respond({
     ["session.provider.instructions.list"] = function(spec, callback)
       eq(spec.session_id, "copilot-session")
-      callback({ enabled, excluded })
+      callback({ excluded, enabled })
     end,
     ["session.provider.instructions.set"] = function(spec, callback)
       eq(spec.session_id, "copilot-session")
       eq(spec.params, { id = "repo", excluded = false })
-      callback({ enabled, vim.tbl_extend("force", excluded, { excluded = false }) })
+      callback({ vim.tbl_extend("force", excluded, { excluded = false }), enabled })
     end,
   })
 
@@ -43,20 +47,39 @@ T["instructions shows saved exclusions and toggles the selected source"] = funct
   })
   local instance = picker._state_for_test()
   local page = picker_state.page(instance.state, instance.spec)
-  eq(vim.tbl_map(function(option) return option.label end, page.option_list), {
-    "●  /shared/general.instructions.md",
-    "○  .github/copilot-instructions.md",
+  eq(page.column_headers, { "File", "Applies to" })
+  eq(vim.tbl_map(function(option) return option.columns end, page.option_list), {
+    { "●  general.instructions.md", "Always" },
+    { "○  general.instructions.md", "**/*.ts, **/*.tsx" },
   })
+  local lines = instance.frame.lines
+  local user_row = instance.frame.section_line[1]
+  local workspace_row = instance.frame.section_line[2]
+  eq({ lines[user_row], lines[workspace_row - 1], lines[workspace_row] }, { "  User", "", "  Workspace" })
+  local function preview_window()
+    for _, window in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      local config = vim.api.nvim_win_get_config(window)
+      if config.relative == "win" and config.win == win and config.focusable == false then return window end
+    end
+  end
+  instance.spec.on_change({ option = page.option_list[2], preview_height = 4 })
+  reads[excluded.path]("# Workspace rules\r\n\r\nOnly for TypeScript.\r\n")
+  reads[enabled.path]("# Stale user rules")
+  local preview = assert(preview_window())
+  eq(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(preview), 0, -1, false),
+    { "# Workspace rules", "", "Only for TypeScript." })
+  eq(vim.api.nvim_get_current_win(), instance.win)
   eq(instance.spec.action_list[1].command, "toggle_field")
   instance.spec.action_list[1].callback({ option = page.option_list[2] })
   instance = picker._state_for_test()
   page = picker_state.page(instance.state, instance.spec)
-  eq(page.option_list[2].label, "●  .github/copilot-instructions.md")
+  eq(page.option_list[2].columns, { "●  general.instructions.md", "**/*.ts, **/*.tsx" })
   eq(page.subtitle, "Changes apply when Copilot opens or resumes")
   instance.spec.on_confirm({ option = page.option_list[2] })
   wait_until(function() return opened ~= nil end, "opening the instruction did not settle")
   eq(opened, excluded.path)
   picker.close(false)
+  eq(preview_window(), nil)
 end
 
 T["provider_catalog"] = function()
@@ -318,11 +341,19 @@ T["provider_catalog"] = function()
   end
   local catalog_reads = 0
   local pending_refresh
+  local pending_tools
   mock_client.respond({
-    ["session.provider.mcp.list"] = function(_, callback)
+    ["session.provider.mcp.list"] = function(request, callback)
+      if request.params.details == "starting-server" then
+        pending_tools = callback
+        return
+      end
       catalog_reads = catalog_reads + 1
       if catalog_reads == 1 then
-        callback({ { name = "starting-server", enabled = true, status = "loading" } })
+        callback({
+          { name = "starting-server", enabled = true, status = "loading" },
+          { name = "unknown-server", enabled = true, status = "unavailable" },
+        })
       else
         pending_refresh = callback
       end
@@ -333,6 +364,8 @@ T["provider_catalog"] = function()
     mcp_picker = picker._state_for_test()
     mcp_page = picker_state.page(mcp_picker.state, mcp_picker.spec)
     MiniTest.expect.equality(mcp_page.option_list[1].label, icon .. " starting-server")
+    MiniTest.expect.equality(mcp_page.option_list[2].label, icon .. " unknown-server")
+    MiniTest.expect.equality(mcp_page.option_list[2].columns[5], "status unavailable")
     advance_ticks(1)
   end
   advance_until(function() return pending_refresh ~= nil end,
@@ -343,6 +376,8 @@ T["provider_catalog"] = function()
   mcp_picker = picker._state_for_test()
   mcp_page = picker_state.page(mcp_picker.state, mcp_picker.spec)
   assert(mcp_page.option_list[1].label == "✓ starting-server", "refresh should replace starting status")
+  mcp_picker.spec.action_list[2].callback({ option = mcp_page.option_list[1] })
+  assert(pending_tools, "expanding a connected server must request details separately from status")
   pending_refresh = nil
   advance_until(function() return pending_refresh ~= nil end,
     "connected servers must keep refreshing without returning to starting")
@@ -356,6 +391,10 @@ T["provider_catalog"] = function()
     "the open picker must observe later connection failures")
   assert(mcp_page.option_list[1].columns[5] == "failed: connection closed",
     "the Status column must explain why a server failed")
+  pending_tools({ { name = "starting-server", status = "connected", tools = { { name = "obsolete" } } } })
+  assert(not vim.iter(picker._state_for_test().frame.lines):any(function(line)
+    return line:find("obsolete", 1, true) ~= nil
+  end), "a tool reply after disconnect must not restore stale details")
   pending_refresh = nil
   advance_until(function() return pending_refresh ~= nil end, "failed rows must remain refreshable")
   pending_refresh({ { name = "starting-server", enabled = true, status = "unavailable",
@@ -364,7 +403,10 @@ T["provider_catalog"] = function()
   mcp_page = picker_state.page(mcp_picker.state, mcp_picker.spec)
   assert(mcp_page.option_list[1].columns[5] == "status unavailable: missing environment variable FIXTURE_KEY",
     "the Status column must retain the unavailable reason")
-  mcp_picker.spec.action_list[2].callback({ option = mcp_page.option_list[1] })
+  advance_ticks(1)
+  mcp_picker = picker._state_for_test()
+  mcp_page = picker_state.page(mcp_picker.state, mcp_picker.spec)
+  MiniTest.expect.equality(mcp_page.option_list[1].label, "◓ starting-server")
   assert(vim.iter(picker._state_for_test().frame.lines):any(function(line)
     return line:find("missing environment variable FIXTURE_KEY", 1, true) ~= nil
   end), "expanded MCP details must preserve the full failure reason")

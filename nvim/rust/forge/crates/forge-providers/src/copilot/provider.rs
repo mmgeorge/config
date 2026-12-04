@@ -2948,28 +2948,24 @@ impl CopilotProvider {
         query: McpQuery,
     ) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
         super::operation::check()?;
-        let (context, observed) = match query {
-            McpQuery::Configured(context) => (context, false),
-            McpQuery::Observed(context) => (context, true),
-        };
-        let state = match &context {
+        let state = match query.context() {
             QueryContext::Binding(binding) => {
                 Some(self.binding(binding, ProviderOperation::McpList).await?)
             }
             QueryContext::Workspace(_) => None,
         };
-        let workspace = self
-            .query_workspace(context, ProviderOperation::McpList)
-            .await?;
-        let runtime = state.as_ref().map_or(&self.runtime, |state| &state.runtime);
-        let mut definitions = runtime
-            .client(&workspace)
-            .await?
-            .discover_mcp(&workspace)
-            .await?;
         let Some(state) = state else {
-            return Ok(definitions);
+            let workspace = self
+                .query_workspace(query.context().clone(), ProviderOperation::McpList)
+                .await?;
+            return self
+                .runtime
+                .client(&workspace)
+                .await?
+                .discover_mcp(&workspace)
+                .await;
         };
+        let mut definitions = Vec::new();
         let resources = state.request.lock().await.configuration.resources.clone();
         for launch in resources.mcp {
             let transport = match launch.transport {
@@ -2983,7 +2979,9 @@ impl CopilotProvider {
                     forge_provider_api::catalog::McpTransportKind::Sse
                 }
             };
-            definitions.retain(|row| row.name != launch.name);
+            if matches!(&query, McpQuery::Details { name, .. } if name != &launch.name) {
+                continue;
+            }
             definitions.push(forge_provider_api::catalog::McpDefinition {
                 resource_id: None,
                 scope: None,
@@ -2999,12 +2997,24 @@ impl CopilotProvider {
                 tool_error: None,
             });
         }
-        if !observed {
+        if matches!(query, McpQuery::Configured(_)) {
             return Ok(definitions);
         }
         let session = state.session.read().await.clone();
-        let startup_failures = self.sessions.mcp_failures(&state.owner).await;
-        session.mcp_list(definitions, &startup_failures).await
+        session.generation.ensure_healthy()?;
+        {
+            let statuses = session.events.mcp.lock().expect("MCP status lock poisoned");
+            for row in &mut definitions {
+                (row.status, row.status_detail) = statuses.get(&row.name);
+            }
+        }
+        if matches!(query, McpQuery::Details { .. })
+            && let Some(row) = definitions.first_mut()
+            && row.status == forge_provider_api::catalog::McpStatus::Connected
+        {
+            session.mcp_details(row).await;
+        }
+        Ok(definitions)
     }
 
     async fn terminals(

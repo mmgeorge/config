@@ -37,11 +37,14 @@ for Copilot to accept `disabledInstructionSources` before publishing the
 binding. If the update fails, Forge detaches the binding. Copilot still applies
 path-scoped rules itself. The saved preference uses paths, not native source IDs.
 
-The `/instructions` picker reads the exact binding's source IDs and paths and
-projects the saved workspace preference onto them without tracking loads or
-emitting history events. A toggle resolves the selected ID again and updates
-one path in a settings transaction. It does not write the TOML or patch the
-active binding.
+The `/instructions` picker reads the exact binding's source IDs, paths, discovery
+locations, and path filters. The adapter classifies user-level sources separately
+from the other sources discovered for the workspace. The picker reads the
+highlighted source locally into a read-only preview without changing the
+transcript or requesting a provider turn. The host projects the saved workspace
+preference without tracking loads or emitting history events. A toggle resolves
+the selected ID again and updates one path in a settings transaction. It does not
+write the TOML or patch the active binding.
 
 ## Resources
 

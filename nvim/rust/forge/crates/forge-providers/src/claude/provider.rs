@@ -1855,11 +1855,9 @@ impl ClaudeProvider {
         &self,
         query: forge_provider_api::catalog::McpQuery,
     ) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
-        let (request, observed) = match query {
-            forge_provider_api::catalog::McpQuery::Configured(context) => (context, false),
-            forge_provider_api::catalog::McpQuery::Observed(context) => (context, true),
-        };
-        let binding = match request {
+        use super::wire::control::{McpConnectionStatus, McpStatusResponse};
+        use forge_provider_api::catalog::{McpQuery, McpStatus};
+        let binding = match query.context() {
             forge_provider_api::catalog::QueryContext::Binding(binding) => binding,
             forge_provider_api::catalog::QueryContext::Workspace(_) => {
                 return Err(forge_provider_api::capability::UnsupportedCapability(
@@ -1868,13 +1866,53 @@ impl ClaudeProvider {
                 .into());
             }
         };
-        let session = self.binding(&binding, ProviderOperation::McpList)?;
+        let session = self.binding(binding, ProviderOperation::McpList)?;
         session.state.ensure_admission(ProviderOperation::McpList)?;
         let mut definitions = mcp_definitions(&*session.selection.lock().await);
-        if !observed {
-            return Ok(definitions);
+        let details = match query {
+            McpQuery::Configured(_) => return Ok(definitions),
+            McpQuery::Observed(_) => None,
+            McpQuery::Details { name, .. } => Some(name),
+        };
+        if let Some(name) = &details {
+            definitions.retain(|row| row.name == *name);
         }
-        session.state.apply_mcp_status(&mut definitions).await;
+        let reply = session
+            .conversation
+            .request(ProviderOperation::McpList, OutboundControl::McpStatus {})
+            .await?;
+        let reply: McpStatusResponse = serde_json::from_value(reply)
+            .map_err(|_| failure(ProviderOperation::McpList, ProviderFailureKind::Protocol))?;
+        let mut observed: HashMap<_, _> = reply
+            .mcp_servers
+            .into_iter()
+            .map(|row| (row.name.clone(), row))
+            .collect();
+        for definition in &mut definitions {
+            let Some(row) = observed.remove(&definition.name) else {
+                definition.status = McpStatus::Unavailable;
+                continue;
+            };
+            definition.status = match row.status {
+                McpConnectionStatus::Connected => McpStatus::Connected,
+                McpConnectionStatus::Failed => McpStatus::Failed,
+                McpConnectionStatus::NeedsAuth => McpStatus::NeedsAuthentication,
+                McpConnectionStatus::Pending => McpStatus::Loading,
+                McpConnectionStatus::Disabled => McpStatus::Disabled,
+                McpConnectionStatus::Unknown => McpStatus::Unavailable,
+            };
+            definition.status_detail = row.error.as_ref().and_then(crate::error::mcp_error_detail);
+            if details.is_some() {
+                match row.tools {
+                    Some(tools) => definition.tools = tools,
+                    None => {
+                        definition.tool_error = forge_provider_api::SanitizedMessage::mcp_detail(
+                            "Claude did not report a tool list",
+                        )
+                    }
+                }
+            }
+        }
         Ok(definitions)
     }
 

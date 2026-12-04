@@ -1452,10 +1452,7 @@ impl EventFixtureProvider {
         query: McpQuery,
     ) -> Result<Vec<McpDefinition>, ProviderError> {
         context.check_admission(ProviderOperation::McpList)?;
-        let context = match &query {
-            McpQuery::Configured(context) | McpQuery::Observed(context) => context,
-        };
-        if let QueryContext::Binding(binding) = context {
+        if let QueryContext::Binding(binding) = query.context() {
             self.session(binding, ProviderOperation::McpList).await?;
         }
         let hook = self

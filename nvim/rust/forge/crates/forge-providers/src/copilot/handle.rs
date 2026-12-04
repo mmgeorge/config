@@ -10,7 +10,7 @@ use github_copilot_sdk::types::ContextTier;
 use github_copilot_sdk::{DeliveryMode, SessionId, SetModelOptions};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -520,160 +520,51 @@ impl CopilotSession {
             )
         })
     }
-    pub async fn mcp_list(
-        &self,
-        definition: Vec<McpDefinition>,
-        mcp_failure: &HashMap<String, String>,
-    ) -> Result<Vec<McpDefinition>, ProviderError> {
-        let result: Result<Vec<McpDefinition>> = async {
-            let server_list = self
-                .inner
-                .rpc()
-                .mcp()
-                .list()
-                .trace_request("session.mcp.list")
-                .await
-                .context("list Copilot MCP status")?;
-            let status_by_name = server_list
-                .servers
-                .into_iter()
-                .map(|server| (server.name.clone(), server))
-                .collect::<HashMap<_, _>>();
-            let token_by_name = self
-                .inner
-                .rpc()
-                .metadata()
+    /// Load tools and optional context attribution for one expanded server.
+    pub(super) async fn mcp_details(&self, row: &mut McpDefinition) {
+        let rpc = self.inner.rpc();
+        let mcp = rpc.mcp();
+        let metadata = rpc.metadata();
+        let (tools, attribution) = tokio::join!(
+            mcp.list_tools(McpListToolsRequest {
+                server_name: row.name.clone()
+            })
+            .trace_request("session.mcp.listTools"),
+            metadata
                 .get_context_attribution()
-                .trace_request("session.metadata.getContextAttribution")
-                .await
-                .ok()
-                .and_then(|attribution| attribution.context_attribution)
-                .map(|attribution| {
-                    attribution
-                        .entries
-                        .into_iter()
-                        .filter(|entry| entry.kind == "mcpServer")
-                        .map(|entry| {
-                            (
-                                entry
-                                    .id
-                                    .strip_prefix("mcpServer:")
-                                    .unwrap_or(&entry.label)
-                                    .to_owned(),
-                                entry.tokens.max(0) as u64,
-                            )
-                        })
-                        .collect::<HashMap<_, _>>()
-                })
-                .unwrap_or_default();
-            let mut definition_list = Vec::new();
-            for discovered in definition {
-                if !discovered.enabled || discovered.status == McpStatus::Unavailable {
-                    definition_list.push(discovered);
-                    continue;
-                }
-                let status_entry = status_by_name.get(&discovered.name);
-                let status_text = status_entry
-                    .and_then(|server| serde_json::to_value(&server.status).ok())
-                    .and_then(|status| status.as_str().map(str::to_owned))
-                    .unwrap_or_else(|| {
-                        if discovered.enabled {
-                            "unavailable"
-                        } else {
-                            "disabled"
-                        }
-                        .into()
-                    });
-                let mut status = match status_text.as_str() {
-                    "disabled" | "not_configured" => McpStatus::Disabled,
-                    "pending" => McpStatus::Loading,
-                    "connected" => McpStatus::Connected,
-                    "needs-auth" | "needs_auth" => McpStatus::NeedsAuthentication,
-                    "failed" => McpStatus::Failed,
-                    _ => McpStatus::Unavailable,
-                };
-                if discovered.transport == forge_provider_api::catalog::McpTransportKind::Unknown {
-                    status = McpStatus::Unavailable;
-                }
-                let startup_error = mcp_failure.get(&discovered.name);
-                if startup_error.is_some()
-                    && matches!(
-                        status,
-                        McpStatus::Disabled | McpStatus::Loading | McpStatus::Unavailable
-                    )
-                {
-                    status = McpStatus::Failed;
-                }
-                let (tools, tool_error) = if status == McpStatus::Connected {
-                    match self
-                        .inner
-                        .rpc()
-                        .mcp()
-                        .list_tools(McpListToolsRequest {
-                            server_name: discovered.name.clone(),
-                        })
-                        .trace_request("session.mcp.listTools")
-                        .await
-                    {
-                        Ok(result) => (
-                            result
-                                .tools
-                                .into_iter()
-                                .map(|tool| McpToolDefinition {
-                                    name: tool.name,
-                                    description: tool.description,
-                                })
-                                .collect(),
-                            None,
-                        ),
-                        Err(error) => (
-                            Vec::new(),
-                            super::mcp::rpc_error_detail(&error).or_else(|| {
-                                forge_provider_api::SanitizedMessage::mcp_detail(
-                                    &error.kind().to_string(),
-                                )
-                            }),
-                        ),
-                    }
-                } else {
-                    (Vec::new(), None)
-                };
-                definition_list.push(McpDefinition {
-                    scope: discovered.scope,
-                    source_path: discovered.source_path,
-                    resource_id: discovered.resource_id,
-                    token_count: token_by_name.get(&discovered.name).copied(),
-                    token_estimated: false,
-                    enabled: discovered.enabled,
-                    status,
-                    status_detail: if discovered.transport
-                        == forge_provider_api::catalog::McpTransportKind::Unknown
-                    {
-                        forge_provider_api::diagnostic::SanitizedMessage::new(
-                            "MCP transport is not supported by this provider",
-                        )
-                        .ok()
-                    } else {
-                        status_entry
-                            .and_then(|server| server.error.as_deref())
-                            .and_then(forge_provider_api::SanitizedMessage::mcp_detail)
-                            .or_else(|| {
-                                startup_error.and_then(|error| {
-                                    forge_provider_api::SanitizedMessage::mcp_detail(error)
-                                })
-                            })
-                    },
-                    name: discovered.name,
-                    transport: discovered.transport,
-                    tools,
-                    tool_error,
-                });
+                .trace_request("session.metadata.getContextAttribution"),
+        );
+        row.token_count = attribution
+            .ok()
+            .and_then(|reply| reply.context_attribution)
+            .and_then(|attribution| {
+                attribution
+                    .entries
+                    .into_iter()
+                    .find(|entry| {
+                        entry.kind == "mcpServer"
+                            && entry.id.strip_prefix("mcpServer:").unwrap_or(&entry.label)
+                                == row.name
+                    })
+                    .map(|entry| entry.tokens.max(0) as u64)
+            });
+        match tools {
+            Ok(result) => {
+                row.tools = result
+                    .tools
+                    .into_iter()
+                    .map(|tool| McpToolDefinition {
+                        name: tool.name,
+                        description: tool.description,
+                    })
+                    .collect()
             }
-            definition_list.sort_by(|left, right| left.name.cmp(&right.name));
-            Ok(definition_list)
+            Err(error) => {
+                row.tool_error = super::mcp::rpc_error_detail(&error).or_else(|| {
+                    forge_provider_api::SanitizedMessage::mcp_detail(&error.kind().to_string())
+                })
+            }
         }
-        .await;
-        result.map_err(mcp_query_failure)
     }
     pub async fn terminate_terminal(&self, id: &str) -> Result<(), ProviderError> {
         let result: Result<()> = async {

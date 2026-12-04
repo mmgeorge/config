@@ -240,6 +240,28 @@ impl CodexResources {
             })
             .collect()
     }
+
+    /// Get the configured native alias for a single tool catalog request.
+    pub(super) fn mcp_name(&self, name: &str) -> Option<String> {
+        self.native_name.get(name).cloned()
+    }
+
+    /// Project each selected server's most recent startup event using its canonical name.
+    pub(super) fn status_rows(&self, statuses: &super::rpc::McpStatuses) -> Vec<McpDefinition> {
+        self.selection
+            .mcp
+            .iter()
+            .map(|selection| {
+                let mut row = disabled(selection);
+                row.enabled = true;
+                (row.status, row.status_detail) = statuses
+                    .get(&self.native_name[&selection.name])
+                    .cloned()
+                    .unwrap_or((McpStatus::Unavailable, None));
+                row
+            })
+            .collect()
+    }
 }
 
 fn native_server(resource: &McpLaunch) -> Result<Value, ProviderError> {

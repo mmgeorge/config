@@ -72,6 +72,16 @@ function M.mcp(force, callback)
   request_catalog(mcp_cache, "session.provider.mcp.list", force, callback)
 end
 
+---@param name string
+---@param callback fun(rows: table[]?, error: string?)
+function M.mcp_details(name, callback)
+  client.request({
+    session_id = session.harness.session and session.harness.session.id,
+    method = "session.provider.mcp.list",
+    params = { details = name },
+  }, callback)
+end
+
 ---@param force boolean?
 ---@param callback fun(value: table[]?, error: string?)
 ---@param owner? ForgeHarnessPresentationState The source session for a view outside the Harness transcript.
