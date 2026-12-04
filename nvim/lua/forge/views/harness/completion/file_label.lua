@@ -12,7 +12,11 @@ function M.text(context)
   local maximum = context.self.components.label.width.max or 60
   -- Reserve the menu padding, file icon, column gap, and scrollbar.
   local width = math.max(1, math.min(maximum, vim.api.nvim_win_get_width(0) - 6, vim.o.columns - 6))
-  return "@" .. require("snacks").picker.util.truncpath(path, width - 1, { cwd = root, kind = "center" })
+  local util = require("snacks").picker.util
+  if vim.startswith(context.item.label, "@../") then
+    return "@" .. util.truncate(context.item.label:sub(2), width - 1, true)
+  end
+  return "@" .. util.truncpath(path, width - 1, { cwd = root, kind = "center" })
 end
 
 ---Map fuzzy highlights onto the retained prefix and suffix of a shortened label.

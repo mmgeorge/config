@@ -453,6 +453,12 @@ match the full path without regard to case, or `@src/` to favor direct children
 of directories named `src`. The menu shortens long labels, but selecting a match
 inserts its full path relative to Neovim's launch directory. Directory paths end in `/`.
 
+Start with `@../` to browse files and directories one level above Neovim's
+launch directory, or `@../../` to go up two levels. Parent browsing lists
+direct children only. Select `@../sibling/`, then type `rea` to fuzzy-match
+names such as `@../sibling/README.md` inside it. Bare `@` still searches
+only beneath the launch directory.
+
 Ctrl-Q queues `/model <model> [effort]` without changing the active turn, even
 when the command contains no follow-up prompt. The model change applies when its
 entry reaches the front of the follow-up queue. Ctrl-S submits a settings-only

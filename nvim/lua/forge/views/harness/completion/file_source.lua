@@ -2,7 +2,7 @@ local search = require("forge.views.harness.completion.file_search")
 local launch_root = vim.fs.normalize(vim.fn.getcwd(-1))
 
 ---@class ForgeFileCompletionSource
----@field skip string
+---@field skip string[]
 ---@field menu_limit? integer
 ---@field index? ForgePathIndex
 ---@field context_id? number
@@ -17,7 +17,7 @@ function FileSource.new(opts)
   opts = opts or {}
   local skip = { ".git", "node_modules" }
   vim.list_extend(skip, opts.walker_skip or {})
-  return setmetatable({ skip = table.concat(skip, ","), recent = {}, menu_limit = opts.menu_limit }, FileSource)
+  return setmetatable({ skip = skip, recent = {}, menu_limit = opts.menu_limit }, FileSource)
 end
 
 function FileSource:get_trigger_characters()
@@ -41,6 +41,25 @@ local function preferred_paths(root, recent)
   return table.concat(paths, "\0")
 end
 
+---@param query string
+---@return { root: string, prefix: string, query: string, shallow: boolean }?
+local function search_scope(query, skip)
+  local root, depth = launch_root, 0
+  while query:sub(depth * 3 + 1, depth * 3 + 3) == "../" do
+    root = vim.fs.dirname(root) or root
+    depth = depth + 1
+  end
+  if depth == 0 then return { root = root, prefix = "", query = query, shallow = false } end
+
+  local prefix = query:match("^.*/")
+  local directory = prefix:sub(depth * 3 + 1, -2)
+  for name in directory:gmatch("[^/]+") do
+    if vim.tbl_contains(skip, name) then return nil end
+  end
+  if directory ~= "" then root = vim.fs.joinpath(root, directory) end
+  return { root = root, prefix = prefix, query = query:sub(#prefix + 1), shallow = true }
+end
+
 ---@param context { cursor: integer[], line: string, bufnr: integer, id: number }
 ---@param callback fun(response: blink.cmp.CompletionResponse)
 function FileSource:get_completions(context, callback)
@@ -51,12 +70,13 @@ function FileSource:get_completions(context, callback)
     callback({ items = items, is_incomplete_backward = true, is_incomplete_forward = true })
   end
   if not start then finish({}) return end
-  query = query:gsub("\\", "/")
+  local scope = search_scope((query:gsub("\\", "/")), self.skip)
+  if not scope then finish({}) return end
   local limit = self.menu_limit or require("blink.cmp.config").completion.list.max_items
   local index = self.index
-  if not index or self.context_id ~= context.id then
+  if not index or self.context_id ~= context.id or index.root ~= scope.root or index.shallow ~= scope.shallow then
     if index and index.stop then index.stop() end
-    index = { root = launch_root }
+    index = { root = scope.root, shallow = scope.shallow }
     self.index, self.context_id = index, context.id
   end
 
@@ -77,20 +97,20 @@ function FileSource:get_completions(context, callback)
   local function ready(paths, failure)
     if not current() then return end
     if not paths then fail(failure) return end
-    stop_filter = search.filter(index, query, function(matches, filter_failure)
+    stop_filter = search.filter(index, scope.query, function(matches, filter_failure)
       if not current() then return end
       if not matches then fail(filter_failure) return end
-      local preferred = query == "" and preferred_paths(launch_root, self.recent[launch_root]) or ""
-      search.page(matches, query, preferred, limit, function(page)
+      local preferred = scope.query == "" and preferred_paths(scope.root, self.recent[scope.root]) or ""
+      search.page(matches, scope.query, preferred, limit, function(page)
         if not current() then return end
         local items = {}
         for path in page:gmatch("[^%z]+") do
-          local label = "@" .. path
+          local label = "@" .. scope.prefix .. path
           local folder = path:sub(-1) == "/"
           items[#items + 1] = {
             label = label,
             sortText = ("%010d"):format(#items + 1),
-            data = { root = launch_root, path = path },
+            data = { root = scope.root, path = path },
             detail = folder and "Directory" or "File",
             kind = folder and vim.lsp.protocol.CompletionItemKind.Folder or vim.lsp.protocol.CompletionItemKind.File,
             textEdit = { newText = label, range = {
@@ -106,7 +126,9 @@ function FileSource:get_completions(context, callback)
     ready(index.paths)
   else
     index.ready = ready
-    if not index.stop then search.walk(index, self.skip) end
+    if not index.stop then
+      if scope.shallow then search.scan(index, self.skip) else search.walk(index, self.skip) end
+    end
   end
   return cancel
 end

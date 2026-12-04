@@ -3,31 +3,78 @@ local environment = { FZF_DEFAULT_COMMAND = "", FZF_DEFAULT_OPTS = "", FZF_DEFAU
 
 ---@class ForgePathIndex
 ---@field root string
----@field paths? string NUL-terminated workspace-relative paths
+---@field shallow boolean
+---@field paths? string NUL-separated paths relative to root
 ---@field ready? fun(paths: string?, failure: string?)
 ---@field stop? fun()
 ---@field query? string
 ---@field matches? string All matches, not just the visible menu page
 
 ---@param index ForgePathIndex
----@param skip string
+---@param paths string?
+---@param failure? string
+local function publish(index, paths, failure)
+  index.stop = nil
+  index.paths = paths
+  local ready = index.ready
+  index.ready = nil
+  if ready then ready(paths, failure) end
+end
+
+---Read only direct children of an explicitly navigated directory.
+---@param index ForgePathIndex
+---@param skip string[]
+function M.scan(index, skip)
+  local stopped = false
+  local request, failure = vim.uv.fs_scandir(index.root, vim.schedule_wrap(function(err, directory)
+    if stopped then return end
+    if err then
+      if err:match("^ENOENT:") or err:match("^ENOTDIR:") then
+        publish(index, "")
+      else
+        publish(index, nil, err)
+      end
+      return
+    end
+    local paths = {}
+    while true do
+      local name, kind = vim.uv.fs_scandir_next(directory)
+      if not name then break end
+      if kind == "directory" then
+        if not vim.tbl_contains(skip, name) then paths[#paths + 1] = name .. "/" end
+      elseif kind == "file" or kind == "link" then
+        paths[#paths + 1] = name
+      end
+    end
+    publish(index, table.concat(paths, "\0"))
+  end))
+  if not request then
+    publish(index, nil, failure)
+    return
+  end
+  index.stop = function()
+    stopped = true
+    index.ready = nil
+    vim.uv.cancel(request)
+  end
+end
+
+---@param index ForgePathIndex
+---@param skip string[]
 function M.walk(index, skip)
   local script = vim.api.nvim_get_runtime_file("tools/forge_completion_walk.nu", false)[1]
   local destination = vim.fn.tempname()
   local errors = {}
   local function finish(paths, failure)
     vim.uv.fs_unlink(destination)
-    index.stop = nil
-    index.paths = paths
-    local ready = index.ready
-    index.ready = nil
-    if ready then ready(paths, failure) end
+    publish(index, paths, failure)
   end
   if not script or vim.fn.executable("fzf") ~= 1 or vim.fn.executable("nu") ~= 1 then
     finish(nil, "requires fzf, nu, and tools/forge_completion_walk.nu on the runtime path")
     return
   end
-  local ok, job = pcall(vim.fn.jobstart, { "nu", "--no-config-file", vim.fn.fnamemodify(script, ":p"), destination, skip }, {
+  local command = { "nu", "--no-config-file", vim.fn.fnamemodify(script, ":p"), destination, table.concat(skip, ",") }
+  local ok, job = pcall(vim.fn.jobstart, command, {
     cwd = index.root, pty = true, env = environment, stdout_buffered = true,
     on_stdout = function(_, lines) errors = lines end,
     on_exit = function(_, code)

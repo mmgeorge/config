@@ -121,6 +121,59 @@ T["at_completion_pages_large_workspaces_without_losing_matches"] = function()
   eq(walks, 1)
 end
 
+T["at_completion_browses_explicit_parent_paths"] = function()
+  local errors = notify.capture({ min_level = vim.log.levels.ERROR })
+  local ancestor = temp.directory("completion-ancestor")
+  local root = ancestor .. "/parent/launch"
+  vim.fn.mkdir(root .. "/local-empty", "p")
+  vim.fn.mkdir(ancestor .. "/parent/sibling/subempty", "p")
+  vim.fn.mkdir(ancestor .. "/parent/node_modules", "p")
+  vim.fn.writefile({}, ancestor .. "/parent/sibling/README.md")
+  vim.fn.writefile({}, ancestor .. "/parent/top-level.lua")
+  vim.fn.writefile({}, ancestor .. "/ancestor.txt")
+
+  local previous = vim.fn.getcwd()
+  vim.api.nvim_set_current_dir(root)
+  local source = require("forge.views.harness.completion.file_source").new({ menu_limit = 10 })
+  vim.api.nvim_set_current_dir(previous)
+
+  local composer = buffer.scratch({}, { filetype = "ForgeHarnessInput" })
+  vim.api.nvim_set_current_buf(composer)
+  local function matches(query)
+    local line = "Look at @" .. query
+    buffer.set(composer, line .. " here")
+    vim.api.nvim_win_set_cursor(0, { 1, #line })
+    local result
+    source:get_completions({ cursor = { 1, #line }, line = line .. " here", bufnr = composer, id = 1 },
+      function(response) result = response.items end)
+    wait_until(function() return result end, "parent completion did not finish")
+    errors:assert_none()
+    return result
+  end
+  local function labels(query)
+    local result = vim.tbl_map(function(item) return item.label end, matches(query))
+    table.sort(result)
+    return result
+  end
+
+  eq(labels(""), { "@local-empty/" })
+  eq(labels("../"), { "@../launch/", "@../sibling/", "@../top-level.lua" })
+  local siblings = matches("../sib")
+  eq(#siblings, 1)
+  local sibling = siblings[1]
+  eq(sibling.kind, vim.lsp.protocol.CompletionItemKind.Folder)
+  eq(sibling.textEdit, {
+    newText = "@../sibling/",
+    range = { start = { line = 0, character = 8 }, ["end"] = { line = 0, character = 15 } },
+  })
+  eq(labels("../sibling/"), { "@../sibling/README.md", "@../sibling/subempty/" })
+  eq(matches("../sibling/rea")[1].kind, vim.lsp.protocol.CompletionItemKind.File)
+  eq(labels("../sibling/subempty/"), {})
+  eq(labels("../missing/"), {})
+  eq(labels("../../anc"), { "@../../ancestor.txt" })
+  eq(labels(""), { "@local-empty/" })
+end
+
 T["editor_ask_key_appends_to_the_active_draft_without_submitting"] = function()
   local session = require("forge.session")
   local layout = require("forge.views.harness.layout")
