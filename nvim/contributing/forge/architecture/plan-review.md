@@ -77,6 +77,11 @@ The plan keeps an ordered `manual_changes` list of review edits no planner promp
 ## Annotations and questions
 
 The annotation projection inserts comment and answer rows into the review buffer.
+On a background answer update, Forge tracks the reader's cursor through the text
+edit. If Neovim already kept it at the tracked position, Forge leaves it alone.
+Otherwise Forge restores it before adding the new virtual lines. Setting the
+cursor after painting the cards forced a second layout pass that could crash
+Neovim while it measured the virtual lines.
 Consecutive Markdown source rows stay in one Tree-sitter region across those gaps.
 Each compact comment and read-only answer has its own syntax region. The projection
 includes its body bytes and newlines, so Tree-sitter omits box padding, borders,

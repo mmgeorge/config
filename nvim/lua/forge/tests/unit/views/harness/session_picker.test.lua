@@ -55,6 +55,56 @@ local function open_session_picker(current_session, entry_list)
   }
 end
 
+T["lease_recovery_browses_all_sessions_without_resuming_preview_only_rows"] = function()
+  local picker = require("forge.views.picker")
+  local preview = require("forge.views.harness.session_preview")
+  local workspace = vim.fn.getcwd()
+  local leased = { id = "leased", name = "Leased", provider = "mock", workspace = workspace }
+  local compatible = { id = "compatible", name = "Compatible", provider = "mock", workspace = workspace }
+  local other_provider = { id = "provider", name = "Other provider", provider = "fixture_beta", workspace = workspace }
+  local other_worktree = { id = "worktree", name = "Other worktree", provider = "mock", workspace = workspace .. "-other" }
+  local scopes, warnings = {}, {}
+  local selected, previewed
+  stub(preview, "open", function() end)
+  stub(preview, "close", function() end)
+  stub(preview, "render", function(snapshot) previewed = snapshot.id end)
+  stub(require("forge.infra.notifications"), "warn", function(message) warnings[#warnings + 1] = message end)
+  mock_client.respond({
+    ["session.list"] = function(request, callback)
+      local scope = request.params.scope
+      scopes[#scopes + 1] = scope
+      local rows = { leased, compatible, other_provider }
+      if scope == "all" then rows[#rows + 1] = other_worktree end
+      callback(vim.deepcopy(rows))
+    end,
+    ["session.preview"] = function(request, callback) callback({ id = request.params.session_id }) end,
+  })
+  require("forge.views.harness.session_picker").open({ transcript_win = vim.api.nvim_get_current_win() }, {
+    provider = "mock", workspace = workspace, leased_id = leased.id,
+    on_select = function(entry) selected = entry.id end,
+  })
+  MiniTest.finally(function() pcall(picker.close, true) end)
+  local instance = picker._state_for_test()
+  eq(scopes, { "repo" })
+  eq(instance.spec.page_navigation, "tabs")
+  eq(instance.spec.page_list[1].option_list[3].value.id, other_provider.id)
+  eq(instance.spec.page_list[1].option_list[3].columns[3], "Other provider (preview only)")
+  keymap.invoke("<Tab>", { buffer = instance.buf })
+  eq(scopes, { "repo", "all" })
+  eq(instance.spec.page_list[2].option_list[4].columns[3], "Other worktree (preview only)")
+  for _ = 1, 3 do keymap.invoke("<Down>", { buffer = instance.buf }) end
+  eq(previewed, other_worktree.id)
+  keymap.invoke("<CR>", { buffer = instance.buf })
+  keymap.invoke("f", { buffer = instance.buf })
+  eq(#warnings, 2)
+  eq(selected, nil)
+  eq(picker.is_open("sessions"), true)
+  keymap.invoke("<Up>", { buffer = instance.buf })
+  keymap.invoke("<Up>", { buffer = instance.buf })
+  keymap.invoke("<CR>", { buffer = instance.buf })
+  eq(selected, compatible.id)
+end
+
 T["active_session_offers_fork_or_retry_and_f_targets_the_highlighted_row"] = function()
   local workspace = vim.fn.getcwd()
   local fixture = open_session_picker({ id = "current", provider = "mock", workspace = workspace }, {
@@ -149,10 +199,10 @@ T["session_picker"] = function()
   local now = 1700000000
   datetime.now_override = function() return now end
   local entry_list = {
-    { id = "beta", name = "Beta cleanup", workspace = workspace, provider = "mock", approval_mode = "ask", created_at_ms = (now - 2 * 3600) * 1000 },
-    { id = "active", name = "Architecture review", workspace = workspace, provider = "mock", approval_mode = "ask", created_at_ms = (now - 2 * 86400) * 1000, active = true },
+    { id = "beta", name = "Beta cleanup", workspace = workspace, provider = "mock", approval_mode = "ask", created_at_ms = (now - 2 * 3600) * 1000, artifact_count = 2 },
+    { id = "active", name = "Architecture review", workspace = workspace, provider = "mock", approval_mode = "ask", created_at_ms = (now - 2 * 86400) * 1000, active = true, artifact_count = 0 },
     { id = "gamma", name = "Gamma migration", workspace = workspace, provider = "mock", approval_mode = "ask", active = true },
-    { id = "remote", name = "Remote review", workspace = workspace .. "-other", provider = "mock", approval_mode = "ask" },
+    { id = "remote", name = "Remote review", workspace = workspace .. "-other", provider = "mock", approval_mode = "ask", pinned = true },
   }
   state.session = entry_list[2]
   state.interaction = {}
@@ -201,6 +251,11 @@ T["session_picker"] = function()
       deleted_session_id = request_specification.params.session_id
       callback({ deleted = request_specification.params.session_id })
     end,
+    ["session.pin.set"] = function(request_specification, callback)
+      local params = request_specification.params
+      find_entry(params.session_id).pinned = params.pinned
+      callback({ pinned = params.pinned })
+    end,
     ["session.resume"] = function(request_specification, callback)
       callback(snapshot(vim.deepcopy(find_entry(request_specification.params.session_id))))
     end,
@@ -231,6 +286,21 @@ T["session_picker"] = function()
   eq(vim.api.nvim_win_get_config(active_picker.win).title_pos, "left")
   eq(active_picker.spec.page_navigation, "tabs")
   eq(vim.tbl_map(function(page) return page.title end, active_picker.spec.page_list), { "Workspace", "All" })
+  eq(vim.trim(active_picker.spec.page_list[1].column_headers[1]), "")
+  eq(active_picker.spec.page_list[1].column_headers[2], "Created")
+  eq(active_picker.spec.page_list[1].column_headers[6], "Artifacts")
+  eq(active_picker.spec.page_list[2].column_headers[6], "Artifacts")
+  eq(vim.tbl_map(function(entry) return entry.columns[6] end, active_picker.spec.page_list[1].option_list),
+    { "", "", "2" })
+  local frame = require("forge.views.picker.layout").build(active_picker.spec.page_list[1], 1, 100)
+  local created_column, active_column, inactive_column
+  for _, line in ipairs(frame.lines) do
+    created_column = created_column or line:find("Created", 1, true)
+    active_column = active_column or line:match("^%s*()Active$")
+    inactive_column = inactive_column or line:match("^%s*()Inactive$")
+  end
+  assert(created_column and active_column and inactive_column)
+  eq({ active_column, inactive_column }, { created_column, created_column })
   assert(buffer.line(active_picker.buf, 1):find("[Workspace]  All", 1, true))
   eq(active_picker.spec.page_list[1].header_right, nil)
   assert(active_picker.spec.page_list[1].option_list[1].label:find("2 days ago", 1, true) == 1)
@@ -325,8 +395,31 @@ T["session_picker"] = function()
   active_picker = picker._state_for_test()
   eq(active_picker.state.page_index, 2)
   assert(buffer.line(active_picker.buf, 1):find("Workspace  [All]", 1, true))
-  eq(active_picker.spec.page_list[2].column_headers[5], "Workspace")
+  eq(active_picker.spec.page_list[2].column_headers[7], "Workspace")
   eq(#active_picker.spec.page_list[2].option_list, 4)
+  eq(vim.tbl_map(function(entry) return entry.columns[6] end, active_picker.spec.page_list[2].option_list),
+    { "", "", "", "2" })
+  local function session_ids()
+    return vim.tbl_map(function(entry) return entry.id end, active_picker.spec.page_list[2].option_list)
+  end
+  eq(session_ids(), { "active", "gamma", "remote", "beta" })
+  local all_options = active_picker.spec.page_list[2].option_list
+  eq(vim.tbl_map(function(entry) return entry.columns[1] end, all_options), { "", "", "", "" })
+  eq(all_options[3].columns[3], "Remote review")
+  vim.api.nvim_set_current_win(active_picker.win)
+  -- All opens on the current session. Pin the other active row and keep it selected.
+  keymap.invoke("<Down>", { buffer = active_picker.buf })
+  keymap.invoke("p", { buffer = active_picker.buf })
+  eq(last_request("session.pin.set").params, { session_id = "gamma", pinned = true })
+  eq(session_ids(), { "gamma", "active", "remote", "beta" })
+  eq(picker_state.selected_option(active_picker.state, active_picker.spec).id, "gamma")
+  picker_state.set_query(active_picker.state, active_picker.spec, "a")
+  local matches = picker_state.page(active_picker.state, active_picker.spec).option_list
+  eq(vim.tbl_map(function(entry) return entry.id end, matches), { "gamma", "active", "beta" })
+  picker_state.set_query(active_picker.state, active_picker.spec, "")
+  keymap.invoke("p", { buffer = active_picker.buf })
+  eq(last_request("session.pin.set").params, { session_id = "gamma", pinned = false })
+  eq(session_ids(), { "active", "gamma", "remote", "beta" })
   eq(active_picker.state.query_by_page.all, "",
     { fail_reason = "All should have its own search query" })
   vim.api.nvim_set_current_win(active_picker.win)
@@ -503,13 +596,13 @@ T["footer_and_help_describe_session_commands"] = function()
   local instance = picker._state_for_test()
   local footer = instance.frame.footer_line and instance.frame.lines[instance.frame.footer_line]
     or vim.api.nvim_win_get_config(instance.win).footer[1][1]
-  eq(vim.trim(footer), "? help")
+  eq(vim.trim(footer), "? help  p pin")
   for _, mapping in ipairs(vim.api.nvim_buf_get_keymap(instance.buf, "n")) do
     eq((mapping.desc or ""):find("planning", 1, true), nil, { fail_reason = mapping.lhs .. " says " .. tostring(mapping.desc) })
   end
   keymap.invoke("?", { buffer = instance.buf })
   local help = buffer.text(0)
-  for _, description in ipairs({ "Switch Workspace and All sessions", "Open selected session", "Delete selected Harness session",
+  for _, description in ipairs({ "Switch Workspace and All sessions", "Open selected session", "Delete selected Harness session", "Pin or unpin selected session",
     "Search picker options" }) do
     assert(help:find(description, 1, true), "help omitted " .. description)
   end
@@ -532,9 +625,9 @@ T["a_session_shown_in_a_tab_the_host_no_longer_serves_is_marked_disconnected"] =
     { { id = "current", provider = "fixture_beta", workspace = workspace, created_at_ms = 2, active = true },
       { id = "detached", provider = "fixture_alpha", workspace = workspace, created_at_ms = 1, active = false } })
   wait_until(function() return fixture.spec() ~= nil end, "the session picker did not open")
-  eq({ fixture.option("detached").section, fixture.option("detached").columns[2] },
+  eq({ fixture.option("detached").section, fixture.option("detached").columns[3] },
     { "Inactive", "[unnamed] (open, disconnected)" })
-  eq(fixture.option("current").columns[2], "[unnamed] (current)")
+  eq(fixture.option("current").columns[3], "[unnamed] (current)")
 end
 
 return T

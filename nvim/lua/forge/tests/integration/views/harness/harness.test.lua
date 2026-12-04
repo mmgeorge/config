@@ -1815,7 +1815,7 @@ do
   state.session.service_tier = "default"
   controller.select_model()
   local model_page = picker._state_for_test().spec.page_list[1]
-  eq(model_page.column_headers, { "Model", "Context", "Speed", "Description" })
+  eq(model_page.column_headers, { " ", "Model", "Context", "Speed", "Description" })
   keymap.invoke("<Right>")
   keymap.invoke("<Tab>")
   keymap.invoke("<Right>")
@@ -3622,7 +3622,7 @@ do
   assert(#request_list == count, "pin writes overlapped")
   assert(first().id == "older", "unacknowledged pin changed ordering")
   write.callback({ "newer" })
-  assert(first().id == "newer" and first().label == "* newer")
+  eq({ first().id, first().columns[1], first().columns[2] }, { "newer", "", "newer" })
   assert(selected().id == "newer" and selected().value.picker_reasoning == "high")
   assert(confirmed == nil, "pinning configured the model")
   keymap.invoke("p")
@@ -3634,6 +3634,7 @@ do
   write = request_list[#request_list]
   write.callback({})
   assert(first().id == "older" and selected().id == "newer", "unpin lost the original order or selection")
+  eq(selected().columns[1], "")
   keymap.invoke("p")
   write = request_list[#request_list]
   picker.close()

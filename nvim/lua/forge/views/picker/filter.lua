@@ -47,6 +47,9 @@ function PickerFilter.apply(option_list, query, preserve_sections)
   end
   table.sort(ranked, function(left, right)
     if preserve_sections and left.section_index ~= right.section_index then return left.section_index < right.section_index end
+    if preserve_sections and (left.option.pinned == true) ~= (right.option.pinned == true) then
+      return left.option.pinned == true
+    end
     if left.score ~= right.score then return left.score > right.score end
     return left.original_index < right.original_index
   end)

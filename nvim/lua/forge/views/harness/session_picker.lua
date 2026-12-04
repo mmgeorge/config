@@ -20,8 +20,9 @@ local active = nil
 
 ---@param entry table
 ---@param scope "repo"|"all"
+---@param preview_only_reason? string
 ---@return table
-local function option(entry, scope)
+local function option(entry, scope, preview_only_reason)
   local name = type(entry.name) == "string" and vim.trim(entry.name) or ""
   if name == "" then name = "[unnamed]" end
   local current_session = session.harness.session or {}
@@ -33,12 +34,17 @@ local function option(entry, scope)
     and vim.api.nvim_win_is_valid(shown_state.transcript_win) then
     label = label .. " (open, disconnected)"
   end
+  if preview_only_reason then label = label .. " (preview only)" end
   local mode = entry.approval_mode or "ask"
-  local columns = { datetime.relative_ms(entry.created_at_ms), label, entry.provider or "", mode }
+  local artifact_count = entry.artifact_count or 0
+  local columns = { entry.pinned and "" or "", datetime.relative_ms(entry.created_at_ms), label, entry.provider or "", mode,
+    artifact_count > 0 and tostring(artifact_count) or "" }
   if scope == "all" then columns[#columns + 1] = entry.workspace or "" end
   return {
     id = entry.id,
     section = entry.active and "Active" or "Inactive",
+    pinned = entry.pinned,
+    disabled_reason = preview_only_reason,
     label = ("%-24s  %s"):format(datetime.relative_ms(entry.created_at_ms), label),
     columns = columns,
     search_text = name,
@@ -80,6 +86,19 @@ local function same_workspace(left, right)
 end
 
 ---@param instance table
+---@param entry table
+---@return string?
+local function recovery_preview_reason(instance, entry)
+  if not instance.leased_id then return nil end
+  if not same_workspace(entry.workspace, instance.workspace) then
+    return "Open Harness in the session's worktree to resume or fork it."
+  end
+  if entry.provider ~= instance.provider then
+    return "Startup recovery can only resume or fork sessions on " .. instance.provider .. "."
+  end
+end
+
+---@param instance table
 local function dismiss(instance)
   picker.close(false)
   session_preview.close()
@@ -118,8 +137,26 @@ end
 local build_spec
 local load_session_list
 
+---@param instance table
+---@param entry? table
+local function toggle_pin(instance, entry)
+  if not entry or instance.pinning[entry.id] then return end
+  instance.pinning[entry.id] = true
+  client.request({ method = "session.pin.set", params = { session_id = entry.id, pinned = not entry.pinned } },
+    function(_, failure)
+      instance.pinning[entry.id] = nil
+      if failure then notifications.error(failure, "ForgeSessions") return end
+      if active == instance and picker.is_open("sessions") then load_session_list(instance) end
+    end)
+end
+
 local function fork_session(instance, entry)
   if not entry or instance.fork_pending then return end
+  local preview_only_reason = recovery_preview_reason(instance, entry)
+  if preview_only_reason then
+    notifications.warn(preview_only_reason, "ForgeSessions")
+    return
+  end
   if not same_workspace(entry.workspace, instance.workspace) then
     notifications.warn("Open Harness in the session's worktree to fork it.", "ForgeSessions")
     return
@@ -205,12 +242,17 @@ end
 ---@return table
 build_spec = function(instance)
   local page_list = {}
-  for _, scope in ipairs(instance.provider and { "repo" } or { "repo", "all" }) do
+  local show_scopes = not instance.provider or instance.leased_id ~= nil
+  for _, scope in ipairs(show_scopes and { "repo", "all" } or { "repo" }) do
     local option_list = {}
     local entry_list = instance.entry_list_by_scope[scope] or {}
     for _, is_active in ipairs({ true, false }) do
-      for _, entry in ipairs(entry_list) do
-        if (entry.active == true) == is_active then option_list[#option_list + 1] = option(entry, scope) end
+      for _, is_pinned in ipairs({ true, false }) do
+        for _, entry in ipairs(entry_list) do
+          if (entry.active == true) == is_active and (entry.pinned == true) == is_pinned then
+            option_list[#option_list + 1] = option(entry, scope, recovery_preview_reason(instance, entry))
+          end
+        end
       end
     end
     -- The picker opens on the calling session's own row, whose transcript is already on screen, so
@@ -219,16 +261,20 @@ build_spec = function(instance)
     for index, candidate in ipairs(option_list) do
       if candidate.id == instance.owner_session_id then current_index = index break end
     end
-    local column_headers = { "Created", "Session", "Harness", "Mode" }
+    local column_headers = { " ", "Created", "Session", "Harness", "Mode", "Artifacts" }
     if scope == "all" then column_headers[#column_headers + 1] = "Workspace" end
     page_list[#page_list + 1] = {
       id = scope,
-      title = instance.provider and "Resume Session" or (scope == "repo" and "Workspace" or "All"),
+      title = show_scopes and (scope == "repo" and "Workspace" or "All") or "Resume Session",
       column_headers = column_headers,
       header_right = instance.provider,
       option_list = option_list,
-      action_list = { { id = "fork", key = "f", desc = "Fork selected session",
-        callback = function(context) fork_session(instance, context.option and context.option.value) end } },
+      action_list = {
+        { id = "fork", key = "f", desc = "Fork selected session",
+          callback = function(context) fork_session(instance, context.option and context.option.value) end },
+        { id = "toggle-pin", key = "p", label = "pin", desc = "Pin or unpin selected session", show_hint = "after_help",
+          callback = function(context) toggle_pin(instance, context.option and context.option.value) end },
+      },
       selected_index = current_index,
       wrap_selection = false,
       empty_text = instance.entry_list_by_scope[scope] and "No matching Harness sessions." or "Loading sessions...",
@@ -241,6 +287,22 @@ build_spec = function(instance)
     spec.initial_page = instance.scope == "repo" and 2 or 1
     picker.update(spec)
   end
+  local action_list = {}
+  if show_scopes then
+    action_list = {
+      { id = "scope", key = "<Tab>", label = "scope", modes = { "n", "i" },
+        desc = "Switch Workspace and All sessions", callback = switch_scope },
+      { id = "scope-alternate", key = "<C-o>", modes = { "n", "i" },
+        desc = "Switch Workspace and All sessions", callback = switch_scope },
+    }
+  end
+  if not instance.provider then
+    table.insert(action_list, 2, {
+      id = "delete", key = "<C-j>", label = "delete", modes = { "n", "i" },
+      desc = "Delete selected Harness session",
+      callback = function(context) delete_session(instance, context.option and context.option.value) end,
+    })
+  end
   return {
     owner = "sessions",
     host = instance.host,
@@ -248,34 +310,10 @@ build_spec = function(instance)
     size_ratio = 0.35,
     width_ratio = 1,
     placement = "bottom",
-    page_navigation = not instance.provider and "tabs" or nil,
+    page_navigation = show_scopes and "tabs" or nil,
     wrap_pages = true,
     page_list = page_list,
-    action_list = instance.provider and {} or {
-      {
-        id = "scope",
-        key = "<Tab>",
-        label = "scope",
-        modes = { "n", "i" },
-        desc = "Switch Workspace and All sessions",
-        callback = switch_scope,
-      },
-      {
-        id = "delete",
-        key = "<C-j>",
-        label = "delete",
-        modes = { "n", "i" },
-        desc = "Delete selected Harness session",
-        callback = function(context) delete_session(instance, context.option and context.option.value) end,
-      },
-      {
-        id = "scope-alternate",
-        key = "<C-o>",
-        modes = { "n", "i" },
-        desc = "Switch Workspace and All sessions",
-        callback = switch_scope,
-      },
-    },
+    action_list = action_list,
     on_change = function(context)
       if instance.scope ~= context.page.id then
         instance.scope = context.page.id
@@ -306,7 +344,7 @@ load_session_list = function(instance)
     if active ~= instance or generation ~= instance.list_generation then return end
     if request_error then
       notifications.error(request_error, "ForgeSessions")
-      if instance.provider then
+      if instance.provider and not picker.is_open("sessions") then
         active = nil
         if instance.on_cancel then vim.schedule(instance.on_cancel) end
       end
@@ -315,7 +353,8 @@ load_session_list = function(instance)
     instance.entry_list_by_scope[instance.scope] = vim.tbl_filter(function(entry)
       if entry.id == instance.leased_id then entry.active = true end
       if instance.deleting[entry.id] then return false end
-      return not instance.provider or (entry.provider == instance.provider and same_workspace(entry.workspace, instance.workspace))
+      return not instance.provider or instance.leased_id ~= nil
+        or (entry.provider == instance.provider and same_workspace(entry.workspace, instance.workspace))
     end, result or {})
     if picker.is_open("sessions") then
       picker.update(build_spec(instance))
@@ -341,6 +380,7 @@ function SessionPicker.open(host, options)
     entry_list_by_scope = {},
     -- Sessions whose deletion the host has not answered yet; their rows are already removed.
     deleting = {},
+    pinning = {},
     list_generation = 0,
     preview_generation = 0,
     provider = options.provider,

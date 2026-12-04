@@ -435,8 +435,10 @@ Harness applies the final selection after 400 ms without another step, so steppi
 through an intermediate level does not restart a running turn twice.
 
 If another editor controls the session you open with `oa`, choose **Select other
-session** to browse sessions for the current workspace and provider. Cancelling
-the selection returns to **Session in Use**.
+session** to open the session browser. It starts on **Workspace**. Press `Tab`
+to browse **All** sessions. During startup recovery, sessions from another
+worktree or provider are marked **preview only** and cannot be resumed or
+forked. Cancelling the selection returns to **Session in Use**.
 In the session list, Enter on an active session offers **Fork session** or
 **Retry session**. In Normal mode, `f` forks the highlighted session directly.
 
@@ -910,11 +912,17 @@ Inside Harness, `/sessions` (or `/s`) opens durable session search in a picker
 with a fixed height of 35% of the Harness area. `/undo` opens the interaction list directly.
 Session search starts on **Workspace**; switch to **All** with `Tab`, the left/right
 arrow keys, or `Ctrl-O`. Each tab retains its own search query, and **All** includes
-the workspace path for each session.
+the workspace path for each session. Both scopes show the number of available
+artifacts per session in the **Artifacts** column, leaving it blank for sessions
+with none.
 Within each scope, **Active** sessions loaded in this Forge host appear first,
 including sessions whose editor views are closed. Saved sessions that are not loaded
 appear under **Inactive**. Searching keeps this section order. Each scope lists every
-session it holds; a list taller than the picker scrolls with the highlighted row, and the
+session it holds. Press `p` to pin or unpin the selected session. Pinned sessions
+show a pin icon in the unlabeled column before **Created** and appear first
+within their own section, including in search results. The **Active** and
+**Inactive** headings align with **Created**.
+A list taller than the picker scrolls with the highlighted row, and the
 picker's bottom border then reads, for example, `Rows 1–7 of 16`, as every Forge picker
 does when its rows do not fit. The picker opens with the
 current session highlighted. Choosing a session that another tab already shows moves it into the
@@ -1574,7 +1582,8 @@ read the catalog, so the first listing takes a few seconds.
 
 Press `p` in the model picker to pin or unpin the highlighted model without
 selecting it. Pins are shared per provider. Both `/model` and **Model** in
-`/config` show pinned models first and mark them with `*`.
+`/config` show pinned models first and mark them with a pin icon in the unlabeled
+column before **Model**.
 
 The model picker's **Context** value uses the provider's explicit context limit.
 For the active model and tier, it uses the live session limit shown in the winbar.

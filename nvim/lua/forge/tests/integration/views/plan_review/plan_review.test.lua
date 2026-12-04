@@ -1152,6 +1152,30 @@ T["expanded answer paints fenced Rust inside the card borders"] = function()
   MiniTest.expect.equality(popup_offset, 1)
 end
 
+T["answer_arrival_leaves_the_readers_cursor_alone"] = function()
+  local plan_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({
+    lines = { "Keep reading here.", "Ask about this line." }, markdown = true,
+  })
+  local review = plan_host.open()
+  vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, "Ask about this line.")), 0 })
+  keymap.invoke("A", { buffer = review.buf })
+  finish_input({ "Why?" })
+  vim.cmd("write")
+
+  local position = { assert(buffer.find_row(review.buf, "Keep reading here.")), 5 }
+  vim.api.nvim_win_set_cursor(review.win, position)
+  local set_cursor = vim.api.nvim_win_set_cursor
+  local writes = {}
+  dofile("nvim/lua/forge/tests/support/stub.lua")(vim.api, "nvim_win_set_cursor", function(win, target)
+    if win == review.win then writes[#writes + 1] = target end
+    set_cursor(win, target)
+  end)
+  plan_host.answer(1, "The **answer** arrived.")
+  MiniTest.expect.no_equality(buffer.find_row(review.buf, "The **answer** arrived."), nil)
+  MiniTest.expect.equality(vim.api.nvim_win_get_cursor(review.win), position)
+  MiniTest.expect.equality(writes, {}, { fail_reason = "answer publication forced cursor layout on an unchanged row" })
+end
+
 T["question_preserves_fenced_code_rendering"] = function()
   vim.opt.runtimepath:append(vim.fn.stdpath("data") .. "/lazy/render-markdown.nvim")
   require("render-markdown").setup({})

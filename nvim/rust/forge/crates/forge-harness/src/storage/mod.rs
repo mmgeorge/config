@@ -127,6 +127,18 @@ struct SessionEnvelope<Session> {
     session: Session,
 }
 
+/// Saved conversation and its artifact count for the session picker.
+#[derive(Serialize)]
+pub(crate) struct ListedSession {
+    /// Saved conversation metadata.
+    #[serde(flatten)]
+    pub(crate) session: HarnessSession,
+    /// Number of plan artifacts available in the session's artifact list.
+    pub(crate) artifact_count: i64,
+    /// Whether the user pinned this session in the picker.
+    pub(crate) pinned: bool,
+}
+
 /// Owns SQLite metadata and content-addressed objects for the Harness broker.
 pub struct SqliteStore {
     connection: writer::OrderedConnection,
@@ -1082,14 +1094,34 @@ impl SqliteStore {
     ///
     /// Background conversations and the forked sessions that answer plan review questions
     /// are internal, so they never appear beside the conversations they serve.
-    pub fn list_user_session(&self, workspace: Option<&str>) -> Result<Vec<HarnessSession>> {
+    pub(crate) fn list_user_session(&self, workspace: Option<&str>) -> Result<Vec<ListedSession>> {
         let mut sessions = self.list_session(workspace)?;
         sessions.retain(|session| {
             session.background.is_none()
                 && session.purpose == crate::session::SessionPurpose::Conversation
         });
         sessions.sort_by_key(|session| std::cmp::Reverse(session.created_at_ms));
-        Ok(sessions)
+        let pins = preferences::session_pins(&self.data_root)?;
+        let mut query = self.connection.prepare(
+            "SELECT session_id, COUNT(*) FROM plan_record
+             WHERE json_extract(payload, '$.schema_version') = ?1
+               AND json_extract(payload, '$.working_path') <> ''
+               AND json_extract(payload, '$.state') NOT IN ('cancelled', 'rejected')
+             GROUP BY session_id",
+        )?;
+        let counts = query
+            .query_map([crate::plan::PLAN_SCHEMA_VERSION], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
+        Ok(sessions
+            .into_iter()
+            .map(|session| ListedSession {
+                artifact_count: counts.get(&session.id).copied().unwrap_or(0),
+                pinned: pins.contains(&session.id),
+                session,
+            })
+            .collect())
     }
 
     /// Load plan lifecycle events in their insertion order.
@@ -1820,7 +1852,7 @@ pub(crate) mod test {
         Ok(())
     }
 
-    /// User session lists hide answer forks and order conversations by creation, not by activity.
+    /// User session lists hide answer forks, sort by creation, and count available artifacts.
     #[test]
     fn user_session_list_hides_answer_sessions_and_orders_by_creation() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -1838,12 +1870,30 @@ pub(crate) mod test {
         for session in [&older, &newer, &answer] {
             store.save_session(session)?;
         }
+        for (id, session_id, state, path) in [
+            ("accepted", "older", "accepted", "plan.md"),
+            ("review", "older", "awaiting_review", "review.md"),
+            ("cancelled", "older", "cancelled", "cancelled.md"),
+            ("rejected", "older", "rejected", "rejected.md"),
+            ("draft", "older", "generating", ""),
+            ("answer-plan", "answer", "accepted", "answer.md"),
+        ] {
+            let payload = serde_json::json!({
+                "schema_version": crate::plan::PLAN_SCHEMA_VERSION,
+                "state": state,
+                "working_path": path,
+            });
+            store.connection.execute(
+                "INSERT INTO plan_record(id, session_id, payload) VALUES(?1, ?2, ?3)",
+                params![id, session_id, payload.to_string()],
+            )?;
+        }
         let listed = store
             .list_user_session(Some("D:/work"))?
             .into_iter()
-            .map(|session| session.id)
+            .map(|entry| (entry.session.id, entry.artifact_count))
             .collect::<Vec<_>>();
-        assert_eq!(listed, ["newer", "older"]);
+        assert_eq!(listed, [("newer".to_owned(), 0), ("older".to_owned(), 2)]);
         Ok(())
     }
 

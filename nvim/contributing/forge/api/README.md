@@ -121,6 +121,7 @@ The [GitHub request and result schemas](github-schemas.md) define remote reads, 
 | `session.input.operation.get` | [session](session.md#sessioninputoperationget) | Required explicit session ID |
 | `session.input.timeout.configure` | [session](session.md#sessioninputtimeoutconfigure) | Required explicit session ID |
 | `session.list` | [session](session.md#sessionlist) | Session ID forbidden |
+| `session.pin.set` | [session](session.md#sessionpinset) | Session ID forbidden |
 | `session.lsp.analyze` | [session](session.md#sessionlspanalyze) | Required explicit session ID |
 | `session.lsp.authorize` | [session](session.md#sessionlspauthorize) | Required explicit session ID |
 | `session.lsp.respond` | [session](session.md#sessionlsprespond) | Required explicit session ID |

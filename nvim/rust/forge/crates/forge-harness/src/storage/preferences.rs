@@ -4,6 +4,29 @@ use rusqlite::OptionalExtension;
 use std::collections::BTreeSet;
 use std::path::Path;
 
+const SESSION_PINS: &str = "session-pins";
+
+/// Load saved session pin identities.
+pub(super) fn session_pins(root: &Path) -> Result<BTreeSet<String>> {
+    Ok(host_get(root, SESSION_PINS)?.unwrap_or_default())
+}
+
+/// Change one session pin without losing another editor's changes.
+pub(crate) fn session_pin_set(root: &Path, session_id: &str, pinned: bool) -> Result<()> {
+    let mut connection = open(root)?;
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut pins: BTreeSet<String> = host_get_on(&transaction, SESSION_PINS)?.unwrap_or_default();
+    if pinned {
+        pins.insert(session_id.to_owned());
+    } else {
+        pins.remove(session_id);
+    }
+    host_set_on(&transaction, SESSION_PINS, &pins)?;
+    transaction.commit()?;
+    Ok(())
+}
+
 /// Workspace resource whose exclusions belong to the user rather than the project file.
 #[derive(Clone, Copy)]
 pub(crate) enum WorkspaceExclusion {

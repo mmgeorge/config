@@ -333,13 +333,23 @@ function PickerLayout.build(page, selected_index, width, options)
     lines[#lines + 1] = column_row(page.column_headers, string.rep(" ", prefix_width)).text
     content_range[#content_range + 1] = { first = #lines, last = #lines, group = "ForgePickerHint" }
   end
+  local section_indent = 2
+  local leading_width = 0
+  for column, heading in ipairs(page.column_headers or {}) do
+    if heading:find("%S") then
+      if column > 1 then section_indent = prefix_width + leading_width end
+      break
+    end
+    leading_width = leading_width + column_width[column] + 2
+  end
+  local section_prefix = string.rep(" ", section_indent)
   local header_height = #lines
   local previous_section = nil
   for index, option in ipairs(page.option_list) do
     if option.section and option.section ~= previous_section then
       if not page.compact_sections and #lines > 0 and lines[#lines] ~= "" then lines[#lines + 1] = "" end
       section_line[#section_line + 1] = #lines + 1
-      lines[#lines + 1] = "  " .. option.section
+      lines[#lines + 1] = section_prefix .. option.section
       previous_section = option.section
     end
     local key = option.key and (option.key .. "  ") or ""

@@ -5,7 +5,7 @@ use forge_provider_api::capability::CapabilityId;
 #[derive(serde::Serialize)]
 struct SessionListEntry {
     #[serde(flatten)]
-    session: crate::session::HarnessSession,
+    listed: crate::storage::ListedSession,
     active: bool,
 }
 
@@ -32,6 +32,7 @@ pub(super) fn handles(method: RuntimeMethod) -> bool {
             | RuntimeMethod::PermissionsDocumentOpen
             | RuntimeMethod::PermissionsDocumentSave
             | RuntimeMethod::SessionList
+            | RuntimeMethod::SessionPinSet
             | RuntimeMethod::SessionNew
     )
 }
@@ -112,6 +113,34 @@ pub(super) async fn dispatch(
             permissions(registry, request, message_sink).await
         }
         RuntimeMethod::SessionList => list_sessions(registry, request, message_sink).await,
+        RuntimeMethod::SessionPinSet => {
+            let root = PathBuf::from(&registry.initialize.data_root);
+            let pinned = tokio::task::spawn_blocking(move || {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct PinRequest {
+                    session_id: String,
+                    pinned: bool,
+                }
+                let PinRequest { session_id, pinned } = serde_json::from_value(request.params)?;
+                let store = crate::storage::HistoryReader::current(&root)?;
+                ensure!(
+                    store.load_session(&session_id)?.is_some_and(|session| {
+                        session.background.is_none()
+                            && session.purpose == crate::session::SessionPurpose::Conversation
+                    }),
+                    "session to pin does not exist or is not a conversation"
+                );
+                crate::storage::preferences::session_pin_set(&root, &session_id, pinned)?;
+                Ok::<_, anyhow::Error>(pinned)
+            })
+            .await
+            .context("session pin storage task failed")??;
+            message_sink
+                .send_response(Response::success(request.id, json!({ "pinned": pinned }))?)
+                .await?;
+            Ok(())
+        }
         RuntimeMethod::SessionNew => {
             create_session(registry, session_id, request, message_sink).await
         }
@@ -625,9 +654,9 @@ async fn list_sessions(
     let sessions = store
         .list_user_session((scope != "all").then_some(workspace.as_str()))?
         .into_iter()
-        .map(|session| SessionListEntry {
-            active: active_session_ids.contains(&session.id),
-            session,
+        .map(|listed| SessionListEntry {
+            active: active_session_ids.contains(&listed.session.id),
+            listed,
         })
         .collect::<Vec<_>>();
     message_sink

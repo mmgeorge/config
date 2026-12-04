@@ -653,9 +653,9 @@ T["picker"] = function()
     })
     active = picker._state_for_test()
     eq(active.spec.page_list[1].column_headers,
-      { "Model", "Reasoning", "Context", "Description" }, { fail_reason = "model picker should label each visible field" })
+      { " ", "Model", "Reasoning", "Context", "Description" }, { fail_reason = "the unlabeled pin column precedes the model fields" })
     eq(active.spec.page_list[1].subtitle, nil, { fail_reason = "model picker should omit the instructional subtitle" })
-    eq(#active.spec.page_list[1].option_list[1].columns, 4,
+    eq(#active.spec.page_list[1].option_list[1].columns, 5,
       { fail_reason = "model values should align with the visible headers" })
     local original_reasoning = active.spec.page_list[1].option_list[1].value.picker_reasoning
     keymap.invoke("h")
@@ -1241,7 +1241,8 @@ T["navigation"] = function()
       select_field("main-model")
       keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
       assert(not picker.is_open("harness-config"), "main selector did not open")
-      eq(picker._state_for_test().spec.page_list[1].option_list[1].label, "* second",
+      local first_model = picker._state_for_test().spec.page_list[1].option_list[1]
+      eq({ first_model.columns[1], first_model.columns[2] }, { "", "second" },
         { fail_reason = "opening the model picker from settings must show saved pins on a cold cache" })
       keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
       assert(pending_response and not picker.is_open(), "model completion was not deferred")

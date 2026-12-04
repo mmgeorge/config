@@ -757,6 +757,20 @@ List persisted sessions according to the requested selection.
 
 Accepts optional `scope` (`"repo"` by default or `"all"`) and optional `workspace` (path string, defaulting to the initialized workspace). Unknown scopes fail. The service canonicalizes the workspace and returns an array of [HarnessSession](runtime-schemas.md#harnesssession) records with an additional boolean `active`, excluding background conversations. `active` indicates a loaded controller in the current Forge host, including sessions whose editor views are hidden; it does not indicate ongoing execution or ownership in another host. This flag is computed for each list request and is not persisted. An empty array is valid. Shared initialization suffices and no existing session, provider invocation, or lease acquisition is required. Listing and previewing saved history do not activate its controller.
 
+Each list row also carries `artifact_count`, the number of available plan artifacts,
+and `pinned`, the saved pin membership for that session.
+
+## `session.pin.set`
+
+Pin or unpin a saved conversation without loading it or contacting its provider.
+
+**Transport:** Session ID forbidden in the request envelope. Readiness: `runtime`.
+Admission: `ordinary`. Recovery: `none`.
+
+Accepts `params.session_id` (the target conversation ID) and `params.pinned`
+(boolean). Returns `{"pinned": true}` or `{"pinned": false}` after saving the
+preference. Unknown targets and internal conversations fail.
+
 ## `session.lsp.analyze`
 
 Perform the authorized semantic analysis supported by the LSP service.

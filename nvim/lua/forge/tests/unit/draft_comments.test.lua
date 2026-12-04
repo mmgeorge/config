@@ -31,6 +31,31 @@ T["resizing a completion popup leaves the draft cursor alone"] = function()
   MiniTest.expect.equality(renders, 2)
 end
 
+T["a replaced source row restores the tracked cursor before painting"] = function()
+  local comments = require("forge.draft_comments")
+  local buffer = buffer_support.scratch()
+  local window = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(window, buffer)
+  local source = {
+    { id = "lead", text = "Introduction", source_line = 1 },
+    { id = "body", text = "Original body", source_line = 2 },
+    { id = "end", text = "After the edit", source_line = 3 },
+  }
+  local cursor_at_paint
+  comments.attach(buffer, window, {}, {}, {
+    source_provider = function() return source end,
+    after_render = function() cursor_at_paint = vim.api.nvim_win_get_cursor(window) end,
+  })
+  vim.api.nvim_win_set_cursor(window, { 2, 5 })
+  local namespace = vim.api.nvim_create_namespace("")
+  local anchor = vim.api.nvim_buf_set_extmark(buffer, namespace, 1, 5, { right_gravity = false })
+  source[2].text = "Replacement body"
+  comments.update(buffer, {})
+  local tracked = vim.api.nvim_buf_get_extmark_by_id(buffer, namespace, anchor, {})
+  MiniTest.expect.equality(cursor_at_paint, { tracked[1] + 1, tracked[2] })
+  MiniTest.expect.equality(vim.api.nvim_win_get_cursor(window), cursor_at_paint)
+end
+
 T["a deferred file keeps its comment at its canonical line"] = function()
   local comments = require("forge.draft_comments")
   local buffer = buffer_support.scratch()

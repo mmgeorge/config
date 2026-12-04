@@ -306,6 +306,7 @@ local function remove_annotation(state, annotation)
 end
 
 ---@class ForgeDraftCommentRenderTarget
+---@field preserve_window? integer Window whose reading position follows background text edits.
 ---@field annotation_id integer|string|nil
 ---@field reply_index integer?
 ---@field source_line integer?
@@ -657,11 +658,14 @@ end
 ---@param state ForgeDraftCommentState
 ---@param projection ForgeDraftCommentProjection
 ---@param mark_phase? fun(field: string)
-local function apply_projection(state, projection, mark_phase)
+---@param window integer?
+local function apply_text(state, projection, mark_phase, window)
   local previous = vim.api.nvim_buf_get_lines(state.buf, 0, -1, false)
   local change_list = assert(vim.text.diff(table.concat(previous, "\n") .. "\n",
     table.concat(projection.line_list, "\n") .. "\n", { result_type = "indices", algorithm = "histogram" }))
   if mark_phase then mark_phase("text_diff_ms") end
+  local cursor = window and #change_list > 0 and vim.api.nvim_win_get_cursor(window)
+  local anchor = cursor and vim.api.nvim_buf_set_extmark(state.buf, namespace, cursor[1] - 1, cursor[2], { right_gravity = false })
   for index = #change_list, 1, -1 do
     local change = change_list[index]
     local start = change[2] == 0 and change[1] or change[1] - 1
@@ -669,7 +673,28 @@ local function apply_projection(state, projection, mark_phase)
     for row = change[3], change[3] + change[4] - 1 do replacement[#replacement + 1] = projection.line_list[row] end
     vim.api.nvim_buf_set_lines(state.buf, start, start + change[2], false, replacement)
   end
+  if anchor and window then
+    local position = vim.api.nvim_buf_get_extmark_by_id(state.buf, namespace, anchor, {})
+    vim.api.nvim_buf_del_extmark(state.buf, namespace, anchor)
+    if #position == 2 and vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == state.buf then
+      local row = math.min(position[1] + 1, #projection.line_list)
+      row = math.max(1, row)
+      local column = math.min(position[2], #(projection.line_list[row] or ""))
+      local current = vim.api.nvim_win_get_cursor(window)
+      -- Even setting an unchanged cursor forces window layout. Neovim 0.13-dev crashed in
+      -- decor_virt_lines here after a Plan Review answer repainted its Markdown cards.
+      -- Correct only a displaced cursor, before installing the new virtual lines.
+      if current[1] ~= row or current[2] ~= column then
+        vim.api.nvim_win_set_cursor(window, { row, column })
+      end
+    end
+  end
   if mark_phase then mark_phase("text_ms") end
+end
+
+---@param state ForgeDraftCommentState
+---@param projection ForgeDraftCommentProjection
+local function apply_marks(state, projection)
   state.source_mark = {}
   state.range_list = projection.range_list
   for _, record in ipairs(projection.source_record_list) do
@@ -827,7 +852,8 @@ local function render(state, target, mark_phase)
   local width = comment_editor.display_width(win, state.buf)
   local projection = build_projection(state, width)
   if mark_phase then mark_phase("comment_layout_ms") end
-  apply_projection(state, projection, mark_phase)
+  apply_text(state, projection, mark_phase, target and target.preserve_window)
+  apply_marks(state, projection)
   if mark_phase then mark_phase("comment_buffer_ms") end
   if state.guard_source then
     state.guard = state.guard or editable.new("plan-comment:" .. state.buf)
@@ -1389,10 +1415,6 @@ function M.update(buf, updates)
   local state = state_by_buf[buf]
   if not state then return end
   sync_focused_body(state)
-  local win = displayed_window(state)
-  local cursor_namespace = vim.api.nvim_create_namespace("ForgeDraftCommentCursor")
-  local cursor = win and vim.api.nvim_win_get_cursor(win)
-  local cursor_mark = cursor and vim.api.nvim_buf_set_extmark(buf, cursor_namespace, cursor[1] - 1, cursor[2], { right_gravity = false })
   for _, update in ipairs(updates) do
     local annotation = find_annotation(state, update.id)
     if annotation then
@@ -1401,17 +1423,7 @@ function M.update(buf, updates)
       annotation.replies_body = update.replies_body
     end
   end
-  render(state)
-  if cursor_mark and win and vim.api.nvim_win_is_valid(win) then
-    local position = vim.api.nvim_buf_get_extmark_by_id(buf, cursor_namespace, cursor_mark, {})
-    if #position == 2 then
-      local row = math.min(position[1], vim.api.nvim_buf_line_count(buf) - 1)
-      local text = vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
-      vim.api.nvim_win_set_cursor(win, { row + 1, math.min(position[2], #text) })
-    end
-    vim.api.nvim_buf_del_extmark(buf, cursor_namespace, cursor_mark)
-    sync_cursor_modifiable(state, win)
-  end
+  render(state, { preserve_window = displayed_window(state) })
 end
 
 ---@param buf integer
