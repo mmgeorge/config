@@ -7,7 +7,7 @@
 - Never use semicolons. Split sentences instead.
 
 # Subagent Research Workflow
-- Use the built-in `explorer` agent for local codebase exploration. Use `remote-code-explorer` for remote source, external library, GitHub, docs, examples, issues, or PR research when that custom agent is available.
+- Use the `explore` agent for workspace code, upstream source, technical docs, or a comparison between them. If it is unavailable, the built-in `explorer` can handle workspace-only questions.
 - Do not spawn explore agents for tiny lookups, single-file reads, tightly coupled debugging, direct implementation work, or the next critical-path step when the main agent is blocked on the answer. Do that work locally.
 - Before delegating, decide the immediate local task and keep working on non-overlapping work while subagents run. Do not duplicate a subagent's assignment in the main thread.
 - Make each delegated exploration task concrete and bounded. Include the target, the question to answer, desired thoroughness (`quick`, `medium`, or `thorough`), and the expected output format.
@@ -119,4 +119,3 @@ Every plan must end with these lines:
 +After completing each task, output a status line ([3/7 tasks complete — next: Task 4: ...]) and immediately proceed. Do not pause, summarize progress, or ask to continue.
 +Finish the entire plan. No partial completions. Output DONE when all phases pass.
 ```
-

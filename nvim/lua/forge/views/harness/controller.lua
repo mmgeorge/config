@@ -2284,10 +2284,10 @@ end
 function M.open_spawn_picker(profile, access)
   local state = harness_state()
   local session_id = state.session and state.session.id
-  client.request({ method = "agent.profile.get", params = {} }, function(snapshot, failure)
+  client.request({ session_id = session_id, method = "agent.profile.get", params = {} }, function(snapshot, failure)
     if not state.session or state.session.id ~= session_id then return end
     if failure then notifications.error(failure, "Subagent profiles") return end
-    if snapshot.error then notifications.warn(snapshot.error, "Subagent profiles") end
+    if type(snapshot.error) == "string" then notifications.warn(snapshot.error, "Subagent profiles") end
     require("forge.views.harness.spawn_picker").open({
       host = picker_host(state), profile = profile, access = access, document = snapshot.document, on_spawn = M.spawn_agent,
     })

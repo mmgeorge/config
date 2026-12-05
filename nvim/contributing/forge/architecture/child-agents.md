@@ -166,11 +166,15 @@ The portable `subagent_tools` setting is off by default, and `/agents on` and `/
 
 ## Profiles
 
-`AgentProfileStore` owns the global `stdpath("config")/forge/subagents.json`. A profile holds a purpose, instructions, enabled state, provider, model, thinking level, speed, permission mode, and write access. For `write_access`, `inherit` copies the root's scope at admission, `read` removes write access, and `write` requires the root to allow writes. Profile loading accepts the older spelling `off` as `read`. Saves use revision-checked atomic replacements.
+`AgentProfileStore` discovers Markdown definitions in `subagents/` under the same global and workspace Rulesync roots as skills and MCP. Frontmatter supplies each name, description, provider targets, and provider defaults. The Markdown body supplies the child instructions. Forge lists both sources when a name appears in both scopes, and spawning by name prefers the enabled workspace definition. Without an explicit name, Forge prefers `explore` when enabled, then the first enabled name in alphabetical order.
+
+The picker saves enablement, provider, and per-provider model overrides in `settings.db`, keyed by source path and scope. It never rewrites Markdown. Rulesync `targets` guide the default provider but do not restrict the picker. A saved **Inherit** provider choice uses the parent session's provider even when it is not a Rulesync target. Read-only is the default. Set `forge.write_access` to `inherit` to copy the parent's write scope or `write` to require the parent to allow writes.
+
+A saved model override replaces the definition's model settings as a unit. Choices absent from the override take the selected provider or model defaults, not the definition's settings or the parent's context tier. With no override, Forge uses the definition's provider-specific model settings, falling back to the parent's settings when the provider and model match or the provider's defaults otherwise.
 
 `agent_spawn` and `session.agent.start` accept optional `access`. `read` removes writes even for a write-capable profile. `write` requires the selected profile and root to permit writes. Omission uses the selected profile's setting. `AgentProviderFactory::resolve` saves the resulting scope in the child selection.
 
-Each child persists its resolved profile, so editing a profile never changes existing children. `AgentProviderFactory::request` computes each dispatch's access through `agent::effective_access`: the current root's policy, with write scope narrowed to the selection's if the selection is stricter. A root narrowed after admission therefore still narrows the child, and a write-off child stays write-off when the root later gains write scope. Approval mode narrows the same way; read scope, directory grants, and sandboxing follow the current root.
+Each child persists its resolved selection, so editing a definition or override does not change an existing child. Follow-up admission still requires an enabled definition with the child's saved profile name. Removed profiles, including names retired with `subagents.json`, remain visible in history but cannot accept follow-ups. `AgentProviderFactory::request` computes each dispatch's access through `agent::effective_access`: current root policy with write scope narrowed to the selection's if the selection is stricter. Approval mode narrows the same way. Read scope, directory grants, and sandboxing follow the current root.
 
 ## Repository reservations
 

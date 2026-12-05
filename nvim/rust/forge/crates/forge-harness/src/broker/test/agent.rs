@@ -2417,13 +2417,8 @@ async fn run_parent_with_user_cancelled_child(
         label: "Normalized delegating root".into(),
         capability: crate::provider::test_support::fixture_capability(),
     };
-    let profiles = broker.agent_provider_factory.profiles.clone();
-    let snapshot = profiles.snapshot()?;
-    let mut document = snapshot.document.clone();
-    let mut reader = document.profiles["worker"].clone();
-    reader.write_access = crate::agent::AgentProfileAccess::Read;
-    document.profiles.insert("reader".into(), reader);
-    profiles.save(&snapshot.revision, document)?;
+    std::fs::write(workspace.join(".rulesync/subagents/reader.md"),
+        "---\nname: reader\n---\nInspect the workspace.\n")?;
     // Retain an exclusive operation until the interrupt has captured its targets.
     let reservation = Arc::new(std::sync::Mutex::new(Some(
         crate::repository_access::RepositoryReservation::acquire(

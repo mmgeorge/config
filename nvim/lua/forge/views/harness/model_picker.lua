@@ -131,8 +131,9 @@ end
 ---@field capability? table Provider capabilities used to filter advertised service tiers.
 ---@field hide_context? boolean
 ---@field is_current? fun(): boolean
----@field on_close? fun()
----@field on_confirm fun(config: {model: string, effort: string?, context_window: string|vim.NIL, service_tier: string?})
+---@field on_close? fun(resume?: ForgePickerResumeState, reason?: string)
+---@field on_dispose? fun()
+---@field on_confirm fun(config: {model: string, effort: string?, context_window: string|userdata, service_tier: string?}): boolean?
 
 ---@param options ForgeHarnessModelPickerOptions
 ---@param owner string
@@ -204,6 +205,7 @@ local function show(options, owner, pinned_id_set)
     local spec = {
       owner = owner,
       host = options.host,
+      on_dispose = options.on_dispose,
       on_close = options.on_close,
       page_list = {
         {
@@ -226,7 +228,7 @@ local function show(options, owner, pinned_id_set)
       on_confirm = function(result)
         if not is_current() or not result.option then return false end
         local model = result.option.value
-        options.on_confirm({
+        return options.on_confirm({
           model = model.id,
           effort = model.picker_reasoning,
           service_tier = model.picker_speed,
@@ -302,7 +304,7 @@ function ModelPicker.open(options)
   local provider = assert(options.provider, "model picker requires provider identity")
   lifetime = lifetime + 1
   local owner = "harness-model-" .. lifetime
-  picker.open({ owner = owner, host = options.host, on_close = options.on_close, page_list = { {
+  picker.open({ owner = owner, host = options.host, on_close = options.on_close, on_dispose = options.on_dispose, page_list = { {
     id = "model-pins-loading", title = "Select Model", option_list = {}, empty_text = "Loading model pins...",
   } }, on_confirm = function() return false end })
   model_pins.refresh(provider, function(pinned_id_set, failure)

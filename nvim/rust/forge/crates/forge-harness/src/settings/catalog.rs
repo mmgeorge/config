@@ -297,6 +297,25 @@ impl ServerResource {
 pub(crate) struct ResourceCatalog;
 
 impl ResourceCatalog {
+    /// Resolve the configured User source and the active Workspace source.
+    pub(crate) fn rulesync_roots(
+        config_dir: Option<&Path>,
+        workspace: &Path,
+    ) -> Vec<(std::path::PathBuf, ResourceScope)> {
+        config_dir
+            .into_iter()
+            .map(|root| {
+                (
+                    root.join("rulesync-global/.rulesync"),
+                    ResourceScope::Global,
+                )
+            })
+            .chain(std::iter::once((
+                workspace.join(".rulesync"),
+                ResourceScope::Workspace,
+            )))
+            .collect()
+    }
     /// Accept empty targets, the all-provider `*`, or an exact provider target name.
     pub(crate) fn supports_target(targets: &[String], target: &str) -> bool {
         targets.is_empty()
@@ -310,17 +329,10 @@ impl ResourceCatalog {
         config_dir: Option<&Path>,
         workspace: &Path,
     ) -> Result<Vec<SkillResource>> {
-        let mut pending = Vec::new();
-        if let Some(config_dir) = config_dir {
-            pending.push((
-                config_dir.join("rulesync-global/.rulesync/skills"),
-                Some(ResourceScope::Global),
-            ));
-        }
-        pending.push((
-            workspace.join(".rulesync/skills"),
-            Some(ResourceScope::Workspace),
-        ));
+        let pending = Self::rulesync_roots(config_dir, workspace)
+            .into_iter()
+            .map(|(root, scope)| (root.join("skills"), Some(scope)))
+            .collect();
         Self::skill_sources(pending, "rulesync")
     }
 
@@ -404,19 +416,9 @@ impl ResourceCatalog {
         config_dir: Option<&Path>,
         workspace: &Path,
     ) -> Result<Vec<ServerResource>> {
-        let mut source_list = Vec::new();
-        if let Some(config_dir) = config_dir {
-            source_list.push((
-                config_dir.join("rulesync-global/.rulesync/mcp.json"),
-                ResourceScope::Global,
-            ));
-        }
-        source_list.push((
-            workspace.join(".rulesync/mcp.json"),
-            ResourceScope::Workspace,
-        ));
         let mut server_list = Vec::new();
-        for (source, scope) in source_list {
+        for (root, scope) in Self::rulesync_roots(config_dir, workspace) {
+            let source = root.join("mcp.json");
             if !source.is_file() {
                 continue;
             }

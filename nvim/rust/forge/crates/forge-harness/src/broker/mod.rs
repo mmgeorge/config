@@ -2147,7 +2147,6 @@ pub struct BrokerRuntime {
     provider: Arc<Provider>,
     execution_registry: Arc<crate::provider::session_execution::SessionExecutionRegistry>,
     pub(crate) permission_store: Arc<RwLock<PermissionStore>>,
-    pub(crate) profiles: Arc<crate::agent::AgentProfileStore>,
     permission_coordinator: Arc<PermissionCoordinator>,
     trace: Arc<TraceStore>,
 }
@@ -2214,12 +2213,6 @@ impl BrokerRuntime {
             .as_deref()
             .map(PathBuf::from)
             .unwrap_or_else(|| data_root.join("permissions.json"));
-        let profiles = Arc::new(crate::agent::AgentProfileStore::new(
-            permission_file
-                .parent()
-                .unwrap_or(&data_root)
-                .join("subagents.json"),
-        ));
         let permission_store = Arc::new(RwLock::new(PermissionStore::load(
             permission_file,
             &workspace,
@@ -2247,7 +2240,6 @@ impl BrokerRuntime {
             ),
             provider,
             permission_store,
-            profiles,
             permission_coordinator,
             trace,
         }))
@@ -2999,14 +2991,18 @@ impl HarnessBroker {
             store.save_agent_run(&agent)?;
             agent_registry.insert(agent);
         }
-        let mut agent_provider_factory = crate::agent::AgentProviderFactory::new(
+        let agent_provider_factory = crate::agent::AgentProviderFactory::new(
             request.provider.clone(),
             request.provider_launch_by_provider.clone(),
             permission_coordinator.clone(),
             trace.clone(),
             data_root.clone(),
+            Arc::new(crate::agent::AgentProfileStore::new(
+                data_root.clone(),
+                PathBuf::from(&session.workspace),
+                forge_providers::registry::select(&session.provider)?,
+            )),
         );
-        agent_provider_factory.profiles = runtime.profiles.clone();
         agent_coordinator.set_profiles(agent_provider_factory.profiles.clone());
         let mut presentation =
             SessionPresentation::with_clock(session.id.clone(), Arc::clone(&clock));
@@ -3888,14 +3884,8 @@ impl HarnessBroker {
                 Vec::new(),
             )),
             RuntimeMethod::AgentProfileSave => {
-                let revision = required_text(&params, "expected_revision")?;
-                let document = serde_json::from_value(params["document"].clone())?;
                 Ok((
-                    serde_json::to_value(
-                        self.agent_provider_factory
-                            .profiles
-                            .save(&revision, document)?,
-                    )?,
+                    serde_json::to_value(self.agent_provider_factory.profiles.save(params)?)?,
                     Vec::new(),
                 ))
             }
@@ -4457,7 +4447,7 @@ impl HarnessBroker {
                 );
                 self.agent_provider_factory
                     .profiles
-                    .resolve(Some(&selection.profile))?;
+                    .require_enabled(&selection.profile)?;
                 self.agent_coordinator.reserve_spawn(
                     &request,
                     spawn,
@@ -4470,7 +4460,7 @@ impl HarnessBroker {
                 let agent = self.agent_coordinator.resolve(target)?;
                 self.agent_provider_factory
                     .profiles
-                    .resolve(Some(&agent.definition))?;
+                    .require_enabled(&agent.definition)?;
                 self.agent_coordinator
                     .reserve_followup(
                         &request,
@@ -8339,7 +8329,7 @@ impl HarnessBroker {
                     let selection = selection.context("child provider selection is missing")?;
                     self.agent_provider_factory
                         .profiles
-                        .resolve(Some(&selection.profile))?;
+                        .require_enabled(&selection.profile)?;
                     self.agent_coordinator.reserve_spawn(
                         &owned.request,
                         spawn,
@@ -8352,7 +8342,7 @@ impl HarnessBroker {
                     let agent = self.agent_coordinator.resolve(target)?;
                     self.agent_provider_factory
                         .profiles
-                        .resolve(Some(&agent.definition))?;
+                        .require_enabled(&agent.definition)?;
                     self.agent_coordinator
                         .reserve_followup(
                             &owned.request,

@@ -862,8 +862,12 @@ impl AgentCoordinator {
             .map(|(name, profile)| format!("{name}: {}", profile.description))
             .collect::<Vec<_>>()
             .join("\n");
+        let default = snapshot.document.default_profile.as_deref().unwrap_or("none");
+        if names.is_empty() {
+            return None;
+        }
         Some(serde_json::json!({"type":"string", "enum":names,
-            "description":format!("Default: {}.\n{description}",snapshot.document.default_profile)}))
+            "description":format!("Default: {default}.\n{description}")}))
     }
 
     pub fn owns(&self, owner: &ThreadOwner) -> bool {

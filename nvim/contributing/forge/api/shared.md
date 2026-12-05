@@ -42,24 +42,24 @@ Examples below were captured from an isolated run that exercised every method wi
 
 ## `agent.profile.get`
 
-Read the reusable agent-profile document.
+List Rulesync subagent definitions and effective spawn names.
 
 - **Context:** Shared service with explicit evaluation context.
-- **Input:** Empty object. Optional envelope session context validates that the session exists, but does not scope profile storage.
-- **Result and effects:** Returns profiles and their revision.
-- **Boundary:** Profiles are shared configuration rather than one session's running agents.
+- **Input:** Empty object. The optional envelope session supplies the workspace and root provider. Otherwise the method uses the initialized workspace and provider.
+- **Result and effects:** `sources` lists the picker rows with source ID, name, path, scope, enabled state, provider choices, selected provider, and model override. `document` lists profiles by spawn name and the default name, if any. `error` describes rejected source files.
+- **Boundary:** The response does not include subagent instructions or change existing children.
 - **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/service.rs`](../../../rust/forge/crates/forge-harness/src/service/shared.rs).
 
 **Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
 
 ## `agent.profile.save`
 
-Save a reusable agent-profile document.
+Save one setting for a Rulesync definition.
 
 - **Context:** Shared service with explicit evaluation context.
-- **Input:** `expected_revision`: required string from the previous snapshot. `document`: required profile document. The store validates the document and revision before saving.
-- **Result and effects:** Returns the saved profile snapshot.
-- **Boundary:** A stale revision must not overwrite concurrent profile changes.
+- **Input:** `id` from the source row and exactly one setting: `enabled`, `provider`, or `model_provider` with `model_override`. The model override replaces the definition's settings. It includes `model` and optional `effort`, `context_window`, and `service_tier`, which use provider or model defaults when absent. Use a null `model_override` to restore the definition's settings for that provider.
+- **Result and effects:** Updates `settings.db` and returns a fresh snapshot in the same format as `agent.profile.get`.
+- **Boundary:** The definition must still exist. The current provider must match `model_provider` when saving a model choice. This method never writes to the Markdown file.
 - **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/service.rs`](../../../rust/forge/crates/forge-harness/src/service/shared.rs).
 
 **Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
@@ -200,4 +200,4 @@ Without a session, a settings mutation returns `{ id, state = "saved", revision,
 
 These methods use the runtime readiness policy and normal admission. They emit no request-progress stream. Settings application with a session can emit session configuration and task-operation events. Profile, permission-document, and pin writes use their own store semantics rather than the session command receipt protocol. A transport failure after such a write requires rereading its current document or list.
 
-The [shared-service regression](../../../rust/forge/crates/forge-harness/src/service/shared.rs) exercises these services before any session exists. [permissions.lua](../../../lua/forge/tests/unit/views/permissions.test.lua) and [subagent_profiles.lua](../../../lua/forge/tests/integration/views/harness/harness.test.lua) cover document consumers.
+The [shared-service regression](../../../rust/forge/crates/forge-harness/src/service/shared.rs) exercises these services before any session exists. The [permission editor](../../../lua/forge/tests/unit/views/permissions.test.lua) and [subagent picker](../../../lua/forge/tests/unit/views/harness/subagent_profiles.test.lua) have separate editor fixtures.

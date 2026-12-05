@@ -4,6 +4,8 @@ targets: [codexcli]
 description: >-
   Implement scoped code changes with focused verification and accurate
   documentation, API contracts, and source comments.
+forge:
+  write_access: write
 codexcli:
   model: gpt-6-luna
   model_reasoning_effort: medium

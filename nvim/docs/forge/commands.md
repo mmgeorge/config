@@ -102,7 +102,7 @@ After steering an Antigravity response, separate replies may first stream togeth
 
 Antigravity's `/skills` and `/mcp` show the current resource selection. Press `e` or `d` to enable or disable the selected resource for future conversations in its global or workspace scope. Forge applies those defaults the next time it opens a native binding.
 
-The first startup of a recognized retired layout asks you to run `:ForgeHistoryClear`. The command clears retired history after its owners release it. It keeps a compatible `settings.db`, permission rules, and subagent profiles in place. It moves incompatible settings databases and older provider selection and logging files to `retired-settings/` inside the Harness data directory for manual recovery. If the current settings database needs to be created, Forge starts with defaults for the archived choices. The next Harness start reports the cutover once, in one editor. Later clears preserve `retired-settings/` along with active settings. An unknown layout or corrupt canonical database reports an error.
+The first startup of a recognized retired layout asks you to run `:ForgeHistoryClear`. The command clears retired history after its owners release it. It keeps a compatible `settings.db` and permission rules in place. It moves incompatible settings databases and older provider selection, logging, and JSON subagent files to `retired-settings/` inside the Harness data directory for manual recovery. If the current settings database needs to be created, Forge starts with defaults for the archived choices. The next Harness start reports the cutover once, in one editor. Later clears preserve `retired-settings/` along with active settings. An unknown layout or corrupt canonical database reports an error.
 
 Use `harness_session_exchange_list` to follow the conversation or
 `harness_session_search` to find an exchange by prompt text. Then open its messages
@@ -782,7 +782,13 @@ Press `.` or `Enter` on a linked subagent row to open its timeline. Press `,` in
 
 `/agents on` and `/agents off` take effect at once: the picker's title shows the new setting, and a model that tries to start a child after `/agents off` is refused. Changing the setting while children run stops nothing; the children finish and report to the parent, and the model's own tool list changes when its next turn starts.
 
-`/agents spawn` lets you choose a profile, access mode, and task. Use `/agents spawn --read <profile> <text>` for an inspection or `--write` to require write access from the session and profile. The model can make the same choice with the `access` field in `agent_spawn`. Omit the choice to use the profile's default. `/agents edit` saves each profile's Access setting as `inherit`, `read`, or `write`.
+`/agents spawn` lets you choose a profile, access mode, and task. Use `/agents spawn --read <profile> <text>` for an inspection or `--write` to require write access from the session and profile. The model can make the same choice with the `access` field in `agent_spawn`. Omit the choice to use the definition's access. Definitions are read-only by default.
+
+Use `explore` for workspace code, upstream source and technical docs, or a comparison between them. Forge uses this read-only profile by default when it is enabled.
+
+`/agents edit` groups Markdown definitions under **User** (`<config_dir>/rulesync-global/.rulesync/subagents/`) and **Workspace** (`<workspace>/.rulesync/subagents/`). Press Space to enable or disable the selected agent. Tab moves the highlight between **Provider** and **Model**. Enter opens the picker for the highlighted field. The provider picker offers all selectable Forge providers and **Inherit** to use the parent session's provider. Press `.` to open the selected agent's Markdown file.
+
+The **Model** column shows the saved model, reasoning, context, and speed together, or **Inherit** when there is no override. Enter opens the same picker as `/model`. Confirming a model replaces those settings together for that provider. Press Backspace on **Model** in the Subagents picker to clear the entire override and use the Markdown definition again. Picker changes go to `settings.db` and leave the Markdown untouched. Existing child runs retain their original selection. A child whose profile name no longer exists remains in history but cannot accept follow-ups.
 
 Thoughts with activity start collapsed and preserve the assistant's text in their heading.
 Tool rows and tool summaries show milliseconds below one second. From one second, thought and tool durations show completed whole seconds. From one minute, they show tenths of a minute, such as `2.5m` for 150 seconds. Longer durations use hours or days.

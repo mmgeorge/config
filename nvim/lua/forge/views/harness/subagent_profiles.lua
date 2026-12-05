@@ -1,214 +1,246 @@
 local Profiles = {}
 local client = require("forge.client")
 local picker = require("forge.views.picker")
-local picker_field = require("forge.views.picker.field")
-local form = require("forge.shared.form")
-local selection = require("forge.views.harness.subagent_selection")
+local model_picker = require("forge.views.harness.model_picker")
+local model_options = require("forge.views.harness.model_options")
 local notifications = require("forge.infra.notifications")
-local column_layout = { compact = true }
 
-local field_list = {
-  { "name", "Name" }, { "description", "Purpose" },
-  { "provider", "Provider" }, { "model", "Model" }, { "reasoning_effort", "Thinking" },
-  { "service_tier", "Speed" }, { "approval_mode", "Approval" }, { "write_access", "Access" },
-  { "enabled", "Enable" }, { "default", "Default profile" }, { "instructions", "Instructions" },
-}
+---@class ForgeAgentSource
+---@field id string
+---@field name string
+---@field path string
+---@field scope "user"|"workspace"
+---@field enabled boolean
+---@field provider string
+---@field provider_choices string[]
+---@field model_override? {model: string, effort?: string, context_window?: string, service_tier?: string}
 
----@param name string
----@param document table
----@return table<string, string>
-local function values_for(name, document)
-  local profile = document.profiles[name] or { description = "", instructions = "" }
-  local values = { name = name, enabled = profile.enabled == false and "No" or "Yes",
-    default = document.default_profile == name and "Yes" or "No" }
-  for _, field in ipairs(field_list) do
-    if values[field[1]] == nil then values[field[1]] = profile[field[1]] or "inherit" end
-  end
-  return values
-end
+local owner = "subagent-profiles"
 
----Open global profile selection or a named full-page profile form.
+--- Open the settings picker for Rulesync subagent definitions.
 ---@param state ForgeHarnessPresentationState
 ---@param host table
 ---@param selected_name? string
 function Profiles.open(state, host, selected_name)
   local session_id = state.session.id
-  local snapshot, show_list, show_profile
-  local active, saving = true, false
-  local function current() return active and state.session and state.session.id == session_id end
-  local tuning = selection.new(state)
-  local active_field = {}
-  local toggle_fields = { "enabled", "provider", "model", "reasoning_effort", "service_tier" }
-  show_profile = function(name)
-    if saving then return end
-    picker.close(false)
-    local original_name = name
-    local values = values_for(name, snapshot.document)
-    local fields = {}
-    local choices = {
-      provider = {}, model = {}, reasoning_effort = {}, service_tier = {},
-      approval_mode = { "inherit", "ask", "deny", "allow" },
-      write_access = { "inherit", "read", "write" },
-      enabled = { "Yes", "No" }, default = { "No", "Yes" },
-    }
-    for _, field in ipairs(field_list) do
-      local id = field[1]
-      fields[#fields + 1] = { id = id, label = field[2], value = values[id],
-        multiline = id == "instructions", choices = choices[id],
-        cycle = choices[id] and #choices[id] == 0 and function(selected, direction, done)
-          if not current() then done(nil, "Harness session changed. Reopen the profile editor") return end
-          tuning:cycle(selected, id, direction, function(patch, failure)
-            if not current() then done(nil, "Harness session changed. Reopen the profile editor") return end
-            done(patch, failure)
-          end)
-        end or nil }
-    end
-    form.open({ title = "Subagent profile", fields = fields,
-      save = function(edited, done)
-        if not current() then done("Harness session changed. Reopen the profile editor") return end
-        if edited.name ~= original_name and snapshot.document.profiles[edited.name] then
-          done("Profile already exists: " .. edited.name) return
-        end
-        local document = vim.deepcopy(snapshot.document)
-        local profile = {}
-        for _, field in ipairs(field_list) do
-          if field[1] ~= "name" and field[1] ~= "default" then profile[field[1]] = edited[field[1]] end
-        end
-        profile.enabled = edited.enabled == "Yes"
-        if original_name ~= "" then document.profiles[original_name] = nil end
-        document.profiles[edited.name] = profile
-        if edited.default == "Yes" then document.default_profile = edited.name
-        elseif document.default_profile == original_name then
-          done("Select another default profile before clearing this default") return
-        end
-        client.request({ session_id = session_id, method = "agent.profile.save", params = {
-          expected_revision = snapshot.revision, document = document,
-        } }, function(result, failure)
-          if not current() then done("Harness session changed while saving the profile") return end
-          if failure then done(failure) return end
-          snapshot, original_name = result, edited.name
-          done()
-        end)
-      end,
-      reload = function(done)
-        if not current() then done(nil, "Harness session changed. Reopen the profile editor") return end
-        client.request({ session_id = session_id, method = "agent.profile.get", params = {} }, function(result, failure)
-          if not current() then done(nil, "Harness session changed while reloading the profile") return end
-          if failure or result.error then done(nil, failure or result.error) return end
-          snapshot = result
-          tuning.catalog = {}
-          if original_name ~= "" and not result.document.profiles[original_name] then
-            done(nil, "Profile no longer exists: " .. original_name) return
-          end
-          done(values_for(original_name, result.document))
-        end)
-      end,
-      close = function() if current() then show_list() end end,
-    })
+  local generation = client.host_get_generation()
+  local field, selected_id = "provider", nil
+  local pending = false
+  local model_open = false
+  ---@type ForgeAgentSource[]
+  local sources = {}
+  local source_error, show
+
+  local function current()
+    return state.session and state.session.id == session_id and client.host_get_generation() == generation
   end
-  local function save_list(document)
-    saving = true
-    client.request({ session_id = session_id, method = "agent.profile.save", params = {
-      expected_revision = snapshot.revision, document = document,
-    } }, function(result, failure)
-      saving = false
+
+  local function load(result)
+    sources = result.sources or {}
+    source_error = result.error ~= vim.NIL and result.error or nil
+  end
+
+  local function return_on_cancel(_, reason)
+    if reason == "user" then
+      vim.schedule(function() if current() and not picker.is_open() then show() end end)
+    end
+  end
+
+  local function save(params, done)
+    pending = true
+    client.request({ session_id = session_id, method = "agent.profile.save", params = params }, function(result, failure)
+      pending = false
       if not current() then return end
-      if failure then notifications.error(failure, "Subagent profiles") return end
-      snapshot = result
-      show_list()
+      if failure then notifications.error(failure, "Subagents") else load(result) end
+      done(not failure)
     end)
   end
-  local function change_value(context, direction)
-    if saving then return end
-    local name = context.option and context.option.value
-    if not name then return end
-    local document = vim.deepcopy(snapshot.document)
-    local field = active_field[name] or "enabled"
-    if field == "enabled" then
-      document.profiles[name].enabled = not document.profiles[name].enabled
-      save_list(document)
-      return
-    end
-    saving = true
-    tuning:cycle(values_for(name, document), field, direction, function(patch, failure)
-      saving = false
-      if not current() or not picker.is_open("subagent-profiles") then return end
-      if failure then notifications.error(failure, "Subagent profiles") return end
-      for key, value in pairs(patch) do document.profiles[name][key] = value end
-      if not vim.deep_equal(document, snapshot.document) then save_list(document) end
-    end)
+
+  ---@param source ForgeAgentSource
+  local function effective_provider(source)
+    return source.provider == "inherit" and state.session.provider or source.provider
   end
-  show_list = function()
-    local entries = {}
-    for name, profile in pairs(snapshot.document.profiles) do
-      local columns = { name }
-      for _, field in ipairs(toggle_fields) do
-        local value = field == "enabled" and (profile.enabled and "Yes" or "No") or profile[field]
-        columns[#columns + 1] = picker_field.render(value, (active_field[name] or "enabled") == field, column_layout)
-      end
-      columns[#columns + 1] = snapshot.document.default_profile == name and "Default" or profile.description
-      entries[#entries + 1] = { id = name, label = name, value = name, columns = columns }
+
+  ---@param source ForgeAgentSource
+  local function open_model(source)
+    local provider = effective_provider(source)
+    selected_id = source.id
+    pending = true
+    client.request({ session_id = session_id, method = "session.agent.model.list", params = { provider = provider } },
+      function(catalog, failure)
+        pending = false
+        if not current() or not picker.is_open(owner) or selected_id ~= source.id or field ~= "model" then return end
+        if failure then notifications.error(failure, "Subagents") return end
+        local override = type(source.model_override) == "table" and source.model_override or nil
+        local models = vim.deepcopy(catalog.models)
+        if override then
+          local model = model_options.find(models, override.model)
+          if model then
+            model.selected_reasoning = override.effort
+            model.selected_context_window = override.context_window
+          end
+        end
+        model_open = true
+        model_picker.open({
+          host = host, provider = provider, model_list = models, capability = catalog.capability,
+          is_current = current, current_model = override and override.model,
+          current_speed = override and override.service_tier,
+          on_dispose = function() model_open = false end,
+          on_close = return_on_cancel,
+          on_confirm = function(config)
+            if pending then return false end
+            save({
+              id = source.id, model_provider = provider,
+              model_override = config,
+            }, function(saved)
+              if not saved or not model_open then return end
+              show()
+            end)
+            return false
+          end,
+        })
+      end)
+  end
+
+  ---@param source ForgeAgentSource
+  local function open_source(source)
+    picker.close(false)
+    local opened, failure = pcall(vim.api.nvim_cmd, { cmd = "tabedit", args = { source.path } }, {})
+    if not opened then notifications.error(failure, "Subagents") end
+  end
+
+  ---@param source ForgeAgentSource
+  local function open_provider(source)
+    selected_id = source.id
+    local options, selected_index = {}, 1
+    local provider_map = client.provider_map()
+    for index, provider in ipairs(source.provider_choices) do
+      local descriptor = provider_map[provider]
+      local label = provider == "inherit" and "Inherit" or model_options.provider_label(provider)
+      local detail = provider == "inherit" and "Use the parent session's provider" or descriptor and descriptor.detail
+      options[index] = { id = provider, label = label, detail = detail, value = provider }
+      if provider == source.provider then selected_index = index end
     end
-    table.sort(entries, function(left, right) return left.label < right.label end)
-    local headers = { "Profile", "Enable", "Provider", "Model", "Thinking", "Speed", "Purpose" }
-    for column = 2, 6 do headers[column] = picker_field.render(headers[column], false, column_layout) end
-    local spec = { owner = "subagent-profiles", host = host,
-      page_list = { { id = "subagent-profiles", title = "Subagent profiles", subtitle = snapshot.error or snapshot.path,
-        column_headers = headers, flexible_column = 7, option_list = entries } },
+    local provider_open = true
+    picker.open({
+      owner = owner .. "-provider", host = host,
+      page_list = { {
+        id = "subagent-provider", title = "Provider · " .. source.name, option_list = options,
+        selected_index = selected_index, empty_text = "No providers available.",
+      } },
+      on_close = return_on_cancel,
+      on_dispose = function() provider_open = false end,
       on_confirm = function(result)
-        if saving then return false end
-        show_profile(result.option.value)
+        if pending or not current() or not result.option then return false end
+        local provider = result.option.value
+        if provider == source.provider then show()
+        else
+          save({ id = source.id, provider = provider }, function(saved)
+            if saved and provider_open then show() end
+          end)
+        end
         return false
       end,
-      on_close = function() active = false end,
+    })
+  end
+
+  show = function()
+    local options, selected_index = {}, 1
+    for _, section in ipairs({ "User", "Workspace" }) do
+      for _, source in ipairs(sources) do
+        if (source.scope == "user") == (section == "User") then
+          local selected = selected_id == source.id or (not selected_id and #options == 0)
+          if selected then selected_index = #options + 1 end
+          local label = (source.enabled and "● " or "○ ") .. source.name
+          local provider = source.provider == "inherit" and "Inherit" or source.provider
+          local override = type(source.model_override) == "table" and source.model_override or nil
+          local model = override and override.model or "Inherit"
+          if override then
+            local settings = { model }
+            for _, key in ipairs({ "effort", "context_window", "service_tier" }) do
+              local value = override[key]
+              if type(value) == "string" then settings[#settings + 1] = value end
+            end
+            model = table.concat(settings, " · ")
+          end
+          local column_segments
+          if selected then
+            local column = field == "provider" and 2 or 3
+            local value = field == "provider" and provider or model
+            column_segments = { [column] = { { value, "ForgePickerSelected" } } }
+          end
+          options[#options + 1] = {
+            id = source.id, section = section, label = label, value = source,
+            columns = { label, provider, model }, column_segments = column_segments,
+          }
+        end
+      end
+    end
+    local spec = {
+      owner = owner, host = host,
+      page_list = { {
+        id = owner, title = "Subagents", subtitle = source_error,
+        column_headers = { "Agent", "Provider", "Model" }, option_list = options,
+        highlight_selected_text = false,
+        selected_index = selected_index, empty_text = "No Rulesync subagent definitions found.",
+      } },
+      on_change = function(context)
+        local id = context.option and context.option.id
+        if id == selected_id then return end
+        selected_id = id
+        vim.schedule(function() if current() and picker.is_open(owner) then show() end end)
+      end,
+      on_confirm = function(result)
+        if pending or not result.option then return false end
+        if field == "model" then open_model(result.option.value)
+        else open_provider(result.option.value) end
+        return false
+      end,
       action_list = {
-        { id = "open-config", key = "oc", desc = "Open config file", callback = function()
-          if saving then return end
-          picker.close()
-          local opened, failure = pcall(vim.api.nvim_cmd, { cmd = "tabedit", args = { snapshot.path } }, {})
-          if not opened then notifications.error(failure, "Subagent profiles") end
+        { id = "toggle-agent", command = "toggle_field", label = "toggle", desc = "Enable or disable this agent",
+          show_hint = true, callback = function(context)
+            local source = context.option and context.option.value
+            if pending or not source then return end
+            save({ id = source.id, enabled = not source.enabled }, function()
+              if picker.is_open(owner) then show() end
+            end)
+          end },
+        { id = "next-field", command = "next_field", label = "next field", show_hint = true, callback = function(context)
+          if pending or not context.option then return end
+          selected_id = context.option.id
+          field = field == "provider" and "model" or "provider"
+          show()
         end },
-        { id = "next-field", key = "<Tab>", callback = function(context)
-          local name = context.option and context.option.value
-          if not name or saving then return end
-          local index = vim.fn.index(toggle_fields, active_field[name] or "enabled") + 1
-          active_field[name] = toggle_fields[index % #toggle_fields + 1]
-          show_list()
-        end },
-        { id = "previous-value", command = "previous_value", callback = function(context) change_value(context, -1) end },
-        { id = "next-value", command = "next_value", callback = function(context) change_value(context, 1) end },
-        { id = "add", key = "<C-a>", callback = function() show_profile("") end },
-        { id = "delete", key = "<C-x>", callback = function(context)
-          local name = context.option and context.option.value
-          if not name or saving then return end
-          local document = vim.deepcopy(snapshot.document)
-          document.profiles[name] = nil
-          save_list(document)
-        end },
-        { id = "reload", key = "<C-r>", callback = function()
-          if saving then return end
-          saving = true
-          client.request({ session_id = session_id, method = "agent.profile.get", params = {} }, function(result, failure)
-            saving = false
-            if not current() then return end
-            if failure then notifications.error(failure, "Subagent profiles") return end
-            snapshot = result
-            tuning.catalog = {}
-            show_list()
-          end)
-        end },
+        { id = "inherit-model", key = "<BS>", label = "inherit model", show_hint = true,
+          desc = "Clear the entire model override for the selected agent and provider", callback = function(context)
+            local source = context.option and context.option.value
+            if pending or field ~= "model" or not source or type(source.model_override) ~= "table" then return end
+            save({ id = source.id, model_provider = effective_provider(source), model_override = vim.NIL }, function()
+              if picker.is_open(owner) then show() end
+            end)
+          end },
+        { id = "open-source", key = ".", label = "open file", desc = "Open the agent’s Markdown definition",
+          show_hint = "after_help", callback = function(context)
+            if context.option then open_source(context.option.value) end
+          end },
       },
     }
-    if picker.is_open("subagent-profiles") then picker.update(spec) else picker.open(spec) end
+    if picker.is_open(owner) then picker.update(spec) else picker.open(spec) end
   end
+
   client.request({ session_id = session_id, method = "agent.profile.get", params = {} }, function(result, failure)
     if not current() then return end
-    if failure then notifications.error(failure, "Subagent profiles") return end
-    snapshot = result
-    if selected_name and not snapshot.document.profiles[selected_name] then
-      notifications.error("Unknown subagent profile: " .. selected_name, "Subagent profiles")
-    elseif selected_name then show_profile(selected_name)
-    else show_list() end
+    if failure then notifications.error(failure, "Subagents") return end
+    load(result)
+    if selected_name then
+      for index = #sources, 1, -1 do
+        local source = sources[index]
+        if source.name == selected_name then open_source(source) return end
+      end
+      notifications.error("Unknown subagent: " .. selected_name, "Subagents")
+      return
+    end
+    show()
   end)
 end
 

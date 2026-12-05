@@ -23,7 +23,7 @@ pub use coordinator::{
     AgentForegroundClaim, AgentOperation, AgentQuiescence, AgentRequest, AgentRequestAuthority,
     AgentSettlementDisposition, AgentWork, SpawnAccess, SpawnAgentRequest, SubagentLimit,
 };
-pub use profile::{AgentProfile, AgentProfileAccess, AgentProfileDocument, AgentProfileStore};
+pub use profile::{AgentProfileAccess, AgentProfileStore};
 pub use selection::AgentSelection;
 pub(crate) use selection::{effective_access, repository_access};
 pub use task::{AgentMessage, AgentSource, AgentTask, MessageDelivery};

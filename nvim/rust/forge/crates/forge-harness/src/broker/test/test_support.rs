@@ -248,6 +248,14 @@ pub(in crate::broker) fn planning_question_broker(
     structured: bool,
 ) -> HarnessBroker {
     crate::checks::configure_fixture(repository);
+    let definitions = repository.join(".rulesync/subagents");
+    std::fs::create_dir_all(&definitions).unwrap();
+    for (name, access) in [("worker", "write"), ("code-explorer", "read")] {
+        std::fs::write(
+            definitions.join(format!("{name}.md")),
+            format!("---\nname: {name}\nforge:\n  write_access: {access}\n---\nComplete the fixture task.\n"),
+        ).unwrap();
+    }
     let mut broker = HarnessBroker::initialize_with_clock(
         InitializeRequest {
             background: None,

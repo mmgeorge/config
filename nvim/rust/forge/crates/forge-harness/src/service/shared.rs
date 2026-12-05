@@ -79,7 +79,7 @@ pub(super) async fn dispatch(
             settings(registry, session_id, request, message_sink).await
         }
         RuntimeMethod::AgentProfileGet | RuntimeMethod::AgentProfileSave => {
-            profiles(registry, request, message_sink).await
+            profiles(registry, session_id, request, message_sink).await
         }
         RuntimeMethod::ProviderModelPinList | RuntimeMethod::ProviderModelPinSet => {
             pins(registry, request, message_sink).await
@@ -450,19 +450,29 @@ async fn commit_resource_settings<T>(
 
 async fn profiles(
     registry: Arc<SessionControllerRegistry>,
+    session_id: Option<String>,
     request: Request,
     message_sink: &MessageSender,
 ) -> Result<()> {
     let method = RuntimeMethod::decode(&request.method)?;
-    let profiles = &registry.runtime.profiles;
+    let data_root = PathBuf::from(&registry.initialize.data_root);
+    let (workspace, provider) = if let Some(id) = session_id {
+        let session = crate::storage::HistoryReader::current(&data_root)?
+            .load_session(&id)?
+            .context("session context does not exist")?;
+        (
+            PathBuf::from(session.workspace),
+            forge_providers::registry::select(&session.provider)?,
+        )
+    } else {
+        (
+            PathBuf::from(&registry.initialize.workspace),
+            registry.initialize.provider.kind.clone(),
+        )
+    };
+    let profiles = crate::agent::AgentProfileStore::new(data_root, workspace, provider);
     let snapshot = if method == RuntimeMethod::AgentProfileSave {
-        let revision = request.params["expected_revision"]
-            .as_str()
-            .context("profile save requires expected_revision")?;
-        profiles.save(
-            revision,
-            serde_json::from_value(request.params["document"].clone())?,
-        )?
+        profiles.save(request.params)?
     } else {
         profiles.snapshot()?
     };

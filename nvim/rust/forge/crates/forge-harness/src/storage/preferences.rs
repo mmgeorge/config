@@ -229,8 +229,18 @@ pub(crate) fn host_get<Value: serde::de::DeserializeOwned>(
     host_get_on(&open(root)?, name)
 }
 
+/// Read the global Rulesync catalog root on the caller's connection.
+pub(crate) fn catalog_root(connection: &Connection) -> Result<Option<std::path::PathBuf>> {
+    Ok(connection
+        .query_row("SELECT root FROM setting_catalog WHERE id=1", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .optional()?
+        .map(std::path::PathBuf::from))
+}
+
 /// Read a preference on the caller's connection or transaction.
-fn host_get_on<Value: serde::de::DeserializeOwned>(
+pub(crate) fn host_get_on<Value: serde::de::DeserializeOwned>(
     connection: &Connection,
     name: &str,
 ) -> Result<Option<Value>> {
@@ -256,6 +266,12 @@ pub(crate) fn host_set<Value: serde::Serialize>(
     value: &Value,
 ) -> Result<()> {
     host_set_on(&open(root)?, name, value)
+}
+
+/// Remove a saved host preference so its source default takes effect.
+pub(crate) fn host_remove(root: &Path, name: &str) -> Result<()> {
+    open(root)?.execute("DELETE FROM host_preference WHERE name=?1", [name])?;
+    Ok(())
 }
 
 /// Write a preference within the caller's transaction when supplied.

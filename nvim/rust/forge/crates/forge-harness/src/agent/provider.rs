@@ -24,12 +24,10 @@ impl AgentProviderFactory {
         permission: Arc<crate::provider::approval::PermissionCoordinator>,
         trace: Arc<crate::trace::TraceStore>,
         settings_root: PathBuf,
+        profiles: Arc<super::AgentProfileStore>,
     ) -> Self {
         let mut launch_by_provider = configured;
         launch_by_provider.insert(root.kind.clone(), root);
-        let profiles = Arc::new(super::AgentProfileStore::new(
-            settings_root.join("subagents.json"),
-        ));
         Self {
             launch_by_provider,
             permission,
@@ -115,46 +113,46 @@ impl AgentProviderFactory {
             spawn.access,
             &profile_name,
         )?;
-        let provider = if profile.provider == "inherit" {
-            root_provider.clone()
-        } else {
-            forge_providers::registry::select(&profile.provider)?
-        };
+        let provider = profile.provider;
         ensure!(
             forge_providers::registry::resolve(&provider)?.selectable || provider == root_provider,
             "This provider is not available for manual selection"
         );
         let same_provider = provider == root_provider;
         let model = if profile.model == "inherit" {
-            root.model.clone()
+            if same_provider {
+                root.model.clone()
+            } else {
+                "default".into()
+            }
         } else {
             profile.model.clone()
         };
-        let effort = if profile.reasoning_effort == "inherit" {
+        let inherits_model = same_provider && model == root.model;
+        let effort = if profile.reasoning_effort == "inherit" && inherits_model {
             root.effort.clone()
+        } else if profile.reasoning_effort == "inherit" {
+            "default".into()
         } else {
             profile.reasoning_effort.clone()
         };
-        let service_tier = if profile.service_tier == "inherit" {
+        let service_tier = if profile.service_tier == "inherit" && inherits_model {
             root.service_tier
+        } else if profile.service_tier == "inherit" {
+            Default::default()
         } else {
             serde_json::from_value(serde_json::json!(profile.service_tier))?
         };
-        let approval_mode = if profile.approval_mode == "inherit" {
-            root.approval_mode
-        } else {
-            narrow_permission(
-                root.approval_mode,
-                serde_json::from_value(serde_json::json!(profile.approval_mode))?,
-            )
-        };
+        let explicit_context = profile.context_window;
         let mut selection = AgentSelection {
             profile: profile_name,
             instructions: profile.instructions,
             provider: provider.clone(),
             model,
             reasoning_effort: effort,
-            context_window: if same_provider && profile.model == "inherit" {
+            context_window: if explicit_context.is_some() {
+                explicit_context.clone()
+            } else if inherits_model && profile.inherit_context {
                 root.context_window.clone()
             } else {
                 None
@@ -163,14 +161,14 @@ impl AgentProviderFactory {
             access: forge_providers::registry::resolve(&provider)?
                 .capability
                 .resolve_access(access),
-            approval_mode,
+            approval_mode: root.approval_mode,
         };
-        if profile.model != "inherit" || profile.reasoning_effort != "inherit" || !same_provider {
-            ensure!(
-                same_provider || profile.model != "inherit" || root.model != "default",
-                "profile {} inherits an unresolved model from another provider. Select a model or default explicitly",
-                selection.profile
-            );
+        if profile.model != "inherit"
+            || profile.reasoning_effort != "inherit"
+            || explicit_context.is_some()
+            || profile.service_tier != "inherit"
+            || !same_provider
+        {
             let model_list = self.catalog(provider.clone(), root.clone()).await?.models;
             let model = if selection.model == "default" {
                 model_list
@@ -201,12 +199,18 @@ impl AgentProviderFactory {
                     selection.model
                 );
             }
-            if !selection.context_window.as_ref().is_some_and(|selected| {
+            let valid_context = selection.context_window.as_ref().is_some_and(|selected| {
                 model
                     .context_window
                     .iter()
                     .any(|window| &window.id == selected)
-            }) {
+            });
+            ensure!(
+                explicit_context.is_none() || valid_context,
+                "context tier is not supported by model {}",
+                selection.model
+            );
+            if !valid_context {
                 selection.context_window = model.default_context_window.clone();
             }
         }

@@ -400,13 +400,7 @@ impl SettingsStore {
 
     /// Resolve the global Rulesync definition source independently of the active workspace.
     pub fn catalog_root(&self) -> Result<Option<PathBuf>> {
-        Ok(self
-            .connection
-            .query_row("SELECT root FROM setting_catalog WHERE id=1", [], |row| {
-                row.get::<_, String>(0)
-            })
-            .optional()?
-            .map(PathBuf::from))
+        crate::storage::preferences::catalog_root(&self.connection)
     }
 
     /// Read catalog additions and disabled-by-default selections from one SQLite snapshot.

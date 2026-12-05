@@ -10,7 +10,7 @@ const MARKER: &str = "{\"layout\":\"harness-settings-and-versioned-state\"}\n";
 const RESET_NOTICE: &str = "Forge cleared the retired Harness history.";
 const RETAINED_RESET_NOTICE: &str = "Forge cleared the retired Harness history. Older settings formats were retained in retired-settings under the Harness data directory. Review those files to restore their choices.";
 const RETIRED_SETTINGS_DIRECTORY: &str = "retired-settings";
-const CURRENT_SETTING_FILES: &[&str] = &["permissions.json", "subagents.json"];
+const CURRENT_SETTING_FILES: &[&str] = &["permissions.json"];
 const SETTINGS_DATABASE_FILES: &[&str] = &[
     "settings.db",
     "settings.db-wal",
@@ -18,6 +18,7 @@ const SETTINGS_DATABASE_FILES: &[&str] = &[
     "settings.db-journal",
 ];
 const RETIRED_SETTING_FILES: &[&str] = &[
+    "subagents.json",
     "provider.json",
     "backend.json",
     "harness-trace-config.json",
