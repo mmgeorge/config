@@ -20,6 +20,8 @@ use serde::{Deserialize, Serialize};
 use crate::comments::{CommentStore, DraftComment};
 use crate::edit::{EditBudget, EditLimits, EditStore, RegionEdit, SaveOutcome, SaveSubmission};
 
+const REVIEW_PROGRESS_KEY: &str = "review_progress_v2";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewMode {
@@ -117,6 +119,10 @@ impl ReviewDocument {
             serde_json::json!({"repo":self.target.repository.repository_name(), "number":self.target.number,
                 "pr_fields":self.snapshot()?, "pr_pending":self.pending_draft(), "pr_operation":self.pending_operation,
                 "native_comments":comments, "batched": self.batched_draft()?,
+                (REVIEW_PROGRESS_KEY): (self.mode == ReviewMode::Batched).then(|| serde_json::json!({
+                    "progress": self.viewed_file,
+                    "comparison": self.viewed_comparison,
+                })),
                 "batched_operation": self.batched_operation,
                 "batched_capture": self.batched_capture}),
         )
@@ -364,13 +370,13 @@ impl ReviewDocument {
     }
 
     fn batched_draft(&self) -> Result<Option<serde_json::Value>> {
+        // The v106 summary reader requires an array here. Hunk progress belongs to its own key.
         (self.mode == ReviewMode::Batched)
             .then(|| {
                 Ok(serde_json::json!({
                     "mode": ReviewMode::Batched,
                     "summary": self.summary_field()?,
-                    "viewed_file": self.viewed_file,
-                    "comparison": self.viewed_comparison,
+                    "viewed_file": [],
                 }))
             })
             .transpose()

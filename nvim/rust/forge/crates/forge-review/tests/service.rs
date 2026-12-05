@@ -2044,6 +2044,69 @@ async fn immutable_file_analysis_uses_merge_base_and_fork_head_sources() {
 }
 
 #[tokio::test]
+async fn old_review_markers_do_not_discard_the_batched_summary() {
+    use forge_github::recovery::{RecoveryResource, RecoveryResourceKind};
+    use serde_json::json;
+
+    let remote = remote();
+    let store = github(&remote);
+    let resource = RecoveryResource {
+        repository: target().repository,
+        kind: RecoveryResourceKind::PullRequest,
+        number: target().number,
+    };
+    let draft = json!({
+        "repo": "owner/repo", "number": 7,
+        "batched": {
+            "mode": "batched", "viewed_file": ["src/lib.rs"],
+            "summary": {
+                "region": "review_summary", "revision": 1, "sequence": 1,
+                "text": "Keep this finding", "baseline": "", "dirty": true, "uncertain": false
+            }
+        },
+        "batched_operation": null, "batched_capture": null
+    });
+    store
+        .review_draft_write(resource.clone(), draft)
+        .await
+        .unwrap();
+    let service = ReviewService::new(github(&remote));
+    let restored = service.open_pr(remote.clone(), target()).await.unwrap();
+    assert_eq!(restored.summary.unwrap().text, "Keep this finding");
+    change(&service, &restored.document, "title", "Edited title").await;
+    service.close_document(&restored.document).unwrap();
+    let saved = store.review_draft(resource.clone()).await.unwrap().unwrap();
+    assert_eq!(saved["review_progress_v2"]["progress"]["whole"], json!([]));
+    assert_eq!(saved["batched"]["summary"]["text"], "Keep this finding");
+    let progress = json!({
+        "progress": {"whole": [], "exceptions": {"src/lib.rs": [{"after": 1}]}},
+        "comparison": {"base_commit": "a".repeat(40), "head_commit": "b".repeat(40)}
+    });
+    store
+        .review_draft_write(
+            resource.clone(),
+            json!({"repo":"owner/repo", "number":7, "review_progress_v2":progress}),
+        )
+        .await
+        .unwrap();
+    let reopened = service.open_pr(remote.clone(), target()).await.unwrap();
+    change(&service, &reopened.document, "title", "Second title").await;
+    service.close_document(&reopened.document).unwrap();
+    let saved = store.review_draft(resource.clone()).await.unwrap().unwrap();
+    assert_eq!(saved["review_progress_v2"], progress);
+
+    store
+        .review_draft_write(
+            resource,
+            json!({"repo":"owner/repo", "number":7, "review_progress_v2":{"progress":[]}}),
+        )
+        .await
+        .unwrap();
+    let error = service.open_pr(remote, target()).await.unwrap_err();
+    assert!(error.to_string().contains("decode saved PR review progress"));
+}
+
+#[tokio::test]
 async fn batched_submission_captures_summary_and_inline_draft_in_one_mutation() {
     use forge_github::review_mutation::{ReviewEvent, ReviewMutation};
     use forge_review::{

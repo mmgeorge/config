@@ -337,7 +337,7 @@ timeout endpoint saves this policy without interrupting the current provider tur
 
 ## Durable storage
 
-Harness separates persistent settings from disposable execution state beneath `stdpath("data")/forge/harness/`. `storage::state::VERSION` selects `state/vN/` for history, submission journals, captured objects, plans, checkpoints, traces, check artifacts, and private provider runtimes. An incompatible contract increments that version; new hosts start with fresh state without opening or migrating older sessions.
+Harness separates persistent settings from disposable execution state beneath `stdpath("data")/forge/harness/`. `storage::state::VERSION` selects `state/vN/` for history, submission journals, captured objects, plans, checkpoints, traces, check artifacts, and private provider runtimes. A bump requires explicit user approval because the new host starts with fresh state and cannot open older sessions or plans. During pre-alpha, prefer a bump over a migration for a fundamental change to storage or recovery. A retired preference or display marker does not require a new store: ignore that value and retain the surrounding work.
 
 The session encoder borrows the active session inside its versioned envelope.
 Reads validate the format before decoding the owned session and checking its

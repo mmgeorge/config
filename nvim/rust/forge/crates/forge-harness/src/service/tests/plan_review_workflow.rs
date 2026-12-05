@@ -3112,13 +3112,21 @@ async fn review_asks_reuse_the_comment_chain_session() -> Result<()> {
 
 /// Read file review progress from the opening snapshot after replacing the session owner.
 #[tokio::test]
-async fn reopened_revision_restores_viewed_files_after_restart() -> Result<()> {
+async fn old_review_markers_do_not_prevent_reopening_or_saving_new_progress() -> Result<()> {
     use crate::buffer::session::PresentationRequest;
     use forge_buffer::identity::{DocumentId, ViewId};
     use forge_buffer::patch::BufferSnapshot;
 
     let mut fixture = ReviewFixture::open(true).await?;
     let plan = fixture.plan_in_review().await?;
+    let working = std::path::Path::new(&plan.working_path).with_file_name("working.json");
+    let digest = crate::plan::digest(&std::fs::read(&working)?);
+    let legacy = working.with_file_name(format!("review-viewed-{digest}.json"));
+    let previous = serde_json::to_vec(&[format!(
+        "plan:design:file:{}",
+        crate::plan::digest(b"src/change.rs")
+    )])?;
+    std::fs::write(&legacy, &previous)?;
     let open = |name: &str, revision| PresentationRequest::PlanOpen {
         document: DocumentId(name.into()),
         view: ViewId("plan".into()),
@@ -3228,6 +3236,7 @@ async fn reopened_revision_restores_viewed_files_after_restart() -> Result<()> {
             )
             .await?;
     }
+    assert_eq!(std::fs::read(legacy)?, previous);
     fixture.finish().await
 }
 

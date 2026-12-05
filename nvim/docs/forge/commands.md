@@ -1720,7 +1720,8 @@ As in Forge Status, the cursor and scroll position stay in place when the file m
 If the next file takes its row, you can press `S` again to mark that file viewed.
 Comments and questions stay on their original lines. Reopening the same revision restores its viewed
 files, including after restarting Neovim or opening that revision from history. A new
-revision starts unviewed.
+revision starts unviewed. If you last marked files with a version of Forge that tracked
+only whole files, those marks do not carry over. Your revision and comments are unchanged.
 When a plan adds a behavior block to an existing function with the same signature, one
 `~` signature row shows both line numbers. Expand the function to read the behavior.
 A file heading such as `Modified src/app.rs +1 ~2 -5` counts added, modified, and

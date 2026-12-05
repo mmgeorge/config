@@ -101,11 +101,11 @@ impl PlanReviewSource {
         Ok(parent)
     }
 
-    /// Locate the viewed file set for this plan's exact saved revision.
+    /// Locate hunk progress without opening or replacing the revision's whole-file markers.
     pub(super) fn viewed_path(&self) -> Result<std::path::PathBuf> {
         Ok(self
             .plan_directory()?
-            .join(format!("review-viewed-{}.json", self.saved_digest)))
+            .join(format!("review-viewed-v2-{}.json", self.saved_digest)))
     }
 
     /// Read the revision's viewed file headings, including changes from other open tabs.

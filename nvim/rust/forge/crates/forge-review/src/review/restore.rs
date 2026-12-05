@@ -14,7 +14,16 @@ pub(super) struct PendingPrField {
 struct BatchedDraft {
     mode: ReviewMode,
     summary: ReviewField,
-    viewed_file: forge_diff::presentation::file_review::ReviewProgress,
+    #[serde(rename = "viewed_file")]
+    _legacy_markers: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "comparison")]
+    _legacy_comparison: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedReviewProgress {
+    progress: forge_diff::presentation::file_review::ReviewProgress,
     comparison: Option<crate::service::ReviewComparisonIdentity>,
 }
 
@@ -168,7 +177,18 @@ impl ReviewDocument {
             stored.summary.region.0 == "review_summary" && !stored.summary.uncertain,
             "stored review summary is invalid"
         );
-        for path in stored.viewed_file.complete().chain(stored.viewed_file.partial_files()) {
+        let viewed = draft
+            .get(REVIEW_PROGRESS_KEY)
+            .filter(|value| !value.is_null())
+            .map(SavedReviewProgress::deserialize)
+            .transpose()
+            .context("decode saved PR review progress")?
+            .unwrap_or_default();
+        for path in viewed
+            .progress
+            .complete()
+            .chain(viewed.progress.partial_files())
+        {
             RepositoryPath::new(path.as_bytes().to_vec())?;
         }
         self.edits.insert(
@@ -190,7 +210,7 @@ impl ReviewDocument {
         let operation = draft
             .get("batched_operation")
             .and_then(serde_json::Value::as_str);
-        let capture = draft.get("batched_capture");
+        let capture = draft.get("batched_capture").filter(|value| !value.is_null());
         ensure!(
             operation.is_some() == capture.is_some(),
             "stored review submission operation and capture differ"
@@ -211,8 +231,8 @@ impl ReviewDocument {
         }
         self.comments.set_mode(ReviewMode::Batched)?;
         self.mode = ReviewMode::Batched;
-        self.viewed_file = stored.viewed_file;
-        self.viewed_comparison = stored.comparison;
+        self.viewed_file = viewed.progress;
+        self.viewed_comparison = viewed.comparison;
         Ok(())
     }
 

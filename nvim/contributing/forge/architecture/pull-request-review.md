@@ -48,6 +48,8 @@ Browser actions resolve an explicit comment occurrence or source anchor, so adja
 
 A `ReviewDocument` is in `Overview` or `Batched` mode. Batched mode adds an editable summary and viewed progress to the durable review draft. Progress applies to one base and head commit pair. Marking changes reviewed updates the local draft, not GitHub.
 
+The draft stores hunk progress and its comparison under the top-level `review_progress_v2` key, separate from the batched summary and comments. A draft with only legacy viewed markers opens with no changes marked viewed. A malformed current-format marker is an error, not a reason to overwrite the draft.
+
 Batched review uses the same file, raw-hunk, and changed-line targeting and section projection as PlanReview. The editor captures the blocks under the cursor or Visual selection, not the path of the last file opened. When a file appears in both sections the service retains its unsplit source body for pagination and reflow. Section pagination and loading state stay on the Unviewed section.
 
 A submission captures the summary and every inline draft and sends them in one review request. The operation ID and complete capture reach durable storage before dispatch. An unknown outcome survives reopen, blocks another submission, and requires explicit recovery through `gB`. A missing recovery journal cannot establish confirmation.
