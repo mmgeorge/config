@@ -65,6 +65,7 @@ function M.setup()
   vim.api.nvim_set_hl(0, "ForgeHarnessSessionName", { fg = "#c0c0c0", italic = true })
   vim.api.nvim_set_hl(0, "ForgeLoading", { fg = "#666666" })
   vim.api.nvim_set_hl(0, "ForgeHarnessPrompt", { fg = palette.salmon })
+  vim.api.nvim_set_hl(0, "ForgeHarnessReadOnlyPrompt", { fg = palette.green })
   -- Steering the provider never reported reading keeps prompt styling, but its distinct marker
   -- capture keeps response reveal from anchoring on it.
   vim.api.nvim_set_hl(0, "ForgeHarnessUnconfirmedPrompt", { link = "ForgeHarnessPrompt" })

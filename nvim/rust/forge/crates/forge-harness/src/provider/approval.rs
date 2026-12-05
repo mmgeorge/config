@@ -160,6 +160,7 @@ pub struct PermissionCoordinator {
     feedback_watch: Mutex<HashMap<crate::provider::ThreadOwner, tokio::sync::watch::Sender<bool>>>,
     skill_by_owner: Mutex<HashMap<crate::provider::ThreadOwner, Arc<crate::skill::SkillAccess>>>,
     directory_by_scope: Mutex<HashMap<crate::provider::InvocationScope, Arc<DirectoryPolicy>>>,
+    root_write_scope: Mutex<HashMap<String, Arc<RwLock<crate::session::WriteScope>>>>,
     /// The approval mode each execution owner's callbacks currently apply.
     ///
     /// A turn records its owner's mode when its callbacks bind, and a mode change replaces it, so
@@ -241,7 +242,7 @@ impl PermissionCoordinator {
             .map_err(|_| anyhow::anyhow!("directory permission lock poisoned"))?;
         Ok(scope
             .and_then(|scope| policy.get(scope))
-            .is_some_and(|policy| policy.access.write_access == crate::session::WriteScope::Off))
+            .is_some_and(|policy| policy.write_access() == crate::session::WriteScope::Off))
     }
     pub fn new(store: Arc<RwLock<PermissionStore>>) -> Self {
         Self {
@@ -252,8 +253,39 @@ impl PermissionCoordinator {
             feedback_watch: Mutex::new(HashMap::new()),
             skill_by_owner: Mutex::new(HashMap::new()),
             directory_by_scope: Mutex::new(HashMap::new()),
+            root_write_scope: Mutex::new(HashMap::new()),
             approval_mode_by_owner: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn root_write_scope(&self, session: &str) -> Arc<RwLock<crate::session::WriteScope>> {
+        self.root_write_scope
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(session.to_owned())
+            .or_insert_with(|| Arc::new(RwLock::new(crate::session::WriteScope::Full)))
+            .clone()
+    }
+
+    /// Limit subsequent requests from retained invocations and independently owned children.
+    pub(crate) fn apply_write_scope(&self, session: &str, scope: crate::session::WriteScope) {
+        *self
+            .root_write_scope(session)
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = scope;
+    }
+
+    /// Bound the selected child policy by the root scope at the next dispatch.
+    pub(crate) fn limit_write_scope(
+        &self,
+        session: &str,
+        selected: crate::session::WriteScope,
+    ) -> crate::session::WriteScope {
+        let root = *self
+            .root_write_scope(session)
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        selected.intersection(root)
     }
 
     /// Record the approval mode an owner's newly bound callbacks apply.
@@ -437,6 +469,7 @@ impl PermissionCoordinator {
         );
         let policy = Arc::new(DirectoryPolicy {
             access: request.access.clone(),
+            root_write_scope: Some(self.root_write_scope(&request.harness_session_id)),
             workspace: request.workspace.clone().into(),
             session_id: request.harness_session_id.clone(),
             settings_root: root.map(Path::to_owned),
@@ -2351,6 +2384,7 @@ mod test {
         coordinator.directory_by_scope.lock().unwrap().insert(
             scope.clone(),
             Arc::new(DirectoryPolicy {
+                root_write_scope: None,
                 access: Default::default(),
                 workspace: workspace.clone(),
                 session_id: "approval".into(),
@@ -2603,6 +2637,44 @@ mod test {
             deadline: request.deadline,
             resolution_source: ResolutionSource::User,
         }
+    }
+
+    #[tokio::test]
+    async fn retained_child_uses_the_committed_write_scope_for_each_request() -> Result<()> {
+        use crate::session::{AccessPolicy, WriteScope};
+
+        let root = tempfile::tempdir()?;
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace)?;
+        let coordinator =
+            PermissionCoordinator::load(root.path().join("permissions.json"), &workspace)?;
+        let owner = crate::provider::ThreadOwner::root("write-scope-session");
+        let child = owner.thread_id().child(&forge_provider_api::AgentId::new("retained")?)?;
+        let scope = InvocationScope::new(child.clone(), "child-input");
+        let address = TurnAddress {
+            thread_id: child,
+            turn_id: scope.turn_id()?,
+            scope: scope.clone(),
+        };
+        let _lease = coordinator.inherit(&scope, &PermissionInheritance {
+            directory: Some(Arc::new(DirectoryPolicy {
+                access: AccessPolicy { write_access: WriteScope::Full, ..Default::default() },
+                root_write_scope: Some(coordinator.root_write_scope(owner.session_id().as_str())),
+                workspace,
+                session_id: owner.session_id().as_str().into(),
+                settings_root: None,
+            })),
+            skills: None,
+        })?;
+        let write = || normalized_permission("same-write", vec![PermissionTarget::Write {
+            path: root.path().join("outside.txt").to_string_lossy().into_owned(),
+        }]);
+        assert_eq!(coordinator.authorize(ApprovalMode::Deny, write(), Some(address.clone()), None).await?, ApprovalResolution::AllowOnce);
+        coordinator.apply_write_scope(owner.session_id().as_str(), WriteScope::Workspace);
+        assert_eq!(coordinator.authorize(ApprovalMode::Deny, write(), Some(address.clone()), None).await?, ApprovalResolution::DenyMode);
+        coordinator.apply_write_scope(owner.session_id().as_str(), WriteScope::Off);
+        assert_eq!(coordinator.authorize(ApprovalMode::Allow, write(), Some(address), None).await?, ApprovalResolution::DenyPolicy);
+        Ok(())
     }
 
     #[tokio::test]

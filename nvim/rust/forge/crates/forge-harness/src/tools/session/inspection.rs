@@ -170,6 +170,7 @@ impl HarnessInspectionScope {
             }],
         };
         let mut policy = DirectoryPolicy {
+            root_write_scope: None,
             access: self.session.access.clone(),
             workspace: self.session.workspace.clone().into(),
             session_id: self.session.id.clone(),

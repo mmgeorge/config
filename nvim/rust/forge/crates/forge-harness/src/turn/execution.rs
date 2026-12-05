@@ -151,6 +151,8 @@ pub struct Turn {
     completed: Option<forge_provider_api::CompletedTurn>,
     #[serde(default)]
     resolved_model: Option<forge_provider_api::ResolvedModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    access_label: Option<String>,
     started_at_ms: i64,
     completed_at_ms: Option<i64>,
     reported_duration_ms: Option<u64>,
@@ -194,6 +196,8 @@ struct TurnWire {
     completed: Option<forge_provider_api::CompletedTurn>,
     #[serde(default)]
     resolved_model: Option<forge_provider_api::ResolvedModel>,
+    #[serde(default)]
+    access_label: Option<String>,
     started_at_ms: i64,
     completed_at_ms: Option<i64>,
     reported_duration_ms: Option<u64>,
@@ -219,6 +223,8 @@ pub(crate) struct TurnHeader {
     state: TurnState,
     completed: Option<forge_provider_api::CompletedTurn>,
     resolved_model: Option<forge_provider_api::ResolvedModel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access_label: Option<String>,
     started_at_ms: i64,
     completed_at_ms: Option<i64>,
     reported_duration_ms: Option<u64>,
@@ -252,6 +258,7 @@ impl Turn {
             state: TurnState::Running,
             completed: None,
             resolved_model: None,
+            access_label: None,
             started_at_ms: now_ms,
             completed_at_ms: None,
             reported_duration_ms: None,
@@ -282,6 +289,17 @@ impl Turn {
     /// Return the immutable native start evidence.
     pub fn started_at_ms(&self) -> i64 {
         self.started_at_ms
+    }
+
+    /// Get the effective filesystem access recorded at dispatch.
+    pub(crate) fn access_label(&self) -> Option<&str> {
+        self.access_label.as_deref()
+    }
+
+    /// Attach dispatch metadata to a newly admitted turn before saving its header.
+    pub(crate) fn record_access_label(&mut self, label: Option<&str>) {
+        debug_assert!(self.access_label.is_none());
+        self.access_label = label.map(str::to_owned);
     }
 
     /// Return when the turn ended, or `None` while it runs.
@@ -715,6 +733,7 @@ impl Turn {
             state: self.state,
             completed: self.completed.clone(),
             resolved_model: self.resolved_model.clone(),
+            access_label: self.access_label.clone(),
             started_at_ms: self.started_at_ms,
             completed_at_ms: self.completed_at_ms,
             reported_duration_ms: self.reported_duration_ms,
@@ -955,6 +974,7 @@ impl TryFrom<TurnWire> for Turn {
             state,
             completed,
             resolved_model,
+            access_label,
             started_at_ms,
             completed_at_ms,
             reported_duration_ms,
@@ -1076,6 +1096,7 @@ impl TryFrom<TurnWire> for Turn {
             state,
             completed,
             resolved_model,
+            access_label,
             started_at_ms,
             completed_at_ms,
             reported_duration_ms,

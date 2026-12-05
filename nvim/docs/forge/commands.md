@@ -525,9 +525,10 @@ controls the timeline heading only, not the winbar.
 
 New interactive sessions start with full reads, workspace writes, and `ask` approval.
 Reopening a session preserves its filesystem access and tool approval independently.
-The winbar separates every field with a small gray `·`. One gray access/approval code
-appends `dx` for Deny or `ax` for Allow to the filesystem abbreviation. Ask adds no suffix:
-`rxwx` means full reads/writes with Ask, `rxwxdx` with Deny, and `rxwxax` with Allow.
+The winbar separates every field with a small gray `·`. The access/approval code
+appends `dx` for Deny or `ax` for Allow to the filesystem abbreviation. Ask adds no suffix.
+Codes with writes enabled, such as `rxwxax`, use salmon. Codes with writes off, such as
+`rxax`, use green.
 Enabled sandbox status precedes the model.
 Opening Harness waits for the session snapshot before showing permission and model
 fields. New sessions reuse the last confirmed default model for that workspace and
@@ -609,7 +610,13 @@ The suffix `x` means full filesystem scope for the preceding operation.
 `/ask`, `/deny`, and `/allow` take effect at once, even during a turn: they never stop or
 restart the response. A request already waiting for approval is decided as a new one would
 be: `/allow` approves it once, `/deny` rejects it with the reject-all reason, and `/ask`
-leaves it waiting. Access changes still restart the turn.
+leaves it waiting.
+
+An idle write toggle updates the session immediately on its existing provider connection.
+During a response, Forge lets admitted tool work settle, then resumes the same request
+on that connection under the new scope. Stop can supersede that resumption.
+The composer marker turns green when writes are off. Each recorded prompt keeps the
+access label from its original turn. Read-only prompts are green and writable prompts are salmon.
 
 `/tui` also takes effect during a turn. The same toggle appears under Permissions
 in `/config`. The permission bar shows `t` while it is enabled. Forge refuses

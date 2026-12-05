@@ -441,7 +441,7 @@ impl HarnessBroker {
             FixtureBatch::Observations(events) => events,
         };
         for update in updates {
-            self.observe_managed_agent(owner.clone(), task_id, update, event)
+            self.observe_managed_agent(owner.clone(), task_id, None, update, event)
                 .await?;
         }
         Ok(())

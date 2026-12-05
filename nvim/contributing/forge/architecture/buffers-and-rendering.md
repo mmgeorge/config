@@ -70,6 +70,10 @@ When a text edit keeps a block's row count and presentation metadata, the host
 sends only the text edit. The replica reuses that block's metadata and
 revalidates its boundaries against the updated rows.
 
+A block can provide an optional `marker_highlight` on its metadata. The replica
+uses it for the visible marker while keeping the layout's semantic capture
+available to navigation and response reveal.
+
 A subtree splice checks for unchanged blocks before consuming the replacement.
 The document moves each changed run into its transaction alongside any
 enclosing fold updates. It validates their combined ranges and identities

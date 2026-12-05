@@ -107,6 +107,9 @@ impl HarnessBroker {
             crate::provider::tool_timeout::ToolWatchdog::new(tool_timeout)?
                 .for_turn_mode(staged.mode),
         );
+        if let Some(context) = request.control_context.as_mut() {
+            context.tool_watchdog = Some(watchdog.clone());
+        }
         let session_events = self.observer.session_events();
         let inbox_claim = Some(session_events.claim_for_foreground());
         session_events.watch_tools(&scope, &watchdog)?;

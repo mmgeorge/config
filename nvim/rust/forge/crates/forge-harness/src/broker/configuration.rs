@@ -6,10 +6,28 @@ use crate::exchange::command::ConfigurationRejection;
 pub(crate) enum ConfigurationEffect {
     /// Commit future policy or presentation without collecting native work.
     Local,
+    /// Interrupt and resume the root invocation on its existing native binding.
+    WriteScope,
     /// Replace the root invocation while preserving independent child work.
     ReplaceRoot,
     /// Collect descendants whose inherited execution authority would change.
     ReplaceTree,
+}
+
+/// Remember the portable selections sampled for the existing binding.
+#[derive(PartialEq)]
+pub(super) struct ResourceSelection {
+    skill: std::collections::BTreeMap<String, bool>,
+    mcp: std::collections::BTreeMap<String, bool>,
+}
+
+impl From<&crate::settings::PortableSettings> for ResourceSelection {
+    fn from(settings: &crate::settings::PortableSettings) -> Self {
+        Self {
+            skill: settings.skill.clone(),
+            mcp: settings.mcp.clone(),
+        }
+    }
 }
 
 /// Resolve a retained configuration intent without launching work or replacing a live child.
@@ -240,16 +258,25 @@ impl ConfigurationCandidate {
         let selected = &self.configured;
         // The approval mode is Harness policy that every adapter leaves to Harness callbacks, so
         // changing it alone is local: running callbacks and pending requests follow it at once.
-        if selected.access != previous.access || selected.shell != previous.shell {
+        let mut previous_access = previous.access.clone();
+        previous_access.write_access = selected.access.write_access;
+        if selected.access != previous_access || selected.shell != previous.shell {
             return ConfigurationEffect::ReplaceTree;
         }
-        if selected.model != previous.model
+        let provider_changed = selected.model != previous.model
             || selected.resolved_model != previous.resolved_model
             || selected.effort != previous.effort
             || selected.context_window != previous.context_window
             || selected.service_tier != previous.service_tier
-            || self.resource_selection.is_some()
-        {
+            || self.resource_selection.is_some();
+        if selected.access.write_access != previous.access.write_access {
+            return if provider_changed || self.delegation_registry_changed {
+                ConfigurationEffect::ReplaceTree
+            } else {
+                ConfigurationEffect::WriteScope
+            };
+        }
+        if provider_changed {
             // Replacing the root restarts its turn. While child work is admitted, the parent
             // either delegates or waits for those children, and its restart can only settle once
             // the delegation tree has: the change stops the children as a user stop does, and the
@@ -806,7 +833,8 @@ impl HarnessBroker {
         );
         let mut resource_selection = None;
         if params.get("settings_revision").is_some() {
-            let settings = crate::settings::SettingsStore::open(&self.data_root)?.get(
+            let store = crate::settings::SettingsStore::open(&self.data_root)?;
+            let settings = store.get(
                 &self.session.workspace,
                 &self.session.id,
                 &self.session.provider,
@@ -836,7 +864,20 @@ impl HarnessBroker {
                 self.capability
                     .resolve_access(settings.desired.access.clone().unwrap_or_default()),
             )?;
-            resource_selection = Some(settings.desired);
+            let resource_fields_changed =
+                params["setting_fields"].as_array().is_some_and(|fields| {
+                    fields.iter().any(|field| {
+                        matches!(
+                            field.as_str(),
+                            Some("skill" | "mcp" | "skill_definition" | "mcp_definition")
+                        )
+                    })
+                });
+            if resource_fields_changed
+                || self.resource_selection != ResourceSelection::from(&settings.desired)
+            {
+                resource_selection = Some(settings.desired);
+            }
         }
         let mut authority = self.capture_configuration_authority()?;
         authority.settings_revision = params.get("settings_revision").and_then(Value::as_u64);
@@ -1134,7 +1175,7 @@ impl HarnessBroker {
         let delegation_registry_changed = subagent_tools
             .is_some_and(|enabled| enabled != self.agent_coordinator.enabled())
             || lsp_tools.is_some_and(|enabled| enabled != self.lsp.enabled(&self.session.id))
-            || session_tools.is_some();
+            || session_tools.is_some_and(|enabled| enabled != self.session_tools_enabled);
         // The candidate persists the requested policy as the saved preference, while the session
         // runs with the subset this provider can enforce, so an unsupported sandbox stays selected.
         // Isolation modes come only from the provider's advertised list, so an unknown mode is a
@@ -1183,7 +1224,7 @@ impl HarnessBroker {
         candidate: &ConfigurationCandidate,
     ) -> Result<Option<ConfigurationReconcileJob>> {
         self.validate_configuration_authority(&candidate.authority)?;
-        if matches!(candidate.effect(), ConfigurationEffect::Local) {
+        if matches!(candidate.effect(), ConfigurationEffect::Local | ConfigurationEffect::WriteScope) {
             return Ok(None);
         }
         self.validate_native_configuration_authority(&candidate.authority)?;
@@ -1317,7 +1358,9 @@ impl HarnessBroker {
                 crate::provider::ConfigureReceipt::Deferred => None,
             });
         let refresh_check_policy =
-            candidate.automatic_checks.is_some() || candidate.resource_selection.is_some();
+            candidate.automatic_checks.is_some() || candidate.authority.settings_revision.is_some();
+        let resource_selection = candidate.resource_selection.as_ref().map(ResourceSelection::from);
+        let session_tools = candidate.session_tools;
         let mut uncertainty = candidate.uncertainty.take();
         let commit_deadline = candidate.commit_deadline;
         let previous_approval = candidate.authority.session.approval_mode;
@@ -1574,6 +1617,14 @@ impl HarnessBroker {
         if let Some(receipt) = identity_receipt {
             self.configuration_identity = Some(receipt);
         }
+        if let Some(selection) = resource_selection {
+            self.resource_selection = selection;
+        }
+        if let Some(enabled) = session_tools {
+            self.session_tools_enabled = enabled;
+        }
+        self.permission_coordinator
+            .apply_write_scope(&session_id, self.session.access.write_access);
         Ok(ConfigurationCommit { value, events })
     }
 
@@ -1954,6 +2005,8 @@ impl HarnessBroker {
                     },
                     &portable,
                 )?;
+                self.permission_coordinator
+                    .apply_write_scope(&self.session.id, self.session.access.write_access);
             }
             let update = SessionUpdate::Configuration {
                 snapshot: Box::new(self.snapshot()?),

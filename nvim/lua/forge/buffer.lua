@@ -115,6 +115,7 @@ local function validate_metadata(entry, read_row, region_seen, validate_boundary
     local layout = entry.metadata.layout
     assert(counter(layout.indent) >= 2, "invalid content indent")
     assert(counter(layout.source_indent or 0) <= layout.indent - 2, "invalid materialized content indent")
+    if entry.metadata.marker_highlight then identity(entry.metadata.marker_highlight) end
     if layout.marker and layout.marker ~= vim.NIL then
       assert(type(layout.marker.text) == "string" and not layout.marker.text:find("[%c]")
         and vim.fn.strchars(layout.marker.text) == 1 and vim.fn.strdisplaywidth(layout.marker.text) <= 2,

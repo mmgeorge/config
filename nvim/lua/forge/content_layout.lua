@@ -27,6 +27,7 @@ local M = {}
 
 ---@class ForgeLayoutMetadata
 ---@field layout? ForgeContentLayout
+---@field marker_highlight? string
 ---@field transcript_exchange? string
 ---@field gutter? table[]
 ---@field source_overlay? table[]
@@ -150,11 +151,14 @@ function M.marker(entry)
   local layout = entry.metadata.layout
   local marker = layout and layout.marker
   if not marker or marker == vim.NIL then return nil end
-  if marker.text ~= "▸" then return marker end
+  local capture = entry.metadata.marker_highlight or marker.capture
+  if marker.text ~= "▸" then
+    return capture == marker.capture and marker or { text = marker.text, capture = capture }
+  end
   local display = require("forge.nodes").display(entry)
   return {
     text = (display.display == "heading" or display.kind == "message" and display.display == "preview") and "▸" or "▾",
-    capture = marker.capture,
+    capture = capture,
   }
 end
 
@@ -198,11 +202,12 @@ function M.install(buffer, namespace, start_row, entry, physical_row, materializ
   local layout = entry.metadata.layout
   local marker = layout and layout.marker
   if layout and marker and marker ~= vim.NIL and marker.text ~= "▸" then
+    local capture = entry.metadata.marker_highlight or marker.capture
     local options = { priority = 201, right_gravity = true, strict = true }
     if layout.indent == 2 then
-      options.sign_text, options.sign_hl_group = marker.text, marker.capture
+      options.sign_text, options.sign_hl_group = marker.text, capture
     elseif layout.indent > 2 then
-      options.virt_text, options.virt_text_win_col = { { marker.text, marker.capture } }, layout.indent - 4
+      options.virt_text, options.virt_text_win_col = { { marker.text, capture } }, layout.indent - 4
     end
     local target_row = physical_row and physical_row(start_row) or nil
     if not physical_row then target_row = start_row end

@@ -44,6 +44,8 @@ pub(super) enum StopIntent {
     Cancel(CancelledInputPolicy),
     /// Park affected root work for owner-controlled reconfiguration and replacement dispatch.
     Reconfigure { children: ChildCollectionPolicy },
+    /// Restart the root after its tool work settled, preserving independently owned resources.
+    WriteScope,
 }
 
 impl StopIntent {
@@ -57,7 +59,7 @@ impl StopIntent {
     fn collected_status(self, command_running: bool) -> Option<super::ExchangeCollection> {
         match self {
             Self::Cancel(_) => Some(super::ExchangeCollection::Settling),
-            Self::Reconfigure { .. } => {
+            Self::Reconfigure { .. } | Self::WriteScope => {
                 command_running.then_some(super::ExchangeCollection::Settling)
             }
         }
@@ -67,6 +69,7 @@ impl StopIntent {
         match self {
             Self::Cancel(_) => ChildCollectionPolicy::Collect,
             Self::Reconfigure { children } => children,
+            Self::WriteScope => ChildCollectionPolicy::Preserve,
         }
     }
 
@@ -74,7 +77,7 @@ impl StopIntent {
     fn input(self) -> CancelledInputPolicy {
         match self {
             Self::Cancel(input) => input,
-            Self::Reconfigure { .. } => CancelledInputPolicy::Retain,
+            Self::Reconfigure { .. } | Self::WriteScope => CancelledInputPolicy::Retain,
         }
     }
 }
@@ -166,7 +169,7 @@ impl ExchangeStop {
         &self,
         selected: &ExchangeId,
     ) -> Result<Option<tokio::task::JoinHandle<Result<(), ProviderError>>>, TransitionFailure> {
-        if !matches!(self.intent, StopIntent::Reconfigure { .. })
+        if matches!(self.intent, StopIntent::Cancel(_))
             || !matches!(self.stage, TransitionStage::Ready { .. })
         {
             return Err(TransitionFailure::Uncertain);
@@ -459,10 +462,10 @@ impl ExchangeStop {
                                 .map_err(transition_failure)?,
                         ))
                     }
-                    StopIntent::Reconfigure { .. } => None,
+                    StopIntent::Reconfigure { .. } | StopIntent::WriteScope => None,
                 };
                 let checks =
-                    Self::collect_checks(services, !matches!(self.id, TransitionIdentity::Input(_)))
+                    Self::collect_checks(services, !matches!(self.id, TransitionIdentity::Input(_)) && !matches!(self.intent, StopIntent::WriteScope))
                         .map_err(transition_failure)?;
                 let TransitionStage::Preparing { ownership } =
                     std::mem::replace(&mut self.stage, TransitionStage::Consumed)
@@ -520,7 +523,7 @@ impl ExchangeStop {
                             StopIntent::Cancel(_) => {
                                 crate::broker::ForegroundCollection::Cancel(self.intent.input())
                             }
-                            StopIntent::Reconfigure { .. } => {
+                            StopIntent::Reconfigure { .. } | StopIntent::WriteScope => {
                                 crate::broker::ForegroundCollection::Restart
                             }
                         }),
@@ -529,6 +532,7 @@ impl ExchangeStop {
                     let services = services.clone();
                     let child_operation =
                         matches!(self.intent, StopIntent::Cancel(_)).then(|| self.id.clone());
+                    let cancel_approvals = !matches!(self.intent, StopIntent::WriteScope);
                     let generation = self.generation.clone();
                     let invocation = self.invocation.clone();
                     let task = tokio::spawn(async move {
@@ -537,6 +541,7 @@ impl ExchangeStop {
                             child_operation.as_ref(),
                             checks,
                             children,
+                            cancel_approvals,
                             generation,
                             invocation,
                         )
@@ -642,7 +647,7 @@ impl ExchangeStop {
                     }
                 };
                 services.cancellation.arm();
-                if matches!(self.intent, StopIntent::Reconfigure { .. }) {
+                if !matches!(self.intent, StopIntent::Cancel(_)) {
                     let view = broker.owner_control_view().map_err(transition_failure)?;
                     if target.is_some()
                         && view.selection.is_some()
@@ -833,7 +838,7 @@ impl ExchangeStop {
         RetainedTransition {
             stage: self.stage,
             intent: self.intent,
-            collect_checks: !matches!(self.id, TransitionIdentity::Input(_)),
+            collect_checks: !matches!(self.id, TransitionIdentity::Input(_)) && !matches!(self.intent, StopIntent::WriteScope),
             child_operation: matches!(self.intent, StopIntent::Cancel(_)).then_some(self.id),
             jobs: Vec::new(),
             compaction_jobs: Vec::new(),
@@ -1099,6 +1104,7 @@ impl RetainedTransition {
                     self.child_operation.as_ref(),
                     checks,
                     self.intent.children(),
+                    !matches!(self.intent, StopIntent::WriteScope),
                     self.generation.clone(),
                     self.invocation.clone(),
                 )
@@ -1276,7 +1282,7 @@ impl TransitionReporting {
         let policy = match (id, intent) {
             (TransitionIdentity::Shutdown(_), _) => Some(forge_provider_api::CleanupPolicy::Close),
             (_, StopIntent::Cancel(_)) => Some(forge_provider_api::CleanupPolicy::Cancellation),
-            (_, StopIntent::Reconfigure { .. }) => None,
+            (_, StopIntent::Reconfigure { .. } | StopIntent::WriteScope) => None,
         };
         Self {
             admitted_at,
@@ -1404,7 +1410,7 @@ fn collection_completed_signal(
     });
     let disposition = match intent {
         StopIntent::Cancel(_) => crate::broker::ForegroundCollection::Cancel(intent.input()),
-        StopIntent::Reconfigure { .. } => crate::broker::ForegroundCollection::Restart,
+        StopIntent::Reconfigure { .. } | StopIntent::WriteScope => crate::broker::ForegroundCollection::Restart,
     };
     crate::broker::ForegroundSignal::CollectionCompleted(disposition, withdrawn)
 }
@@ -1415,6 +1421,7 @@ async fn collect_resources(
     child_operation: Option<&TransitionIdentity>,
     check_ids: Vec<String>,
     child_policy: ChildCollectionPolicy,
+    cancel_approvals: bool,
     generation: Option<ProviderGenerationPermit>,
     invocation: Option<InvocationCollection>,
 ) -> Result<(), ProviderError> {
@@ -1425,11 +1432,11 @@ async fn collect_resources(
     let _generation = generation;
     let session = services.observer.session_id();
     let owner = crate::provider::ThreadOwner::root(session);
-    let approvals = services
-        .permissions
-        .cancel_owner(&owner, None)
-        .await
-        .map_err(collection_failure);
+    let approvals = if cancel_approvals {
+        services.permissions.cancel_owner(&owner, None).await.map_err(collection_failure)
+    } else {
+        Ok(())
+    };
     let native = async {
         let Some(invocation) = invocation else {
             return Ok(());

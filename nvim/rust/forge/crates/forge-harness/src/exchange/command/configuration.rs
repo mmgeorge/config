@@ -290,11 +290,19 @@ pub(crate) enum ConfigurationOutcome {
 }
 
 /// Report the configuration milestone independently of subsequent native invocation progress.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "disposition", rename_all = "snake_case")]
 pub(crate) enum InvocationDisposition {
-    /// Policy committed and any continuation was retained by the owner for separate dispatch.
-    Committed,
+    /// Policy committed, with separate evidence if the interrupted turn could not resume.
+    Committed {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resume_failed: bool,
+    },
+}
+
+impl InvocationDisposition {
+    pub(crate) const COMMITTED: Self = Self::Committed { resume_failed: false };
+    pub(crate) const RESUME_FAILED: Self = Self::Committed { resume_failed: true };
 }
 
 /// Describe a rejected configuration without exposing adapter errors or native diagnostics.

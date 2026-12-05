@@ -2589,6 +2589,7 @@ fn failed_checklist_tool_mutations_preserve_the_live_exchange() -> Result<()> {
     });
     exchange.checklist = Some(checklist.snapshot().clone());
     let mut runtime = ExchangeRuntime {
+        access_label: None,
         task_permit: None,
         checkpoint: None,
         tool_gate: None,

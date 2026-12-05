@@ -275,6 +275,8 @@ Transcript and tool-output requests share `forge.infra.request_completion`, whic
 
 ## Exchange content
 
+The host records the effective access abbreviation when it dispatches a turn and saves it with the turn header. The opening prompt uses the first turn's label. A restart under a different policy shows its own label beside that prompt. Prompts under `r` or `rx` use the green highlight while retaining their semantic marker for navigation and response reveal. Writable and older unlabeled prompts use salmon. The composer and winbar permission code use the committed access from the current session snapshot. A code containing `w` uses salmon. A read-only code uses green, including when it has an approval suffix.
+
 For an existing tool, output operations extend its projected stream at the byte
 offset accepted by the exchange. The ordered tool admission write creates the
 durable output owner, so the first append and later appends use the same

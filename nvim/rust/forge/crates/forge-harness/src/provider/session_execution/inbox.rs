@@ -349,6 +349,16 @@ impl SessionObservationInbox {
         Ok(())
     }
 
+    /// Get the foreground tracker that will observe this invocation's tool settlement.
+    pub(crate) fn tool_watchdog(
+        &self,
+        scope: &crate::provider::InvocationScope,
+    ) -> Result<Option<Arc<crate::provider::tool_timeout::ToolWatchdog>>> {
+        Ok(self.watchdogs.lock().map_err(|_| inbox_poisoned("tool watchdog registry poisoned"))?
+            .get(&WatchdogKey::of(scope))
+            .and_then(|watchdogs| watchdogs.iter().rev().find_map(Weak::upgrade)))
+    }
+
     /// Route this exchange's tool observations, including those of its successor invocations, to
     /// `watchdog`, and late command observations to the watchdog that admitted them.
     ///

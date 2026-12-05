@@ -591,6 +591,7 @@ pub(super) fn project(
             section: metadata.section.clone(),
             collapse: metadata.collapse.clone(),
             layout: metadata.layout.clone(),
+            marker_highlight: metadata.marker_highlight.clone(),
             markdown: metadata.markdown,
             target: metadata.target.iter().filter_map(|item| {
                 Some(TargetRange {

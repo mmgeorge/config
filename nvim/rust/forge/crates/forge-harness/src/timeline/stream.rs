@@ -1367,6 +1367,7 @@ impl TimelineStream {
         }
         ensure!(self.revision < forge_buffer::MAX_COUNTER, "timeline revision exhausted");
         exchange.start_turn(started.provider().clone(), started.started_at_ms())?;
+        exchange.turn.last_mut().expect("projected turn start").record_access_label(started.access_label());
         let base_revision = self.revision;
         let mut operation = Vec::new();
         self.publish_entry_change(index, &mut operation);

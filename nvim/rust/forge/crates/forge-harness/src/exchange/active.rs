@@ -137,11 +137,11 @@ impl ActiveCommand {
     pub(super) fn dispatch_lost(&mut self, work: uuid::Uuid) {
         match self {
             Self::Task(run) => run.dispatch_lost(work),
+            Self::NativeCommand(run) => run.dispatch_lost(work),
             Self::Agent(_)
             | Self::Rollback(_)
             | Self::Input(_)
-            | Self::Configuration(_)
-            | Self::NativeCommand(_) => {}
+            | Self::Configuration(_) => {}
         }
     }
 

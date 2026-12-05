@@ -31,16 +31,8 @@ pub(crate) fn effective_access(
     root: &crate::session::AccessPolicy,
     selection: &crate::session::AccessPolicy,
 ) -> crate::session::AccessPolicy {
-    use crate::session::WriteScope;
-    let rank = |scope: WriteScope| match scope {
-        WriteScope::Off => 0,
-        WriteScope::Workspace => 1,
-        WriteScope::Full => 2,
-    };
     let mut access = root.clone();
-    if rank(selection.write_access) < rank(root.write_access) {
-        access.write_access = selection.write_access;
-    }
+    access.write_access = root.write_access.intersection(selection.write_access);
     access
 }
 

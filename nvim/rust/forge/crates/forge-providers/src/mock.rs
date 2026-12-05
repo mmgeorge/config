@@ -3938,10 +3938,12 @@ async fn run_file_write(
     ensure_open(session, ProviderOperation::TurnStart)?;
     request.permissions.before_tool(&request.scope).await?;
     // The edit's item is admitted only after its write is authorized.
+    let item_id =
+        ItemId::new(uuid::Uuid::new_v4().to_string()).expect("allocated identity is nonempty");
     let permission = PermissionRequest {
         id: uuid::Uuid::new_v4().to_string(),
         provider: ProviderId::new("mock").expect("static provider identity is valid"),
-        subject: PermissionSubject::Unattached,
+        subject: PermissionSubject::Tool(item_id.clone()),
         reason: None,
         target_list: vec![PermissionTarget::Write { path: path.clone() }],
     };
@@ -3957,8 +3959,6 @@ async fn run_file_write(
             ProviderFailureKind::Authorization,
         ));
     }
-    let item_id =
-        ItemId::new(uuid::Uuid::new_v4().to_string()).expect("allocated identity is nonempty");
     let descriptor = ToolDescriptor {
         semantics: Default::default(),
         name: "write_file".into(),

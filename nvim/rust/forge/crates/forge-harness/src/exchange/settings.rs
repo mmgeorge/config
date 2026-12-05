@@ -55,6 +55,11 @@ impl SettingsRun {
         self.stage = SettingsStage::Preparing(PreparationPurpose::Apply);
     }
 
+    /// Time the commit and replay only after the admitted work has reached the interrupt boundary.
+    pub(super) fn reset_deadline(&mut self, deadline: tokio::time::Instant) {
+        self.deadline = Some(deadline);
+    }
+
     /// Check whether the next fact can be dropped before configuration changes any state.
     pub(super) fn can_abandon_before_apply(&self, event: &SettingsEvent) -> bool {
         matches!(
@@ -91,9 +96,7 @@ impl SettingsRun {
                 result = task => SettingsEvent::Reconciled(result.unwrap_or_else(|error| Err(OperationFailure::JobObservationLost(error)))),
                 _ = tokio::time::sleep_until(deadline) => SettingsEvent::Deadline,
             },
-            SettingsStage::Preparing(_)
-            | SettingsStage::Committing(_)
-            | SettingsStage::Finalizing => SettingsEvent::Ready,
+            SettingsStage::Preparing(_) | SettingsStage::Committing(_) => SettingsEvent::Ready,
             SettingsStage::AwaitingCollection | SettingsStage::Consumed => {
                 std::future::pending().await
             }
@@ -183,11 +186,6 @@ impl SettingsRun {
                     broker
                         .commit_configuration_candidate(candidate)
                         .map_err(OperationFailure::Domain)?;
-                    // The common final configuration update publishes the committed snapshot once.
-                    self.stage = SettingsStage::Finalizing;
-                    Ok(SettingsProgress::Waiting)
-                }
-                SettingsStage::Finalizing => {
                     let immutable_resources = match &self.resources {
                         Some(ConfigurationResources::Immutable(resources)) => {
                             Some(resources.as_ref())
@@ -309,7 +307,6 @@ impl SettingsRun {
             SettingsStage::Preparing(_)
             | SettingsStage::AwaitingCollection
             | SettingsStage::Committing(_)
-            | SettingsStage::Finalizing
             | SettingsStage::Consumed => None,
         }
     }
@@ -328,6 +325,10 @@ impl SettingsRun {
         if matches!(purpose, PreparationPurpose::Inspect) {
             let children = match candidate.effect() {
                 ConfigurationEffect::Local => None,
+                ConfigurationEffect::WriteScope => {
+                    self.stage = SettingsStage::AwaitingCollection;
+                    return Ok(SettingsProgress::WriteScope);
+                }
                 ConfigurationEffect::ReplaceRoot => Some(ChildCollectionPolicy::Preserve),
                 ConfigurationEffect::ReplaceTree => Some(ChildCollectionPolicy::Collect),
             };
@@ -429,6 +430,7 @@ impl SettingsEvent {
 pub(super) enum SettingsProgress {
     Waiting,
     Collect(ChildCollectionPolicy),
+    WriteScope,
     Committed { updates: Vec<SessionUpdate> },
 }
 
@@ -455,6 +457,5 @@ enum SettingsStage {
         task: tokio::task::JoinHandle<Result<ConfigurationReconcileResult, OperationFailure>>,
     },
     Committing(Box<ConfigurationCandidate>),
-    Finalizing,
     Consumed,
 }

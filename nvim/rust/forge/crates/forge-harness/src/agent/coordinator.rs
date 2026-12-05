@@ -170,6 +170,7 @@ pub enum AgentCommand {
     Event {
         owner: ThreadOwner,
         task_id: String,
+        access_label: Option<&'static str>,
         event: Box<crate::provider::session_execution::OwnerObservation>,
     },
     Completed {

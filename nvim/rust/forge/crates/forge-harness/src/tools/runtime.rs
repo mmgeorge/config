@@ -28,6 +28,8 @@ pub struct ControlTurnContext {
     pub(crate) task_generation: Option<u64>,
     pub(crate) permission_snapshot: Option<super::authority::PermissionAuthoritySnapshot>,
     pub(crate) permission_required: bool,
+    /// Observe root permission calls until the native item settles.
+    pub(crate) tool_watchdog: Option<Arc<crate::provider::tool_timeout::ToolWatchdog>>,
     /// Authorize capture's source read and proposal write through the original invocation.
     pub(crate) file_permissions:
         Option<Arc<dyn forge_provider_api::permissions::ProviderPermissions>>,
@@ -154,6 +156,7 @@ impl ControlTurnContext {
         context.plan_authoring = None;
         context.submission_log = None;
         context.file_permissions = None;
+        context.tool_watchdog = None;
         Ok(context)
     }
 
@@ -283,6 +286,7 @@ impl ControlTurnContext {
             task_generation: None,
             permission_snapshot: None,
             permission_required: false,
+            tool_watchdog: None,
             file_permissions: None,
             task_start: None,
             submission_cancelled: None,
@@ -1141,6 +1145,7 @@ mod test {
             task_generation: None,
             permission_snapshot: None,
             permission_required: false,
+            tool_watchdog: None,
             file_permissions: None,
             repository: None,
             repository_access: None,

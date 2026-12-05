@@ -80,6 +80,8 @@ pub(super) struct AdmissionFacts {
     pub(super) command_active: bool,
     /// The active command closes tool admission.
     pub(super) command_closes_tools: bool,
+    /// The active transition preserves checks already running.
+    pub(super) command_preserves_checks: bool,
     /// The next queued command, if any.
     pub(super) next_command: Option<NextCommand>,
     /// An input delivery is preparing its turn.
@@ -245,7 +247,8 @@ impl Admission {
                 && !facts.restart_active
                 && ready
                 && !facts.command_closes_tools,
-            cancel_automatic_checks: facts.command_closes_tools || !ready,
+            cancel_automatic_checks: !ready
+                || (facts.command_closes_tools && !facts.command_preserves_checks),
             run_automatic_checks: automatic_idle,
             start_approval_timeout: automatic_idle
                 && background_idle
@@ -335,6 +338,7 @@ impl ExchangeDriver {
             observation_closed: services.observer.session_events().is_closed(),
             command_active: command.is_some(),
             command_closes_tools: command.is_some_and(ActiveCommand::closes_tool_admission),
+            command_preserves_checks: matches!(command, Some(ActiveCommand::NativeCommand(run)) if run.preserves_checks()),
             next_command: bypass_stop.as_ref().map(|_| NextCommand::Cancel).or(head),
             delivery_preparing: self
                 .input_delivery
@@ -391,6 +395,7 @@ mod tests {
             observation_closed: false,
             command_active: false,
             command_closes_tools: false,
+            command_preserves_checks: false,
             next_command: None,
             delivery_preparing: false,
             input_delivery_active: false,

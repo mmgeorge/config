@@ -7035,6 +7035,64 @@ mod continuation_tests {
         }.await;
     }
 
+    /// Apply each write scope at turn start on the same retained thread.
+    #[tokio::test]
+    async fn write_scope_updates_turn_start_without_replacing_the_codex_thread() {
+        use forge_provider_api::access::WriteScope;
+
+        let (provider, session, _events, mut socket) =
+            compaction_fixture(forge_provider_api::SessionHistory::Durable { resume: None }).await;
+        *session.turn_context.lock().await =
+            super::super::turn_context::TurnContextDelivery::Unsupported;
+        let cases = [
+            (true, WriteScope::Workspace, "workspaceWrite"),
+            (true, WriteScope::Off, "readOnly"),
+            (true, WriteScope::Workspace, "workspaceWrite"),
+            (true, WriteScope::Full, "workspaceWrite"),
+            (true, WriteScope::Workspace, "workspaceWrite"),
+            (false, WriteScope::Off, "dangerFullAccess"),
+            (false, WriteScope::Workspace, "dangerFullAccess"),
+        ];
+        for (index, (sandbox, write_access, mode)) in cases.into_iter().enumerate() {
+            let mut input = request();
+            let (dispatch, _) = forge_provider_api::submission::DispatchReporter::channel(
+                session.binding.id.clone(),
+                input.scope.clone(),
+                input.submission_id.clone(),
+                input.attempt_id.clone(),
+            );
+            input.dispatch = dispatch;
+            input.configuration.access.sandbox = sandbox;
+            input.configuration.access.write_access = write_access;
+            input.configuration.access.writable_directory = vec!["/other-workspace".into()];
+            let roots = input.configuration.access.writable_roots(&session.workspace);
+            let submitted = provider.turn_start(context(), &session.binding.id, input);
+            let wire = async {
+                if index == 0 {
+                    answer_native_request(&mut socket, "model/list", json!({"result":{"data":[{
+                        "model":"native-model","isDefault":true,
+                        "supportedReasoningEfforts":[{"reasoningEffort":"low"}],"defaultReasoningEffort":"low"
+                    }]}})).await;
+                }
+                // Reject before admission so the next case uses the same idle binding.
+                answer_native_request(&mut socket, "turn/start", json!({"error":{"code":-32602,"message":"test reply"}})).await
+            };
+            let (result, start) = tokio::join!(submitted, wire);
+            assert!(matches!(result, Err(ProviderError::PreparationFailed(_))), "{result:?}");
+            assert_eq!(start["params"]["threadId"], "compaction-thread");
+            assert_eq!(start["params"]["runtimeWorkspaceRoots"], json!([session.workspace]));
+            assert_eq!(start["params"]["sandboxPolicy"]["type"], mode);
+            let native_roots = &start["params"]["sandboxPolicy"]["writableRoots"];
+            if mode == "workspaceWrite" {
+                assert_eq!(*native_roots, json!(roots));
+            } else {
+                assert!(native_roots.is_null());
+            }
+        }
+        assert_eq!(provider.bindings.lock().await.len(), 1);
+        session.rpc.lock().await.close().await.unwrap();
+    }
+
     /// A cancel that arrives while turn-start preparation waits on the runtime ends that wait.
     ///
     /// Before `turn/start`, preparation asks the runtime for its model list and injects the

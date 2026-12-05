@@ -7,7 +7,7 @@ local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
 ---Build a committed transcript replica whose blocks occupy one row each.
 ---@param buffer integer
----@param blocks {id: string, node: table, marker?: string, row_count?: integer}[]
+---@param blocks {id: string, node: table, marker?: string, row_count?: integer, marker_highlight?: string}[]
 local function document(buffer, blocks)
   local rows, row = {}, 0
   for _, block in ipairs(blocks) do
@@ -19,6 +19,7 @@ local function document(buffer, blocks)
   function sequence:at(index)
     local block = blocks[index + 1]
     return { id = block.id, entry = { row_count = block.row_count or 1, metadata = { node = block.node,
+      marker_highlight = block.marker_highlight,
       layout = block.marker and { marker = { text = "●", capture = block.marker } } or nil } } }
   end
   function sequence:position(id) return nil, rows[id] end
@@ -75,7 +76,8 @@ T["unconfirmed_steering_never_anchors_the_reveal"] = function()
   vim.api.nvim_buf_set_lines(transcript, 0, -1, false, vim.tbl_map(tostring, vim.fn.range(1, 40)))
   local blocks = function(steering_marker)
     return {
-      { id = "prompt", node = { id = "prompt", kind = "message" }, marker = "ForgeHarnessPrompt" },
+      { id = "prompt", node = { id = "prompt", kind = "message" }, marker = "ForgeHarnessPrompt",
+        marker_highlight = "ForgeHarnessReadOnlyPrompt" },
       { id = "exchange", node = { id = "exchange", kind = "exchange", lifecycle = "settled" } },
       { id = "steering", node = { id = "steering", kind = "message" }, marker = steering_marker },
       { id = "response", node = { id = "response", kind = "message", display = "full" },

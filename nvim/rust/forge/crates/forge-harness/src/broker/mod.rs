@@ -2029,6 +2029,7 @@ impl ProviderSubmission {
 }
 
 pub(crate) struct ExchangeRuntime {
+    access_label: Option<&'static str>,
     task_permit: Option<crate::task::TaskPermit>,
     checkpoint: Option<crate::checkpoint::CheckpointTask>,
     tool_gate: Option<crate::checkpoint::ToolGate>,
@@ -2624,6 +2625,8 @@ pub struct HarnessBroker {
     child_execution_by_agent:
         HashMap<String, Arc<crate::provider::session_execution::SessionExecutionRegistry>>,
     mcp_notice: HashMap<String, String>,
+    resource_selection: configuration::ResourceSelection,
+    session_tools_enabled: bool,
     child_exchange_runtime_by_agent: HashMap<String, ChildExchangeRuntime>,
     presentation: Arc<std::sync::Mutex<SessionPresentation>>,
     prompt_admission: Option<(Option<forge_buffer::identity::DocumentId>, u64)>,
@@ -2974,6 +2977,7 @@ impl HarnessBroker {
             .load_session(&session.id)?
             .context("session disappeared during recovery")?;
         let mut agent_registry = load_agent_registry(&store, &session.id)?;
+        permission_coordinator.apply_write_scope(&session.id, session.access.write_access);
         startup_timing.insert(
             "session_recovered_ms",
             startup_started.elapsed().as_secs_f64() * 1000.0,
@@ -3141,6 +3145,8 @@ impl HarnessBroker {
             child_provider_by_agent: HashMap::new(),
             child_execution_by_agent: HashMap::new(),
             mcp_notice: HashMap::new(),
+            resource_selection: configuration::ResourceSelection::from(&shared.desired),
+            session_tools_enabled: shared.desired.session_tools.unwrap_or(true),
             child_exchange_runtime_by_agent: HashMap::new(),
             presentation,
             prompt_admission: None,
@@ -3273,6 +3279,7 @@ impl HarnessBroker {
             task_generation: callback_snapshot.map(|(generation, _)| generation),
             permission_snapshot: Some(permission_snapshot),
             permission_required: true,
+            tool_watchdog: None,
             file_permissions: None,
             submission_cancelled: Some(self.turn_cancellation.submission_flag()),
             checkpoint: self
@@ -5048,9 +5055,10 @@ impl HarnessBroker {
             crate::agent::AgentCommand::Event {
                 owner,
                 task_id,
+                access_label,
                 event: provider_event,
             } => {
-                self.observe_managed_agent(owner, &task_id, *provider_event, event)
+                self.observe_managed_agent(owner, &task_id, access_label, *provider_event, event)
                     .await?;
             }
             crate::agent::AgentCommand::Completed {
@@ -5078,11 +5086,12 @@ impl HarnessBroker {
         &mut self,
         owner: crate::provider::ThreadOwner,
         task_id: &str,
+        access_label: Option<&str>,
         provider_event: OwnerObservation,
         event: &mut Vec<SessionEvent>,
     ) -> Result<()> {
         let effects =
-            self.apply_managed_agent_observation(owner, task_id, provider_event, event)?;
+            self.apply_managed_agent_observation(owner, task_id, access_label, provider_event, event)?;
         event.extend(self.prepare_provider_delivery(effects)?.deliver().await?);
         Ok(())
     }
@@ -5092,6 +5101,7 @@ impl HarnessBroker {
         &mut self,
         owner: crate::provider::ThreadOwner,
         task_id: &str,
+        access_label: Option<&str>,
         observation: OwnerObservation,
         _events: &mut Vec<SessionEvent>,
     ) -> Result<AppliedProviderEvent> {
@@ -5325,6 +5335,9 @@ impl HarnessBroker {
                         return Err(error);
                     }
                 };
+                if observed.turn_start.is_some() {
+                    runtime.exchange.turn.last_mut().expect("admitted child turn").record_access_label(access_label);
+                }
                 if !starting && !observed.changed {
                     self.child_exchange_runtime_by_agent
                         .insert(owner.agent_id().to_string(), runtime);
@@ -6938,6 +6951,7 @@ impl HarnessBroker {
         });
         self.active_wait_projection = None;
         self.exchange_runtime = Some(ExchangeRuntime {
+            access_label: None,
             task_permit: self
                 .task_controller
                 .current()?
@@ -7057,6 +7071,7 @@ impl HarnessBroker {
     fn resume_exchange_runtime(&mut self, interaction: &Exchange) -> Result<()> {
         self.require_restore_recovered()?;
         self.exchange_runtime = Some(ExchangeRuntime {
+            access_label: None,
             task_permit: self
                 .task_controller
                 .current()?
@@ -7505,6 +7520,9 @@ impl HarnessBroker {
             },
             HarnessEvent::Host { .. } => None,
         };
+        if let Some(runtime) = transaction.state.runtime.as_mut() {
+            runtime.access_label = Some(transaction.request.access.abbreviation());
+        }
         let (applied, mut events) =
             self.apply_owned_foreground(&mut transaction.state, observation)?;
         if let Some(boundary) = retraction_boundary {
@@ -7559,11 +7577,12 @@ impl HarnessBroker {
         &mut self,
         owner: crate::provider::ThreadOwner,
         task_id: &str,
+        access_label: Option<&str>,
         observation: OwnerObservation,
     ) -> Result<ForegroundAction> {
         let mut events = Vec::new();
         let effects =
-            self.apply_managed_agent_observation(owner, task_id, observation, &mut events)?;
+            self.apply_managed_agent_observation(owner, task_id, access_label, observation, &mut events)?;
         let mut delivery = self.prepare_provider_delivery(effects)?;
         events.append(&mut delivery.events);
         delivery.events = events;
@@ -7943,8 +7962,9 @@ impl HarnessBroker {
             crate::agent::AgentCommand::Event {
                 owner,
                 task_id,
+                access_label,
                 event,
-            } => self.apply_foreground_agent_observation(owner, &task_id, *event),
+            } => self.apply_foreground_agent_observation(owner, &task_id, access_label, *event),
             crate::agent::AgentCommand::Completed {
                 owner,
                 task_id,
@@ -9705,6 +9725,13 @@ impl HarnessBroker {
                     self.clock.now_ms(),
                     pending,
                 )?;
+                if observed.turn_start.is_some() {
+                    interaction
+                        .turn
+                        .last_mut()
+                        .expect("admitted turn")
+                        .record_access_label(runtime.access_label);
+                }
                 consumed_input = observed.consumed_input;
                 native_input = observed.native_input;
                 tool_output = observed.tool_output;

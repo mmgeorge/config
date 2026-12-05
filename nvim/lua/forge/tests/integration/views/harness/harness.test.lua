@@ -5278,6 +5278,11 @@ T["idle_prompt_uses_the_transcript_renderer_from_its_first_render"] = function()
       and buffer.find_row(state.transcript_buf, "Mock response: First prompt") ~= nil
   end, "The first exchange did not settle")
 
+  eq(buffer.find_row(state.transcript_buf, "● (rxw) First prompt") ~= nil, true)
+  buffer.set(state.composer_buf, { "/write" })
+  controller.submit()
+  wait_until(function() return state.access_abbreviation == "rx" end, "The read-only scope did not commit")
+
   local run = mock_provider.hold(state.session.id)
   submit({ "Next prompt", "Continuation" })
   local message_id = state.pending_submit[1].id
@@ -5286,18 +5291,20 @@ T["idle_prompt_uses_the_transcript_renderer_from_its_first_render"] = function()
   local prompt
   wait_until(function()
     for _, block in pairs(transcript.block) do
-      if block.metadata.prompt_input_id == message_id then prompt = block return true end
+      if block.metadata.prompt_input_id == message_id
+        and block.metadata.marker_highlight == "ForgeHarnessReadOnlyPrompt" then prompt = block return true end
     end
   end, "The admitted prompt did not render while the provider was held")
   local prompt_row = assert(buffer.find_row(state.transcript_buf, "Next prompt"))
   eq(vim.list_slice(buffer.lines(state.transcript_buf), prompt_row - 1, prompt_row + 1),
-    { "", "● Next prompt", "Continuation" })
+    { "", "● (rx) Next prompt", "Continuation" })
   eq(prompt.metadata.layout.indent, 2)
   eq(prompt.metadata.layout.marker, { text = "●", capture = "ForgeHarnessPrompt" })
   local marks = vim.api.nvim_buf_get_extmarks(state.transcript_buf, transcript.namespace,
     { prompt_row - 1, 0 }, { prompt_row - 1, 0 }, { details = true, hl_name = true })
   eq(vim.iter(marks):any(function(mark)
-    return mark[4].hl_group == "ForgeHarnessPrompt" and mark[4].end_row == prompt_row + 1 and mark[4].end_col == 0
+    return mark[4].hl_group == "ForgeHarnessReadOnlyPrompt"
+      and mark[4].end_row == prompt_row + 1 and mark[4].end_col == 0
   end), true)
   run:release()
   eq(host.stop(), true)
@@ -6064,6 +6071,7 @@ T["undo_selection_previews_the_exchange_and_restores_the_timeline"] = function()
     return vim.api.nvim_get_hl(0, { name = group, link = false }).fg
   end
   eq(foreground("ForgeHarnessPrompt"), tonumber(palette.salmon:sub(2), 16))
+  eq(foreground("ForgeHarnessReadOnlyPrompt"), tonumber(palette.green:sub(2), 16))
   eq(foreground("ForgeHarnessPickerSelected"), foreground("ForgeHarnessPrompt"))
   eq(foreground("ForgePickerSelected"), tonumber(palette.light_blue:sub(2), 16))
   eq(vim.wo[picker_window].winhighlight:find("ForgePickerSelected:ForgeHarnessPickerSelected", 1, true) ~= nil, true)

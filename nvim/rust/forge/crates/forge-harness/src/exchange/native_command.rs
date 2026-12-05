@@ -26,6 +26,8 @@ pub(super) struct NativeCommandRun {
     /// Durable command identity and every attached completion observer.
     pub(super) command: QueuedCommand,
     transition: Option<ExchangeStop>,
+    write_scope_change: bool,
+    write_drain: Option<crate::provider::tool_timeout::WriteScopeDrain>,
     work: NativeWork,
     stage: NativeCommandStage,
     selected: Option<ExchangeId>,
@@ -52,12 +54,26 @@ impl NativeCommandRun {
     /// Allow explicit Stop to supersede a transition before it applies the new setting.
     pub(super) fn can_stop(&self) -> bool {
         matches!(self.work, NativeWork::SteeringInterrupt)
-            || matches!(self.stage, NativeCommandStage::Collecting)
+            || matches!(
+                self.stage,
+                NativeCommandStage::DrainingWriteScope | NativeCommandStage::Collecting
+            )
+            || self.write_scope_change && self.transition.is_some()
     }
 
     /// Authorize only the replacement foreground prepared by this active command's current stage.
     pub(super) fn authorizes_foreground(&self, work: uuid::Uuid) -> bool {
-        matches!(self.stage, NativeCommandStage::Scheduled { work: expected } if expected == work)
+        matches!(self.stage, NativeCommandStage::Scheduled { work: expected }
+            | NativeCommandStage::AwaitingReplay { work: expected, .. } if expected == work)
+    }
+
+    /// Fail the committed write change's replay if its foreground ended without accepting input.
+    pub(super) fn dispatch_lost(&mut self, work: uuid::Uuid) {
+        if matches!(&self.stage, NativeCommandStage::AwaitingReplay { work: expected, acceptance }
+            if *expected == work && !*acceptance.borrow())
+        {
+            self.stage = NativeCommandStage::ReplayFailed;
+        }
     }
     /// Transfer collection decisions to the owner-held foreground in source order.
     pub(super) fn take_collection_signal(&mut self) -> Option<crate::broker::ForegroundSignal> {
@@ -68,6 +84,11 @@ impl NativeCommandRun {
     /// Keep new tool effects closed while this command owns native collection or replacement.
     pub(super) fn closes_tool_admission(&self) -> bool {
         self.transition.is_some()
+    }
+
+    /// Keep independently owned check processes running during a write-only transition.
+    pub(super) fn preserves_checks(&self) -> bool {
+        self.write_scope_change
     }
     /// Preserve an already-yielded collection result when its owner cannot certify storage.
     pub(super) fn retain_transition_event(&mut self, event: TransitionEvent) {
@@ -156,6 +177,8 @@ impl NativeCommandRun {
         Self {
             command,
             transition: None,
+            write_scope_change: false,
+            write_drain: None,
             work,
             stage,
             selected: None,
@@ -169,7 +192,12 @@ impl NativeCommandRun {
 
     /// Await one fact while the session driver continues consuming provider events and commands.
     pub(super) async fn next(&mut self, foreground: TurnStatus) -> NativeCommandEvent {
-        let deadline = self.deadline;
+        let deadline = self.deadline.filter(|_| {
+            !matches!(
+                self.stage,
+                NativeCommandStage::DrainingWriteScope | NativeCommandStage::AwaitingReplay { .. }
+            )
+        });
         tokio::select! {
             biased;
             event = self.next_stage(foreground) => event,
@@ -205,6 +233,14 @@ impl NativeCommandRun {
                     .next(foreground.clone())
                     .await,
             ),
+            NativeCommandStage::DrainingWriteScope => {
+                let result = match (foreground, &self.write_drain) {
+                    (TurnStatus::Idle | TurnStatus::Blocked, _) => Ok(()),
+                    (_, Some(drain)) => drain.settled().await,
+                    (_, None) => std::future::pending().await,
+                };
+                NativeCommandEvent::WriteScopeDrained(result)
+            }
             NativeCommandStage::AcquiringExecution(task) => NativeCommandEvent::Execution(
                 task.await
                     .unwrap_or(Err(CommandFailure::OwnershipUnavailable)),
@@ -217,9 +253,16 @@ impl NativeCommandRun {
                     prompt: prompt.clone(),
                 }
             }
+            NativeCommandStage::AwaitingReplay { acceptance, .. } => {
+                match acceptance.wait_for(|accepted| *accepted).await {
+                    Ok(_) => NativeCommandEvent::ReplayAccepted,
+                    Err(_) => NativeCommandEvent::ReplayFailed,
+                }
+            }
             NativeCommandStage::PreparingReplacement { .. }
             | NativeCommandStage::Ready(_)
             | NativeCommandStage::Scheduled { .. } => NativeCommandEvent::Ready,
+            NativeCommandStage::ReplayFailed => NativeCommandEvent::ReplayFailed,
             NativeCommandStage::Consumed => std::future::pending().await,
         }
     }
@@ -291,7 +334,7 @@ impl NativeCommandRun {
                         .into());
                     }
                     return self.begin_collection(
-                        ChildCollectionPolicy::Preserve,
+                        StopIntent::Reconfigure { children: ChildCollectionPolicy::Preserve },
                         foreground,
                         services,
                     );
@@ -331,12 +374,21 @@ impl NativeCommandRun {
                         updates: Vec::new(),
                     }),
                     SettingsProgress::Collect(children) => {
-                        self.begin_collection(children, foreground, services)
+                        self.begin_collection(StopIntent::Reconfigure { children }, foreground, services)
+                    }
+                    SettingsProgress::WriteScope => {
+                        self.write_scope_change = true;
+                        self.policy_baseline.get_or_insert_with(|| broker.owner_policy_baseline());
+                        self.begin_write_scope(foreground, broker, services)
                     }
                     SettingsProgress::Committed { updates } => {
                         self.prepare_completion(broker, updates)
                     }
                 }
+            }
+            NativeCommandEvent::WriteScopeDrained(result) => {
+                result.map_err(OperationFailure::Domain)?;
+                self.begin_write_scope(foreground, broker, services)
             }
             NativeCommandEvent::Compaction(event) => {
                 let NativeWork::Compaction(compaction) = &mut self.work else {
@@ -344,7 +396,7 @@ impl NativeCommandRun {
                 };
                 match compaction.update(event, broker, can_commit, self.selected.as_ref())? {
                     CompactionProgress::Collect(children) => {
-                        self.begin_collection(children, foreground, services)
+                        self.begin_collection(StopIntent::Reconfigure { children }, foreground, services)
                     }
                     CompactionProgress::Waiting { updates } => Ok(NativeCommandProgress::Waiting {
                         events: Vec::new(),
@@ -400,7 +452,7 @@ impl NativeCommandRun {
                                     && request.steering.iter().any(|id| id.as_str() == message.id)
                             }))
                     {
-                        self.stage = NativeCommandStage::Ready(InvocationDisposition::Committed);
+                        self.stage = NativeCommandStage::Ready(InvocationDisposition::COMMITTED);
                         return Ok(NativeCommandProgress::Waiting {
                             events: observed,
                             updates: Vec::new(),
@@ -438,7 +490,7 @@ impl NativeCommandRun {
                         if matches!(self.work, NativeWork::SteeringInterrupt) {
                             if exchange.is_none() {
                                 self.stage =
-                                    NativeCommandStage::Ready(InvocationDisposition::Committed);
+                                    NativeCommandStage::Ready(InvocationDisposition::COMMITTED);
                                 return Ok(NativeCommandProgress::Waiting {
                                     events,
                                     updates: Vec::new(),
@@ -521,6 +573,9 @@ impl NativeCommandRun {
                 })
             }
             NativeCommandEvent::ReplacementAuthorized { result, prompt } => {
+                if result.is_err() && self.write_scope_change {
+                    return Ok(self.finish_replay(InvocationDisposition::RESUME_FAILED));
+                }
                 result.map_err(|error| OperationFailure::Domain(error.into()))?;
                 self.stage = NativeCommandStage::PreparingReplacement {
                     prompt: Some(prompt),
@@ -529,6 +584,12 @@ impl NativeCommandRun {
                     events: Vec::new(),
                     updates: Vec::new(),
                 })
+            }
+            NativeCommandEvent::ReplayAccepted => {
+                Ok(self.finish_replay(InvocationDisposition::COMMITTED))
+            }
+            NativeCommandEvent::ReplayFailed => {
+                Ok(self.finish_replay(InvocationDisposition::RESUME_FAILED))
             }
             NativeCommandEvent::Ready => {
                 if !can_commit {
@@ -540,7 +601,7 @@ impl NativeCommandRun {
                             super::command::CancellationOutcome::Stopped,
                         )));
                     }
-                    self.stage = NativeCommandStage::Ready(InvocationDisposition::Committed);
+                    self.stage = NativeCommandStage::Ready(InvocationDisposition::COMMITTED);
                 }
                 let stage = std::mem::replace(&mut self.stage, NativeCommandStage::Consumed);
                 match stage {
@@ -556,40 +617,46 @@ impl NativeCommandRun {
                             ),
                             _ => (self.selected.as_ref(), None),
                         };
-                        let eligible = match selected {
-                            Some(selected) => broker
-                                .owner_resume_selected(selected)
-                                .map_err(OperationFailure::Domain)?,
+                        let eligible = match selected.map(|selected| broker.owner_resume_selected(selected)) {
+                            Some(Ok(eligible)) => eligible,
+                            Some(Err(_)) if self.write_scope_change => {
+                                return Ok(self.finish_replay(InvocationDisposition::RESUME_FAILED));
+                            }
+                            Some(Err(error)) => return Err(OperationFailure::Domain(error)),
                             None => false,
                         };
                         let Some(prompt) = prompt.filter(|_| eligible) else {
                             self.stage =
-                                NativeCommandStage::Ready(InvocationDisposition::Committed);
+                                NativeCommandStage::Ready(InvocationDisposition::COMMITTED);
                             return Ok(NativeCommandProgress::Waiting {
                                 events: Vec::new(),
                                 updates: Vec::new(),
                             });
                         };
                         let (publication, updates) = crate::broker::publication::channel();
-                        let Some(transaction) = broker
-                            .begin_selected_continuation_dispatch(
-                                selected
-                                    .expect("eligible continuation retains its selected exchange"),
-                                prompt,
-                                steering,
-                                publication,
-                            )
-                            .map_err(OperationFailure::Domain)?
-                        else {
-                            self.stage =
-                                NativeCommandStage::Ready(InvocationDisposition::Committed);
-                            return Ok(NativeCommandProgress::Waiting {
-                                events: Vec::new(),
-                                updates: Vec::new(),
-                            });
+                        let transaction = broker.begin_selected_continuation_dispatch(
+                            selected.expect("eligible continuation retains its selected exchange"),
+                            prompt,
+                            steering,
+                            publication,
+                        );
+                        let transaction = match transaction {
+                            Ok(Some(transaction)) => transaction,
+                            Ok(None) => return Ok(self.finish_replay(InvocationDisposition::COMMITTED)),
+                            Err(_) if self.write_scope_change => {
+                                return Ok(self.finish_replay(InvocationDisposition::RESUME_FAILED));
+                            }
+                            Err(error) => return Err(OperationFailure::Domain(error)),
                         };
                         let work = uuid::Uuid::new_v4();
-                        self.stage = NativeCommandStage::Scheduled { work };
+                        self.stage = if self.write_scope_change {
+                            let acceptance = transaction
+                                .prepared_acceptance()
+                                .expect("prepared replacement retains input");
+                            NativeCommandStage::AwaitingReplay { work, acceptance }
+                        } else {
+                            NativeCommandStage::Scheduled { work }
+                        };
                         Ok(NativeCommandProgress::Replacement(NativeCommandReplacement {
                             id: work, transaction, updates,
                             execution: self.execution.take().expect("collected policy changes acquired exclusive execution before commit"),
@@ -652,6 +719,9 @@ impl NativeCommandRun {
                     | NativeCommandStage::AcquiringObservation(_)
                     | NativeCommandStage::Work
                     | NativeCommandStage::Collecting
+                    | NativeCommandStage::DrainingWriteScope
+                    | NativeCommandStage::AwaitingReplay { .. }
+                    | NativeCommandStage::ReplayFailed
                     | NativeCommandStage::AcquiringExecution(_)
                     | NativeCommandStage::AuthorizingReplacement { .. }
                     | NativeCommandStage::Scheduled { .. }
@@ -663,10 +733,75 @@ impl NativeCommandRun {
         }
     }
 
+    fn finish_replay(&mut self, disposition: InvocationDisposition) -> NativeCommandProgress {
+        self.stage = NativeCommandStage::Ready(disposition);
+        NativeCommandProgress::Waiting {
+            events: Vec::new(),
+            updates: Vec::new(),
+        }
+    }
+
+    /// Drain callbacks that can survive a normal permission change and preserve child owners.
+    fn begin_write_scope(
+        &mut self,
+        foreground: TurnStatus,
+        broker: &HarnessBroker,
+        services: &OwnerServices,
+    ) -> Result<NativeCommandProgress, OperationFailure> {
+        let wait = match &foreground {
+            TurnStatus::Running(scope) => {
+                let children = services.children.has_active_task(scope.exchange_id.as_str())
+                    || broker
+                        .live_native_child_parents()
+                        .map_err(OperationFailure::Domain)?
+                        .contains(scope.exchange_id.as_str());
+                if children {
+                    // Restarting the parent before its children settle would close their exchange.
+                    self.write_drain = None;
+                    true
+                } else if !matches!(self.stage, NativeCommandStage::DrainingWriteScope) {
+                    let watchdog = services
+                        .observer
+                        .session_events()
+                        .tool_watchdog(scope)
+                        .map_err(|error| OperationFailure::Domain(error.into()))?
+                        .ok_or(OperationFailure::ExecutionUnavailable)?;
+                    self.write_drain = Some(
+                        watchdog.drain_write_scope().map_err(OperationFailure::Domain)?,
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+            TurnStatus::Idle | TurnStatus::Local | TurnStatus::Blocked => false,
+        };
+        if wait {
+            self.stage = NativeCommandStage::DrainingWriteScope;
+        } else {
+            let NativeWork::Settings(settings) = &mut self.work else {
+                unreachable!("write scope is validated by settings work");
+            };
+            let now = tokio::time::Instant::now();
+            let deadline = now + std::time::Duration::from_secs(30);
+            self.deadline = Some(deadline);
+            settings.reset_deadline(deadline);
+            if !matches!(foreground, TurnStatus::Idle) {
+                return self.begin_collection(StopIntent::WriteScope, foreground, services);
+            }
+            settings.collected();
+            self.stage = NativeCommandStage::Work;
+        }
+        Ok(NativeCommandProgress::Waiting {
+            events: Vec::new(),
+            updates: Vec::new(),
+        })
+    }
+
     /// Authorize one collection scope while retaining existing generation and control capabilities.
     fn begin_collection(
         &mut self,
-        children: ChildCollectionPolicy,
+        intent: StopIntent,
         foreground: TurnStatus,
         services: &OwnerServices,
     ) -> Result<NativeCommandProgress, OperationFailure> {
@@ -680,11 +815,11 @@ impl NativeCommandRun {
         }
         self.transition = Some(ExchangeStop::start_at(
             self.command.record.request.id.clone(),
-            StopIntent::Reconfigure { children },
+            intent,
             services,
             self.generation.clone(),
             self.control.take(),
-            self.command.admitted_at,
+            if matches!(intent, StopIntent::WriteScope) { tokio::time::Instant::now() } else { self.command.admitted_at },
         ));
         self.stage = NativeCommandStage::Collecting;
         Ok(NativeCommandProgress::Waiting {
@@ -706,6 +841,8 @@ impl NativeCommandRun {
                 self.policy_baseline.as_ref(),
             )
             .map_err(OperationFailure::Domain)?;
+        // The old foreground is collected and surviving helpers now use the committed scope.
+        self.write_drain.take();
         updates.extend(completed.delivery.into_updates());
         self.stage = match (
             completed.resume,
@@ -713,11 +850,13 @@ impl NativeCommandRun {
             self.transition.as_ref(),
         ) {
             (Some(prompt), Some(selected), Some(transition)) => {
-                match transition.authorize_replacement(selected)? {
-                    Some(task) => NativeCommandStage::AuthorizingReplacement { task, prompt },
-                    None => NativeCommandStage::PreparingReplacement {
+                match transition.authorize_replacement(selected) {
+                    Ok(Some(task)) => NativeCommandStage::AuthorizingReplacement { task, prompt },
+                    Ok(None) => NativeCommandStage::PreparingReplacement {
                         prompt: Some(prompt),
                     },
+                    Err(_) if self.write_scope_change => NativeCommandStage::ReplayFailed,
+                    Err(error) => return Err(error.into()),
                 }
             }
             (prompt, _, _) => NativeCommandStage::PreparingReplacement { prompt },
@@ -762,6 +901,9 @@ impl NativeCommandRun {
             }
             NativeCommandStage::Work
             | NativeCommandStage::Collecting
+            | NativeCommandStage::DrainingWriteScope
+            | NativeCommandStage::AwaitingReplay { .. }
+            | NativeCommandStage::ReplayFailed
             | NativeCommandStage::PreparingReplacement { .. }
             | NativeCommandStage::Scheduled { .. }
             | NativeCommandStage::Ready(_)
@@ -787,6 +929,9 @@ pub(super) enum NativeCommandEvent {
     Control(Result<tokio::sync::OwnedSemaphorePermit, CommandFailure>),
     Observation(Result<ProviderGenerationPermit, CommandFailure>),
     Settings(SettingsEvent),
+    WriteScopeDrained(anyhow::Result<()>),
+    ReplayAccepted,
+    ReplayFailed,
     Compaction(CompactionEvent),
     Transition(TransitionEvent),
     Execution(Result<ExecutionPermit, CommandFailure>),
@@ -805,6 +950,9 @@ impl NativeCommandEvent {
             Self::Control(_) => "configuration_control_acquired",
             Self::Observation(_) => "configuration_observation_acquired",
             Self::Settings(event) => event.name(),
+            Self::WriteScopeDrained(_) => "write_scope_drained",
+            Self::ReplayAccepted => "write_scope_replay_accepted",
+            Self::ReplayFailed => "write_scope_replay_failed",
             Self::Compaction(event) => event.name(),
             Self::Transition(event) => event.name(),
             Self::Execution(_) => "execution_acquired",
@@ -841,6 +989,7 @@ enum NativeCommandStage {
     ),
     AcquiringObservation(tokio::task::JoinHandle<Result<ProviderGenerationPermit, CommandFailure>>),
     Work,
+    DrainingWriteScope,
     Collecting,
     AcquiringExecution(tokio::task::JoinHandle<Result<ExecutionPermit, CommandFailure>>),
     AuthorizingReplacement {
@@ -853,6 +1002,11 @@ enum NativeCommandStage {
     Scheduled {
         work: uuid::Uuid,
     },
+    AwaitingReplay {
+        work: uuid::Uuid,
+        acceptance: tokio::sync::watch::Receiver<bool>,
+    },
+    ReplayFailed,
     Ready(InvocationDisposition),
     Consumed,
 }

@@ -992,6 +992,23 @@ pub(crate) enum CommandOutcome {
     },
 }
 
+impl CommandOutcome {
+    pub(crate) const CONFIGURATION_RESUME_FAILURE_CODE: &'static str = "configuration_resume_failed";
+    pub(crate) const CONFIGURATION_RESUME_FAILURE: &'static str =
+        "The write scope changed, but the interrupted turn did not resume.";
+
+    /// Report replay failure independently of the durable configuration commit.
+    pub(crate) fn configuration_resume_failed(&self) -> bool {
+        matches!(
+            self,
+            Self::Configured(
+                ConfigurationOutcome::Settings { disposition: InvocationDisposition::RESUME_FAILED, .. }
+                | ConfigurationOutcome::ExecutionPolicy { disposition: InvocationDisposition::RESUME_FAILED }
+            )
+        )
+    }
+}
+
 /// Distinguish an actual cancellation from already-completed or absent exchange work.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "disposition", rename_all = "snake_case")]

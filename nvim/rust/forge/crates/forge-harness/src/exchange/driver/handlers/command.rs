@@ -686,6 +686,10 @@ impl ExchangeDriver {
                         *command = Some(ActiveCommand::NativeCommand(run));
                     }
                     Ok(NativeCommandProgress::Finished(outcome)) => {
+                        if outcome.configuration_resume_failed() {
+                            self.failed_parking_command = Some(id.clone());
+                            self.failed_parking_reason = Some(CommandOutcome::CONFIGURATION_RESUME_FAILURE);
+                        }
                         let run = *run;
                         self.commands
                             .finish(run.command, Ok(outcome), trace, session_id, step);

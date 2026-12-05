@@ -102,6 +102,17 @@ pub enum WriteScope {
     Full,
 }
 
+impl WriteScope {
+    /// Apply the stricter of two independently admitted write scopes.
+    pub fn intersection(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Off, _) | (_, Self::Off) => Self::Off,
+            (Self::Workspace, _) | (_, Self::Workspace) => Self::Workspace,
+            (Self::Full, Self::Full) => Self::Full,
+        }
+    }
+}
+
 impl AccessPolicy {
     /// Resolve existing directories before admitting a configuration change.
     pub fn validate(mut self) -> Result<Self, AccessPolicyError> {

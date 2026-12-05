@@ -64,13 +64,16 @@ pub(super) async fn apply(
         Some(_) | None => None,
     };
     let response = match result {
-        Ok(result) => Response::success(
-            request.id,
-            json!({
+        Ok(result) => {
+            let mut response = json!({
                 "id":result.id.as_str(),"action":"configure","state":"completed",
                 "sequence":result.sequence,"revision":result.revision,"outcome":result.outcome,"ask_model":ask_model,
-            }),
-        )?,
+            });
+            if result.outcome.configuration_resume_failed() {
+                super::command::mark_configuration_resume_failure(&mut response);
+            }
+            Response::success(request.id, response)?
+        }
         Err(ExecuteCommandError::Failed(error)) if request.method == "session.configure" => {
             Response::failure(request.id, error.code(), error.to_string())
         }

@@ -2905,6 +2905,7 @@ async fn managed_child_content_publishes_item_patches() -> Result<()> {
         broker.apply_managed_agent_observation(
             owner.clone(),
             task_id,
+            None,
             OwnerObservation::Event(crate::provider::test_support::native_event(
                 address.scope.clone(),
                 event,
@@ -3027,6 +3028,7 @@ async fn child_backlog_publishes_the_agent_snapshot_once_it_drains() -> Result<(
             .send(crate::agent::AgentCommand::Event {
                 owner: owner.clone(),
                 task_id: admission.task.id.clone(),
+                access_label: None,
                 event: Box::new(crate::provider::session_execution::OwnerObservation::Event(
                     crate::provider::test_support::native_event(scope.clone(), native),
                 )),

@@ -117,6 +117,9 @@ impl SessionController {
                 }
             },
         };
+        if result.outcome.configuration_resume_failed() {
+            mark_configuration_resume_failure(&mut response);
+        }
         if let Some(fields) = response.as_object_mut() {
             fields.insert("command_result".into(), serde_json::to_value(result)?);
             fields
@@ -128,6 +131,13 @@ impl SessionController {
         }
         Ok(response)
     }
+}
+
+pub(super) fn mark_configuration_resume_failure(response: &mut Value) {
+    use crate::exchange::command::CommandOutcome;
+    response["state"] = json!("failed");
+    response["error"] = json!(CommandOutcome::CONFIGURATION_RESUME_FAILURE);
+    response["error_code"] = json!(CommandOutcome::CONFIGURATION_RESUME_FAILURE_CODE);
 }
 
 /// Prefer durable owner history; only unknown identities consult the old transport receipt cache.
@@ -164,6 +174,9 @@ pub(super) async fn respond_status(
                                 revision: record.state.revision(),
                                 outcome: outcome.clone(),
                             };
+                            if outcome.configuration_resume_failed() {
+                                mark_configuration_resume_failure(&mut status);
+                            }
                             status["outcome"] = serde_json::to_value(outcome)?;
                             status["response"] = json!({"result":controller.command_response(&record.request.command, &result)?});
                         }

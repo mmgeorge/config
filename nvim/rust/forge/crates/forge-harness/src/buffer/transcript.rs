@@ -234,7 +234,24 @@ impl<'profile> TranscriptRenderer<'profile> {
     }
 
     pub fn prompt(&self, id: BlockId, source: &str) -> Result<BufferBlock> {
-        self.input_row(id, source, "ForgeHarnessPrompt")
+        self.prompt_with_access(id, source, None)
+    }
+
+    /// Render the dispatch policy without changing the prompt's navigation marker.
+    pub(super) fn prompt_with_access(
+        &self,
+        id: BlockId,
+        source: &str,
+        access_label: Option<&str>,
+    ) -> Result<BufferBlock> {
+        self.input_row(id, source, "ForgeHarnessPrompt", access_label)
+    }
+
+    /// Show the policy of a restarted attempt beside the original prompt.
+    pub(super) fn restarted_turn(&self, id: BlockId, access_label: &str) -> Result<BufferBlock> {
+        let mut block = self.input_row(id, "Turn restarted", "ForgeHarnessCommentary", Some(access_label))?;
+        block.metadata.marker_highlight.get_or_insert_with(|| "ForgeHarnessPrompt".into());
+        Ok(block)
     }
 
     /// Render user input that reached the provider without a report that the model read it.
@@ -243,12 +260,19 @@ impl<'profile> TranscriptRenderer<'profile> {
     /// links to the prompt highlight, because the editor's response reveal anchors on
     /// `ForgeHarnessPrompt` markers as the input that started the reply being read.
     pub fn unconfirmed_prompt(&self, id: BlockId, source: &str) -> Result<BufferBlock> {
-        self.input_row(id, source, "ForgeHarnessUnconfirmedPrompt")
+        self.input_row(id, source, "ForgeHarnessUnconfirmedPrompt", None)
     }
 
-    fn input_row(&self, id: BlockId, source: &str, marker: &str) -> Result<BufferBlock> {
+    fn input_row(&self, id: BlockId, source: &str, marker: &str, access_label: Option<&str>) -> Result<BufferBlock> {
         // The concealed marker moves into the sign column, which indents every display row.
-        let mut block = self.literal(id, &format!("● {source}"), 0)?;
+        let line = access_label.map_or_else(|| format!("● {source}"), |label| format!("● ({label}) {source}"));
+        let mut block = self.literal(id, &line, 0)?;
+        let highlight = if matches!(access_label, Some("r" | "rx")) {
+            block.metadata.marker_highlight = Some("ForgeHarnessReadOnlyPrompt".into());
+            "ForgeHarnessReadOnlyPrompt"
+        } else {
+            "ForgeHarnessPrompt"
+        };
         block.metadata.decoration.push(Decoration {
             range: TextRange {
                 start: TextPosition { row: 0, column: 0 },
@@ -257,7 +281,7 @@ impl<'profile> TranscriptRenderer<'profile> {
                     column: 0,
                 },
             },
-            capture: "ForgeHarnessPrompt".into(),
+            capture: highlight.into(),
             priority: 100,
         });
         Self::heading_marker(&mut block, marker);
@@ -850,6 +874,23 @@ fn append_decoration(block: &mut BufferBlock, row: usize, start: usize, end: usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Style a prompt from its admitted policy while keeping its semantic marker.
+    #[test]
+    fn write_scope_labels_keep_the_prompt_marker() -> Result<()> {
+        let profile = WidthProfile::default();
+        let renderer = TranscriptRenderer::new(&profile)?;
+        for label in [None, Some("r"), Some("rx"), Some("rw"), Some("rxw"), Some("rwx"), Some("rxwx")] {
+            let block = renderer.prompt_with_access(BlockId("prompt".into()), "Inspect the sources", label)?;
+            let expected = label.map_or_else(|| "● Inspect the sources".into(), |label| format!("● ({label}) Inspect the sources"));
+            assert_eq!(block.text.row(0), Some(expected.as_str()));
+            assert_eq!(block.metadata.layout.unwrap().marker.unwrap().capture, "ForgeHarnessPrompt");
+            let green = matches!(label, Some("r" | "rx"));
+            assert_eq!(block.metadata.marker_highlight.as_deref(), green.then_some("ForgeHarnessReadOnlyPrompt"));
+            assert_eq!(block.metadata.decoration[0].capture, if green { "ForgeHarnessReadOnlyPrompt" } else { "ForgeHarnessPrompt" });
+        }
+        Ok(())
+    }
 
     /// A command that never ran names its tool before the duration column's dash, and a command
     /// that ran keeps its duration there.

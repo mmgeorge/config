@@ -12,12 +12,21 @@ use std::path::{Component, Path, PathBuf};
 /// Owns reported file authorization for one provider execution without claiming shell confinement.
 pub(crate) struct DirectoryPolicy {
     pub(crate) access: AccessPolicy,
+    /// Latest committed root scope limits retained invocation and child policies.
+    pub(crate) root_write_scope: Option<std::sync::Arc<std::sync::RwLock<WriteScope>>>,
     pub(crate) workspace: PathBuf,
     pub(crate) session_id: String,
     pub(crate) settings_root: Option<PathBuf>,
 }
 
 impl DirectoryPolicy {
+    /// Resolve the invocation's own limit together with its live root's limit.
+    pub(crate) fn write_access(&self) -> WriteScope {
+        self.root_write_scope.as_ref().map_or(self.access.write_access, |root| {
+            self.access.write_access.intersection(*root.read().unwrap_or_else(std::sync::PoisonError::into_inner))
+        })
+    }
+
     /// Resolve the live shell capability for the session that owns this invocation.
     pub(crate) fn tui_test_enabled(&self) -> Result<bool> {
         let Some(root) = &self.settings_root else {
@@ -216,11 +225,14 @@ impl DirectoryPolicy {
             let settings = SettingsStore::open(root)?;
             return self.access_from(&settings);
         }
-        Ok(self.access.clone())
+        let mut access = self.access.clone();
+        access.write_access = self.write_access();
+        Ok(access)
     }
 
     pub(crate) fn access_from(&self, settings: &SettingsStore) -> Result<AccessPolicy> {
         let mut access = self.access.clone();
+        access.write_access = self.write_access();
         if let Some(current) = settings
             .get(&self.workspace.to_string_lossy(), &self.session_id, "")?
             .desired
@@ -315,6 +327,7 @@ mod test {
             std::fs::create_dir(directory)?;
         }
         let policy = DirectoryPolicy {
+            root_write_scope: None,
             access: AccessPolicy {
                 write_access: WriteScope::Full,
                 effective_write_roots: Some(std::sync::Arc::new(vec![draft.display().to_string()])),
@@ -388,6 +401,7 @@ mod test {
             },
         )?;
         let policy = DirectoryPolicy {
+            root_write_scope: None,
             access: AccessPolicy {
                 read_access: DirectoryScope::Workspace,
                 effective_write_roots: Some(std::sync::Arc::new(vec![draft.display().to_string()])),
@@ -435,6 +449,7 @@ mod test {
         let root = tempfile::tempdir()?;
         let workspace = dunce::canonicalize(root.path())?;
         let mut policy = DirectoryPolicy {
+            root_write_scope: None,
             access: AccessPolicy {
                 write_access: WriteScope::Off,
                 writable_directory: vec![workspace.display().to_string()],
@@ -483,6 +498,7 @@ mod test {
         let workspace = dunce::canonicalize(root.path())?.join("workspace");
         std::fs::create_dir(&workspace)?;
         let policy = DirectoryPolicy {
+            root_write_scope: None,
             access: AccessPolicy::default(),
             workspace,
             session_id: "fixture".into(),
@@ -522,6 +538,7 @@ mod test {
         std::os::unix::fs::symlink(&external, workspace.join("alias"))?;
         std::os::unix::fs::symlink(root.path().join("missing"), workspace.join("dangling"))?;
         let policy = DirectoryPolicy {
+            root_write_scope: None,
             access: AccessPolicy {
                 read_access: DirectoryScope::Workspace,
                 ..AccessPolicy::default()
@@ -633,6 +650,7 @@ mod test {
             },
         )?;
         let policy = DirectoryPolicy {
+            root_write_scope: None,
             access: AccessPolicy {
                 read_access: DirectoryScope::Workspace,
                 readable_directory: access.readable_directory.clone(),

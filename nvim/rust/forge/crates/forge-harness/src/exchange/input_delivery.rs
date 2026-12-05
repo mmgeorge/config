@@ -434,6 +434,7 @@ impl InputDeliveryRun {
                         self.collect(children, services);
                         Ok(InputDeliveryProgress::waiting())
                     }
+                    SettingsProgress::WriteScope => unreachable!("queued model settings cannot change access"),
                     SettingsProgress::Committed { mut updates } => {
                         let configured = broker
                             .owner_finish_configuration(None, None, None)

@@ -48,6 +48,7 @@ pub(crate) struct ProviderPermissionContext {
     provider_fence: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
     retired: tokio::sync::watch::Sender<bool>,
     approval_authority: Arc<ApprovalAuthority>,
+    tool_watchdog: Option<Arc<crate::provider::tool_timeout::ToolWatchdog>>,
     observed_authority: StandardMutex<Option<Arc<dyn ObservedChildAuthority>>>,
     inherited_lease: StandardMutex<Option<crate::provider::approval::InheritedPermissionLease>>,
 }
@@ -76,6 +77,7 @@ impl ProviderPermissionContext {
             provider_fence: std::sync::OnceLock::new(),
             retired: tokio::sync::watch::channel(false).0,
             approval_authority: Arc::new(ApprovalAuthority::default()),
+            tool_watchdog: None,
             observed_authority: StandardMutex::new(None),
             inherited_lease: StandardMutex::new(None),
             state: StandardMutex::new(PermissionState {
@@ -90,6 +92,12 @@ impl ProviderPermissionContext {
                 inheritance: None,
             }),
         }
+    }
+
+    /// Attach the root foreground's permission settlement tracker before callbacks bind.
+    pub(crate) fn track_tool_work(mut self, watchdog: Option<Arc<crate::provider::tool_timeout::ToolWatchdog>>) -> Self {
+        self.tool_watchdog = watchdog;
+        self
     }
 
     /// Reject every later request from this invocation, including those of its native children.
@@ -182,6 +190,7 @@ impl ProviderPermissionContext {
             provider_fence: self.provider_fence.clone(),
             retired: tokio::sync::watch::channel(false).0,
             approval_authority: Arc::new(ApprovalAuthority::default()),
+            tool_watchdog: None,
             observed_authority: StandardMutex::new(
                 self.observed_authority
                     .lock()
@@ -389,7 +398,15 @@ impl ProviderPermissionContext {
         origin: PermissionOrigin,
     ) -> PermissionResponse {
         let recorded = request.clone();
-        match self.evaluate_request(scope, request, origin).await {
+        let mut call = match self.tool_watchdog.as_ref() {
+            Some(watchdog) => match watchdog.permission_call(scope, &request.subject) {
+                Ok(Some(call)) => Some(call),
+                Ok(None) => return Denial::unavailable("Harness is changing write scope. Retry on the resumed turn.").response(None),
+                Err(error) => return Denial::unavailable(format!("Harness could not admit this permission request: {error}")).response(None),
+            },
+            None => None,
+        };
+        let response = match self.evaluate_request(scope, request, origin).await {
             RequestDecision::Respond(response) => response,
             RequestDecision::Refuse {
                 denial,
@@ -407,7 +424,11 @@ impl ProviderPermissionContext {
                 .await;
                 response
             }
+        };
+        if matches!(response, PermissionResponse::Allow) && let Some(call) = &mut call {
+            call.allow();
         }
+        response
     }
 
     async fn evaluate_request(

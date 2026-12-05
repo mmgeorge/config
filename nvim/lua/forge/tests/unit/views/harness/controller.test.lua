@@ -10,6 +10,41 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["composer_marker_and_permission_code_follow_committed_access"] = function()
+  local session = require("forge.session")
+  local controller = require("forge.views.harness.controller")
+  local snapshot = require("forge.views.harness.snapshot")
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local state = session.new_harness_state()
+  state.composer_win = vim.api.nvim_get_current_win()
+  state.transcript_win = state.composer_win
+  state.command_set = controller.command_set()
+  local groups = {}
+  stub(require("forge.shared.keymaps"), "apply_view_winbar", function(_, _, _, _, segments)
+    groups = {}
+    for _, segment in ipairs(segments) do groups[segment.text] = segment.group end
+  end)
+  local function expect_highlight(group, code)
+    controller.with_state(state, controller.refresh_winbar)
+    eq(vim.wo[state.composer_win].statuscolumn:match("%%#(.-)#"), group)
+    if code then eq(groups[code], group) end
+  end
+  local function commit(label)
+    snapshot.apply(state, {
+      session = { id = "write-access", approval_mode = "allow" },
+      access_abbreviation = label,
+    })
+  end
+  expect_highlight("ForgeHarnessPrompt")
+  commit("rx")
+  expect_highlight("ForgeHarnessReadOnlyPrompt", "rxax")
+  state.access_preference = { write_access = "workspace" }
+  state.configuration_error = "settings rejected"
+  expect_highlight("ForgeHarnessReadOnlyPrompt", "rxax")
+  commit("rxwx")
+  expect_highlight("ForgeHarnessPrompt", "rxwxax")
+end
+
 T["explicit_activation_is_local_to_the_editor_and_keeps_the_destination_until_cleared"] = function()
   local session = require("forge.session")
   local controller = require("forge.views.harness.controller")

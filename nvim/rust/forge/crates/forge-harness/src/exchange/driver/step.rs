@@ -273,9 +273,10 @@ impl ExchangeDriver {
             .failed_parking_command
             .take()
             .expect("failed parking command selected above");
-        let released = env.broker.lock().await.owner_fail_parked_exchange(
+        let reason = self.failed_parking_reason.take().unwrap_or(
             "The turn was stopped to apply a change that then failed, so it did not run again.",
         );
+        let released = env.broker.lock().await.owner_fail_parked_exchange(reason);
         match released {
             Ok(events) => publish_control(events, None, env.context(step), &command),
             Err(error) => env.trace.record(

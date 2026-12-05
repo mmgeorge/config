@@ -52,13 +52,16 @@ pub(super) async fn apply(
     let id = command.id.clone();
     let result = controller.execute_command(command, messages).await;
     let response = match result {
-        Ok(result) => Response::success(
-            request.id,
-            json!({
+        Ok(result) => {
+            let mut response = json!({
                 "id":result.id.as_str(),"action":"permission","state":"completed",
                 "sequence":result.sequence,"revision":result.revision,"outcome":result.outcome,
-            }),
-        )?,
+            });
+            if result.outcome.configuration_resume_failed() {
+                super::command::mark_configuration_resume_failure(&mut response);
+            }
+            Response::success(request.id, response)?
+        }
         Err(ExecuteCommandError::Failed(error)) => Response::success(
             request.id,
             json!({
@@ -146,13 +149,13 @@ mod tests {
         assert!(matches!(
             first.outcome,
             CommandOutcome::Configured(ConfigurationOutcome::ExecutionPolicy {
-                disposition: InvocationDisposition::Committed
+                disposition: InvocationDisposition::COMMITTED
             })
         ));
         assert!(matches!(
             second.outcome,
             CommandOutcome::Configured(ConfigurationOutcome::ExecutionPolicy {
-                disposition: InvocationDisposition::Committed
+                disposition: InvocationDisposition::COMMITTED
             })
         ));
         assert!(matches!(

@@ -380,6 +380,12 @@ function M.activate_for_editor(state)
   session.activate_session(assert(state.session).id, M.session_model_status(state))
 end
 
+---@param code string?
+---@return string
+local function permission_highlight(code)
+  return code and not code:find("w", 1, true) and "ForgeHarnessReadOnlyPrompt" or "ForgeHarnessPrompt"
+end
+
 ---@return { text: string, group: string }[]
 local function status_text()
   local state = harness_state()
@@ -407,7 +413,7 @@ local function status_text()
   end
   if yolo then append_status("YOLO", "ForgeHarnessYoloIndicator") end
   if active_session.id == session.active_session_id() then append_status("active", "ForgeStatusLabel") end
-  append_status(policy_label, "ForgeStatusLabel")
+  append_status(policy_label, permission_highlight(policy_label))
   if (active_session.access or {}).sandbox ~= false then
     append_status("sandbox", "ForgeStatusLabel")
   end
@@ -480,6 +486,8 @@ local function write_winbar(state)
   end
   if state.composer_win and vim.api.nvim_win_is_valid(state.composer_win) then
     vim.wo[state.composer_win].winbar = ""
+    local access = active_session and state.access_abbreviation
+    require("forge.shared.input_gutter").apply(state.composer_win, permission_highlight(access))
   end
 end
 

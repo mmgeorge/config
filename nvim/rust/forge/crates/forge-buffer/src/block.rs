@@ -222,6 +222,9 @@ pub struct BlockMetadata {
     pub collapse: Vec<Collapse>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<ContentLayout>,
+    /// Override the visible marker highlight while retaining its semantic capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_highlight: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub markdown: bool,
     pub target: Vec<TargetRange>,
@@ -253,6 +256,7 @@ impl BlockMetadata {
     fn allocated_bytes(&self) -> usize {
         use std::mem::size_of;
         self.prompt_input_id.as_ref().map_or(0, String::capacity)
+            + self.marker_highlight.as_ref().map_or(0, String::capacity)
             + self
                 .transcript_exchange
                 .as_ref()
@@ -413,6 +417,11 @@ impl BufferBlock {
                     "content marker requires one printable character and a capture",
                 ));
             }
+        }
+        if self.metadata.marker_highlight.as_ref().is_some_and(|capture| {
+            capture.is_empty() || self.metadata.layout.as_ref().is_none_or(|layout| layout.marker.is_none())
+        }) {
+            return Err(ContractError("marker highlight requires an existing marker and a capture"));
         }
         self.id.validate()?;
         if let Some(node) = &self.metadata.content_node {

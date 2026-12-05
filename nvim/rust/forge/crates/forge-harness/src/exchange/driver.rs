@@ -90,6 +90,7 @@ pub(crate) struct ExchangeDriver {
     /// A command that may have parked an exchange for its turn to run again failed; the owner
     /// settles that exchange once no work remains to own it.
     failed_parking_command: Option<CommandId>,
+    failed_parking_reason: Option<&'static str>,
     pending_plan_acceptance: Option<PendingPlanAcceptance>,
     acceptance_followers: Vec<(CommandId, super::queue::QueuedCommand)>,
     input_receipts: InputReceipts,
@@ -180,6 +181,7 @@ impl ExchangeDriver {
             configuration_attempt: None,
             deferred_configuration: None,
             failed_parking_command: None,
+            failed_parking_reason: None,
             pending_plan_acceptance: None,
             acceptance_followers: Vec::new(),
             input_receipts: InputReceipts::default(),

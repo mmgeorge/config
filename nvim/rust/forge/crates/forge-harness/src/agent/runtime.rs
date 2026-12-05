@@ -119,11 +119,16 @@ impl AgentRuntime {
             };
             let event_sink = event_sink.with_observer(watchdog.clone());
             let mut request = self.request.clone();
+            let selected_write_scope = request.access.write_access;
             let mut cancelled = *self.cancellation.borrow();
             let retry_admission =
                 crate::provider::retry::RetryAdmission::new(self.cancellation.clone());
             // Run foreground work while consuming the owner's single ordered stream.
             loop {
+                request.access.write_access = self
+                    .permission
+                    .limit_write_scope(owner.session_id().as_str(), selected_write_scope);
+                self.request.access.write_access = request.access.write_access;
                 if request.submission.is_none() {
                     request.submission = Some(
                         match self
@@ -335,6 +340,7 @@ impl AgentRuntime {
             .send(AgentCommand::Event {
                 owner: owner.clone(),
                 task_id: self.task_id.clone(),
+                access_label: Some(self.request.access.abbreviation()),
                 event: Box::new(event),
             })
             .await

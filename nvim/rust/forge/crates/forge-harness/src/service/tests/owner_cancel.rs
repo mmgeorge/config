@@ -1217,6 +1217,10 @@ impl MockOwnerFixture {
 
     /// Queue one user prompt, as the editor's composer does.
     fn submit(&self, text: &str) -> Result<()> {
+        self.submit_with_attachments(text, Vec::new())
+    }
+
+    fn submit_with_attachments(&self, text: &str, attachments: Vec<crate::attachment::AttachmentSelection>) -> Result<()> {
         use crate::input::{InputAction, InputIntent, InputMessage, InputOperation};
         self.controller
             .coordinator
@@ -1230,7 +1234,7 @@ impl MockOwnerFixture {
                         id: "prompt".into(),
                         text: text.into(),
                         purpose: crate::input::InputPurpose::User,
-                        attachments: Vec::new(),
+                        attachments: attachments.into_iter().map(|attachment| json!(attachment)).collect(),
                         config: None,
                         intent: InputIntent::Auto,
                     })),
@@ -1323,6 +1327,13 @@ impl MockOwnerFixture {
     /// Read the session's exchanges from durable history.
     fn exchanges(&self) -> Result<Vec<crate::exchange::Exchange>> {
         SqliteStore::read_only(&self.controller.data_root)?.list_exchange(&self.session)
+    }
+
+    /// Read flushed command stages to distinguish host commit from native reconciliation.
+    fn trace(&self) -> Result<String> {
+        self.controller.trace.flush()?;
+        let path = self.controller.trace.session_status(&self.session).path;
+        Ok(std::fs::read_to_string(path)?)
     }
 
     /// Stop the owner as the editor's exit does, then reopen the session's history.
@@ -1439,12 +1450,267 @@ async fn stop_revokes_task_creation_while_control_is_held() -> Result<()> {
     fixture.finish().await
 }
 
+/// An idle write toggle commits without running native configuration.
+#[tokio::test]
+async fn idle_write_scope_skips_native_configuration() -> Result<()> {
+    let fixture = MockOwnerFixture::start("idle-write-scope").await?;
+    fixture.controller.trace.configure_default(crate::trace::LogLevel::Trace)?;
+    fixture.controller.start_provider(&fixture.sink).await;
+    let command = write_scope_command("idle-write-toggle")?;
+    fixture.controller.exchange_owner.execute_identified(command, fixture.sink.clone()).await?;
+    assert_eq!(
+        fixture.controller.observer.snapshot()?.session.access.write_access,
+        crate::session::WriteScope::Off,
+    );
+    for change in ["enable-workspace", "toggle-off-again", "enable-again"] {
+        fixture.controller.exchange_owner.execute_identified(write_scope_command(change)?, fixture.sink.clone()).await?;
+    }
+    let mut session = fixture.controller.observer.snapshot()?.session;
+    assert_eq!(session.access.write_access, crate::session::WriteScope::Workspace);
+    let identity = session.provider_session_id.clone();
+    for write_access in [crate::session::WriteScope::Full, crate::session::WriteScope::Workspace] {
+        session.access.write_access = write_access;
+        let mut settings = crate::settings::SettingsStore::open(&fixture.controller.data_root)?;
+        let snapshot = settings.get(&session.workspace, &session.id, &session.provider)?;
+        let revision = settings.update(
+            snapshot.revision, crate::settings::SettingScope::Session, &session.workspace, &session.id,
+            &crate::settings::PortableSettings { access: Some(session.access.clone()), ..snapshot.desired },
+        )?;
+        let command = super::super::native_settings::decode_command(&Request {
+            id: 2,
+            method: "session.configure".into(),
+            params: json!({"settings_revision":revision,"setting_fields":["access"]}),
+        })?;
+        fixture.controller.exchange_owner.execute_identified(command, fixture.sink.clone()).await?;
+        let committed = fixture.controller.observer.snapshot()?.session;
+        assert_eq!(committed.access.write_access, write_access);
+        assert_eq!(committed.provider_session_id, identity);
+    }
+    let trace = fixture.trace()?;
+    assert!(!trace.contains("settings_reconcile_completed"), "{trace}");
+    assert!(!trace.contains("model.requested"), "{trace}");
+    assert!(fixture.exchanges()?.is_empty());
+    session.access.read_access = crate::session::DirectoryScope::Workspace;
+    session.access.write_access = crate::session::WriteScope::Off;
+    let mixed = super::super::native_settings::decode_command(&Request {
+        id: 3,
+        method: "session.configure".into(),
+        params: json!({"access":session.access}),
+    })?;
+    fixture.controller.exchange_owner.execute_identified(mixed, fixture.sink.clone()).await?;
+    assert!(fixture.trace()?.contains("settings_reconcile_completed"));
+    fixture.finish().await
+}
+
+fn write_scope_command(operation_id: &str) -> Result<crate::exchange::command::CommandRequest> {
+    super::super::native_permission::decode_command(&Request {
+        id: 1,
+        method: "session.permission.set".into(),
+        params: json!({"operation_id":operation_id,"change":{"kind":"toggle_write_enabled"}}),
+    })
+}
+
+/// Preserve a completed write and its input when the active exchange restarts on the same binding.
+#[tokio::test]
+async fn active_write_scope_preserves_tools_and_replays_on_the_same_binding() -> Result<()> {
+    use crate::provider::mock_response::MockResponseCommand;
+    use forge_provider_api::testing::{TestHoldId, TestPromptScript, TestPromptStep, TestPromptTerminal, TestToolEvent};
+
+    let fixture = MockOwnerFixture::start("active-write-scope").await?;
+    fixture.controller.trace.configure_default(crate::trace::LogLevel::Trace)?;
+    let control = fixture.control()?;
+    let written = fixture.root.path().join("written.txt");
+    let path = written.to_string_lossy().into_owned();
+    let tool = forge_provider_api::ItemId::new("in-flight")?;
+    control.dispatch(&fixture.session, MockResponseCommand::Script {
+        script: TestPromptScript {
+            acceptance: Default::default(),
+            steps: vec![
+                TestPromptStep::FileWrite { path: path.clone(), text: "first".into() },
+                TestPromptStep::ToolEvent {
+                    id: tool.clone(),
+                    event: TestToolEvent::Announced { descriptor: forge_provider_api::ToolDescriptor {
+                        name: "fixture_tool".into(), title: "Approved operation".into(),
+                        semantics: Default::default(),
+                        arguments: forge_provider_api::InspectableArguments::new(json!({})),
+                    } },
+                },
+                TestPromptStep::ToolEvent { id: tool.clone(), event: TestToolEvent::ExecutionStarted },
+                TestPromptStep::Barrier { id: TestHoldId::new("while-tool-runs")? },
+                TestPromptStep::ToolEvent {
+                    id: tool,
+                    event: TestToolEvent::Completed { outcome: forge_provider_api::ToolOutcome::Succeeded },
+                },
+                TestPromptStep::Barrier { id: TestHoldId::new("after-tool")? },
+            ],
+            terminal: TestPromptTerminal::Completed,
+        },
+    }).await?;
+    let attachment = fixture.root.path().join("input.txt");
+    std::fs::write(&attachment, "attached evidence")?;
+    let attachment = crate::attachment::Attachment::import(&fixture.controller.data_root, &attachment)?.selection(1)?;
+    let retained = crate::attachment::resolve_selections(
+        &fixture.controller.data_root,
+        vec![attachment.clone()],
+    )?;
+    let [retained] = retained.as_slice() else {
+        anyhow::bail!("the original prompt must resolve one retained attachment");
+    };
+    let expected_attachment =
+        retained.prepare(forge_provider_api::input::ImageAttachmentDelivery::RetainedPath)?;
+    let original = format!("{} Keep my original request", attachment.label);
+    fixture.submit_with_attachments(&original, vec![attachment])?;
+    control.dispatch(&fixture.session, MockResponseCommand::Wait { id: "while-tool-runs".into() }).await?;
+    let provider_session = fixture.controller.observer.snapshot()?.session.provider_session_id;
+    let address = loop {
+        if let Some(address) = fixture.exchanges()?.first().and_then(|exchange| exchange.turn.first())
+            .map(|turn| turn.provider().clone())
+        {
+            break address;
+        }
+        tokio::task::yield_now().await;
+    };
+    let watchdog = fixture.controller.observer.session_events().tool_watchdog(&address.scope)?
+        .context("running turn has no tool watchdog")?;
+    control.dispatch(&fixture.session, MockResponseCommand::Script {
+        script: TestPromptScript {
+            acceptance: Default::default(),
+            steps: vec![TestPromptStep::Barrier { id: TestHoldId::new("replacement-admitted")? }],
+            terminal: TestPromptTerminal::Completed,
+        },
+    }).await?;
+    let mut change = Box::pin(fixture.controller.exchange_owner
+        .execute_identified(write_scope_command("active-write-toggle")?, fixture.sink.clone()));
+    loop {
+        if let std::task::Poll::Ready(result) = futures_util::poll!(change.as_mut()) {
+            anyhow::bail!("policy finished before the admitted tool settled: {result:?}");
+        }
+        if watchdog.permission_call(&address.scope, &forge_provider_api::permissions::PermissionSubject::Unattached)?.is_none() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(fixture.controller.observer.snapshot()?.session.access.write_access, crate::session::WriteScope::Workspace);
+    control.dispatch(&fixture.session, MockResponseCommand::Release { id: "while-tool-runs".into() }).await?;
+    let pending = control.dispatch(&fixture.session, MockResponseCommand::Wait { id: "replacement-admitted".into() }).await?;
+    let prompt = pending["prompt"].as_str().context("replacement prompt")?;
+    assert!(prompt.contains(&original) && prompt.contains(&expected_attachment.context), "{prompt}");
+    assert_eq!(std::fs::read_to_string(expected_attachment.path)?, "attached evidence");
+    change.await?;
+    control.dispatch(&fixture.session, MockResponseCommand::Release { id: "replacement-admitted".into() }).await?;
+    super::owner_transition::settle_exchanges(&fixture.controller, &fixture.session, 1).await?;
+    let exchanges = fixture.exchanges()?;
+    assert_eq!(exchanges.len(), 1);
+    let exchange = &exchanges[0];
+    assert_eq!(exchange.prompt, original);
+    assert_eq!(exchange.turn.iter().map(crate::turn::Turn::access_label).collect::<Vec<_>>(), [Some("rxw"), Some("rx")]);
+    assert!(exchange.tool_history_records().any(|(_, tool, _)| tool.state() == crate::turn::ToolState::Completed));
+    assert_eq!(std::fs::read_to_string(written)?, "first");
+    assert_eq!(fixture.controller.observer.snapshot()?.session.provider_session_id, provider_session);
+    let input = fixture.controller.submission_store.latest_input(&fixture.session, "prompt")?
+        .context("original accepted input did not retain its attachment")?;
+    assert_eq!(input.attachments().len(), 1);
+    let trace = fixture.trace()?;
+    assert!(trace.contains("write_scope_replay_accepted"), "{trace}");
+    assert!(!trace.contains("settings_reconcile_completed"), "{trace}");
+    assert!(!trace.contains("\"operation\":\"thread_close\""), "{trace}");
+    fixture.finish().await
+}
+
+/// Keep the committed policy and report the rejected replacement separately.
+#[tokio::test]
+async fn write_scope_reports_a_replay_rejected_before_dispatch() -> Result<()> {
+    use crate::provider::mock_response::MockResponseCommand;
+    use forge_provider_api::testing::{TestPromptScript, TestPromptTerminal};
+
+    let fixture = MockOwnerFixture::start("write-scope-replay-rejected").await?;
+    fixture.controller.trace.configure_default(crate::trace::LogLevel::Trace)?;
+    fixture.hold_running_turn().await?;
+    fixture.control()?.dispatch(&fixture.session, MockResponseCommand::Script {
+        script: TestPromptScript {
+            acceptance: Default::default(),
+            steps: Vec::new(),
+            terminal: TestPromptTerminal::RejectedBeforeDispatch(
+                forge_provider_api::ProviderFailureKind::Rejected,
+            ),
+        },
+    }).await?;
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.controller.exchange_owner.execute_identified(write_scope_command("reject-replay")?, fixture.sink.clone()),
+    ).await.with_context(|| fixture.trace().unwrap_or_default())?;
+    assert!(result?.outcome.configuration_resume_failed());
+    assert_eq!(fixture.controller.observer.snapshot()?.session.access.write_access, crate::session::WriteScope::Off);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        super::owner_transition::settle_exchanges(&fixture.controller, &fixture.session, 1),
+    )
+    .await
+    .with_context(|| fixture.trace().unwrap_or_default())??;
+    assert_eq!(fixture.exchanges()?[0].turn.len(), 1);
+    fixture.finish().await
+}
+
+/// Capture permissions when a queued input leaves the pause, using the scope committed meanwhile.
+#[tokio::test]
+async fn queued_input_records_write_scope_at_dispatch() -> Result<()> {
+    let fixture = MockOwnerFixture::start("queued-write-scope").await?;
+    let queue = &fixture.controller.coordinator.submissions;
+    queue.suspend(true, None)?;
+    fixture.submit("Queued before the write change")?;
+    assert!(queue.snapshot()?.suspended);
+    fixture.controller.exchange_owner.execute_identified(
+        write_scope_command("before-dispatch")?,
+        fixture.sink.clone(),
+    ).await?;
+    assert!(fixture.exchanges()?.is_empty());
+    queue.suspend(false, None)?;
+    super::owner_transition::settle_exchanges(&fixture.controller, &fixture.session, 1).await?;
+    let exchanges = fixture.exchanges()?;
+    assert_eq!(exchanges[0].turn[0].access_label(), Some("rx"));
+    fixture.finish().await
+}
+
+/// A rolled-back storage commit cannot publish a new access limit or dispatch a replacement.
+#[tokio::test]
+async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
+    let fixture = MockOwnerFixture::start("write-scope-commit-failure").await?;
+    fixture.hold_running_turn().await?;
+    let database = crate::storage::test::raw_connection(&fixture.controller.data_root)?;
+    database.execute_batch(
+        "CREATE TRIGGER reject_write_scope BEFORE INSERT ON command_receipt
+         WHEN NEW.result='configuration_intent_v1'
+         BEGIN SELECT RAISE(ABORT,'mock configuration commit failure'); END;",
+    )?;
+    let result = fixture.controller.exchange_owner
+        .execute_identified(write_scope_command("reject-write-scope")?, fixture.sink.clone()).await;
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(fixture.controller.observer.snapshot()?.session.access.write_access, crate::session::WriteScope::Workspace);
+    assert_eq!(fixture.exchanges()?[0].turn.len(), 1);
+    fixture.finish().await
+}
+
 /// A settings change waiting for a native interrupt cannot occupy the lane ahead of Stop.
 ///
 /// The provider never answers the interrupt, and the paused clock runs the Stop's interrupt
 /// deadline out at once.
 #[tokio::test(start_paused = true)]
 async fn stop_supersedes_a_settings_change_collecting_the_foreground() -> Result<()> {
+    let settings = super::super::native_settings::decode_command(&Request {
+        id: 1,
+        method: "session.configure".into(),
+        params: json!({"operation_id":"collect-to-configure","effort":"high"}),
+    })?;
+    stop_during_settings_collection(settings).await
+}
+
+/// An explicit Stop supersedes a write-only restart before it changes the committed scope.
+#[tokio::test(start_paused = true)]
+async fn stop_supersedes_write_scope_collection_before_replay() -> Result<()> {
+    stop_during_settings_collection(write_scope_command("collect-to-toggle-writes")?).await
+}
+
+async fn stop_during_settings_collection(settings: crate::exchange::command::CommandRequest) -> Result<()> {
     use crate::provider::mock_response::MockResponseCommand;
 
     let fixture = MockOwnerFixture::start("stop-settings-collection").await?;
@@ -1453,11 +1719,6 @@ async fn stop_supersedes_a_settings_change_collecting_the_foreground() -> Result
         .control()?
         .dispatch(&fixture.session, MockResponseCommand::HoldInterrupt)
         .await?;
-    let settings = super::super::native_settings::decode_command(&Request {
-        id: 1,
-        method: "session.configure".into(),
-        params: json!({"operation_id":"collect-to-configure","effort":"high"}),
-    })?;
     let controller = fixture.controller.clone();
     let sink = fixture.sink.clone();
     let change = tokio::spawn(async move {
@@ -1487,9 +1748,12 @@ async fn stop_supersedes_a_settings_change_collecting_the_foreground() -> Result
     )
     .await?;
     assert!(change.await?.is_err());
+    let exchanges = fixture.exchanges()?;
+    assert_eq!(exchanges[0].state(), crate::exchange::ExchangeState::Cancelled);
+    assert_eq!(exchanges[0].turn.len(), 1);
     assert_eq!(
-        fixture.exchanges()?[0].state(),
-        crate::exchange::ExchangeState::Cancelled
+        fixture.controller.observer.snapshot()?.session.access.write_access,
+        crate::session::WriteScope::Workspace,
     );
     fixture.finish().await
 }

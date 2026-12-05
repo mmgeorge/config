@@ -176,7 +176,9 @@ local function guide_capture(session, entry)
   local marker = layout and layout.marker
   if layout and layout.indent == 2 and marker and marker ~= vim.NIL then
     local capture = marker.capture
-    if capture == "ForgeHarnessPrompt" or capture == "ForgeHarnessUnconfirmedPrompt" then return capture end
+    if capture == "ForgeHarnessPrompt" or capture == "ForgeHarnessUnconfirmedPrompt" then
+      return entry.metadata.marker_highlight or capture
+    end
     return "ForgeHarnessMessageGuide"
   end
 

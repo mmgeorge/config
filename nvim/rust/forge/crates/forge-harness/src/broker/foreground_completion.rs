@@ -225,6 +225,7 @@ impl HarnessBroker {
         {
             current.provider_completion = old.provider_completion.clone();
             current.checkpoint = old.checkpoint.clone();
+            current.tool_watchdog = old.tool_watchdog.clone();
             current.agent = old.agent.clone();
             current.checks = old.checks.clone();
             current.repository = old.repository.clone();

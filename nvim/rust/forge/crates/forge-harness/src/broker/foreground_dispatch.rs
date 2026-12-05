@@ -118,6 +118,12 @@ pub(crate) struct TurnWaitDetails {
 }
 
 impl TurnTransaction {
+    /// Observe acceptance of the exact input prepared for a replacement foreground.
+    pub(crate) fn prepared_acceptance(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        let Self::Admitting(admission) = self else { return None };
+        admission.staged_interaction.as_ref().map(|staged| staged.submission.acceptance())
+    }
+
     /// Capture the current wait using only state owned by the exchange driver.
     pub(crate) fn wait_details(&self) -> TurnWaitDetails {
         match self {
