@@ -34,6 +34,7 @@ const PAGE_BYTES: usize = 128 * 1024;
 #[serde(deny_unknown_fields)]
 struct HostInitialize {
     protocol_version: u32,
+    math_converter: Option<Vec<String>>,
     recovery_directory: Option<PathBuf>,
     status_ignored_directory: Option<PathBuf>,
     status_exit_log: Option<PathBuf>,
@@ -405,6 +406,7 @@ enum StatusContextRequest {
 }
 
 pub(crate) enum RoutedMethod {
+    MarkdownPreview,
     TextInitialize,
     TextCorrect,
     Github(github_routes::GithubRoute),
@@ -458,6 +460,7 @@ pub(crate) enum RoutedMethod {
 
 fn decode_method(method: &str) -> Result<RoutedMethod> {
     match method {
+        "markdown.preview" => Ok(RoutedMethod::MarkdownPreview),
         "text.initialize" => Ok(RoutedMethod::TextInitialize),
         "text.correct" => Ok(RoutedMethod::TextCorrect),
         "github.actor.get" => Ok(RoutedMethod::Github(github_routes::GithubRoute::ActorGet)),
@@ -589,7 +592,8 @@ impl HostRouter {
         envelope.validate_context()?;
         let mut method = decode_method(&envelope.request.method)?;
         if matches!(method, RoutedMethod::Runtime(_)) {
-            envelope.harness_question = self.host
+            envelope.harness_question = self
+                .host
                 .harness
                 .normalize_request(envelope.session_id.as_deref(), &mut envelope.request)
                 .await?;
@@ -651,6 +655,13 @@ impl HostRouter {
         let harness_question = envelope.harness_question;
         let request = envelope.request;
         match method {
+            RoutedMethod::MarkdownPreview => {
+                let params = serde_json::from_value(request.params)?;
+                let result =
+                    crate::runtime::markdown_preview::render(&self.host, sink, request.id, params)
+                        .await?;
+                send_completed_result(sink, request.id, result).await?;
+            }
             RoutedMethod::TextInitialize => {
                 let params: forge_text::contract::InitializeRequest =
                     serde_json::from_value(request.params)?;
@@ -1504,8 +1515,8 @@ impl HostRouter {
 }
 
 impl HostRouter {
-    /// Validate the handshake and select delivery diagnostics before the subscription starts.
-    pub(crate) fn configure_status_events(&self, params: &Value) -> Result<()> {
+    /// Validate the handshake and configure host-scoped services before admitting requests.
+    pub(crate) fn configure(&self, params: &Value) -> Result<()> {
         let initialize: HostInitialize =
             serde_json::from_value(params.clone()).context("decode Forge host handshake")?;
         ensure!(
@@ -1543,6 +1554,9 @@ impl HostRouter {
         let StatusSubscription::Idle { delivery_timing } = &mut *subscription else {
             anyhow::bail!("Status subscription already started");
         };
+        if let Some(command) = initialize.math_converter {
+            self.host.markdown_math.configure(command)?;
+        }
         *delivery_timing = initialize.status_delivery_timing;
         Ok(())
     }

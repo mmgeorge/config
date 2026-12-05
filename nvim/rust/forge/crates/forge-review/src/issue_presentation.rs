@@ -7,6 +7,7 @@ use forge_buffer::{
         TextChunk, TextPosition, TextRange,
     },
     identity::{BlockId, FoldId, TargetId},
+    markdown::{MarkdownLinkKind, MarkdownRenderer},
     text::BufferText,
     width::WidthProfile,
 };
@@ -102,11 +103,13 @@ pub fn project(
     block.push(assignees);
     block.push(readonly("issue:body-gap", "")?);
     block.push(label("issue:body-label", "Description:")?);
-    block.push(
-        field
-            .remove(&BlockId("region:body".into()))
-            .context("missing issue body")?,
-    );
+    let mut body = field
+        .remove(&BlockId("region:body".into()))
+        .context("missing issue body")?;
+    let source = body.text.wire_rows().join("\n");
+    let source_style = MarkdownRenderer::source(body.id.clone(), &source, width)?;
+    body.metadata.decoration = source_style.block.metadata.decoration;
+    block.push(body);
     block.push(readonly("issue:comments-gap", "")?);
     let mut comments = label(
         "issue:comments-label",
@@ -173,7 +176,7 @@ pub fn project(
             displayed_date,
             " ".repeat(date_width.saturating_sub(width.cells(displayed_date, 0)?))
         );
-        let preview = comment_preview(&comment.body);
+        let preview = MarkdownRenderer::sentence_preview(&comment.body).unwrap_or_default();
         let available = width.columns.saturating_sub(width.cells(&prefix, 0)?);
         let preview = truncate_comment_preview(&preview, available + 4, width)?;
         let heading_rows = wrap_comment_heading(&format!("{prefix}{preview}"), width)?;
@@ -185,7 +188,19 @@ pub fn project(
             &comment.url,
             &mut target,
         );
-        let mut body = raw_comment_body(body_id.clone(), &comment.body)?;
+        let rendered = MarkdownRenderer::render_transcript(body_id.clone(), &comment.body, width)?;
+        let mut body = rendered.block;
+        for link in rendered.link {
+            if matches!(link.kind, MarkdownLinkKind::Inline)
+                && (link.destination.starts_with("https://")
+                    || link.destination.starts_with("http://"))
+            {
+                target.insert(link.target, link.destination);
+            }
+        }
+        body.metadata
+            .target
+            .retain(|range| target.contains_key(&range.id));
         decorate_rows(&mut body, "ForgeReviewComment");
         heading.metadata.fold.push(FoldRange {
             collapsed_suffix: None,
@@ -262,17 +277,8 @@ fn decorate_rows(block: &mut BufferBlock, capture: &str) {
             },
         },
         capture: capture.into(),
-        priority: 110,
+        priority: 90,
     });
-}
-
-fn raw_comment_body(id: BlockId, source: &str) -> Result<BufferBlock> {
-    let normalized = source.replace("\r\n", "\n").replace('\r', "\n");
-    Ok(BufferBlock {
-        id,
-        text: BufferText::from_rows(normalized.split('\n'))?,
-        metadata: BlockMetadata::default(),
-    })
 }
 
 fn truncate_preview(source: &str, columns: usize, width: &WidthProfile) -> Result<String> {
@@ -325,26 +331,6 @@ fn wrap_comment_heading(source: &str, width: &WidthProfile) -> Result<Vec<String
         source[..split].into(),
         source[split..].trim_start().into(),
     ])
-}
-
-fn comment_preview(body: &str) -> String {
-    let mut in_fence = false;
-    body.replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.starts_with("```") {
-                in_fence = !in_fence;
-                return None;
-            }
-            (!in_fence && !line.is_empty()).then_some(line)
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn label(id: &str, text: &str) -> Result<BufferBlock> {

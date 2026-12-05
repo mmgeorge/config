@@ -1,9 +1,10 @@
-local display_text = require("forge.render.display_text")
+local markdown_preview = require("forge.render.markdown_preview")
 local notifications = require("forge.infra.notifications")
 local popup_window = require("forge.infra.popup_window")
 
 local M = {}
 local generation_request = 0
+local namespace = vim.api.nvim_create_namespace("ForgePlanEntityDescription")
 
 ---@param popup_buf integer
 ---@param popup_win integer
@@ -80,21 +81,37 @@ function M.show(model, buf, win, options)
     notifications.info("This plan item has no description", "ForgePlanReview")
     return true
   end
-  local maximum_width = 40
-  local line_list = display_text.wrap(description, maximum_width)
-  local popup_buf, popup_win = popup_window.open({
-    relative = "cursor",
-    width = maximum_width,
-    height = #line_list,
-    enter = false,
-    focusable = true,
-    filetype = "markdown",
-    title = "",
-    border = "none",
-  })
-  vim.api.nvim_buf_set_lines(popup_buf, 0, -1, false, line_list)
-  vim.bo[popup_buf].modifiable = false
-  attach_close_lifecycle(popup_buf, popup_win, buf, win)
+  generation_request = generation_request + 1
+  local generation = generation_request
+  local profile = require("forge.width").capture(win)
+  profile.columns = math.min(40, profile.columns)
+  local id = ("plan-entity:%d"):format(buf)
+  local changedtick = vim.api.nvim_buf_get_changedtick(buf)
+  local popup_buf, popup_win
+  markdown_preview.request(id, description, profile, function(preview, failure)
+    if generation ~= generation_request or not vim.api.nvim_win_is_valid(win)
+      or vim.api.nvim_win_get_buf(win) ~= buf or vim.api.nvim_buf_get_changedtick(buf) ~= changedtick
+      or not vim.deep_equal(cursor, vim.api.nvim_win_get_cursor(win)) then return end
+    if failure then notifications.error(failure, "ForgePlanReview") return end
+    local lines = preview.block.text
+    local height = math.max(1, math.min(#lines, vim.api.nvim_win_get_height(win)))
+    if not popup_win then
+      popup_buf, popup_win = popup_window.open({
+        parent_win = win, relative = "cursor", width = profile.columns, height = height,
+        enter = false, focusable = true, filetype = "ForgePlan", title = "", border = "none",
+      })
+      attach_close_lifecycle(popup_buf, popup_win, buf, win)
+    elseif vim.api.nvim_win_is_valid(popup_win) then
+      vim.api.nvim_win_set_height(popup_win, height)
+    else
+      return
+    end
+    vim.bo[popup_buf].modifiable = true
+    vim.api.nvim_buf_set_lines(popup_buf, 0, -1, false, lines)
+    vim.api.nvim_buf_clear_namespace(popup_buf, namespace, 0, -1)
+    markdown_preview.paint(preview, popup_buf, namespace, 0)
+    vim.bo[popup_buf].modifiable = false
+  end)
   return true
 end
 

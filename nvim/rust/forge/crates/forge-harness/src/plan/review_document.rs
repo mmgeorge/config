@@ -449,6 +449,7 @@ impl PlanReviewStore {
                     anchor.target,
                     super::PlanReviewTarget::File { .. }
                         | super::PlanReviewTarget::InlineSymbol { .. }
+                        | super::PlanReviewTarget::MarkdownLink { .. }
                 )
             })
         {
@@ -1297,13 +1298,55 @@ impl EditablePlanReview<'_> {
         // rewrites; declaration rows, doc comments included, change only through their tokens.
         let narrative =
             super::review_symbols::NarrativeSymbols::new(design, std::path::Path::new(""))?;
-        // Narrative blocks hold one row each, so the open-fence state carries from row to row
-        // through consecutive narrative blocks, as it does through the text they render.
+        let snapshot = document.document.snapshot();
+        for section in design.document.sections() {
+            if section.path == "flows" {
+                continue;
+            }
+            let source = section.text.lines().collect::<Vec<_>>().join("\n");
+            let offsets = super::references::narrative_mentions(
+                &source,
+                &narrative,
+                &definition_path,
+                &symbol,
+                super::references::NarrativeText::Prose,
+                &mut false,
+            );
+            if offsets.is_empty() {
+                continue;
+            }
+            let prefix = format!("plan:metadata:{}:", section.path);
+            for block in snapshot
+                .block
+                .iter()
+                .filter(|block| block.id.0.starts_with(&prefix))
+            {
+                for segment in &block.metadata.markdown_segment {
+                    let visible = &segment.display;
+                    if visible.start.row != visible.end.row
+                        || visible.end.column - visible.start.column != segment.source.len()
+                    {
+                        continue;
+                    }
+                    for &offset in &offsets {
+                        if offset >= segment.source.start
+                            && offset + symbol.name.len() <= segment.source.end
+                        {
+                            let column = visible.start.column + offset - segment.source.start;
+                            preview.push(serde_json::json!({
+                                "block":block.id,"row":visible.start.row,"column":column,"length":symbol.name.len()
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+        // Flow diagrams and test descriptions still carry their authored syntax.
         let mut fence = false;
-        for block in document.document.snapshot().block {
+        for block in &snapshot.block {
             let kind = if block.id.0.contains(":description:") {
                 super::references::NarrativeText::TestDescription
-            } else if block.id.0.starts_with("plan:metadata:") {
+            } else if block.id.0.starts_with("plan:metadata:flows:") {
                 super::references::NarrativeText::Prose
             } else {
                 fence = false;
@@ -1335,7 +1378,7 @@ impl EditablePlanReview<'_> {
             false,
         )?;
         resolver.discard_snapshot_originals();
-        for block in document.document.snapshot().block {
+        for block in snapshot.block {
             for target in &block.metadata.target {
                 let Some(anchor) = document.target.get(&target.id) else {
                     continue;
@@ -1745,6 +1788,9 @@ impl ReadOnlyPlanReview {
         column: usize,
     ) -> Result<serde_json::Value> {
         use super::PlanReviewTarget;
+        if let PlanReviewTarget::MarkdownLink { destination } = &anchor.target {
+            return Ok(serde_json::json!({"markdown_link": destination}));
+        }
         if let PlanReviewTarget::InlineSymbol { name } = &anchor.target {
             let design = self
                 .source
@@ -3626,10 +3672,10 @@ mod tests {
         previewed.sort();
         let mut expected = [
             "A[\"`play`\"] --> B[\"`score`\"]",
-            "Call `score` once per round; `play` drives it.",
+            "Call score once per round; play drives it.",
             "Each round calls `score`.",
-            "- Keep `score` pure and leave `scored` alone.",
-            "`Rounds::score` returns the round.",
+            "• Keep score pure and leave scored alone.",
+            "Rounds::score returns the round.",
             "`score` returns its round.",
         ]
         .map(|row| (row.to_owned(), "score".to_owned()))

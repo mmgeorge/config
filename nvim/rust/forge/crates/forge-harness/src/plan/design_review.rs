@@ -229,7 +229,7 @@ pub(super) fn project(
         focused,
     } = annotations;
     let DesignReviewRows {
-        block: mut source,
+        block: source,
         navigation,
         mut hidden,
         contextual,
@@ -246,25 +246,7 @@ pub(super) fn project(
         .design
         .as_ref()
         .context("declaration review has no design")?;
-    // Decorate each full Markdown region so fences and multiline spans retain their context.
-    for markdown in source
-        .split_mut(|row| !row.metadata.markdown)
-        .filter(|rows| !rows.is_empty())
-    {
-        let text = markdown
-            .iter()
-            .map(|row| row.text.row(0).unwrap_or_default())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let rendered =
-            forge_buffer::markdown::MarkdownRenderer::source(markdown[0].id.clone(), &text, width)?;
-        for mut decoration in rendered.block.metadata.decoration {
-            let row = decoration.range.start.row;
-            decoration.range.start.row = 0;
-            decoration.range.end.row = 0;
-            markdown[row].metadata.decoration.push(decoration);
-        }
-    }
+    let mut narrative = super::review_projection::narrative_rows(&source, width)?;
     let narrative_spans = if body.is_none() {
         super::review_symbols::spans(design)
     } else {
@@ -303,24 +285,6 @@ pub(super) fn project(
         {
             row.text = check_rows[index].text.clone();
             row.metadata.decoration = check_rows[index].metadata.decoration.clone();
-        } else if !row.metadata.markdown
-            && row.id.0.starts_with("plan:metadata:")
-            && !row.id.0.starts_with("plan:metadata:checks:")
-        {
-            row = forge_buffer::markdown::MarkdownRenderer::source(
-                row.id.clone(),
-                &row.text.wire_rows().join("\n"),
-                width,
-            )?
-            .block;
-            row.metadata.markdown = true;
-            if row.id.0.starts_with("plan:metadata:decisions:") {
-                for decoration in &mut row.metadata.decoration {
-                    if decoration.capture == "@markup.strong" {
-                        decoration.capture = "ForgeStatusHeader".into();
-                    }
-                }
-            }
         }
         deferred_rows += skipped.get(&row.id).copied().unwrap_or(0);
         let context = contextual.contains(&row.id);
@@ -432,6 +396,9 @@ pub(super) fn project(
             target.insert(id, anchor);
         }
         let row_id = row.id.clone();
+        if let Some(rendered) = narrative.remove(&row_id) {
+            rendered.apply(&mut row, &mut target);
+        }
         let steps = walkthrough.after.remove(&row_id);
         let mut body_folds = Vec::new();
         if steps.is_some() {
@@ -477,6 +444,7 @@ pub(super) fn project(
                 width,
                 focused == Some(annotation.id.as_str()),
                 revision.get(&annotation.id).copied().unwrap_or_default(),
+                &mut target,
             )?;
             source_end.insert(
                 row_id.clone(),
@@ -1594,7 +1562,7 @@ fn rows(
                 id: BlockId(format!("plan:metadata:{name}:{index}")),
                 text: BufferText::from_rows([line])?,
                 metadata: BlockMetadata {
-                    markdown: authored_overview || section == super::PlanSection::Flows,
+                    markdown: true,
                     ..BlockMetadata::default()
                 },
             });
@@ -2594,7 +2562,11 @@ fn behavior_folds(
 }
 
 fn is_spacing_row(block: &BufferBlock) -> bool {
-    !block.id.0.starts_with("plan:walkthrough:")
+    let id = &block.id.0;
+    // Flows keep their source rows and use the existing spacing between serialized diagrams.
+    let authored = id.starts_with("plan:metadata:") && !id.starts_with("plan:metadata:flows:");
+    !authored
+        && !id.starts_with("plan:walkthrough:")
         && block.text.rows().all(|row| row.trim().is_empty())
 }
 

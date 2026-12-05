@@ -792,7 +792,7 @@ fn handshake_response(envelope: RoutedRequestEnvelope, router: &HostRouter) -> R
             json!({"expected_version":forge_protocol::WIRE_VERSION}),
         ));
     }
-    if let Err(error) = router.configure_status_events(&request.params) {
+    if let Err(error) = router.configure(&request.params) {
         return Ok(Response::failure(
             request.id,
             "invalid_request",
@@ -986,6 +986,61 @@ async fn write_frame<Output: AsyncWrite + Unpin>(
 mod tests {
     use super::*;
     use tokio::io::AsyncBufReadExt;
+
+    #[tokio::test]
+    async fn markdown_preview_uses_only_the_host_handshake() -> Result<()> {
+        let host = ConnectionHost::new(Arc::new(ForgeRuntime::new()?));
+        let (mut editor_requests, host_input) = tokio::io::duplex(4096);
+        let (host_output, editor_frames) = tokio::io::duplex(4096);
+        let connection = tokio::spawn(async move { host.run(host_input, host_output).await });
+        let mut replies = tokio::io::BufReader::new(editor_frames).lines();
+        let initialize = json!({
+            "id": 1, "method": "host.initialize",
+            "params": { "protocol_version": forge_protocol::WIRE_VERSION },
+        });
+        editor_requests
+            .write_all(format!("{initialize}\n").as_bytes())
+            .await?;
+        let handshake: Value =
+            serde_json::from_str(&replies.next_line().await?.context("handshake")?)?;
+        assert_eq!(
+            handshake["result"]["protocol_version"],
+            forge_protocol::WIRE_VERSION
+        );
+
+        let preview = json!({
+            "id": 2, "method": "markdown.preview",
+            "params": {
+                "id": "preview:test", "generation": 9,
+                "source": "**See** [label](https://example.test) for $x^2$",
+                "width": { "columns": 40, "tabstop": 8 },
+            },
+        });
+        editor_requests
+            .write_all(format!("{preview}\n").as_bytes())
+            .await?;
+        let response: Value =
+            serde_json::from_str(&replies.next_line().await?.context("preview result")?)?;
+        let result = &response["result"];
+        assert_eq!(response["id"], 2);
+        assert_eq!(result["generation"], 9);
+        assert_eq!(result["block"]["id"], "preview:test");
+        assert_eq!(result["block"]["text"], json!(["See label for x^2"]));
+        assert_eq!(result["link"][0]["destination"], "https://example.test");
+        assert_eq!(
+            result["block"]["metadata"]["target"][0]["id"],
+            result["link"][0]["target"]
+        );
+
+        editor_requests
+            .write_all(b"{\"id\":3,\"method\":\"host.shutdown\",\"params\":{}}\n")
+            .await?;
+        let shutdown: Value =
+            serde_json::from_str(&replies.next_line().await?.context("shutdown")?)?;
+        assert_eq!(shutdown["id"], 3);
+        connection.await??;
+        Ok(())
+    }
 
     /// Rejections produced while the editor stops reading output wait for capacity in order, and
     /// the connection survives to answer each one and shut down cleanly once reading resumes.

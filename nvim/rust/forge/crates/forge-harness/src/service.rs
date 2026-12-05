@@ -126,6 +126,7 @@ pub struct HarnessService {
     repositories: Arc<RepositoryStore>,
     diff: Arc<DiffEngine>,
     syntax: Arc<SyntaxEngine>,
+    markdown_math: Option<Arc<crate::markdown_math::MarkdownMath>>,
     registry: Mutex<Option<Arc<SessionControllerRegistry>>>,
     /// Independent owner for non-interactive persistent conversations.
     pub background: Arc<crate::background::BackgroundManager>,
@@ -144,7 +145,10 @@ impl HarnessService {
         request_id: Option<u64>,
     ) {
         if let Ok(_activity) = self.admit().await {
-            let _ = self.generation.prepare(config, workspace, purpose, request_id).await;
+            let _ = self
+                .generation
+                .prepare(config, workspace, purpose, request_id)
+                .await;
         }
     }
 
@@ -281,7 +285,13 @@ impl HarnessService {
                 if let Some(job) = job {
                     let workspace =
                         PathBuf::from(&controller.catalog_request.read().await.workspace);
-                    let highlighted = job.analyze(&self.syntax, Some(&workspace)).await?;
+                    let highlighted = job
+                        .analyze(
+                            &self.syntax,
+                            Some(&workspace),
+                            self.markdown_math.as_deref(),
+                        )
+                        .await?;
                     controller
                         .presentation
                         .lock()
@@ -523,11 +533,19 @@ impl HarnessService {
             repositories,
             diff,
             syntax,
+            markdown_math: None,
             registry: Mutex::new(None),
             generation: Default::default(),
             accepting: AtomicBool::new(true),
             activity: RwLock::new(()),
         }
+    }
+
+    /// Share the host's asynchronous formula converter with generated session documents.
+    pub fn with_markdown_math(mut self, convert: Arc<crate::markdown_math::MarkdownMath>) -> Self {
+        self.background.set_markdown_math(Arc::clone(&convert));
+        self.markdown_math = Some(convert);
+        self
     }
 
     /// Open the first session and preserve structured lease-conflict recovery in the response.
@@ -593,8 +611,8 @@ impl HarnessService {
         _session_id: Option<&str>,
         request: &mut Request,
     ) -> Result<Option<PreparedQuestionRequest>> {
-        use session_command::SessionCommand;
         use serde::Deserialize;
+        use session_command::SessionCommand;
         let method = RuntimeMethod::decode(&request.method)?;
         if method == RuntimeMethod::SessionQuestionAnswerBatch {
             let batch: crate::question::QuestionBatch =
@@ -610,7 +628,9 @@ impl HarnessService {
         {
             let command = crate::question::QuestionCommand::deserialize(command)?;
             request.method = "session.question.answer".into();
-            return Ok(Some(PreparedQuestionRequest(QuestionPayload::Command(command))));
+            return Ok(Some(PreparedQuestionRequest(QuestionPayload::Command(
+                command,
+            ))));
         }
         if matches!(
             method,
@@ -680,9 +700,10 @@ impl HarnessService {
     ) -> Result<()> {
         let question = match question {
             Some(question) => Some(question),
-            None => self
-                .normalize_request(session_id.as_deref(), &mut request)
-                .await?,
+            None => {
+                self.normalize_request(session_id.as_deref(), &mut request)
+                    .await?
+            }
         };
         let identity = request
             .params
@@ -775,7 +796,8 @@ impl HarnessService {
             Ok(())
         });
         let result =
-            Box::pin(self.dispatch_request(session_id, request, &recorded, admission, question)).await;
+            Box::pin(self.dispatch_request(session_id, request, &recorded, admission, question))
+                .await;
         if let Err(error) = &result {
             let code = if error.is::<crate::broker::RequestNotAdmitted>() {
                 "not_admitted"
@@ -2950,12 +2972,9 @@ async fn route_request(
     if method == RuntimeMethod::SessionProviderCapabilitiesGet {
         let provider = controller.provider_handle();
         let owner = controller.catalog_request.read().await.inspection_owner()?;
-        let manifest = tokio::time::timeout(
-            Duration::from_secs(30),
-            provider.capabilities(&owner),
-        )
-        .await
-        .context("capability discovery exceeded 30 seconds")?;
+        let manifest = tokio::time::timeout(Duration::from_secs(30), provider.capabilities(&owner))
+            .await
+            .context("capability discovery exceeded 30 seconds")?;
         let menu = crate::provider::capability_menu::CapabilityMenu::compose(
             provider.descriptor().label.clone(),
             manifest,
@@ -3147,9 +3166,7 @@ async fn route_request(
     });
     let shutdown = method == RuntimeMethod::HostShutdown;
     let Some((mut broker, _admission)) = broker else {
-        let result = controller
-            .checks
-            .set_definition_ignore(request.params);
+        let result = controller.checks.set_definition_ignore(request.params);
         drop(event_sink);
         event_forwarder.await??;
         let response = match result {

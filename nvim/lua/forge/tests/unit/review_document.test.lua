@@ -740,6 +740,13 @@ end
 
 T["editing"] = function()
   local adapter = require("forge.review_document")
+  dofile("nvim/lua/forge/tests/support/mock_client.lua").respond({
+    ["markdown.preview"] = function(spec, reply)
+      local params = spec.params
+      reply({ generation = params.generation,
+        block = { id = params.id, text = vim.split(params.source, "\n", { plain = true }), metadata = {} } })
+    end,
+  })
   local cache = require("github.repo_cache")
   local index = require("github.issue_index")
   local warmed_users, warmed_issues, saves, actions = 0, 0, 0, 0

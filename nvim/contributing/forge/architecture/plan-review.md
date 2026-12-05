@@ -8,6 +8,8 @@ A review that drifts from the submitted revision, or loses comments when a reque
 
 Submission validates the plan and saves its Markdown and navigation index. PlanReview loads these artifacts for the selected revision, verifies their identity, and projects the review into one compact block snapshot. The submitted overview appears in the author's order, followed by the generated Flows, declaration changes, Tests, and Checks sections where applicable. Manual checks appear where the author placed them in the overview.
 
+The host renders narrative regions with the shared Markdown renderer and maps their visible spans to the authored row identities used by review anchors. Declaration rows retain their diff coordinates. Flows retain their authored Mermaid fences because the diagram view reads those rows to find and place diagrams.
+
 The editor projects the Checks table from typed invocations at the attached view's width. It replaces the saved check blocks without changing their identities or the canonical text and line index used to verify a revision.
 
 Modified files contribute changed chunks and enclosing declaration boundaries through the shared diff presentation. Later revisions send disjoint block patches compared by stable block identity. When tests are shown, Rust test declarations follow the visibility of the declaration and its enclosing module.
@@ -82,17 +84,14 @@ edit. If Neovim already kept it at the tracked position, Forge leaves it alone.
 Otherwise Forge restores it before adding the new virtual lines. Setting the
 cursor after painting the cards forced a second layout pass that could crash
 Neovim while it measured the virtual lines.
-Consecutive Markdown source rows stay in one Tree-sitter region across those gaps.
-Each compact comment and read-only answer has its own syntax region. The projection
-includes its body bytes and newlines, so Tree-sitter omits box padding, borders,
-headings, and reply dividers. Each message also owns its Markdown layout marks.
-A plan fence that spans an inserted comment can only paint plan rows. In a comment,
-fence labels and rules fit between the card borders, and Tree-sitter token colors take
-precedence over the card's default text color. Fenced examples keep their authored spacing.
+The host renders plan narrative with its authored neighbors before inserting annotation
+rows. Comments and answers use their own Markdown projections. Each decoration
+is relative to the projected body, so inserted borders and neighboring content keep
+their own styling. An editable comment keeps its authored rows for draft capture.
 
 Plan Review stores the card bodies as buffer text. Extmarks draw the headings and footer
-as virtual lines and the side borders as virtual text. When Markdown hides a closing
-code fence at the end of an answer, the footer follows the last visible code line.
+as virtual lines and the side borders as virtual text. The footer follows the last
+physical row of the rendered body.
 The follow-up popup uses that same display anchor. Native cursor movement and Visual
 selection therefore operate directly on the bodies. The popup reads the selection before
 leaving Visual mode. For diff rows, PlanReview and Status use the same region, excerpt,
@@ -125,6 +124,10 @@ as it works. Plan Review uses the same progress formatter and clock as the
 [Status question card](status.md), while keeping the reply in its own annotation.
 The progress relay reads the final clock, tool counts, and reasoning summary
 from each timeline patch. It publishes one update when those values change.
+The host renders the reasoning preview with the same Markdown sentence
+projector as the Harness status area. The progress event carries an optional
+`thought` buffer block with byte ranges for inline styles. The card applies
+those styles to the projected text beside the model and activity labels.
 Both views remove inline link destinations before wrapping answer text and
 attach the destinations to the resulting label spans. The stored answer stays
 unchanged. The open action uses the same file navigation as the Harness

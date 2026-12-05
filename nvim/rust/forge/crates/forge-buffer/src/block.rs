@@ -18,6 +18,40 @@ pub struct TextRange {
     pub end: TextPosition,
 }
 
+/// Locate displayed text within the authored Markdown, including wrapped table cells.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkdownSegment {
+    /// Half-open byte range on one physical display row.
+    pub display: TextRange,
+    /// Half-open byte offsets in authored Markdown.
+    pub source: std::ops::Range<usize>,
+    /// Authored start of the owning table cell, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell: Option<usize>,
+    /// Whitespace removed by the wrap immediately preceding this segment.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub join: String,
+}
+
+impl MarkdownSegment {
+    /// Clip this segment to a visible prefix of its block.
+    pub fn clipped(&self, end: Option<TextPosition>) -> Option<Self> {
+        let mut result = self.clone();
+        if let Some(end) = end {
+            if end <= self.display.start {
+                return None;
+            }
+            if end < self.display.end {
+                result.display.end = end;
+                if self.source.len() == self.display.end.column - self.display.start.column {
+                    result.source.end = self.source.start + end.column - self.display.start.column;
+                }
+            }
+        }
+        Some(result)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetRange {
     pub id: TargetId,
@@ -144,7 +178,7 @@ pub struct ContentLayout {
     /// Optional marker occupying the final two cells before content.
     pub marker: Option<TextChunk>,
     #[serde(default)]
-    /// Projection-owned padding excluded from Markdown parser regions.
+    /// Projection-owned indentation already present in the physical text.
     pub source_indent: usize,
 }
 
@@ -186,6 +220,12 @@ pub enum StatusHint {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockMetadata {
+    /// Markdown mappings in physical display order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markdown_segment: Vec<MarkdownSegment>,
+    /// Styled thought ranges before the editor positions status hints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thought: Vec<TextRange>,
     /// Change selection independent of this block's comment and navigation targets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_scope: Option<crate::change::ChangeScope>,
@@ -225,6 +265,7 @@ pub struct BlockMetadata {
     /// Override the visible marker highlight while retaining its semantic capture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker_highlight: Option<String>,
+    /// This block contains generated Markdown presentation rather than attached source rows.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub markdown: bool,
     pub target: Vec<TargetRange>,
@@ -279,6 +320,13 @@ impl BlockMetadata {
                 .map(|section| section.id.0.capacity())
                 .sum::<usize>()
             + self.target.capacity() * size_of::<TargetRange>()
+            + self.thought.capacity() * size_of::<TextRange>()
+            + self.markdown_segment.capacity() * size_of::<MarkdownSegment>()
+            + self
+                .markdown_segment
+                .iter()
+                .map(|segment| segment.join.capacity())
+                .sum::<usize>()
             + self.collapse.capacity() * size_of::<Collapse>()
             + self
                 .collapse
@@ -418,10 +466,22 @@ impl BufferBlock {
                 ));
             }
         }
-        if self.metadata.marker_highlight.as_ref().is_some_and(|capture| {
-            capture.is_empty() || self.metadata.layout.as_ref().is_none_or(|layout| layout.marker.is_none())
-        }) {
-            return Err(ContractError("marker highlight requires an existing marker and a capture"));
+        if self
+            .metadata
+            .marker_highlight
+            .as_ref()
+            .is_some_and(|capture| {
+                capture.is_empty()
+                    || self
+                        .metadata
+                        .layout
+                        .as_ref()
+                        .is_none_or(|layout| layout.marker.is_none())
+            })
+        {
+            return Err(ContractError(
+                "marker highlight requires an existing marker and a capture",
+            ));
         }
         self.id.validate()?;
         if let Some(node) = &self.metadata.content_node {
@@ -458,6 +518,23 @@ impl BufferBlock {
         for target in &self.metadata.target {
             target.id.validate()?;
             target.range.validate(&self.text)?;
+        }
+        let mut previous = TextPosition { row: 0, column: 0 };
+        for segment in &self.metadata.markdown_segment {
+            segment.display.validate(&self.text)?;
+            if segment.display.start < previous
+                || segment.display.start >= segment.display.end
+                || segment.display.start.row != segment.display.end.row
+                || segment.display.end.row >= self.text.row_count()
+                || segment.source.start > segment.source.end
+                || !segment.join.chars().all(char::is_whitespace)
+            {
+                return Err(ContractError("invalid Markdown projection segment"));
+            }
+            previous = segment.display.end;
+        }
+        for range in &self.metadata.thought {
+            range.validate(&self.text)?;
         }
         for decoration in self
             .metadata

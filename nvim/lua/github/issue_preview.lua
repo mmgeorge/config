@@ -1,4 +1,5 @@
 local comment_rows = require("github.comment_rows")
+local markdown_preview = require("forge.render.markdown_preview")
 local datetime_ok, datetime_module = pcall(require, "forge.integrations.datetime")
 local datetime = datetime_ok and datetime_module or nil
 local ui_ok, ui_module = pcall(require, "forge.infra.ui")
@@ -6,9 +7,6 @@ local ui = ui_ok and ui_module or nil
 
 local M = {}
 local decoration_namespace = vim.api.nvim_create_namespace("github.issue_preview.decorations")
-local markdown_heading_hl = "GithubIssueMarkdownHeading"
-local markdown_language_registered = false
-local markdown_failed = false
 
 ---@param value any
 ---@return string
@@ -138,55 +136,7 @@ local function assignee_text(values)
   return table.concat(result, " ")
 end
 
-local function ensure_markdown_language_registered()
-  if markdown_language_registered then return end
-  pcall(vim.treesitter.language.register, "markdown", "ForgeGithubIssue")
-  markdown_language_registered = true
-end
-
----@param buf integer
----@param body_start integer?
----@param body_end integer?
-local function prune_markdown_range(buf, body_start, body_end)
-  local ok, markdown_ui = pcall(require, "render-markdown.core.ui")
-  local namespace = ok and type(markdown_ui) == "table" and markdown_ui.ns or vim.api.nvim_get_namespaces()["render-markdown.nvim"]
-  if not namespace or body_start == nil or body_end == nil then return end
-  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(buf, namespace, 0, -1, {})) do
-    if mark[2] < body_start or mark[2] >= body_end then pcall(vim.api.nvim_buf_del_extmark, buf, namespace, mark[1]) end
-  end
-end
-
----@param buf integer
----@param win integer?
----@param body_start integer?
----@param body_end integer?
-local function render_markdown(buf, win, body_start, body_end)
-  if body_start == nil or body_end == nil then return end
-  local ok, renderer = pcall(require, "render-markdown")
-  if not ok or type(renderer) ~= "table" or type(renderer.render) ~= "function" then return end
-  if not (win and vim.api.nvim_win_is_valid(win)) then
-    local found = vim.fn.bufwinid(buf)
-    win = found ~= -1 and found or nil
-  end
-  if not win then return end
-  ensure_markdown_language_registered()
-  local conceallevel = vim.api.nvim_get_option_value("conceallevel", { scope = "local", win = win })
-  local concealcursor = vim.api.nvim_get_option_value("concealcursor", { scope = "local", win = win })
-  local rendered, failure = pcall(renderer.render, {
-    buf = buf, win = win,
-    config = { enabled = true, render_modes = true, debounce = 0, completions = { lsp = { enabled = false } }, sign = { enabled = false },
-      win_options = { conceallevel = { default = conceallevel, rendered = conceallevel }, concealcursor = { default = concealcursor, rendered = concealcursor } },
-      on = { render = function() prune_markdown_range(buf, body_start, body_end) end } },
-  })
-  if rendered then prune_markdown_range(buf, body_start, body_end)
-  elseif not markdown_failed then
-    markdown_failed = true
-    vim.notify("Issue preview markdown rendering failed: " .. tostring(failure), vim.log.levels.WARN, { title = "GitHub" })
-  end
-end
-
 local function ensure_highlights()
-  vim.api.nvim_set_hl(0, markdown_heading_hl, { fg = "#ffffff", bold = true })
   vim.api.nvim_set_hl(0, "ForgeStatusHeader", { fg = "#f8f8f2", bold = true })
   vim.api.nvim_set_hl(0, "ForgeStatusOpen", { fg = "#50fa7b", bold = true })
   vim.api.nvim_set_hl(0, "ForgeStatusClosed", { fg = "#6b7280", bold = true })
@@ -201,18 +151,35 @@ end
 ---@field body_start integer
 ---@field body_end integer
 ---@field comments_heading_row integer
+---@field rendered_body? ForgeMarkdownPreview
+---@field rendered_comment table<integer, {preview: ForgeMarkdownPreview, source_row: integer}>
 
 ---@param item GithubGhDetail
----@param folds table<string, boolean>
+---@param opts {folds?: table<string, boolean>, width?: integer, rendered?: table<string, ForgeMarkdownPreview>}
 ---@return GithubIssuePreview
-local function render_item(item, folds)
+local function render_item(item, opts)
+  local folds, rendered = opts.folds or {}, opts.rendered or {}
+  local rendered_comment = {}
   local comments = {}
   for _, comment in ipairs(type(item.comments) == "table" and item.comments or {}) do
     comments[#comments + 1] = { user = comment.author, body = comment.body, created_at = comment.created_at, updated_at = comment.updated_at, remote_id = comment.url, url = comment.url }
   end
   local options = { comment_icon = ui and ui.comment_icon or "", entry_id = comment_rows.entry_id,
     line_hl_group = "ForgeReviewComment", body_hl_group = "ForgeReviewComment", date_hl_group = "ForgeStatusDate",
-    relative_date = relative_datetime, preview_width = comment_preview_width, truncate_preview = truncate_preview }
+    relative_date = relative_datetime, truncate_preview = truncate_preview,
+    preview_width = opts.width and function(prefix) return math.max(0, opts.width - vim.fn.strdisplaywidth(prefix) - 4) end
+      or comment_preview_width,
+    preview_text = function(body)
+      local preview = rendered[body]
+      for _, line in ipairs(preview and preview.block.text or {}) do
+        if vim.trim(line) ~= "" then return vim.trim(line) end
+      end
+      return ""
+    end,
+    body_lines = function(body)
+      return rendered[body] and rendered[body].block.text or split_body(body)
+    end,
+  }
   local alignment = comment_rows.alignment(comments, options)
   local lines, entries, highlights, line_highlights = {}, {}, {}, {}
   lines[#lines + 1] = "Title:  " .. tostring(item.title or "")
@@ -244,7 +211,8 @@ local function render_item(item, folds)
   local opening_heading_row = #lines + 1
   lines[#lines + 1] = "Description:"
   local body_start = #lines + 1
-  vim.list_extend(lines, split_body(item.body))
+  local rendered_body = rendered[item.body]
+  vim.list_extend(lines, rendered_body and rendered_body.block.text or split_body(item.body))
   local body_end = #lines + 1
   lines[#lines + 1] = ""
   local comments_heading_row = #lines + 1
@@ -258,18 +226,25 @@ local function render_item(item, folds)
       lines[#lines + 1] = row.text
       local line = #lines
       if row.entry then entries[line] = row.entry end
+      local entry = row.entry
+      local preview = entry and rendered[entry.pr_comment.body]
+      if preview and entry.pr_comment_body_index then
+        rendered_comment[line] = { preview = preview, source_row = entry.pr_comment_body_index - 1 }
+      end
       if row.line_hl_group then line_highlights[#line_highlights + 1] = { line = line, hl_group = row.line_hl_group } end
       for _, highlight in ipairs(row.highlights or {}) do highlights[#highlights + 1] = { line = line, start_col = highlight.start_col, end_col = highlight.end_col, hl_group = highlight.hl_group } end
     end
   end
-  return { lines = lines, entries = entries, highlights = highlights, line_highlights = line_highlights, opening_heading_row = opening_heading_row, body_start = body_start, body_end = body_end, comments_heading_row = comments_heading_row }
+  return { lines = lines, entries = entries, highlights = highlights, line_highlights = line_highlights,
+    opening_heading_row = opening_heading_row, body_start = body_start, body_end = body_end,
+    comments_heading_row = comments_heading_row, rendered_body = rendered_body, rendered_comment = rendered_comment }
 end
 
 ---@param item GithubGhDetail
----@param opts? {folds?: table<string, boolean>}
+---@param opts? {folds?: table<string, boolean>, width?: integer, rendered?: table<string, ForgeMarkdownPreview>}
 ---@return GithubIssuePreview
 function M.render(item, opts)
-  return render_item(item, opts and opts.folds or {})
+  return render_item(item, opts or {})
 end
 
 ---@param buf integer
@@ -287,10 +262,14 @@ function M.present(buf, rendered, opts)
   for _, highlight in ipairs(rendered.line_highlights) do vim.api.nvim_buf_set_extmark(buf, decoration_namespace, highlight.line - 1, 0, { line_hl_group = highlight.hl_group, priority = 80 }) end
   for _, highlight in ipairs(rendered.highlights) do vim.api.nvim_buf_set_extmark(buf, decoration_namespace, highlight.line - 1, highlight.start_col, { end_col = highlight.end_col, hl_group = highlight.hl_group, priority = 90 }) end
   for _, row in ipairs({ rendered.opening_heading_row, rendered.comments_heading_row }) do vim.api.nvim_buf_set_extmark(buf, decoration_namespace, row - 1, 0, { end_col = #(rendered.lines[row] or ""), hl_group = "ForgeStatusHeader", priority = 200 }) end
-  for row = rendered.body_start, rendered.body_end - 1 do
-    if (rendered.lines[row] or ""):match("^%s*#+%s+") then vim.api.nvim_buf_set_extmark(buf, decoration_namespace, row - 1, 0, { end_col = #(rendered.lines[row] or ""), hl_group = markdown_heading_hl, priority = 200 }) end
+  if rendered.rendered_body then
+    markdown_preview.paint(rendered.rendered_body, buf, decoration_namespace, rendered.body_start - 1)
   end
-  if opts.markdown then render_markdown(buf, opts.win, rendered.body_start - 1, rendered.body_end - 1) end
+  for line, comment in pairs(rendered.rendered_comment) do
+    for _, mark in ipairs(markdown_preview.marks(comment.preview, comment.source_row, line - 1, 0)) do
+      vim.api.nvim_buf_set_extmark(buf, decoration_namespace, line - 1, mark.column, mark.options)
+    end
+  end
 end
 
 return M

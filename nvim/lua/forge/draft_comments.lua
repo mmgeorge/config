@@ -1,6 +1,7 @@
 local M = {}
 
 local comment_box = require("forge.render.comment_box")
+local markdown_preview = require("forge.render.markdown_preview")
 local comment_editor = require("forge.render.comment_editor")
 local notifications = require("forge.infra.notifications")
 local editable = require("forge.editable")
@@ -73,12 +74,16 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field blank_cursor? {window: integer, virtualedit: string}
 ---@field popup_input boolean
 ---@field markdown boolean
+---@field preview table<string, {source: string, profile: table, result?: ForgeMarkdownPreview}>
+---@field preview_redraw boolean?
 ---@field sync_editability? fun() Preserve the embedding document's edit and modified state.
 
 ---@class ForgeDraftSourceRow
 ---@field id string
 ---@field text string
+---@field display_text? string Projected text when the canonical source uses different bytes.
 ---@field display_indent? integer Presentation whitespace excluded from canonical source columns.
+---@field walkthrough_file? string Block that owns a walkthrough card.
 ---@field source_line integer
 ---@field segments? table[]
 ---@field fold_id? string
@@ -318,38 +323,20 @@ end
 ---@field source_row_by_line table<integer, integer>
 ---@field range_list ForgeDraftCommentRange[]
 ---@field frame_mark {row: integer, col: integer, options: vim.api.keyset.set_extmark}[]
----@field compact_highlight_list { row: integer, start_col: integer, end_col: integer, hl: string, border_column?: integer }[]
+---@field compact_highlight_list { row: integer, start_col: integer, end_col: integer, hl: string }[]
 ---@field source_highlight_list { row: integer, start_col: integer, end_col: integer, hl: string }[]
 ---@field source_record_list { row: integer, source_line: integer, source_index: integer }[]
 ---@field line_meta_list table[]
----@field markdown_regions Range4[][]
-
-local function add_links(projection, row, spans, indent)
-  for _, span in ipairs(spans or {}) do
-    projection.frame_mark[#projection.frame_mark + 1] = {
-      row = row, col = indent + span.first,
-      options = { end_col = indent + span.after, url = span.destination, hl_group = "@markup.link.label",
-        priority = vim.hl.priorities.syntax - 1 },
-    }
-  end
-end
-
---- Include only body bytes and newlines in each annotation's Markdown parse.
----@param projection ForgeDraftCommentProjection
----@param row integer
----@param first_col integer
----@param end_col integer
----@param starts_body boolean
-local function add_markdown_row(projection, row, first_col, end_col, starts_body)
-  local regions = projection.markdown_regions
-  if starts_body then regions[#regions + 1] = {} end
-  local region = regions[#regions]
-  local line_length = #projection.line_list[row + 1]
-  if end_col == line_length then
-    region[#region + 1] = { row, first_col, row + 1, 0 }
-  else
-    if first_col < end_col then region[#region + 1] = { row, first_col, row, end_col } end
-    region[#region + 1] = { row, line_length, row + 1, 0 }
+local function add_preview_marks(projection, row, preview, source_row, prefix)
+  if not preview or not preview.block.text[source_row + 1] then return end
+  for _, mark in ipairs(markdown_preview.marks(preview, source_row, row, prefix)) do
+    if mark.options.hl_eol then
+      mark.column = prefix
+      mark.options.end_col = prefix + #preview.block.text[source_row + 1]
+      mark.options.hl_eol = nil
+      mark.options.line_hl_group = nil
+    end
+    projection.frame_mark[#projection.frame_mark + 1] = { row = row, col = mark.column, options = mark.options }
   end
 end
 
@@ -366,9 +353,8 @@ local function append_card(projection, box, ancestors, continuation)
   local reply_rows = {}
   local headings = {}
   local first_body_row = #projection.line_list
-  local frame = { width = box.inner_width - 2, indent = vim.fn.strdisplaywidth(box[2][1][1]) }
   for index, segments in ipairs(box) do
-    local span = box.markdown_rows[index]
+    local span = box.body_rows[index]
     local body_length = span and span.end_col - span.first_col or box.status_rows[index]
     if body_length then
       local row = #projection.line_list
@@ -385,9 +371,8 @@ local function append_card(projection, box, ancestors, continuation)
         column = finish
       end
       projection.line_list[row + 1] = table.concat(body)
-      add_links(projection, row, box.link_rows[index], 0)
-      projection.line_meta_list[row + 1] = { ancestor_ids = ancestors, comment_frame = frame }
-      if span then add_markdown_row(projection, row, 0, body_length, span.starts_body) end
+      projection.line_meta_list[row + 1] = { ancestor_ids = ancestors }
+      if span then add_preview_marks(projection, row, span.preview, span.source_row, 0) end
       if #headings > 0 then
         marks[#marks + 1] = { row = row, col = 0, options = { virt_lines = headings, virt_lines_above = true } }
         headings = {}
@@ -406,10 +391,39 @@ local function append_card(projection, box, ancestors, continuation)
   return reply_rows
 end
 
+local function preview_body(state, annotation, part, source, profile, width, used)
+  if not state.markdown or source == "" then return nil end
+  local id = ("comment:%d:%s:%s"):format(state.buf, annotation.id, part)
+  profile = vim.tbl_extend("force", profile, { columns = width })
+  local previous = state.preview[id]
+  used[id] = true
+  if previous and previous.source == source and vim.deep_equal(previous.profile, profile) then
+    return previous.result
+  end
+  local pending = { source = source, profile = profile }
+  state.preview[id] = pending
+  local function publish(result, failure)
+    vim.schedule(function()
+      if state_by_buf[state.buf] ~= state or state.preview[id] ~= pending then return end
+      if failure then notifications.error(failure, "Forge comment preview") return end
+      pending.result = result
+      if not state.preview_redraw then
+        state.preview_redraw = true
+        vim.schedule(function()
+          state.preview_redraw = false
+          if state_by_buf[state.buf] == state then M.update(state.buf, {}) end
+        end)
+      end
+    end)
+  end
+  markdown_preview.request(id, source, profile, publish, publish)
+end
+
 ---@param state ForgeDraftCommentState
 ---@param width integer
+---@param window integer?
 ---@return ForgeDraftCommentProjection
-local function build_projection(state, width)
+local function build_projection(state, width, window)
   local projection = {
     line_list = {},
     source_row_by_line = {},
@@ -419,8 +433,9 @@ local function build_projection(state, width)
     source_highlight_list = {},
     source_record_list = {},
     line_meta_list = {},
-    markdown_regions = {},
   }
+  local used_preview = {}
+  local profile = state.markdown and require("forge.width").capture(window or vim.api.nvim_get_current_win()) or {}
   local annotation_by_source = {}
   local source_count = math.max(1, #state.source_lines)
   local source_row_list = {}
@@ -519,6 +534,19 @@ local function build_projection(state, width)
       local folded = thread_header and thread_header.folded or false
       local replies = annotation.replies
       if annotation.replies_body and annotation.replies_body ~= annotation.body then replies = nil end
+      local body_preview, reply_preview = nil, {}
+      if state.markdown and not folded then
+        local content_width = annotation.focused and width or comment_box.inner_width(width + 1) - 2
+        if not annotation.focused then
+          body_preview = preview_body(state, annotation, "body", annotation.body, profile, content_width, used_preview)
+        end
+        for index, reply in ipairs(replies or {}) do
+          if not reply.status and not reply.literal then
+            reply_preview[index] = preview_body(state, annotation, "reply:" .. index,
+              table.concat(reply.body_lines or {}, "\n"), profile, content_width, used_preview)
+          end
+        end
+      end
       local reply_start_row, reply_start_list, inner_width
       local previous = projection.range_list[#projection.range_list]
       local shared_divider = thread_parent(state, annotation) and previous
@@ -555,7 +583,8 @@ local function build_projection(state, width)
           readonly = annotation.readonly == true,
           replies = replies,
           continuation = shared_divider,
-          markdown = state.markdown,
+          preview = body_preview,
+          reply_preview = reply_preview,
           thread = thread_header,
         }
         local box_lines = comment_box.build_box_lines(descriptor, width + 1)
@@ -588,25 +617,19 @@ local function build_projection(state, width)
             local text, highlight_list = flatten_segmented_line(segmented_line)
             local row = shared_divider and index == 1 and first_row or #projection.line_list
             projection.line_list[row + 1] = text
-            local markdown = box_lines.markdown_rows[index]
-            if markdown then
-              add_markdown_row(projection, row, markdown.first_col, markdown.end_col, markdown.starts_body)
-              add_links(projection, row, box_lines.link_rows[index], markdown.first_col)
+            local span = box_lines.body_rows[index]
+            if span then
+              add_preview_marks(projection, row, span.preview, span.source_row, span.first_col)
             end
             projection.line_meta_list[row + 1] = {
               ancestor_ids = vim.deepcopy(source_row.ancestor_ids or {}),
             }
-            for highlight_index, highlight in ipairs(highlight_list) do
-              local border_column
-              if markdown and highlight_index == #highlight_list and vim.fn.strdisplaywidth(text) <= width then
-                border_column = vim.fn.strdisplaywidth(text:sub(1, highlight.start_col))
-              end
+            for _, highlight in ipairs(highlight_list) do
               projection.compact_highlight_list[#projection.compact_highlight_list + 1] = {
                 row = row,
                 start_col = highlight.start_col,
                 end_col = highlight.end_col,
                 hl = highlight.hl,
-                border_column = border_column,
               }
             end
           end
@@ -634,15 +657,13 @@ local function build_projection(state, width)
         for reply_index, reply in ipairs(replies or {}) do
           local first_reply_row = #projection.line_list - 1
           projection.line_list[#projection.line_list] = comment_editor.rule_line(" " .. reply.heading .. " ", "", width)
-          local reply_lines, link_rows = comment_box.wrap_body(reply.status and { comment_box.status_text(reply.status) }
-            or reply.body_lines or {}, width, state.markdown, not reply.status)
+          local preview = reply_preview[reply_index]
+          local reply_lines = comment_box.wrap_body(reply.status and { comment_box.status_text(reply.status) }
+            or reply.body_lines or {}, width, preview)
           for index, line in ipairs(reply_lines) do
             projection.line_list[#projection.line_list + 1] = line
             projection.line_meta_list[#projection.line_list] = { ancestor_ids = vim.deepcopy(source_row.ancestor_ids or {}) }
-            if state.markdown and not reply.status then
-              add_markdown_row(projection, #projection.line_list - 1, 0, #line, index == 1)
-              add_links(projection, #projection.line_list - 1, link_rows and link_rows[index], 0)
-            end
+            add_preview_marks(projection, #projection.line_list - 1, preview, index - 1, 0)
           end
           projection.line_list[#projection.line_list + 1] = comment_editor.footer_line(width)
           projection.line_meta_list[#projection.line_list] = { ancestor_ids = vim.deepcopy(source_row.ancestor_ids or {}) }
@@ -653,6 +674,12 @@ local function build_projection(state, width)
       end
     end
   end
+  end
+  for id in pairs(state.preview) do
+    if not used_preview[id] then
+      state.preview[id] = nil
+      markdown_preview.invalidate(id)
+    end
   end
   return projection
 end
@@ -704,9 +731,9 @@ local function apply_marks(state, projection)
       source_line = record.source_line,
       source_index = record.source_index,
       annotation_anchor = projection.line_meta_list[record.row + 1].annotation_anchor,
-      mark = vim.api.nvim_buf_set_extmark(state.buf, namespace, record.row, 0, {
+      mark = assert(vim.api.nvim_buf_set_extmark(state.buf, namespace, record.row, 0, {
         right_gravity = false,
-      }),
+      })),
     }
   end
   for _, highlight in ipairs(projection.source_highlight_list) do
@@ -724,19 +751,11 @@ local function apply_marks(state, projection)
     end
   end
   for _, highlight in ipairs(projection.compact_highlight_list) do
-    local options = {
+    vim.api.nvim_buf_set_extmark(state.buf, namespace, highlight.row, highlight.start_col, {
       end_col = highlight.end_col,
       hl_group = highlight.hl,
-    }
-    if highlight.border_column then
-      -- Concealed Markdown delimiters change the display width of the body.
-      options.conceal = ""
-      options.virt_text_win_col = highlight.border_column
-      options.virt_text = {
-        { projection.line_list[highlight.row + 1]:sub(highlight.start_col + 1, highlight.end_col), highlight.hl },
-      }
-    end
-    vim.api.nvim_buf_set_extmark(state.buf, namespace, highlight.row, highlight.start_col, options)
+      priority = vim.hl.priorities.syntax - 1,
+    })
   end
   for _, range in ipairs(projection.range_list) do
     local border = projection.line_meta_list[range.last_row + 1].comment_footer
@@ -852,7 +871,7 @@ local function render(state, target, mark_phase)
   if state.before_render then state.before_render(state.buf, win) end
   vim.api.nvim_buf_clear_namespace(state.buf, namespace, 0, -1)
   local width = comment_editor.display_width(win, state.buf)
-  local projection = build_projection(state, width)
+  local projection = build_projection(state, width, win)
   if mark_phase then mark_phase("comment_layout_ms") end
   apply_text(state, projection, mark_phase, target and target.preserve_window)
   apply_marks(state, projection)
@@ -991,6 +1010,7 @@ local function install_autocmd(state)
     buffer = state.buf,
     callback = function()
       release_blank_cursor(state)
+      for id in pairs(state.preview) do markdown_preview.invalidate(id) end
       state_by_buf[state.buf] = nil
       pcall(vim.api.nvim_del_augroup_by_id, group)
     end,
@@ -1008,6 +1028,7 @@ function M.attach(buf, win, source_lines, annotation_list, opts, mark_phase)
   opts = opts or {}
   local previous = state_by_buf[buf]
   if previous then
+    for id in pairs(previous.preview) do markdown_preview.invalidate(id) end
     release_blank_cursor(previous)
     pcall(vim.api.nvim_del_augroup_by_id, previous.group)
     if previous.guard then editable.detach(previous.guard) end
@@ -1036,6 +1057,7 @@ function M.attach(buf, win, source_lines, annotation_list, opts, mark_phase)
     before_render = opts.before_render,
     after_render = opts.after_render,
     markdown = opts.markdown == true,
+    preview = {},
     popup_input = opts.popup_input == true,
     folded_thread = opts.folded_thread or {},
     guard_source = opts.guard_source == true,
@@ -1406,7 +1428,7 @@ function M.link_at_cursor(window)
   local row, column = position[1] - 1, position[2]
   for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(buffer, namespace, { row, 0 }, { row, column }, { details = true })) do
     local options = mark[4]
-    if options.url and column < options.end_col then return options.url end
+    if options and options.url and options.end_col and column < options.end_col then return options.url end
   end
 end
 
@@ -1490,6 +1512,7 @@ end
 function M.detach(buf, restore_source)
   local state = state_by_buf[buf]
   if not state then return end
+  for id in pairs(state.preview) do markdown_preview.invalidate(id) end
   sync_focused_body(state)
   release_blank_cursor(state)
   if state.guard then editable.detach(state.guard) end

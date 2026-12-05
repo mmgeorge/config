@@ -3,7 +3,6 @@ local status_render = require("forge.status_render")
 local projection = require("forge.node_projection")
 local comments = require("forge.draft_comments")
 local highlight = require("forge.shared.comment_highlights")
-local markdown = require("forge.render.harness.markdown")
 local buffer_view = require("forge.buffer_view")
 local comment_model = require("forge.shared.comment_model")
 local prompt_answer = require("forge.views.harness.prompt_answer")
@@ -215,6 +214,7 @@ function M.attach(replica)
     local reply = { heading = "Diff answer" }
     if update.text or update.failure then
       reply.body_lines = vim.split(update.text or ("No answer · " .. update.failure), "\n", { plain = true })
+      reply.literal = update.text == nil
     else
       reply.status = comment_model.status(card.harness, update.model)
       if update.label then
@@ -243,8 +243,6 @@ function M.attach(replica)
     end
     local function paint(_, _, projected)
       highlight.source(buf, namespace, source, projected)
-      local ranges = highlight.ranges(projected)
-      for _, win in ipairs(vim.fn.win_findbuf(buf)) do markdown.render(buf, win, ranges) end
       replica.changedtick = vim.api.nvim_buf_get_changedtick(buf)
       replica.applying = outer_commit
       if retained then buffer_view.restore(replica, retained) end
@@ -417,7 +415,6 @@ function M.attach(replica)
     for _, card in pairs(cards) do if card.close then card.close() end end
     if state then
       comments.detach(buf, false)
-      markdown.clear(buf)
     end
   end
   return owner

@@ -26,6 +26,19 @@ The client sends `protocol_version` during initialization, and the host requires
 
 `HarnessMethod` enumerates every accepted Harness wire name. The router decodes the method before resolving a session, so an unknown name fails without touching Harness state.
 
+Wire version 60 adds the host-scoped `markdown.preview` request. The editor
+sends authored Markdown, a display width profile, and the preview generation.
+The host echoes the generation with the rendered block, link destinations, and
+source mappings. The editor checks the preview's owner and generation before
+publishing either a progress result or the final response.
+
+The host handshake accepts an optional `math_converter` argv with an absolute
+executable path. The host sends formulas on stdin and reuses each settled result
+for the life of the process. For a preview that awaits conversion, a
+`markdown.preview.progress` frame can carry readable formula source while the
+host prepares the final response. Converter failures preserve readable source
+and the host logs the failure.
+
 Wire version 58 carries linked excerpt context as ordinary block rows with
 source targets and syntax captures. It retires version 57's virtual-line field.
 

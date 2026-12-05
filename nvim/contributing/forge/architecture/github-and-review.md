@@ -40,6 +40,12 @@ A process can die between a page commit and snapshot publication. Every preload 
 
 The issue buffer `forge://issue/` uses `acwrite`, so `:write` produces an explicit field capture. Typing sends no request, and closing a dirty buffer hides it, so reopening restores unsaved text.
 
+The issue document applies the host's Markdown spans to the authored description and displays rendered comment blocks. The issue picker asks the host to render the selected item's description and comment excerpts at the preview window's width. A newer item, detail result, or width supersedes the matching preview request. The picker uses its cached GitHub record as the preview input and renders without a Markdown filetype.
+
+The native issue editor uses the host's fence language and source byte ranges to update language buffers for the editable description. Completion edits and diagnostics map back to the description using those ranges. A change to the source invalidates the previous mapping before the new ranges arrive. Saving still captures the authored description and its edit sequence.
+
+The issue's `p` command opens a selectable description preview beside the editable issue. The preview uses the latest local description and its own window width. It refreshes when the local source or layout changes, including when text has yet to be saved.
+
 The issue layout owner stages one open, close, or resize while it prepares a reflow at the oldest live view's width. It checks that the source still matches before publishing the reflow and adopting the view change. Notification layout groups borrowed records by Saved, Done, and Unread precedence. Its rendered rows own their display text and keep the captured notification identity for actions.
 
 `github.metadata` merges contributors and collaborators into a case-insensitive map of unique logins. One failed source still yields metadata with its diagnostic, and failure of both keeps the previous file. A metadata job honors a ten-minute freshness window and atomically replaces `metadata.json`. Invalid cached JSON reports a failure instead of an empty result. Lua reads this file and never writes it.

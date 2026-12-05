@@ -201,6 +201,19 @@ local function project(owner)
       for _, name in ipairs({ "target", "decoration", "visible_decoration", "source_highlight", "conceal", "source_overlay", "editable_region" }) do
         metadata[name] = clipped(entry.metadata[name], spans)
       end
+      if entry.metadata.markdown_segment then
+        metadata.markdown_segment = {}
+        for _, segment in ipairs(entry.metadata.markdown_segment) do
+          local first, last = segment.display.start, segment.display["end"]
+          local row = mapped_row(spans, first.row)
+          if row then
+            metadata.markdown_segment[#metadata.markdown_segment + 1] = vim.tbl_extend("force", segment, {
+              display = { start = { row = row, column = first.column },
+                ["end"] = { row = row, column = last.column } },
+            })
+          end
+        end
+      end
       metadata.gutter, metadata.fold = {}, item.fold
       for _, gutter in ipairs(entry.metadata.gutter or {}) do
         local target = mapped_row(spans, gutter.position.row)

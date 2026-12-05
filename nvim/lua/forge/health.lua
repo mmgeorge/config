@@ -3,16 +3,11 @@ local M = {}
 
 function M.check()
   vim.health.start("Markdown math (optional)")
-  if not require("forge.integrations.markdown_math").available() then
-    vim.health.info("markdown_math is not on 'runtimepath'; Harness renders math unconverted.")
-    return
-  end
-  vim.health.ok("markdown_math converts Harness math.")
-  local converter = require("markdown_math.dependency").executable_path()
-  if vim.fn.executable(converter) == 1 then
-    vim.health.ok("Math converter: " .. converter)
+  local command = require("forge.integrations.markdown_math").host_command()
+  if command then
+    vim.health.ok("Forge can convert generated Markdown math using " .. command[2])
   else
-    vim.health.warn("Math converter is not installed: " .. converter, "Rebuild render-markdown.nvim to install libtexprintf.")
+    vim.health.info("Forge displays formula source until Node and the Markdown math converter are available.")
   end
 end
 

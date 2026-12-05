@@ -1,7 +1,6 @@
 return {
   {
     'MeanderingProgrammer/render-markdown.nvim',
-    -- Forge's wrapped-table layout depends on render-markdown internals at this revision.
     commit = 'a67f826164c38c836fc6060f32b275c4c43317a7',
     build = function()
       local dependency = require('markdown_math.dependency')
@@ -23,8 +22,7 @@ return {
     opts = function()
       return {
         ignore = function(buffer)
-          return not require('forge.native_syntax').global_parser_allowed(buffer)
-            and vim.b[buffer].forge_source_markdown ~= true
+          return not require('markdown_code').is_file_backed_markdown(buffer)
         end,
         render_modes = { 'n', 'c', 't', 'i' },
         bullet = {
@@ -63,7 +61,7 @@ return {
     dependencies = {
       'nvim-treesitter/nvim-treesitter',
     },
-    ft = { 'markdown', 'ForgeGithubIssue' },
+    ft = 'markdown',
     opts = {
       verbose = {
         no_code_found = false,
@@ -75,22 +73,11 @@ return {
       local group = vim.api.nvim_create_augroup('MarkdownCodeOtter', { clear = true })
       vim.api.nvim_create_autocmd('FileType', {
         group = group,
-        pattern = { 'markdown', 'ForgeGithubIssue' },
-        callback = function(args)
-          markdown_code.activate(args.buf, {
-            filetype = vim.bo[args.buf].filetype,
-            register_as_markdown = vim.bo[args.buf].filetype ~= 'markdown',
-          })
-        end,
+        pattern = 'markdown',
+        callback = function(args) markdown_code.activate(args.buf) end,
       })
       local buf = vim.api.nvim_get_current_buf()
-      local filetype = vim.bo[buf].filetype
-      if filetype == 'markdown' or filetype == 'ForgeGithubIssue' then
-        markdown_code.activate(buf, {
-          filetype = filetype,
-          register_as_markdown = filetype ~= 'markdown',
-        })
-      end
+      markdown_code.activate(buf)
     end,
   },
 }

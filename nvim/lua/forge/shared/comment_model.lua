@@ -10,6 +10,10 @@ local model_status = require("forge.render.harness.model_status")
 local notifications = require("forge.infra.notifications")
 local picker = require("forge.views.picker")
 
+---@class ForgeCommentStatusSegment
+---@field text string
+---@field group string|string[]
+
 ---@class ForgeCommentModelOptions
 ---@field buffer integer
 ---@field window integer
@@ -25,8 +29,8 @@ local picker = require("forge.views.picker")
 
 ---@param title string
 ---@param width integer
----@param status? { text: string, group: string }[]
----@return {[1]: string, [2]: string}[]
+---@param status? ForgeCommentStatusSegment[]
+---@return {[1]: string, [2]: string|string[]}[]
 local function border_title(title, width, status)
   local title_width = math.max(1, width - 3)
   if vim.fn.strdisplaywidth(title) > title_width then
@@ -73,7 +77,7 @@ end
 ---@field model_label? string
 ---@field service_tier? string
 ---@field activity? ForgeCommentAnswerActivity
----@field reasoning_summary? string
+---@field thought? ForgeMarkdownPreviewBlock
 
 ---@param activity ForgeCommentAnswerActivity
 ---@return integer
@@ -107,23 +111,46 @@ function M.track_clock(redraw)
   end
 end
 
----@param summary string
----@return string
-local function thought_text(summary)
-  local text = vim.trim((summary:gsub("%s+", " ")))
-  for _, marker in ipairs({ "**", "__", "*", "_" }) do
-    local width = #marker
-    if #text > width * 2 and text:sub(1, width) == marker and text:sub(-width) == marker then
-      return vim.trim(text:sub(width + 1, -width - 1))
+---@param block ForgeMarkdownPreviewBlock
+---@return ForgeCommentStatusSegment[]
+local function thought_segments(block)
+  local text = block.text[1] or ""
+  local spans, boundary = {}, { 0, #text }
+  for index, decoration in ipairs(block.metadata.decoration or {}) do
+    local first, last = decoration.range.start, decoration.range["end"]
+    if first.row == 0 and first.column < #text then
+      local finish = last.row == 0 and math.min(last.column, #text) or #text
+      spans[#spans + 1] = { first = first.column, finish = finish, decoration = decoration, order = index }
+      boundary[#boundary + 1] = first.column
+      boundary[#boundary + 1] = finish
     end
   end
-  return text
+  table.sort(boundary)
+  table.sort(spans, function(a, b)
+    if a.decoration.priority ~= b.decoration.priority then return a.decoration.priority < b.decoration.priority end
+    return a.order < b.order
+  end)
+  local segments = {}
+  for index = 2, #boundary do
+    local first, finish = boundary[index - 1], boundary[index]
+    if first < finish then
+      local groups = {}
+      for _, span in ipairs(spans) do
+        if span.first <= first and finish <= span.finish then
+          groups[#groups + 1] = span.decoration.capture
+        end
+      end
+      local group = #groups > 1 and groups or groups[1] or "ForgeHarnessCommentary"
+      segments[#segments + 1] = { text = text:sub(first + 1, finish), group = group }
+    end
+  end
+  return segments
 end
 
 ---Render the model and live activity in a question card or composer.
 ---@param state ForgeHarnessPresentationState?
 ---@param progress ForgeCommentAnswerProgress?
----@return {text: string, group: string}[]
+---@return ForgeCommentStatusSegment[]
 function M.status(state, progress)
   local active = state and state.session
   local models = active and state.model_provider == active.provider and state.model_list or nil
@@ -150,8 +177,12 @@ function M.status(state, progress)
       append(("%d/%d tools"):format(activity.successful_tools, activity.total_tools), "ForgeStatusLabel")
     end
   end
-  if type(progress.reasoning_summary) == "string" then
-    append(thought_text(progress.reasoning_summary), "ForgeHarnessCommentary")
+  if type(progress.thought) == "table" then
+    local thought = thought_segments(progress.thought)
+    if #thought > 0 then
+      status[#status + 1] = keymaps.winbar_separator
+      vim.list_extend(status, thought)
+    end
   end
   return status
 end

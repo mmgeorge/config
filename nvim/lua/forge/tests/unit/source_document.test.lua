@@ -105,11 +105,11 @@ T["stale"] = function()
       callback({})
     end
   end)
-  local function deliver()
+  local function deliver(lines)
     local request = table.remove(pending, 1)
     request.callback({ title = request.params.revision, object = request.params.revision, revision = request.params.revision,
       more = false, state = { state = "ready" }, snapshot = { document = request.params.document, revision = 1,
-        block = { { id = "source", text = { "captured source" }, metadata = { target = {}, decoration = {}, editable_region = {} } } } } })
+        block = { { id = "source", text = lines or { "captured source" }, metadata = { target = {}, decoration = {}, editable_region = {} } } } } })
     return request.params.document
   end
   local origin = vim.api.nvim_get_current_buf()
@@ -185,18 +185,23 @@ T["stale"] = function()
   vim.api.nvim_win_set_buf(0, unrelated)
   assert(vim.api.nvim_buf_is_loaded(typed.replica.buffer) and typed.active, "hiding revision closed its source document")
   source.close(typed)
-  local highlighter = vim.treesitter.highlighter
-  local attached_buffer
-  vim.api.nvim_create_autocmd("FileType", { group = filetype_group, pattern = "markdown", callback = function(event)
-    attached_buffer = event.buf
-    highlighter.active[event.buf] = { destroy = function() highlighter.active[event.buf] = nil end }
+  local markdown_filetype = false
+  vim.api.nvim_create_autocmd("FileType", { group = filetype_group, pattern = "markdown", callback = function()
+    markdown_filetype = true
   end })
-  local markdown = source.open({ workspace = root, revision = "return-markdown", path = "sample.md" })
-  deliver()
+  local markdown = source.open({ workspace = root, revision = "return-markdown", path = "sample.md", line = 2 })
+  local authored = { "# Heading", "**bold** [label](https://example.com)" }
+  deliver(authored)
   wait_until(function() return vim.api.nvim_get_current_buf() == markdown.replica.buffer end, "markdown revision did not become current")
-  assert(attached_buffer == markdown.replica.buffer, "upstream markdown filetype attachment did not run")
-  assert(highlighter.active[markdown.replica.buffer] == nil, "native source retained an upstream filetype highlighter")
-  assert(vim.bo[markdown.replica.buffer].filetype == "markdown", "native source lost markdown filetype")
+  MiniTest.expect.equality(markdown_filetype, false)
+  MiniTest.expect.equality(vim.treesitter.highlighter.active[markdown.replica.buffer], nil)
+  MiniTest.expect.equality(vim.bo[markdown.replica.buffer].filetype, "")
+  MiniTest.expect.equality(vim.api.nvim_win_get_cursor(0), { 2, 0 })
+  MiniTest.expect.equality(buffer_support.lines(markdown.replica.buffer), authored)
+  local previous = vim.fn.getreginfo("z")
+  MiniTest.finally(function() pcall(vim.fn.setreg, "z", previous) end)
+  vim.cmd.normal({ '"zyy', bang = true })
+  MiniTest.expect.equality(vim.fn.getreg("z"), authored[2] .. "\n")
   source.close(markdown)
 end
 

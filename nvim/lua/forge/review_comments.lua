@@ -332,7 +332,7 @@ function M.attach(state, delivery, recovery)
   for _, row in ipairs(source) do lines[#lines + 1] = row.text end
   local_state = comments.attach(replica.buffer, state.window, lines, annotation, {
     baseline = baseline,
-    heading = "Comment", source_provider = function() return source end,
+    heading = "Comment", source_provider = function() return source end, markdown = true,
     source_label = function(annotation)
       if annotation.walkthrough_label then return annotation.walkthrough_label end
       local anchor = state.comment_by_region[annotation.id].anchor

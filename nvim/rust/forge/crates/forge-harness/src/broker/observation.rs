@@ -422,7 +422,9 @@ impl BrokerObserver {
     pub(super) fn agent_snapshot(&self, broker: &HarnessBroker) -> Result<AgentSnapshot> {
         let revision = self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
         let run = broker.agent_registry.list();
-        let exchanges = broker.store.list_session_agent_exchange_metadata(&broker.session.id, &run)?;
+        let exchanges = broker
+            .store
+            .list_session_agent_exchange_metadata(&broker.session.id, &run)?;
         Ok(AgentSnapshot {
             revision,
             runtime_epoch: self.runtime_epoch.clone(),
@@ -570,13 +572,14 @@ impl BrokerObserver {
                     })
             });
         if opening.is_some() && active_elicitation.is_none() {
-            active_elicitation = store.latest_exchange_elicitation(&source_session.id)?
-                .map(|(exchange_id, elicitation)| ActiveElicitation {
+            active_elicitation = store.latest_exchange_elicitation(&source_session.id)?.map(
+                |(exchange_id, elicitation)| ActiveElicitation {
                     owner: ElicitationOwner::Interaction,
                     plan_id: active_plan.as_ref().map(|plan| plan.id.clone()),
                     exchange_id: Some(exchange_id),
                     elicitation,
-                });
+                },
+            );
         }
         let plan_list = store.list_plan(&source_session.id)?;
         let goal_execution = match task.map(|task| &task.workflow) {
@@ -593,17 +596,18 @@ impl BrokerObserver {
         };
         // Queued exchanges can be newer than the exchange that owns execution. Match the
         // live-update path so a full refresh cannot briefly replace Working with Idle.
-        let status_exchange = opening.or_else(|| interaction
-            .iter()
-            .rev()
-            .find(|exchange| exchange.state() == crate::exchange::ExchangeState::Running)
-            .or_else(|| {
-                interaction
-                    .iter()
-                    .rev()
-                    .find(|exchange| exchange.state() == crate::exchange::ExchangeState::Finalizing)
-            })
-            .or_else(|| interaction.last()));
+        let status_exchange = opening.or_else(|| {
+            interaction
+                .iter()
+                .rev()
+                .find(|exchange| exchange.state() == crate::exchange::ExchangeState::Running)
+                .or_else(|| {
+                    interaction.iter().rev().find(|exchange| {
+                        exchange.state() == crate::exchange::ExchangeState::Finalizing
+                    })
+                })
+                .or_else(|| interaction.last())
+        });
         let mut status = crate::session::state_machine::SessionPhase::resolve(
             active_plan.as_ref(),
             active_wait.as_ref(),
@@ -630,16 +634,16 @@ impl BrokerObserver {
             store.latest_session_compaction_start(&source_session.id)?
         } else {
             session_event_list
-            .iter()
-            .rev()
-            .find_map(|event| match &event.detail {
-                SessionEventKind::Compaction { compaction }
-                    if compaction.state == crate::provider::CompactionState::Running =>
-                {
-                    Some(compaction.started_at_ms.unwrap_or(event.created_at_ms))
-                }
-                _ => None,
-            })
+                .iter()
+                .rev()
+                .find_map(|event| match &event.detail {
+                    SessionEventKind::Compaction { compaction }
+                        if compaction.state == crate::provider::CompactionState::Running =>
+                    {
+                        Some(compaction.started_at_ms.unwrap_or(event.created_at_ms))
+                    }
+                    _ => None,
+                })
         };
         if let Some(started_at_ms) = compaction_started_at {
             status = crate::session::state_machine::SessionPhase::Compacting {
@@ -708,7 +712,9 @@ impl BrokerObserver {
         let pending_approval = self.permission_coordinator.pending_presentations()?;
         let mut approval = Vec::new();
         for candidate in pending_approval {
-            let Some(id) = candidate.exchange_id.as_deref() else { continue };
+            let Some(id) = candidate.exchange_id.as_deref() else {
+                continue;
+            };
             if exchange_id.contains(id)
                 || (opening.is_some() && store.is_root_exchange(&source_session.id, id)?)
             {
@@ -998,12 +1004,18 @@ impl BrokerObserver {
                 .find_map(|turn| turn.errors().last())
                 .map(ToString::to_string)
         });
+        let thought = super::review_question::answer_thought(
+            &exchange.id,
+            self.status_thoughts
+                .load(Ordering::Relaxed)
+                .then(|| exchange.latest_reasoning_summary())
+                .flatten(),
+        )?;
         Ok(json!({
             "exchange_id": exchange.id, "state": state,
             "model": model, "model_label": session.model_label.filter(|_| model == session.model),
             "effort": session.effort, "service_tier": session.service_tier,
-            "reasoning_summary": self.status_thoughts.load(Ordering::Relaxed)
-                .then(|| exchange.latest_reasoning_summary()).flatten(),
+            "thought": thought,
             "activity": super::review_question::CommentAnswerActivity::from_exchange(&exchange),
             "answer": answer, "failure": failure,
         }))

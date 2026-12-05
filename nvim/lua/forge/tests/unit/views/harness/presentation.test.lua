@@ -238,8 +238,6 @@ end
 
 T["presentation"] = function()
   local client = require("forge.client")
-  local markdown = require("forge.render.harness.markdown")
-  local original_markdown_render = markdown.render
   local original_defer = vim.defer_fn
   client.host_is_accepting = function() return true end
   local requests = {}
@@ -597,50 +595,26 @@ T["presentation"] = function()
   transcript = buffer.scratch()
   composer = buffer.scratch()
   vim.api.nvim_win_set_buf(window, transcript)
-  local markdown_publication = {}
-  markdown.render = function(rendered_buffer, rendered_window, ranges)
-    markdown_publication[#markdown_publication + 1] = {
-      buffer = rendered_buffer, window = rendered_window, ranges = vim.deepcopy(ranges),
-    }
-  end
   owner = require("forge.views.harness.presentation").open({ session_id = "test-session",
     transcript_buffer = transcript, composer_buffer = composer, transcript_window = window,
     is_alive = function() return true end, notice = function(message) error(message) end,
   }, function(value, error_message) assert(value and not error_message) end)
-  local markdown_opening = requests[#requests]
-  local markdown_history = snapshot(markdown_opening.params.document, "**retained response**")
-  markdown_history.block[1].metadata.markdown = true
-  markdown_history.block[2] = { id = "tail", text = { "" },
+  local retained_opening = requests[#requests]
+  local history = snapshot(retained_opening.params.document, "retained response")
+  history.block[2] = { id = "tail", text = { "" },
     metadata = { target = {}, decoration = {}, editable_region = {} } }
-  markdown_opening.callback({ transcript = markdown_history })
-  local rendered_ranges = vim.deepcopy(owner.markdown_ranges)
-  local render_count = #markdown_publication
-  assert(render_count > 0 and rendered_ranges[1].id == "body", "initial response Markdown was not published")
+  retained_opening.callback({ transcript = history })
   refresh().callback({ patch = { {
     document = owner.document, base = 0, next = 1, base_rows = 2, next_rows = 4,
     base_blocks = 2, next_blocks = 2,
     text_edit = { { start_row = 1, removed_rows = 1, text = { "", "new prompt", "Working" } } },
     block_edit = {}, removed_block = {},
-    metadata_edit = { { block = "tail", row_count = 3, metadata = markdown_history.block[2].metadata } },
+    metadata_edit = { { block = "tail", row_count = 3, metadata = history.block[2].metadata } },
   } } })
   wait_until(function() return owner.transcript.revision == 1 end, "prompt insertion did not publish")
-  assert(vim.deep_equal(owner.markdown_ranges, rendered_ranges),
-    "appending a prompt changed the retained response's Markdown ownership: "
-      .. vim.inspect({ before = rendered_ranges, after = owner.markdown_ranges }))
-  assert(#markdown_publication > render_count,
-    "appending non-Markdown text did not restore retained response parser boundaries")
-  render_count = #markdown_publication
-  refresh().callback({ patch = {}, status = { document = owner.document .. ":status", revision = 0, block = {} } })
-  assert(#markdown_publication == render_count, "unchanged publication rerendered Markdown")
-  refresh().callback({ patch = { {
-    document = owner.document, base = 1, next = 2, base_rows = 4, next_rows = 4,
-    base_blocks = 2, next_blocks = 2, text_edit = {}, block_edit = {}, removed_block = {},
-    metadata_edit = { { block = "tail", row_count = 3, metadata = markdown_history.block[2].metadata } },
-  } } })
-  wait_until(function() return owner.transcript.revision == 2 end, "metadata-only publication did not settle")
-  assert(#markdown_publication == render_count, "non-Markdown metadata-only publication rerendered Markdown")
+  MiniTest.expect.equality(vim.api.nvim_buf_get_lines(transcript, 0, -1, false),
+    { "retained response", "", "new prompt", "Working" })
   assert(owner.close())
-  markdown.render = original_markdown_render
 
   transcript = buffer.scratch()
   composer = buffer.scratch()
@@ -1471,27 +1445,6 @@ T["transcript_follow"] = function()
   expect_position(window, { 12, 4 }, "a popup opened from transcript history pulled the reader to the tail")
   vim.api.nvim_win_close(popup, true)
   vim.api.nvim_set_current_win(composer_window)
-
-  local markdown = require("forge.render.harness.markdown")
-  local rendered
-  local after_render = dofile("nvim/lua/forge/tests/support/stub.lua")(markdown, "after_render",
-    function(_, done) rendered = done end)
-  MiniTest.finally(function() markdown.after_render = after_render end)
-  refresh()
-  vim.api.nvim_set_current_win(window)
-  vim.api.nvim_win_set_cursor(window, { 12, 4 })
-  rendered(true)
-  expect_position(window, { 12, 4 }, "Markdown completion ignored publication-time reading focus")
-  vim.api.nvim_set_current_win(composer_window)
-  refresh()
-  local obsolete_render = rendered
-  refresh()
-  obsolete_render(true)
-  expect_position(window, { 12, 4 }, "obsolete Markdown completion navigated a newer transcript")
-  rendered(true)
-  expect_revealed("current Markdown completion did not follow live progress")
-  markdown.after_render = after_render
-
   begin_response("short", { "First response line", "Last response line" })
   expect_position(window, { 12, 4 }, "streaming response moved history")
   finish_response()
@@ -1844,103 +1797,6 @@ T["status_label_does_not_wait_for_the_transcript_update"] = function()
   assert(owner.status_view.label_timer ~= nil, "the label refresh waited for the transcript update")
   wait_until(function() return owner.transcript.revision == 50 end, "the transcript update stalled", { timeout_ms = 3000 })
   eq(transcript_revision_at_label, 0)
-end
-
-T["markdown_pass_skips_unchanged_messages"] = function()
-  local client = require("forge.client")
-  local requests = {}
-  client.host_is_accepting = function() return true end
-  client.request = function(request_specification, callback)
-    local params = request_specification.params or {}
-    callback = dofile("nvim/lua/forge/tests/support/presentation_status.lua")(params, callback)
-    requests[#requests + 1] = { params = params, callback = callback }
-  end
-  -- The fake reports one visible message whose identity, version and rows never change, so only
-  -- `current` decides whether a buffer change elsewhere needs another pass.
-  local passes, regions_current = 0, true
-  package.loaded["forge.render.harness.markdown"] = {
-    viewport = function() return { { id = "message", version = 1, first0 = 0, after0 = 1 } } end,
-    render = function() passes = passes + 1 end,
-    current = function() return regions_current end,
-    after_render = function(_, done) done(true) end,
-    follow_view = function() end,
-    clear = function() end,
-  }
-  MiniTest.finally(function() package.loaded["forge.render.harness.markdown"] = nil end)
-  local transcript, composer = buffer.scratch(), buffer.scratch()
-  local window = vim.api.nvim_get_current_win()
-  vim.api.nvim_win_set_buf(window, transcript)
-  local owner = require("forge.views.harness.presentation").open({ session_id = "markdown-pass",
-    transcript_buffer = transcript, composer_buffer = composer, transcript_window = window,
-    is_alive = function() return true end, notice = function() end,
-  }, function(value, failure) assert(value and not failure, failure) end)
-  requests[#requests].callback({ transcript = { document = owner.document, revision = 0,
-    block = { { id = "body", text = { "initial" },
-      metadata = { target = {}, decoration = {}, editable_region = {} } } } } })
-  local function patch_once()
-    local count, base = #requests, owner.transcript.revision
-    owner.sync()
-    wait_until(function()
-      return #requests > count and requests[#requests].params.operation == "sync"
-    end, "sync did not dispatch")
-    requests[#requests].callback({ patch = { { document = owner.document, base = base, next = base + 1,
-      base_rows = 1, next_rows = 1, base_blocks = 1, next_blocks = 1,
-      text_edit = { { start_row = 0, removed_rows = 1, text = { "update " .. (base + 1) } } },
-      block_edit = {}, removed_block = {}, metadata_edit = {} } } })
-    wait_until(function() return owner.transcript.revision == base + 1 and not owner.syncing end,
-      "patch did not apply")
-  end
-  patch_once()
-  local settled = passes
-  assert(settled >= 1, "the first publication did not render Markdown")
-  patch_once()
-  MiniTest.expect.equality(passes, settled)
-  -- Rows inserted at a message's end stretch the parser's region, which requires a pass.
-  regions_current = false
-  patch_once()
-  MiniTest.expect.equality(passes, settled + 1)
-  owner.close()
-end
-
-T["markdown_pass_reapplies_scroll_boundary_after_render"] = function()
-  local client = require("forge.client")
-  local requests = {}
-  client.host_is_accepting = function() return true end
-  client.request = function(request_specification, callback)
-    local params = request_specification.params or {}
-    callback = dofile("nvim/lua/forge/tests/support/presentation_status.lua")(params, callback)
-    requests[#requests + 1] = { params = params, callback = callback }
-  end
-  -- The fake holds each render open until the test settles it, as an asynchronous parse would.
-  local settle_list = {}
-  package.loaded["forge.render.harness.markdown"] = {
-    viewport = function() return { { id = "message", version = 1, first0 = 0, after0 = 1 } } end,
-    render = function() end,
-    current = function() return true end,
-    after_render = function(_, done) settle_list[#settle_list + 1] = done end,
-    follow_view = function() end,
-    clear = function() end,
-  }
-  MiniTest.finally(function() package.loaded["forge.render.harness.markdown"] = nil end)
-  local layout = require("forge.views.harness.layout")
-  local clamped = {}
-  layout.clamp_scroll = function(_, window) clamped[#clamped + 1] = window end
-  local transcript, composer = buffer.scratch(), buffer.scratch()
-  local window = vim.api.nvim_get_current_win()
-  vim.api.nvim_win_set_buf(window, transcript)
-  local owner = require("forge.views.harness.presentation").open({ session_id = "markdown-boundary",
-    transcript_buffer = transcript, composer_buffer = composer, transcript_window = window,
-    is_alive = function() return true end, notice = function() end,
-  }, function(value, failure) assert(value and not failure, failure) end)
-  requests[#requests].callback({ transcript = { document = owner.document, revision = 0,
-    block = { { id = "body", text = { "initial" },
-      metadata = { target = {}, decoration = {}, editable_region = {} } } } } })
-  wait_until(function() return #settle_list > 0 end, "the first publication did not render Markdown")
-  -- Row heights are those of the previous render until this one settles.
-  MiniTest.expect.equality(clamped, {})
-  for _, settle in ipairs(settle_list) do settle(true) end
-  MiniTest.expect.equality(clamped, { window })
-  owner.close()
 end
 
 -- A presentation's documents live in the host session owner that opened them. Reopening a session

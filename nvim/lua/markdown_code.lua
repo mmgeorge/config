@@ -1,14 +1,8 @@
 local M = {}
 
-local markdown_filetypes = {
-  ForgeGithubIssue = true,
-  markdown = true,
-}
-
 local attempted_changetick = {}
 local synced_changetick = {}
 local language_signature_by_buf = {}
-local temp_name_by_buf = {}
 local warned = {}
 
 ---@param key string
@@ -21,42 +15,12 @@ local function notify_once(key, message, level, title)
   vim.notify(message, level, { title = title or "Markdown" })
 end
 
----@param filetype string?
-local function register_markdown_filetype(filetype)
-  filetype = tostring(filetype or "")
-  if filetype == "" or filetype == "markdown" then return end
-  pcall(vim.treesitter.language.register, "markdown", filetype)
-end
-
----@param buf integer
----@return string
-local function temp_markdown_name(buf)
-  if temp_name_by_buf[buf] then return temp_name_by_buf[buf] end
-  local root = vim.fs.joinpath(vim.fn.stdpath("cache"), "markdown-code")
-  vim.fn.mkdir(root, "p")
-  local name = vim.fs.joinpath(root, tostring(vim.uv.os_getpid()) .. "-" .. tostring(buf) .. ".md")
-  temp_name_by_buf[buf] = name
-  return name
-end
-
 ---@param buf integer
 ---@return boolean
-local function needs_temp_name(buf)
+function M.is_file_backed_markdown(buf)
+  if vim.bo[buf].buftype ~= "" or not require("forge.native_syntax").global_parser_allowed(buf) then return false end
   local name = vim.api.nvim_buf_get_name(buf)
-  if name == "" then return true end
-  if name:find("://", 1, true) then return true end
-  return false
-end
-
----@param buf integer
----@param callback fun()
-local function with_otter_safe_name(buf, callback)
-  local original_name = vim.api.nvim_buf_get_name(buf)
-  local changed = false
-  if needs_temp_name(buf) then changed = pcall(vim.api.nvim_buf_set_name, buf, temp_markdown_name(buf)) end
-  local ok, err = pcall(callback)
-  if changed and vim.api.nvim_buf_is_valid(buf) then pcall(vim.api.nvim_buf_set_name, buf, original_name) end
-  if not ok then error(err, 0) end
+  return not name:find("://", 1, true) and name:match("%.[mM][dD]$") ~= nil
 end
 
 ---@param buf integer
@@ -68,7 +32,7 @@ end
 
 ---@param language string
 ---@return string
-local function normalize_fence_language(language)
+function M.language(language)
   language = tostring(language or ""):lower():gsub("[^%w_+-].*$", "")
   local aliases = {
     js = "javascript",
@@ -91,7 +55,7 @@ local function fenced_language_signature(buf)
   local seen = {}
   for _, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
     local language = line:match("^%s*```%s*([^%s`{]+)")
-    language = normalize_fence_language(language)
+    language = M.language(language)
     if language ~= "" and not seen[language] then
       seen[language] = true
       languages[#languages + 1] = language
@@ -129,16 +93,12 @@ local function sync_otter(buf, otter)
 end
 
 ---@param buf integer
----@param opts? { filetype?: string, register_as_markdown?: boolean, languages?: string[], completion?: boolean, diagnostics?: boolean, tsquery?: string, notify_title?: string }
+---@param opts? { languages?: string[], completion?: boolean, diagnostics?: boolean, tsquery?: string, notify_title?: string }
 ---@return boolean
 function M.activate(buf, opts)
   opts = opts or {}
   if not (buf and vim.api.nvim_buf_is_valid(buf)) then return false end
-  if not require("forge.native_syntax").global_parser_allowed(buf) then return false end
-
-  local filetype = opts.filetype or vim.bo[buf].filetype
-  if not (opts.register_as_markdown or markdown_filetypes[filetype]) then return false end
-  if opts.register_as_markdown or filetype ~= "markdown" then register_markdown_filetype(filetype) end
+  if vim.bo[buf].filetype ~= "markdown" or not M.is_file_backed_markdown(buf) then return false end
 
   local ok, otter = pcall(require, "otter")
   if not ok or type(otter) ~= "table" then return false end
@@ -163,9 +123,7 @@ function M.activate(buf, opts)
   local activated = false
   local activate_ok, err = pcall(function()
     vim.api.nvim_buf_call(buf, function()
-      with_otter_safe_name(buf, function()
-        otter.activate(opts.languages, opts.completion ~= false, opts.diagnostics ~= false, opts.tsquery)
-      end)
+      otter.activate(opts.languages, opts.completion ~= false, opts.diagnostics ~= false, opts.tsquery)
     end)
     activated = otter_active(buf)
   end)
@@ -186,14 +144,12 @@ function M.detach(buf)
   attempted_changetick[buf] = nil
   synced_changetick[buf] = nil
   language_signature_by_buf[buf] = nil
-  temp_name_by_buf[buf] = nil
 end
 
 function M._reset_for_test()
   attempted_changetick = {}
   synced_changetick = {}
   language_signature_by_buf = {}
-  temp_name_by_buf = {}
   warned = {}
 end
 

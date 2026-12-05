@@ -1503,6 +1503,11 @@ local function reference_title(state, number)
 end
 
 local function browse_reference(state)
+  local destination = require("forge.draft_comments").link_at_cursor(vim.api.nvim_get_current_win())
+  if destination then
+    require("forge.views.harness.source_actions").open_link(state.directory, destination)
+    return true
+  end
   local repo = state.repository
   if not repo or not repo.owner or not repo.name then return false end
   local cursor = vim.api.nvim_win_get_cursor(0)

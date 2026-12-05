@@ -93,6 +93,7 @@ pub struct BackgroundManager {
     pub(super) repositories: Arc<RepositoryStore>,
     diff: Arc<DiffEngine>,
     syntax: Arc<forge_diff::syntax::SyntaxEngine>,
+    markdown_math: std::sync::OnceLock<Arc<crate::markdown_math::MarkdownMath>>,
     admission: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     tasks: Mutex<JoinSet<()>>,
     trace: Mutex<HashMap<PathBuf, Arc<crate::trace::TraceStore>>>,
@@ -116,6 +117,7 @@ impl BackgroundManager {
             repositories,
             diff,
             syntax,
+            markdown_math: std::sync::OnceLock::new(),
             admission: Mutex::new(HashMap::new()),
             tasks: Mutex::new(JoinSet::new()),
             trace: Mutex::new(HashMap::new()),
@@ -126,6 +128,11 @@ impl BackgroundManager {
             cleanup_pending: std::sync::Mutex::new(Vec::new()),
             presentation: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Install the host converter before background documents are opened.
+    pub(crate) fn set_markdown_math(&self, convert: Arc<crate::markdown_math::MarkdownMath>) {
+        self.markdown_math.get_or_init(|| convert);
     }
 
     /// Admit one persistent exchange and retain cleanup after returning its text.
@@ -1014,7 +1021,13 @@ impl BackgroundManager {
                     .map_err(|_| anyhow::anyhow!("Background presentation lock poisoned"))?
                     .capture_syntax(&document)?;
                 if let Some(job) = job {
-                    let highlighted = job.analyze(&self.syntax, None).await?;
+                    let highlighted = job
+                        .analyze(
+                            &self.syntax,
+                            None,
+                            self.markdown_math.get().map(Arc::as_ref),
+                        )
+                        .await?;
                     presentation
                         .lock()
                         .map_err(|_| anyhow::anyhow!("Background presentation lock poisoned"))?

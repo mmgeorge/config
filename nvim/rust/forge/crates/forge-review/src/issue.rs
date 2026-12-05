@@ -711,6 +711,16 @@ mod tests {
     fn native_issue_fields_preserve_newer_typing_and_capture_only_assignee_delta() {
         let mut document = issue_document();
         let initial = document.snapshot();
+        assert_eq!(
+            initial
+                .block
+                .iter()
+                .find(|block| block.id.0 == "region:body")
+                .unwrap()
+                .text
+                .wire_rows(),
+            vec!["exact\r", "body", ""]
+        );
         let metadata = initial
             .block
             .iter()
@@ -719,6 +729,8 @@ mod tests {
             .clone();
         edit(&mut document, "title", 0, 1, "Captured title");
         edit(&mut document, "assignees", 0, 1, "@keep @added");
+        let authored = "**Captured** [link](https://example.com)\r\n";
+        edit(&mut document, "body", 0, 1, authored);
         let capture = document.begin_save().unwrap().unwrap();
         let ReviewMutation::IssueEdit {
             title,
@@ -730,14 +742,24 @@ mod tests {
             panic!("issue capture")
         };
         assert_eq!(title.as_deref(), Some("Captured title"));
-        assert_eq!(body, None);
+        assert_eq!(body.as_deref(), Some(authored));
         assert_eq!(add_assignees, vec!["added"]);
         assert_eq!(remove_assignees, vec!["remove"]);
         edit(&mut document, "title", 1, 2, "Newer title");
+        let newer = "**Newer** [link](https://example.com/new)\n";
+        edit(&mut document, "body", 1, 2, newer);
+        let preview = forge_buffer::markdown::MarkdownRenderer::render_transcript(
+            BlockId("issue:body:preview".into()),
+            newer,
+            &WidthProfile::default(),
+        )
+        .unwrap();
+        assert_eq!(preview.block.text.row(0), Some("Newer link"));
         document.complete_save(SaveOutcome::Confirmed).unwrap();
         let field = document.fields().unwrap();
         assert!(field[0].dirty);
-        assert!(!field[1].dirty && !field[2].dirty);
+        assert!(!field[1].dirty);
+        assert!(field[2].dirty);
         let snapshot = document.snapshot();
         assert_eq!(
             snapshot
@@ -755,7 +777,7 @@ mod tests {
                 .unwrap()
                 .text
                 .wire_rows(),
-            vec!["exact\r", "body", ""]
+            newer.split('\n').collect::<Vec<_>>()
         );
     }
 }

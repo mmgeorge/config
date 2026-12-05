@@ -884,6 +884,7 @@ local function host_send_initialize(callback)
   end }
   local ok, failure = pcall(client.process.write, client.process, protocol.encode_request(id, "host.initialize", {
     protocol_version = protocol.VERSION,
+    math_converter = require("forge.integrations.markdown_math").host_command(),
     recovery_directory = vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "recovery", "github", "v1"),
     status_ignored_directory = vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "status-ignored"),
     git_config_cache_path = require("forge.git_config_cache").path(),

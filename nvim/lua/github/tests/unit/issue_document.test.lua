@@ -8,6 +8,133 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["description_preview_uses_authored_draft"] = function()
+  local adapter = require("github.issue_document")
+  local requests = dofile("nvim/lua/forge/tests/support/mock_client.lua").record()
+  local source = "**before**"
+  local author_window = vim.api.nvim_get_current_win()
+  local capture
+  adapter._set_runner_for_test(function(_, params, reply)
+    if params.operation == "open" then
+      reply({ snapshot = { document = params.document, revision = 0, block = {
+        { id = "region:body", text = { source }, metadata = { target = {}, decoration = {}, editable_region = {
+          { id = "body", revision = 0, sequence = 0,
+            range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #source } } },
+        } } },
+      } } })
+    elseif params.operation == "save" then
+      capture = params.capture
+    elseif params.operation == "close" then
+      reply({ collected = true })
+    else
+      reply()
+    end
+  end)
+  local state = adapter.open({ repository = { hostname = "github.com", owner = "a", name = "b" },
+    number = 7, on_error = error })
+  wait_until(function() return state.shown end, "the issue did not open")
+  eq(adapter.preview(state), true)
+  local preview = assert(state.preview)
+  local first = requests[1]
+  eq(first.spec.params.source, source)
+  local function reply(request, row)
+    local params = request.spec.params
+    request.callback({ generation = params.generation, block = {
+      id = params.id, text = { row }, metadata = {},
+    } })
+  end
+  vim.api.nvim_set_current_win(author_window)
+  local author = state.replica.buffer
+  local newer = "**after** [guide](https://example.org)"
+  vim.bo[author].modifiable = true
+  vim.api.nvim_buf_set_text(author, 0, 0, 0, #source, { newer })
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = author })
+  local current = requests[#requests]
+  eq(current.spec.params.source, newer)
+  reply(current, "after guide")
+  reply(first, "before")
+  eq(buffer.line(preview.buffer, 1), "after guide")
+  eq(buffer.line(author, 1), newer)
+  eq(adapter.save(state), true)
+  eq(capture[1].text, newer)
+end
+
+T["embedded_code_ranges_follow_issue_body_edits"] = function()
+  local adapter = require("github.issue_document")
+  local requests = dofile("nvim/lua/forge/tests/support/mock_client.lua").record()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local rows = { "```lua", "π.", "```" }
+  local transport, completion
+  stub(vim.lsp, "start", function(config)
+    transport = config.cmd()
+    return 1
+  end)
+  stub(vim.lsp, "get_client_by_id", function() return nil end)
+  stub(vim.lsp, "get_clients", function(options)
+    if vim.bo[options.bufnr].filetype ~= "lua" then return {} end
+    return { {
+      offset_encoding = "utf-16",
+      request = function(_, method, params, callback)
+        eq(method, "textDocument/completion")
+        eq(params.position, { line = 1, character = 2 })
+        completion = callback
+        return true
+      end,
+    } }
+  end)
+  adapter._set_runner_for_test(function(_, params, callback)
+    if params.operation == "open" then
+      callback({ snapshot = { document = params.document, revision = 0, block = {
+        { id = "region:body", text = rows, metadata = { target = {}, decoration = {}, editable_region = {
+          { id = "body", revision = 0, sequence = 0,
+            range = { start = { row = 0, column = 0 }, ["end"] = { row = 2, column = 3 } } },
+        } } },
+      } } })
+    elseif params.operation == "close" then
+      callback({ collected = true })
+    else
+      callback()
+    end
+  end)
+  local state = adapter.open({ repository = { hostname = "github.com", owner = "a", name = "b" },
+    number = 7, on_error = error })
+  MiniTest.finally(function()
+    if state.code_owner then pcall(require("forge.embedded_markdown").close, state.code_owner) end
+  end)
+  wait_until(function() return #requests == 1 end, "the opening fence was not requested")
+  local function reply(index, language)
+    local params = requests[index].spec.params
+    local start = #("```" .. language .. "\n")
+    local position = { row = 1, column = 0 }
+    requests[index].callback({ generation = params.generation, block = { id = params.id,
+      text = { language, rows[2] }, metadata = { markdown_segment = { {
+        display = { start = position, ["end"] = { row = 1, column = #rows[2] } },
+        source = { start = start, ["end"] = start + #rows[2] },
+      } } } }, code = { { language = language, row = { { position = position, text = rows[2] } } } } })
+  end
+  reply(1, "lua")
+  local owner = state.code_owner
+  local mirror = assert(owner.document.lua).buffer
+  eq(buffer.line(mirror, 2), rows[2])
+  local namespace = vim.api.nvim_create_namespace("FakeIssueDiagnostics")
+  vim.diagnostic.set(namespace, mirror, { { lnum = 1, col = 0, end_col = 2, message = "test" } })
+  eq(vim.diagnostic.get(state.replica.buffer)[1].lnum, 1)
+  local received
+  transport.request("textDocument/completion", { position = { line = 1, character = #rows[2] } },
+    function(_, result) received = result or false end)
+  wait_until(function() return completion ~= nil end, "completion did not reach the fence's language client")
+  vim.bo[state.replica.buffer].modifiable = true
+  vim.api.nvim_buf_set_text(state.replica.buffer, 0, 3, 0, 6, { "python" })
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = state.replica.buffer })
+  wait_until(function() return #requests == 2 end, "the changed fence was not requested")
+  completion(nil, { { label = "Old" } })
+  eq(received, false)
+  reply(2, "python")
+  eq(owner.document.lua, nil)
+  eq(buffer.line(assert(owner.document.python).buffer, 2), rows[2])
+  eq(vim.diagnostic.get(state.replica.buffer), {})
+end
+
 T["issue_document"] = function()
   local adapter = require("github.issue_document")
   local editable = require("forge.editable")
@@ -54,7 +181,7 @@ T["issue_document"] = function()
   local options = { repository = { hostname = "enterprise.example", owner = "owner", name = "other" },
     number = 7, on_error = function(message) errors[#errors + 1] = message end }
   vim.wo[0].number = true
-  vim.o.columns = 120
+  vim.o.columns = 62
   vim.wo[0].statuscolumn = "%l %=%s"
   vim.wo[0].winbar = "origin"
   local state = adapter.open(options)

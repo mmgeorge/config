@@ -138,32 +138,59 @@ impl ReviewService {
                 region,
                 document.section_revision,
                 document.section.clone(),
-                document.file.iter().filter(|(_, file)| document.comparison() == Some(&file.identity))
+                document
+                    .file
+                    .iter()
+                    .filter(|(_, file)| document.comparison() == Some(&file.identity))
                     .map(|(path, file)| {
                         let projection = document.projection.as_ref();
-                        let start = projection.and_then(|projection| projection.block_index(&super::file::file_anchor(path))).map(|index| index + 1);
-                        Ok((path.clone(), BodyCapture {
-                            rows: {
-                                let mut rows = file.rows.capture(projection, start)?;
-                                if document.mode == crate::review::ReviewMode::Batched {
-                                    for row in &mut rows {row.metadata.change_scope = file.changes.get(&row.id).cloned();}
-                                }
-                                rows
+                        let start = projection
+                            .and_then(|projection| {
+                                projection.block_index(&super::file::file_anchor(path))
+                            })
+                            .map(|index| index + 1);
+                        Ok((
+                            path.clone(),
+                            BodyCapture {
+                                rows: {
+                                    let mut rows = file.rows.capture(projection, start)?;
+                                    if document.mode == crate::review::ReviewMode::Batched {
+                                        for row in &mut rows {
+                                            row.metadata.change_scope =
+                                                file.changes.get(&row.id).cloned();
+                                        }
+                                    }
+                                    rows
+                                },
+                                targets: (*file.target).clone(),
                             },
-                            targets: (*file.target).clone(),
-                        }))
+                        ))
                     })
                     .collect::<Result<BTreeMap<_, _>>>()?,
-                document.commit_view.iter().map(|(commit, view)| {
-                    Ok((commit.clone(), BodyCapture {
-                        rows: view.capture_rows(document.projection.as_ref())?,
-                        targets: view.targets().map(|(id, action)| (id.clone(), action.clone())).collect(),
-                    }))
-                }).collect::<Result<BTreeMap<_, _>>>()?,
+                document
+                    .commit_view
+                    .iter()
+                    .map(|(commit, view)| {
+                        Ok((
+                            commit.clone(),
+                            BodyCapture {
+                                rows: view.capture_rows(document.projection.as_ref())?,
+                                targets: view
+                                    .targets()
+                                    .map(|(id, action)| (id.clone(), action.clone()))
+                                    .collect(),
+                            },
+                        ))
+                    })
+                    .collect::<Result<BTreeMap<_, _>>>()?,
                 owner_width,
                 document.target.repository.repository_name(),
                 document.mode,
-                if document.viewed_comparison.as_ref() == document.comparison() {document.viewed_file.clone()} else { Default::default() },
+                if document.viewed_comparison.as_ref() == document.comparison() {
+                    document.viewed_file.clone()
+                } else {
+                    Default::default()
+                },
             )
         };
         for kind in [
@@ -336,7 +363,8 @@ impl ReviewService {
                 let mut split_files = BTreeMap::new();
                 for path in viewed_file.partial_files() {
                     if let Some(body) = file.get(path) {
-                        split_files.insert(path.clone(),viewed_file.split(path,body.rows.clone()));
+                        split_files
+                            .insert(path.clone(), viewed_file.split(path, body.rows.clone()));
                     }
                 }
                 for (kind, state) in section {
@@ -486,9 +514,17 @@ impl ReviewService {
                             &prefix
                         };
                         let mut identity = format!("{item_prefix}:{:016x}", hash.finish());
-                        let viewed_copy = heading == Some(forge_diff::presentation::file_review::FileReviewSection::Viewed)
-                            && item.source.as_ref().is_some_and(|s| viewed_file.partial(&s.path));
-                        if viewed_copy {identity.push_str(":review-viewed");}
+                        let viewed_copy = heading
+                            == Some(
+                                forge_diff::presentation::file_review::FileReviewSection::Viewed,
+                            )
+                            && item
+                                .source
+                                .as_ref()
+                                .is_some_and(|s| viewed_file.partial(&s.path));
+                        if viewed_copy {
+                            identity.push_str(":review-viewed");
+                        }
                         let item_start = block.len();
                         if kind == super::ReviewSectionKind::Checks {
                             block.push(check_block(
@@ -571,7 +607,15 @@ impl ReviewService {
                         }
                         if let Some(source) = &item.source {
                             let mut header = file_header(format!("{identity}:title"), &item)?;
-                            if heading.is_some() {header.metadata.change_scope=Some(forge_buffer::change::ChangeScope{file:source.path.clone(),target:forge_buffer::change::ChangeTarget::File{total:None}});}
+                            if heading.is_some() {
+                                header.metadata.change_scope =
+                                    Some(forge_buffer::change::ChangeScope {
+                                        file: source.path.clone(),
+                                        target: forge_buffer::change::ChangeTarget::File {
+                                            total: None,
+                                        },
+                                    });
+                            }
                             let target_id = TargetId(format!("{identity}:open-diff"));
                             target.insert(
                                 target_id.clone(),
@@ -700,7 +744,15 @@ impl ReviewService {
                     block.push(title_block("space:description".into(), "")?);
                     block.append(&mut description);
                 }
-                Ok::<_, anyhow::Error>((block, link, target, published_file, published_commit, file, commits))
+                Ok::<_, anyhow::Error>((
+                    block,
+                    link,
+                    target,
+                    published_file,
+                    published_commit,
+                    file,
+                    commits,
+                ))
             })();
             let _ = sender.send(result);
         });
@@ -708,7 +760,15 @@ impl ReviewService {
             .await
             .context("review analysis ended without a result");
         ticket.completed().await;
-        let (block, link, target, mut published_file, mut published_commit, mut detached_file, mut detached_commit) = completed??;
+        let (
+            block,
+            link,
+            target,
+            mut published_file,
+            mut published_commit,
+            mut detached_file,
+            mut detached_commit,
+        ) = completed??;
         let analysis_us = analysis_started.elapsed().as_micros() as u64;
         let publication_started = std::time::Instant::now();
         let _publication = owner.publication.lock().await;
@@ -1429,7 +1489,15 @@ fn review_summary_block(
         _ => ("󰅺", "ForgeReviewComment"),
     };
     let date = crate::presentation_time::relative(&review.submitted_at);
-    let preview = review_preview(item.body.as_deref().unwrap_or(""));
+    let preview_block = forge_buffer::markdown::MarkdownRenderer::styled_sentence(
+        BlockId(identity.clone()),
+        item.body.as_deref().unwrap_or(""),
+        width,
+    )?;
+    let preview = preview_block
+        .as_ref()
+        .and_then(|preview| preview.block.text.row(0))
+        .unwrap_or_default();
     let mut text = format!("{icon} {}", review.author);
     let icon_end = icon.len();
     let author_start = icon_end + 1;
@@ -1450,7 +1518,7 @@ fn review_summary_block(
     if !preview.is_empty() {
         text.push_str("  ");
         preview_start = Some(text.len());
-        text.push_str(&preview);
+        text.push_str(preview);
     }
     let mut decoration = vec![
         Decoration {
@@ -1508,8 +1576,22 @@ fn review_summary_block(
                 },
             },
             capture: "ForgeReviewComment".into(),
-            priority: 100,
+            priority: 90,
         });
+        if let Some(preview) = preview_block {
+            decoration.extend(
+                preview
+                    .block
+                    .metadata
+                    .decoration
+                    .into_iter()
+                    .map(|mut span| {
+                        span.range.start.column += start;
+                        span.range.end.column += start;
+                        span
+                    }),
+            );
+        }
     }
     Ok(BufferBlock {
         id: BlockId(identity),
@@ -1519,26 +1601,6 @@ fn review_summary_block(
             ..Default::default()
         },
     })
-}
-
-fn review_preview(body: &str) -> String {
-    let mut in_fence = false;
-    body.replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.starts_with("```") {
-                in_fence = !in_fence;
-                return None;
-            }
-            (!in_fence && !line.is_empty()).then_some(line)
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn metadata_block(identity: String, detail: &str) -> Result<BufferBlock> {

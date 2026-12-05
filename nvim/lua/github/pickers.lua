@@ -1,6 +1,7 @@
 local gh = require("github.gh")
 local issue_index = require("github.issue_index")
 local issue_preview = require("github.issue_preview")
+local markdown_preview = require("forge.render.markdown_preview")
 local repo_cache = require("github.repo_cache")
 local popup_window = require("forge.infra.popup_window")
 
@@ -82,16 +83,14 @@ local function open_item(item)
 end
 
 ---@param item GithubGhItem
----@param body string?
----@return GithubIssuePreview
-local function render_issue_preview(item, body)
+---@return GithubGhDetail
+local function issue_preview_item(item)
   local preview_item = vim.tbl_extend("force", {
     body = "", created_at = "", labels = {}, assignees = {}, milestone = "",
     projects = {}, subscription = "", comments = {},
   }, item)
   preview_item.kind = preview_item.kind or "issue"
-  if body ~= nil then preview_item.body = body end
-  return issue_preview.render(preview_item, { folds = {} })
+  return preview_item
 end
 
 ---@param ctx table
@@ -134,11 +133,8 @@ local function set_preview_rendered(ctx, title, rendered)
     end
     local buf = preview_buffer(ctx)
     if buf then
-      vim.bo[buf].filetype = "ForgeGithubIssue"
-      issue_preview.present(buf, rendered, { markdown = true, win = preview_window(ctx) })
-      return
+      issue_preview.present(buf, rendered, { set_lines = type(ctx.preview.set_lines) ~= "function" })
     end
-    if type(ctx.preview.highlight) == "function" then ctx.preview:highlight({ lang = "markdown" }) end
   end)
 end
 
@@ -151,23 +147,86 @@ local function preview_issue(ctx)
   local title = "Issue #" .. tostring(item.number)
   issue_preview_request_id = issue_preview_request_id + 1
   local request_id = issue_preview_request_id
-  local rendered_from_cache = false
+  local detail_seen = false
+  local presentation
+
+  local function render(preview_item, literal)
+    local identity = {}
+    presentation = identity
+    local item_buffer = preview_buffer(ctx)
+    local window = preview_window(ctx) or vim.api.nvim_get_current_win()
+    local profile = require("forge.width").capture(window)
+    local opts = { width = profile.columns, rendered = {} }
+    set_preview_rendered(ctx, title, issue_preview.render(preview_item, opts))
+    if item_buffer then
+      local group = vim.api.nvim_create_augroup("ForgeIssuePickerPreview" .. item_buffer, { clear = true })
+      vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
+        group = group, callback = function()
+          if request_id ~= issue_preview_request_id or item_buffer ~= preview_buffer(ctx) then return end
+          local current = preview_window(ctx)
+          if current and require("forge.width").capture(current).columns ~= profile.columns then
+            vim.schedule(function()
+              if request_id == issue_preview_request_id and presentation == identity
+                and item_buffer == preview_buffer(ctx) then render(preview_item, literal) end
+            end)
+          end
+        end,
+      })
+      vim.api.nvim_create_autocmd("BufWipeout", {
+        group = group, buffer = item_buffer, once = true, callback = function()
+          pcall(vim.api.nvim_del_augroup_by_id, group)
+        end,
+      })
+    end
+    if literal then return end
+    local source = {}
+    local function add(body)
+      if type(body) == "string" and body ~= "" then source[body] = true end
+    end
+    add(preview_item.body)
+    for _, comment in ipairs(preview_item.comments or {}) do add(comment.body) end
+    local pending = vim.tbl_count(source)
+    for index, body in ipairs(vim.tbl_keys(source)) do
+      local id = ("issue-picker:%d:%d"):format(request_id, index)
+      markdown_preview.request(id, body, profile, function(preview, failure)
+        if request_id ~= issue_preview_request_id or presentation ~= identity then return end
+        if item_buffer and item_buffer ~= preview_buffer(ctx) then return end
+        if failure then
+          vim.notify(failure, vim.log.levels.ERROR, { title = "GitHub issue preview" })
+        else
+          opts.rendered[body] = preview
+        end
+        if source[body] then
+          pending = pending - 1
+          source[body] = false
+        end
+        if pending == 0 then
+          if vim.api.nvim_win_is_valid(window) and require("forge.width").capture(window).columns ~= profile.columns then
+            render(preview_item)
+          else
+            set_preview_rendered(ctx, title, issue_preview.render(preview_item, opts))
+          end
+        end
+      end)
+    end
+  end
 
   issue_index.detail_async(vim.fn.getcwd(), item.repo, item.number, nil, function(result)
     if request_id ~= issue_preview_request_id then return end
+    detail_seen = true
     if not (result and result.ok and result.item) then
       local message = result and result.message or "GitHub issue preview failed"
       vim.notify("GitHub issue preview failed:\n" .. tostring(message), vim.log.levels.ERROR, { title = "GitHub" })
-      set_preview_rendered(ctx, title, render_issue_preview(item, tostring(message)))
+      local preview_item = issue_preview_item(item)
+      preview_item.body = tostring(message)
+      render(preview_item, true)
       return
     end
-    rendered_from_cache = true
-    item = result.item
     if picker_item and picker_item.item then picker_item.item = result.item end
-    set_preview_rendered(ctx, title, render_issue_preview(result.item, result.item.body))
+    render(issue_preview_item(result.item))
   end)
 
-  if not rendered_from_cache then set_preview_rendered(ctx, title, render_issue_preview(item, item.body)) end
+  if not detail_seen then render(issue_preview_item(item)) end
 end
 
 ---@param title string

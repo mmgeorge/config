@@ -745,7 +745,9 @@ impl PlanFileStore {
         for (path, text) in inventory {
             super::resolution_deadline::ResolutionDeadline::check()?;
             let relative = path.strip_prefix("files/").with_context(|| {
-                format!("{path}: only authored docs and proposed files belong in the planning directory")
+                format!(
+                    "{path}: only authored docs and proposed files belong in the planning directory"
+                )
             })?;
             super::design::validate_path(relative)?;
             design.proposed_source.insert(relative.into(), text);
@@ -758,7 +760,10 @@ impl PlanFileStore {
         let version = if unchanged {
             original.version
         } else {
-            original.version.checked_add(1).context("plan version exhausted")?
+            original
+                .version
+                .checked_add(1)
+                .context("plan version exhausted")?
         };
         Ok(PlanDocument {
             schema_version: original.schema_version,
@@ -1256,16 +1261,29 @@ mod tests {
                         body: None,
                     },
                 )?;
-                for (index, line) in text.lines().enumerate() {
-                    let block = &blocks[index];
-                    assert_eq!(block.text.row(0), Some(line));
-                    assert!(block.metadata.markdown);
+                for (index, _) in text.lines().enumerate() {
+                    let id = format!("plan:metadata:overview_markdown:{index}");
+                    let block = blocks
+                        .iter()
+                        .find(|block| block.id.0 == id)
+                        .with_context(|| format!("missing overview block {id}"))?;
                     assert!(
                         block
                             .metadata
                             .target
                             .iter()
-                            .any(|target| { targets[&target.id].line as usize == index + 1 })
+                            .any(|target| { targets[&target.id].line as usize == index + 1 }),
+                        "overview block {id} has no authored line anchor"
+                    );
+                }
+                if text.starts_with("# Authored title") {
+                    assert_eq!(blocks[0].text.row(0), Some("Authored title"));
+                    assert!(
+                        blocks[0]
+                            .metadata
+                            .decoration
+                            .iter()
+                            .any(|span| span.capture == "@markup.heading")
                     );
                 }
                 if let Some(fenced_heading) = blocks

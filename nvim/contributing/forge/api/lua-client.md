@@ -93,6 +93,19 @@ client.session_create({ name = "Investigation" }, function(snapshot, failure)
 end)
 ```
 
+### Markdown previews
+
+`forge.markdown_preview.request(id, source, width, apply, progress)` requests a read-only
+render of editor-owned Markdown. Pass a stable preview ID and a width profile
+from `forge.width.capture(window)`. The callback receives the result with
+`block`, `link`, and `source` fields. The optional `progress` callback receives
+readable formula source while the host converts it. A terminal failure calls
+`apply(nil, failure)`.
+
+Request again with the same ID when the text or width changes. Call
+`forge.markdown_preview.invalidate(id)` to discard pending callbacks when the
+surface closes or changes context. A preview needs only the host connection.
+
 ### Progress and cancellation
 
 `generation_request` consumes `repository.generation.progress` and translates model/status events into `on_model` calls. A direct request can use its third argument to receive the same method-owned progress payload. Request progress is correlated by request ID. Session and document events use separate subscriptions below.

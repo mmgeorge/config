@@ -216,35 +216,11 @@ local function guides_enabled(buffer)
   return vim.bo[buffer].filetype == "ForgeHarness" and vim.b[buffer].forge_transcript_guides ~= false
 end
 
----Get the guide for a Markdown table's source row, before its virtual lines are re-anchored.
----@param buffer integer
----@param row integer Zero-based source row.
----@return string? capture, boolean? last
-function M.table_guide(buffer, row)
-  local session = sessions[buffer]
-  if not session or not guides_enabled(buffer) then return end
-  local location = require("forge.buffer").locate(session, row, 0)
-  if not location then return end
-  local block = session.sequence.node[location.block]
-  if not block then return end
-  local capture = guide_capture(session, block.entry)
-  if capture then return capture, guide_is_last(session, block, location.position) end
-end
-
 local function guide_ends_exchange(session, window, block, position, screen_row)
   if not guide_is_last(session, block, position) then return false end
   local row = vim.v.lnum - 1
   local height = vim.api.nvim_win_text_height(window, { start_row = row, end_row = row })
-  if screen_row ~= height.all - height.fill - 1 then return false end
-  local markdown = package.loaded["render-markdown.core.ui"]
-  local namespace = markdown and markdown.ns
-  if not namespace then return true end
-  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(session.buffer, namespace, { row, 0 }, { row, -1 },
-    { type = "virt_lines", details = true })) do
-    local options = mark[4]
-    if options and options.virt_lines_leftcol and not options.virt_lines_above then return false end
-  end
-  return true
+  return screen_row == height.all - height.fill - 1
 end
 
 function M.sign()

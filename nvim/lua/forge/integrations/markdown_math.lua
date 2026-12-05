@@ -1,7 +1,13 @@
---- Optional integration with `markdown_math`, which normalizes Markdown math delimiters and
---- converts math into text art. Forge uses it only when the editor provides the module; without it,
---- Harness renders math through render-markdown's built-in handlers and leaves it unconverted.
+--- Optional access to the installed Markdown math converter.
 local M = {}
+
+--- Get the optional converter command without loading the Markdown UI plugin.
+---@return string[]?
+function M.host_command()
+  local ok, dependency = pcall(require, "markdown_math.dependency")
+  if not ok or type(dependency) ~= "table" or type(dependency.host_command) ~= "function" then return nil end
+  return dependency.host_command()
+end
 
 ---@param name "blocks"|"display_handler"
 ---@return table? module the `markdown_math` submodule, or nil when the editor does not provide it

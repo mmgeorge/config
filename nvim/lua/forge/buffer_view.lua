@@ -1,4 +1,5 @@
 local M = {}
+local markdown = require("forge.markdown_position")
 
 ---@class ForgeRetainedViewport
 ---@field window integer
@@ -52,12 +53,14 @@ end
 ---@field source_row? integer Row in the canonical source before projection.
 ---@field column_offset? integer Virtual screen-column offset inside a character.
 ---@field source_anchor? {owner: string, before?: integer, after?: integer} Canonical source location when its display block disappears.
+---@field markdown_anchor? ForgeMarkdownAnchor Authored Markdown position for a reflowed block.
 
 ---@param session table Native buffer replica.
 ---@param cursor integer[] One-based row and zero-based byte column.
 ---@param retained fun(id: string): boolean, boolean? Returns whether the identity survives and whether it moved out of its section.
+---@param viewport? boolean Capture the nearest mapped byte on the top row if it starts with padding.
 ---@return ForgeRetainedPosition
-local function capture_position(session, cursor, retained)
+local function capture_position(session, cursor, retained, viewport)
   local original_row = cursor[1] - 1
   local source = session.source_projected and session.locate and session.locate(original_row, cursor[2]) or nil
   local node = source and session.sequence.node[source.block] or session.sequence:locate(original_row)
@@ -117,6 +120,8 @@ local function capture_position(session, cursor, retained)
     return {
       block = block, row = offset, original_row = original_row,
       source_anchor = source_anchor,
+      markdown_anchor = survives and markdown.capture(node.entry.metadata.markdown_segment, offset,
+        source and source.position.column or cursor[2], viewport) or nil,
       column = source and projection_offset == 0 and source.position.column or cursor[2],
       source_column = source ~= nil and projection_offset == 0,
       projection_offset = projection_offset,
@@ -149,7 +154,7 @@ function M.capture(session, retained)
       view = vim.api.nvim_win_call(window, vim.fn.winsaveview),
     })
     if session.preserve_topline then
-      saved.top = capture_position(session, { saved.view.topline, 0 }, retained)
+      saved.top = capture_position(session, { saved.view.topline, 0 }, retained, true)
     end
     if window == active_window and selecting then
       local position = vim.fn.getpos("v")
@@ -194,10 +199,14 @@ local function resolve_position(session, saved, allow_eol)
       end
     end
   end
+  local mapped
   if node then
     local _, start = session.sequence:position(node.id)
-    local offset = source_offset or saved.row
-    if source_offset == nil and saved.source_row and session.next_projection_mapping then
+    if saved.markdown_anchor then
+      mapped = markdown.resolve(node.entry.metadata.markdown_segment, saved.markdown_anchor, saved.row)
+    end
+    local offset = mapped and mapped.row or source_offset or saved.row
+    if not mapped and source_offset == nil and saved.source_row and session.next_projection_mapping then
       offset = require("forge.node_projection").visible_position(session.next_projection_mapping, saved.block, saved.source_row) or 0
     end
     row = start + math.min(offset, node.entry.row_count - 1)
@@ -212,7 +221,8 @@ local function resolve_position(session, saved, allow_eol)
       row = math.min(row_count - 1, session.physical_row(row) + (saved.projection_offset or 0))
     end
   end
-  local column = saved.source_column and require("forge.buffer").physical_column(session, canonical_row, saved.column) or saved.column
+  local column = mapped and mapped.column or saved.column
+  if saved.source_column then column = require("forge.buffer").physical_column(session, canonical_row, column) end
   local line = vim.api.nvim_buf_get_lines(session.buffer, row, row + 1, true)[1] or ""
   column = math.min(column, math.max(0, #line - (allow_eol and 0 or 1)))
   while column > 0 do
@@ -251,7 +261,11 @@ function M.restore(session, retained)
         if column ~= saved.column then view.coladd = 0 end
         view.topline = math.max(1, math.min(row_count,
           saved.view.topline + row - saved.original_row))
-        if saved.top then view.topline = resolve_position(session, saved.top, false) + 1 end
+        if saved.top then
+          local top_row = resolve_position(session, saved.top, false)
+          view.topline = top_row + 1
+          if saved.top.markdown_anchor and top_row ~= saved.top.original_row then view.skipcol = 0 end
+        end
         vim.fn.winrestview(view)
         if select_mode then vim.cmd.normal({ args = { "\7" }, bang = true }) end
       end)

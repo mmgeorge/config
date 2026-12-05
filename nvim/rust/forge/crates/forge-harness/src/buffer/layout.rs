@@ -221,7 +221,8 @@ fn is_response_boundary(
     else {
         return Ok(false);
     };
-    let turn = section.exchange
+    let turn = section
+        .exchange
         .turn_by_id(turn_id)
         .context("timeline content references a missing provider turn")?;
     let message = turn
@@ -325,6 +326,12 @@ fn pad_rows(block: &mut BufferBlock, padding: impl Fn(usize) -> usize) -> Result
     }
     for conceal in &mut block.metadata.conceal {
         range(&mut conceal.range);
+    }
+    for segment in &mut block.metadata.markdown_segment {
+        range(&mut segment.display);
+    }
+    for thought in &mut block.metadata.thought {
+        range(thought);
     }
     for overlay in &mut block.metadata.source_overlay {
         range(&mut overlay.range);
@@ -501,15 +508,27 @@ mod test {
         let mut exchange = running_exchange()?;
         let first = address(&exchange, "first");
         exchange.start_turn(first.clone(), 0)?;
-        exchange.observe_event(&message(&first, "response", Some(AgentMessageRole::Response), "Initial answer"), 1)?;
+        exchange.observe_event(
+            &message(
+                &first,
+                "response",
+                Some(AgentMessageRole::Response),
+                "Initial answer",
+            ),
+            1,
+        )?;
         exchange.observe_event(
             &crate::turn::test_support::message_completed(&first, "response", "Initial answer"),
             2,
         )?;
         exchange.observe_event(
-            &completed_event(&first, crate::turn::TurnOutcome::Completed {
-                stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-            }, 3),
+            &completed_event(
+                &first,
+                crate::turn::TurnOutcome::Completed {
+                    stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+                },
+                3,
+            ),
             3,
         )?;
         let follow_up = address(&exchange, "follow-up");
@@ -532,7 +551,9 @@ mod test {
                 title: "Working".into(),
                 arguments: InspectableArguments::new(json!({})),
             }),
-            [ItemEvent::Tool { event: ToolItemEvent::ExecutionStarted }],
+            [ItemEvent::Tool {
+                event: ToolItemEvent::ExecutionStarted,
+            }],
             5,
         )?;
         exchange.append_content_node(ExchangeNode::QuestionPresented {
@@ -556,17 +577,29 @@ mod test {
                 }
             }).collect::<Vec<_>>()
         };
-        for section in exchange.conversation_sections().expect("dispatched follow-up splits the exchange") {
+        for section in exchange
+            .conversation_sections()
+            .expect("dispatched follow-up splits the exchange")
+        {
             let retained = section.snapshot();
             let borrowed = super::ExchangeLayout::scoped(section)?;
             let rebuilt = super::ExchangeLayout::scoped(ConversationSection::whole(&retained))?;
             assert_eq!(shape(&borrowed), shape(&rebuilt));
-            assert_eq!(borrowed.response.map(|(node, _)| node.id()), rebuilt.response.map(|(node, _)| node.id()));
-            assert_eq!(borrowed.questions.group.len(), rebuilt.questions.group.len());
-            assert_eq!(section.user_opening().map(|content| content.label()), match &retained.opening {
-                ExchangeOpening::User { content } => Some(content.label()),
-                _ => None,
-            });
+            assert_eq!(
+                borrowed.response.map(|(node, _)| node.id()),
+                rebuilt.response.map(|(node, _)| node.id())
+            );
+            assert_eq!(
+                borrowed.questions.group.len(),
+                rebuilt.questions.group.len()
+            );
+            assert_eq!(
+                section.user_opening().map(|content| content.label()),
+                match &retained.opening {
+                    ExchangeOpening::User { content } => Some(content.label()),
+                    _ => None,
+                }
+            );
         }
         Ok(())
     }

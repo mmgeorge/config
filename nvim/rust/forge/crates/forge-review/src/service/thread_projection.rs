@@ -7,7 +7,7 @@ use forge_buffer::block::{
     TextRange,
 };
 use forge_buffer::identity::{BlockId, FoldId, TargetId};
-use forge_buffer::markdown::MarkdownLink;
+use forge_buffer::markdown::{MarkdownLink, MarkdownRenderer};
 use forge_buffer::text::BufferText;
 use forge_buffer::width::WidthProfile;
 
@@ -120,7 +120,7 @@ pub(super) fn render_range(
             )
         };
         projection.comment_rule(format!("{prefix}:author"), &left, &right, width, timestamp)?;
-        projection.comment_body(format!("{prefix}:body"), &comment.body)?;
+        projection.comment_body(format!("{prefix}:body"), &comment.body, width)?;
         if comment.viewer_did_author {
             projection.action(
                 format!("{prefix}:edit"),
@@ -287,36 +287,25 @@ impl ThreadProjection {
         Ok(())
     }
 
-    fn comment_body(&mut self, identity: String, source: &str) -> Result<()> {
-        let rows = source
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .split('\n')
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let text = BufferText::from_rows(rows)?;
-        let end = TextPosition {
-            row: text.row_count() - 1,
-            column: text
-                .row(text.row_count() - 1)
-                .context("comment body row is missing")?
-                .len(),
-        };
-        self.block.push(BufferBlock {
-            id: BlockId(identity),
-            text,
-            metadata: BlockMetadata {
-                visible_decoration: vec![Decoration {
-                    range: TextRange {
-                        start: TextPosition { row: 0, column: 0 },
-                        end,
+    fn comment_body(&mut self, identity: String, source: &str, width: &WidthProfile) -> Result<()> {
+        let id = BlockId(identity);
+        let mut rendered = MarkdownRenderer::render_transcript(id.clone(), source, width)?;
+        rendered.block.metadata.decoration.insert(
+            0,
+            Decoration {
+                range: TextRange {
+                    start: TextPosition { row: 0, column: 0 },
+                    end: TextPosition {
+                        row: rendered.block.text.row_count(),
+                        column: 0,
                     },
-                    capture: "ForgeReviewComment".into(),
-                    priority: 200,
-                }],
-                ..Default::default()
+                },
+                capture: "ForgeReviewComment".into(),
+                priority: 90,
             },
-        });
+        );
+        self.link.insert(id, rendered.link);
+        self.block.push(rendered.block);
         Ok(())
     }
 
@@ -425,4 +414,35 @@ fn identity(prefix: &str, source: &str) -> String {
     let mut hash = std::hash::DefaultHasher::new();
     source.hash(&mut hash);
     format!("{prefix}:{:016x}", hash.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_body_matches_transcript_markdown() -> Result<()> {
+        let id = BlockId("thread:comment:body".into());
+        let source = "Checking **the diff** in [parser](src/parser.rs). `a*b` \\*";
+        let width = WidthProfile::default();
+        let transcript = MarkdownRenderer::render_transcript(id.clone(), source, &width)?;
+        let mut thread = ThreadProjection {
+            block: Vec::new(),
+            link: BTreeMap::new(),
+            target: BTreeMap::new(),
+        };
+        thread.comment_body(id.0.clone(), source, &width)?;
+        let body = &thread.block[0];
+        body.validate()?;
+        assert_eq!(body.text.row(0), Some("Checking the diff in parser. a*b *"));
+        assert_eq!(body.text, transcript.block.text);
+        assert_eq!(body.metadata.target, transcript.block.metadata.target);
+        assert_eq!(
+            body.metadata.decoration[1..],
+            transcript.block.metadata.decoration
+        );
+        assert_eq!(thread.link[&id][0].destination, "src/parser.rs");
+        assert_eq!(thread.link[&id][0].target, transcript.link[0].target);
+        Ok(())
+    }
 }

@@ -86,10 +86,11 @@ without the display gutter. Forge renders the instruction through
 [provider context](providers.md#turn-context); only the request text opens the
 timeline exchange. The card
 observes the exchange by input ID through `session.exchange.answer.get` and shows its model, progress, and response
-using the same physical comment projection and Markdown regions as Plan Review.
-The host supplies the exchange's active clock and successful/total tool counts.
-The shared card renderer advances the clock between host updates, stops it when
-the exchange clock pauses, and styles reasoning as italic text outside Markdown regions.
+using the same physical comment rows as Plan Review. The editor requests Markdown previews
+for the card bodies and applies the host's byte ranges inside the frame. The host supplies
+the exchange's active clock, successful and total tool counts, and a styled thought block.
+The shared card renderer advances the clock between host updates, stops it when the exchange
+clock pauses, and clips the thought's styles with its text.
 The projection keeps frame decorations outside the selectable body text and
 resolves a follow-up to the message under the cursor. Status sends the original
 diff excerpt and that message’s chain of questions and answers to the thread’s

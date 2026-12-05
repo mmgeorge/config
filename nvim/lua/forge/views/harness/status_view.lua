@@ -174,7 +174,7 @@ function StatusView:render(context, commands)
     vim.api.nvim_buf_set_extmark(self.buffer, self.namespace, row, highlight.column or 0,
       { end_row = highlight.end_column and row or row + 1,
         end_col = highlight.end_column, hl_group = highlight.capture, hl_eol = highlight.end_column == nil,
-        priority = highlight.column and 110 or 100 })
+        priority = highlight.priority or (highlight.column and 110 or 100) })
   end
   self:update_animation()
   self:resize()

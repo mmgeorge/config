@@ -76,6 +76,8 @@ function M.setup()
   vim.api.nvim_set_hl(0, "ForgeHarnessResponse", { fg = palette.white, bold = true })
   vim.api.nvim_set_hl(0, "ForgeHarnessMessageGuide", { link = "ForgeStatusFold" })
   vim.api.nvim_set_hl(0, "ForgeHarnessLink", { fg = palette.light_blue, underline = true })
+  vim.api.nvim_set_hl(0, "ForgeMarkdownCode", { bg = get_bg("CursorLine") or "#202020" })
+  vim.api.nvim_set_hl(0, "ForgeMarkdownCodeHeader", { link = "Comment" })
   vim.api.nvim_set_hl(0, "ForgeHarnessGoal", { fg = palette.green, bold = true })
   vim.api.nvim_set_hl(0, "ForgeHarnessRead", { fg = palette.white, bold = true })
   vim.api.nvim_set_hl(0, "ForgeHarnessYoloIndicator", { fg = palette.red, bold = true })
@@ -135,12 +137,6 @@ function M.setup()
   -- with white text/border so it reads as distinct from the code it comments on.
   vim.api.nvim_set_hl(0, "ForgeReviewCommentBox", { fg = "#ffffff", bg = review_comment_bg })
   vim.api.nvim_set_hl(0, "ForgeReviewCommentBoxHeader", { fg = "#ffffff", bg = review_comment_bg, bold = true })
-  -- Cleared (no background) group for rendered markdown headings inside forge regions.
-  -- render-markdown paints a heading-line background (hl_eol) that would otherwise override the
-  -- comment box's dark gray on a `# heading` row; pointing its backgrounds at this empty group
-  -- lets the row keep its underlying line background — the box dark gray, or the normal
-  -- description background — so the heading no longer shows a mismatched tint.
-  vim.api.nvim_set_hl(0, "ForgeMarkdownHeadingBg", {})
   vim.api.nvim_set_hl(0, "ForgeReviewPending", { fg = "#e5c07b", italic = true })
   vim.api.nvim_set_hl(0, "ForgeWalkthroughRegion", { bg = "#2d3a55" })
   vim.api.nvim_set_hl(0, "ForgeWalkthroughRegionAdd", { bg = add_bg })

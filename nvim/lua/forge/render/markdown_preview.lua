@@ -1,0 +1,53 @@
+local M = {}
+local preview = require("forge.markdown_preview")
+M.request = preview.request
+M.invalidate = preview.invalidate
+
+---@param result ForgeMarkdownPreview
+---@param source_row integer
+---@param row integer
+---@param prefix integer
+---@return {column: integer, options: vim.api.keyset.set_extmark}[]
+function M.marks(result, source_row, row, prefix)
+  local marks = {}
+  local text = result.block.text[source_row + 1]
+  local metadata = result.block.metadata
+  local project = require("forge.decorations").project_row
+  for _, decoration in ipairs(metadata.decoration or {}) do
+    local mark = project(decoration, source_row, row, #text, prefix)
+    if mark then marks[#marks + 1] = mark end
+  end
+  for _, decoration in ipairs(metadata.visible_decoration or {}) do
+    local mark = project(decoration, source_row, row, #text, prefix)
+    if mark then marks[#marks + 1] = mark end
+  end
+  local destination = {}
+  for _, link in ipairs(result.link or {}) do destination[link.target] = link.destination end
+  for _, target in ipairs(metadata.target or {}) do
+    local url = destination[target.id]
+    local first, last = target.range.start, target.range["end"]
+    if url and first.row <= source_row and source_row <= last.row then
+      local column = first.row == source_row and first.column or 0
+      local finish = last.row == source_row and last.column or #text
+      if column < finish then
+        marks[#marks + 1] = { column = prefix + column, options = { end_col = prefix + finish, url = url } }
+      end
+    end
+  end
+  return marks
+end
+
+---@param result ForgeMarkdownPreview
+---@param buf integer
+---@param namespace integer
+---@param first_row integer
+function M.paint(result, buf, namespace, first_row)
+  for index = 1, #result.block.text do
+    local row = first_row + index - 1
+    for _, mark in ipairs(M.marks(result, index - 1, row, 0)) do
+      vim.api.nvim_buf_set_extmark(buf, namespace, row, mark.column, mark.options)
+    end
+  end
+end
+
+return M

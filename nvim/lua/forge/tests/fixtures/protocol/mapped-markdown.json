@@ -1,0 +1,142 @@
+{
+  "id": "mapped-table",
+  "text": [
+    "┌─────┬───────┐",
+    "│ A   │ B     │",
+    "├─────┼───────┤",
+    "│ red │ one   │",
+    "│     │ two   │",
+    "└─────┴───────┘"
+  ],
+  "metadata": {
+    "markdown_segment": [
+      {
+        "display": {
+          "start": {
+            "row": 1,
+            "column": 4
+          },
+          "end": {
+            "row": 1,
+            "column": 5
+          }
+        },
+        "source": {
+          "start": 2,
+          "end": 3
+        },
+        "cell": 1
+      },
+      {
+        "display": {
+          "start": {
+            "row": 1,
+            "column": 12
+          },
+          "end": {
+            "row": 1,
+            "column": 13
+          }
+        },
+        "source": {
+          "start": 6,
+          "end": 7
+        },
+        "cell": 5
+      },
+      {
+        "display": {
+          "start": {
+            "row": 3,
+            "column": 4
+          },
+          "end": {
+            "row": 3,
+            "column": 7
+          }
+        },
+        "source": {
+          "start": 26,
+          "end": 29
+        },
+        "cell": 25
+      },
+      {
+        "display": {
+          "start": {
+            "row": 3,
+            "column": 12
+          },
+          "end": {
+            "row": 3,
+            "column": 15
+          }
+        },
+        "source": {
+          "start": 32,
+          "end": 35
+        },
+        "cell": 31
+      },
+      {
+        "display": {
+          "start": {
+            "row": 4,
+            "column": 12
+          },
+          "end": {
+            "row": 4,
+            "column": 15
+          }
+        },
+        "source": {
+          "start": 36,
+          "end": 39
+        },
+        "cell": 31,
+        "join": " "
+      }
+    ],
+    "layout": {
+      "indent": 2,
+      "marker": {
+        "text": "●",
+        "capture": "ForgeHarnessResponse"
+      },
+      "source_indent": 0
+    },
+    "markdown": true,
+    "target": [],
+    "decoration": [
+      {
+        "range": {
+          "start": {
+            "row": 1,
+            "column": 4
+          },
+          "end": {
+            "row": 1,
+            "column": 5
+          }
+        },
+        "capture": "@markup.heading",
+        "priority": 109
+      },
+      {
+        "range": {
+          "start": {
+            "row": 1,
+            "column": 12
+          },
+          "end": {
+            "row": 1,
+            "column": 13
+          }
+        },
+        "capture": "@markup.heading",
+        "priority": 109
+      }
+    ],
+    "editable_region": []
+  }
+}

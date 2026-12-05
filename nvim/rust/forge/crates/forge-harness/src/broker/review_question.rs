@@ -2,7 +2,10 @@ use super::*;
 use crate::plan::review_answer::ReviewAnswerScope;
 use crate::plan::review_document::PlanReviewQuestion;
 use crate::settings::AskModel;
-use forge_buffer::identity::DocumentId;
+use forge_buffer::block::{BufferBlock, TextPosition, TextRange};
+use forge_buffer::identity::{BlockId, DocumentId};
+use forge_buffer::markdown::MarkdownRenderer;
+use forge_buffer::width::WidthProfile;
 
 /// Capture the source session's model defaults before dispatch to a potentially reused fork.
 #[derive(Clone, Eq, PartialEq)]
@@ -45,8 +48,36 @@ pub struct ReviewAnswerProgress {
     service_tier: crate::provider::ServiceTier,
 }
 
+/// Project the thought shown in any live review answer card.
+pub(super) fn answer_thought(owner: &str, summary: Option<&str>) -> Result<Option<BufferBlock>> {
+    let Some(summary) = summary else {
+        return Ok(None);
+    };
+    let Some(mut rendered) = MarkdownRenderer::styled_sentence(
+        BlockId(format!("{owner}:thought")),
+        summary,
+        &WidthProfile::default(),
+    )?
+    else {
+        return Ok(None);
+    };
+    let row = rendered
+        .block
+        .text
+        .row(0)
+        .expect("styled sentence has one row");
+    rendered.block.metadata.thought.push(TextRange {
+        start: TextPosition { row: 0, column: 0 },
+        end: TextPosition {
+            row: 0,
+            column: row.len(),
+        },
+    });
+    Ok(Some(rendered.block))
+}
+
 impl ReviewAnswerProgress {
-    /// Publish the answer settings and current exchange activity to the requesting editor.
+    /// Publish the answer settings, current exchange activity, and styled thought preview.
     pub(crate) fn publish(
         &self,
         sink: &forge_protocol::outbound::MessageSender,
@@ -58,8 +89,8 @@ impl ReviewAnswerProgress {
         if let Some(activity) = activity {
             payload["activity"] = serde_json::to_value(activity)?;
         }
-        if let Some(summary) = reasoning_summary {
-            payload["reasoning_summary"] = json!(summary);
+        if let Some(thought) = answer_thought(&self.question_id, reasoning_summary)? {
+            payload["thought"] = serde_json::to_value(thought)?;
         }
         sink.send(forge_protocol::message::Message::RequestEvent(
             forge_protocol::message::RequestEvent {
@@ -186,5 +217,55 @@ impl HarnessBroker {
         self.session.access.write_access = crate::session::WriteScope::Off;
         self.session.access.writable_directory.clear();
         self.save_session()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_buffer::block::BufferBlock;
+    use forge_protocol::message::RequestEvent;
+    use forge_protocol::outbound::channel;
+
+    #[test]
+    fn review_progress_publishes_a_styled_thought_block() -> Result<()> {
+        let (sink, mut receiver) = channel();
+        let progress = ReviewAnswerProgress {
+            question_id: "question".into(),
+            model: "model".into(),
+            model_label: None,
+            effort: "default".into(),
+            service_tier: Default::default(),
+        };
+        progress.publish(
+            &sink,
+            7,
+            None,
+            Some("Checking **界** now. More work follows."),
+        )?;
+        let event: RequestEvent = serde_json::from_slice(receiver.try_recv()?.bytes())?;
+        let thought: BufferBlock = serde_json::from_value(event.payload["thought"].clone())?;
+        let row = "Checking 界 now.";
+        assert_eq!(thought.id, BlockId("question:thought".into()));
+        assert_eq!(thought.text.wire_rows(), [row]);
+        assert_eq!(
+            thought.metadata.thought,
+            [TextRange {
+                start: TextPosition { row: 0, column: 0 },
+                end: TextPosition {
+                    row: 0,
+                    column: row.len(),
+                },
+            }]
+        );
+        assert!(thought.metadata.decoration.iter().any(|decoration| {
+            decoration.capture == "@markup.strong"
+                && &row[decoration.range.start.column..decoration.range.end.column] == "界"
+        }));
+
+        progress.publish(&sink, 7, None, None)?;
+        let event: RequestEvent = serde_json::from_slice(receiver.try_recv()?.bytes())?;
+        assert!(event.payload.get("thought").is_none());
+        Ok(())
     }
 }

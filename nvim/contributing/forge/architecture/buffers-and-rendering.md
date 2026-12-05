@@ -6,7 +6,7 @@ A late response that overwrites newer text, or a refresh that moves the cursor w
 
 ## Document ownership
 
-`crates/forge-buffer` owns block documents, revisions, editable regions, targets, fold metadata, display width, and Markdown rendering. Its Markdown source map relates every source row to generated rows after wrapping or syntax removal. Opening a non-Harness view never creates a Harness session.
+`crates/forge-buffer` owns generated text, document revisions, editable regions, targets, folds, width measurement, and Markdown layout. A rendered Markdown block carries real text rows, styles, link targets, and byte ranges that map displayed text to its authored source. Opening a non-Harness view never creates a Harness session.
 
 `forge/buffer.lua` owns each physical buffer replica: its metadata namespace, applied revision, changedtick, block sequence, and editable owner. Patch preflight checks the base revision, changedtick, decoration handles, disjoint edits, row coverage, and metadata boundaries before anything is written. Application runs synchronously on the main loop, and the revision advances only after text, metadata, and row counts succeed. A partial API failure marks the replica desynchronized rather than claiming rollback, and snapshot recovery validates the complete candidate before replacing text.
 
@@ -79,21 +79,18 @@ The document moves each changed run into its transaction alongside any
 enclosing fold updates. It validates their combined ranges and identities
 before advancing the revision.
 
-The transcript's Tree-sitter highlighter uses the installed Markdown highlight query with its `conceal_lines` directives removed (`render/harness/markdown.lua`). A highlighter whose query hides whole lines answers each visible row's concealment by parsing synchronously inside the buffer edit, which made every transcript edit wait on Tree-sitter. render-markdown hides fence rows itself.
+Generated buffers use the Rust Markdown projection. Lua applies its captures and actions without starting a Markdown parser. The host uses authored text to lay out table columns and produce physical continuation rows. Nested cells carry their authored identity and any whitespace omitted at a wrap. A same-cell characterwise yank joins those ranges in reading order. The other selection types use ordinary buffer positions.
 
 The writer captures every attached window's cursor and viewport immediately before that commit and restores them in the same commit, so movement during preparation is included, and no snapshot crosses an asynchronous boundary. In Visual or Select mode it also captures the anchor and restores both endpoints with their type and direction, clamping each independently, so a replacement cannot extend a selection into appended rows. A replica with `preserve_topline` retains the top row's source identity separately from the cursor. Harness uses it so removing progress below the top row does not move an unchanged prompt down with the cursor.
 
 The replica's `before_commit` callback runs at that same boundary. Harness uses it to save outgoing timeline views.
 
-Harness applies presentation-level navigation after successful transcript, status,
-and asynchronous Markdown decoration publication. Navigation checks the current
-revision, timeline, and focus after rendering; it retains no viewport across that wait.
-New live-exchange revisions follow the tail while the owning
-composer is focused, or while a floating popup entered from the composer, such as a
-permission review, holds focus. When focus is outside the transcript, a newly completed
-exchange aligns to the bottom if its prompt through tail fits, or places its
-prompt at the top otherwise. Both decisions use current focus and geometry, never
-a saved cursor or viewport. See [Timeline](timeline.md#transcript-window-and-pickers).
+Harness applies presentation-level navigation after the transcript and status
+commit. New live-exchange revisions follow the tail while the owning composer
+or a floating popup entered from it holds focus. When focus is outside the
+transcript, a newly completed exchange aligns to the bottom if its prompt
+through tail fits, or places its prompt at the top otherwise. Both decisions
+use current focus and window geometry. See [Timeline](timeline.md#transcript-window-and-pickers).
 
 A displayed transcript synchronizes on every `document_changed` wake, with one request in flight and one trailing refresh for wakes that arrive mid-update. The host's 16 ms output window ([Timeline](timeline.md)) is the only pacer of streamed text; an editor timer only added latency, and on Windows `vim.defer_fn` rounds a sub-tick delay up to the 15.6 ms system tick, so a nominal 17 ms wait measured about 31 ms. A transcript that no window of the current tab page shows synchronizes once a second instead, which keeps it inside the host's retained patch history without spending the displayed session's main-loop time. `TabEnter` or `BufWinEnter` synchronizes it at once, and so does any wake that arrives once it is displayed. A composer text edit notifies the composer geometry observer only when it changes the composer height, and the winbar and tabline are rewritten only when their text differs. Closing the view cancels its timer, and host replacement cancels preparation before publication.
 
@@ -101,45 +98,16 @@ The sync handler serializes a contiguous patch chain directly from the
 presentation's retained history. A revision gap produces a full transcript
 snapshot. Each sync leaves the retained patches available to other views.
 
-The live transcript retains completed rows when Markdown preserves the source
-text. Appends to headings, emphasis, tables, and ordinary code fences update
-the trailing rows while the editor highlights the Markdown. A source-preserving
-inline math tail keeps a split LaTeX delimiter across appends. Completing an
-expression on that physical row normalizes from its retained opener and
-shares the authored prefix. Expressions contained entirely in the new
-fragment use a byte-offset append. A flat response with unresolved references records their earliest
-paragraph and first definitions during the Markdown parse. When a certified
-new definition arrives, the host reparses from the first affected paragraph
-and keeps the earlier rows and link actions. The suffix renderer supplies
-definitions from the retained prefix, checks for conflicting aliases and
-proves that both parses have sufficient reference expansion budget. It uses
-the original source offsets for target identities. After publication, the
-dependency index replaces candidates from the parsed suffix and keeps older
-candidates and definitions for later appends. Other reference environments,
-source excerpts, and math whose dependencies can cross rows use full
-message projection.
-A plain final paragraph after a sealed blank line also streams past
-completed inline links. The host verifies that the paragraph preserves its
-source and that every target and capture ends before it. Safe appends keep
-the earlier actions and text pages in place.
-The parser can also certify a single final paragraph with ordinary text
-after a link, bracket, or entity. Delimiter-free appends extend the same
-physical row, keep earlier link actions, and advance any retained reference
-candidates. A new delimiter or line returns to Markdown parsing.
-Structured appends can reparse from a top-level block that follows a sealed
-paragraph or heading and a blank line. The host advances that boundary as
-later blocks seal and uses absolute source offsets for new link targets.
-Earlier rows and actions stay in place. This path requires source-preserving
-normalization and a parse without global reference or footnote definitions.
-A plain table keeps the same host rows when its delimiter arrives. If a
-top-level header contains link syntax, table cell boundaries can change the
-links the host recognizes. The host retains the header's source boundary
-and reparses it with the delimiter, preserving the earlier paragraphs and
-their actions.
-The renderer can also retain an open, top-level literal fence with a stable
-source prefix. Its tail tracks indentation and delimiter runs across
-appends so code containing link or math punctuation stays literal. A
-possible closing fence hands the message back to full projection.
+The transcript retains authored Markdown independently of its display. A
+byte-identical prose message accepts a direct append while the new bytes
+preserve that invariant. The renderer can also construct a source seam after
+a sealed top-level paragraph or heading and a blank line. With no global
+reference or footnote definition in scope, an append can reparse the suffix
+and keep the prefix's rows and actions. The suffix uses authored byte offsets
+for link identities. A new definition, unfinished container, code fence or
+formula whose dependency cannot be bounded uses a full message projection.
+A table's header and all cells participate in a single layout, so a newly
+streamed cell can revise widths and physical rows across the table.
 Stable-block patches share complete changed row pages with their source and
 copy only selections that cut through a page. A loaded message preview
 refreshes from its own fold when the fold remains present, leaving sibling

@@ -4,7 +4,6 @@ local editable = require("forge.editable")
 local input = require("forge.input")
 local effects = require("forge.effects")
 local choice_popup = require("forge.infra.choice_popup")
-local markdown = require("github.issue_markdown")
 local issue_gutter = require("github.issue_gutter")
 local runner_for_test
 local apply_patch
@@ -13,6 +12,7 @@ local retained = {}
 local command = {
   { key = "<Tab>", label = "Toggle fold", hint = "toggle" },
   { key = "b", label = "Browse source", hint = "browse" },
+  { key = "p", label = "Preview description" },
   { key = "R", label = "Refresh issue", hint = "refresh" },
   { key = "<C-s>", label = "Save edits", hint = "sync" },
   { key = "X", label = "Resolve save recovery" },
@@ -28,6 +28,142 @@ local function current(state)
   return state.active and (state.hidden or state.shown or not state.is_current or state.is_current())
 end
 
+local function description(state)
+  local replica = state.replica
+  local native = replica and replica.editable.native
+  local bounds = native and native.anchor.body
+  if not bounds then return end
+  local rows = vim.api.nvim_buf_get_text(replica.buffer, bounds.start.row, bounds.start.column,
+    bounds.finish.row, bounds.finish.column, {})
+  return table.concat(rows, "\n"), bounds
+end
+
+local function close_preview(state)
+  local preview = state.preview
+  if not preview then return end
+  state.preview = nil
+  require("forge.markdown_preview").invalidate(preview.id)
+  if vim.api.nvim_buf_is_valid(preview.buffer) then
+    vim.api.nvim_buf_delete(preview.buffer, { force = true })
+  end
+end
+
+local function update_preview(state)
+  local preview = state.preview
+  if not preview or not vim.api.nvim_win_is_valid(preview.window)
+    or vim.api.nvim_win_get_buf(preview.window) ~= preview.buffer then return end
+  local source = description(state)
+  if not source then return end
+  local width = require("forge.width").capture(preview.window)
+  if preview.source == source and vim.deep_equal(preview.width, width) then return end
+  preview.source, preview.width = source, width
+  local renderer = require("forge.render.markdown_preview")
+  local function paint(result)
+    if state.preview ~= preview or not vim.api.nvim_win_is_valid(preview.window)
+      or vim.api.nvim_win_get_buf(preview.window) ~= preview.buffer
+      or description(state) ~= source or not vim.deep_equal(width, require("forge.width").capture(preview.window)) then return end
+    local rows = result and result.block.text or vim.split(source, "\n", { plain = true })
+    preview.result = result
+    vim.bo[preview.buffer].modifiable = true
+    vim.api.nvim_buf_set_lines(preview.buffer, 0, -1, false, rows)
+    vim.bo[preview.buffer].modifiable = false
+    vim.api.nvim_buf_clear_namespace(preview.buffer, preview.namespace, 0, -1)
+    if result then renderer.paint(result, preview.buffer, preview.namespace, 0) end
+  end
+  paint(nil)
+  renderer.request(preview.id, source, width, function(result, failure)
+    if failure then report(state, failure) end
+    if result then paint(result) end
+  end, paint)
+end
+
+function M.preview(state)
+  if not current(state) or not description(state) then return false end
+  if state.preview and vim.api.nvim_win_is_valid(state.preview.window)
+    and vim.api.nvim_win_get_buf(state.preview.window) == state.preview.buffer then
+    vim.api.nvim_set_current_win(state.preview.window)
+    return true
+  end
+  close_preview(state)
+  local preview_buffer = vim.api.nvim_create_buf(false, true)
+  vim.bo[preview_buffer].bufhidden = "wipe"
+  vim.bo[preview_buffer].filetype = "ForgeGithubIssuePreview"
+  vim.api.nvim_cmd({ cmd = "vsplit", mods = { split = "belowright" } }, {})
+  local window = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(window, preview_buffer)
+  vim.wo[window].number, vim.wo[window].relativenumber = false, false
+  vim.wo[window].wrap = false
+  vim.wo[window].signcolumn, vim.wo[window].foldcolumn, vim.wo[window].statuscolumn = "no", "0", ""
+  vim.wo[window].winbar = "Issue #" .. state.number .. " description"
+  state.preview = {
+    id = state.document .. ":description",
+    buffer = preview_buffer,
+    window = window,
+    namespace = vim.api.nvim_create_namespace("ForgeIssueDescriptionPreview"),
+  }
+  vim.api.nvim_create_autocmd("BufWipeout", {
+    buffer = preview_buffer, once = true, callback = function()
+      if state.preview and state.preview.buffer == preview_buffer then
+        require("forge.markdown_preview").invalidate(state.preview.id)
+        state.preview = nil
+      end
+    end,
+  })
+  vim.keymap.set("n", "q", "<cmd>close<CR>", { buffer = preview_buffer, desc = "Close description preview" })
+  vim.keymap.set("n", "b", function()
+    local preview = state.preview
+    local result = preview and preview.result
+    if not result then return end
+    local cursor = vim.api.nvim_win_get_cursor(window)
+    local target = buffer.target_at(result.block.metadata.target or {},
+      { row = cursor[1] - 1, column = cursor[2] })
+    for _, link in ipairs(result.link or {}) do
+      if link.target == target and link.destination:match("^https?://") then
+        vim.ui.open(link.destination)
+        break
+      end
+    end
+  end, { buffer = preview_buffer, desc = "Browse description link" })
+  update_preview(state)
+  return true
+end
+
+local function release_code(state)
+  if state.code_owner then
+    require("forge.markdown_preview").invalidate(state.document .. ":embedded")
+    require("forge.embedded_markdown").close(state.code_owner)
+    state.code_owner, state.code_tick = nil, nil
+  end
+end
+
+local function sync_code(state)
+  local replica = state.replica
+  if not state.active or not replica or not replica.editable.native then return end
+  local bounds = replica.editable.native.anchor.body
+  local win = vim.fn.win_findbuf(replica.buffer)[1]
+  if not bounds or not win then return end
+  local tick = vim.api.nvim_buf_get_changedtick(replica.buffer)
+  if state.code_tick == tick then return end
+  local source = description(state)
+  if not source:find("```", 1, true) and not source:find("~~~", 1, true) then
+    release_code(state)
+    return
+  end
+  local embedded = require("forge.embedded_markdown")
+  state.code_owner = state.code_owner or embedded.open(replica.buffer, state.directory)
+  state.code_tick = tick
+  embedded.invalidate(state.code_owner)
+  local owner = state.code_owner
+  local captured = vim.deepcopy(bounds)
+  local function publish(result)
+    if result and state.active and state.code_owner == owner then
+      embedded.apply(owner, tick, source, captured, result)
+    end
+  end
+  require("forge.markdown_preview").request(state.document .. ":embedded", source,
+    require("forge.width").capture(win), publish)
+end
+
 local function sync_editing(state)
   local replica = state.replica
   if not state.active or not replica or not replica.editable.native
@@ -36,17 +172,15 @@ local function sync_editing(state)
   local position = { row = cursor[1] - 1, column = math.min(cursor[2], #vim.api.nvim_get_current_line()) }
   vim.bo[replica.buffer].modifiable = not replica.editable.fault
     and editable.guard_region(replica.editable, position, position) ~= nil
+  sync_code(state)
+  update_preview(state)
 end
 
-local function render_markdown(state)
+local function refresh_presentation(state)
   if not state.replica then return end
   issue_gutter.refresh(state.replica)
-  for window in pairs(state.view) do
-    if vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == state.replica.buffer then
-      markdown.render(state.replica, window)
-    end
-  end
   sync_editing(state)
+  update_preview(state)
 end
 
 local function adopt_save_state(state, result)
@@ -116,7 +250,6 @@ local function attach_view(state, window)
   end
   apply_window_options(state, window)
   issue_gutter.refresh(state.replica)
-  markdown.render(state.replica, window)
   local hint = {}
   for _, spec in ipairs(command) do
     if spec.hint then hint[#hint + 1] = spec.key .. " " .. spec.hint end
@@ -194,11 +327,12 @@ local function finish_close(state)
         return
       end
       state.active = false
+      release_code(state)
+      close_preview(state)
       if retained[state.cache_key] == state then retained[state.cache_key] = nil end
       if state.group then pcall(vim.api.nvim_del_augroup_by_id, state.group) end
       if state.replica then
         issue_gutter.clear(state.replica)
-        markdown.clear(state.replica)
         buffer.close(state.replica)
         if vim.api.nvim_win_is_valid(state.window)
           and vim.api.nvim_win_get_buf(state.window) == state.replica.buffer
@@ -266,7 +400,7 @@ function M.save(state, capture)
           for _, field in ipairs(state.fields or {}) do modified = modified or field.dirty == true end
           vim.bo[state.replica.buffer].modified = modified
         end
-        render_markdown(state)
+        refresh_presentation(state)
       end)
     end
     settled(state)
@@ -369,6 +503,7 @@ end
 function M.close(state)
   if not state.active or state.closing then return end
   state.closing = true
+  close_preview(state)
   if not state.opened then return end
   if state.replica and vim.bo[state.replica.buffer].modified then
     state.closing, state.hidden = false, true
@@ -387,7 +522,7 @@ apply_patch = function(state, patch)
   if not patch or patch == vim.NIL then return true end
   local applied = buffer.apply_patch(state.replica, patch)
   if applied.kind == "Applied" or applied.kind == "Deferred" then
-    render_markdown(state)
+    refresh_presentation(state)
     return true
   end
   report(state, applied.reason or applied.diagnostic or applied.kind)
@@ -455,7 +590,8 @@ local function attach(state, result)
     state.repository.owner .. "/" .. state.repository.name
   )
   state.group = vim.api.nvim_create_augroup("ForgeIssueDocument" .. native_buffer, { clear = true })
-  vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI", "BufEnter", "InsertEnter", "InsertLeave" }, {
+  vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI", "BufEnter", "InsertEnter", "InsertLeave",
+    "TextChanged", "TextChangedI" }, {
     group = state.group, buffer = native_buffer, callback = function() sync_editing(state) end,
   })
   vim.api.nvim_create_autocmd("BufWriteCmd", {
@@ -469,16 +605,25 @@ local function attach(state, result)
       close_view(state, vim.api.nvim_get_current_win())
     end,
   })
-  vim.api.nvim_create_autocmd({ "BufWinEnter", "WinEnter", "WinResized", "VimResized" }, {
+  vim.api.nvim_create_autocmd({ "BufWinEnter", "WinEnter" }, {
     group = state.group, buffer = native_buffer, callback = function()
       if state.active then
         for _, window in ipairs(vim.fn.win_findbuf(native_buffer)) do attach_view(state, window) end
       end
     end,
   })
+  vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
+    group = state.group, callback = function()
+      if state.active then
+        for _, window in ipairs(vim.fn.win_findbuf(native_buffer)) do attach_view(state, window) end
+        update_preview(state)
+      end
+    end,
+  })
   vim.keymap.set("n", "q", function() M.close(state) end, { buffer = native_buffer, desc = "Close issue" })
   vim.keymap.set({ "n", "i" }, "<C-s>", function() M.save(state) end, { buffer = native_buffer, desc = "Save issue" })
   vim.keymap.set("n", "b", function() M.activate(state) end, { buffer = native_buffer, desc = "Browse issue source" })
+  vim.keymap.set("n", "p", function() M.preview(state) end, { buffer = native_buffer, desc = "Preview issue description" })
   vim.keymap.set("n", "R", function() M.refresh(state) end, { buffer = native_buffer, desc = "Refresh issue" })
   vim.keymap.set("n", "X", function() M.recover(state) end, { buffer = native_buffer, desc = "Resolve issue save recovery" })
   vim.keymap.set("n", "<Tab>", function()
@@ -548,6 +693,7 @@ function M.rebind(state, callback)
       return
     end
     local retained_buffer = state.replica.buffer
+    release_code(state)
     for _, view in pairs(state.view) do input.close(view) end
     if state.group then vim.api.nvim_del_augroup_by_id(state.group) end
     state.restore_sequence = state.replica.editable.sequence
@@ -603,6 +749,7 @@ function M.open(options)
   local state = {
     active = true, document = "issue:" .. tostring(vim.uv.hrtime()), cache_key = cache_key,
     repository = repository, number = assert(options.number),
+    directory = vim.fs.normalize(options.cwd or vim.fn.getcwd()),
     window = window,
     origin = vim.api.nvim_win_get_buf(window), is_current = options.is_current,
     on_open = options.on_open, view = {}, columns = columns,

@@ -76,6 +76,7 @@ function M.proposed(review, selection, captured, commit)
     for _, edit in ipairs(selection.preview) do
       local _, source_row = review.owner.replica.sequence:position(edit.block)
       if source_row then
+        source_row = source_row + (edit.row or 0)
         -- Preview columns address canonical block text, while declaration rows render with a display indent.
         local buffer = require("forge.buffer")
         local row = buffer.physical_row(review.owner.replica, source_row)

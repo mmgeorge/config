@@ -81,7 +81,7 @@ function M.observe(state, input_id, changed)
           end
           return
         end
-        selection.activity, selection.reasoning_summary = exchange.activity, exchange.reasoning_summary
+        selection.activity, selection.thought = exchange.activity, exchange.thought
         local phase = observed_status and (not observed_status.exchange_id or observed_status.exchange_id == exchange_id)
           and observed_status.kind or nil
         label = ({ awaiting_approval = "Waiting for approval", awaiting_input = "Waiting for input",

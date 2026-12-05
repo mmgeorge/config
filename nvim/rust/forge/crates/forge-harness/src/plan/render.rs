@@ -43,6 +43,10 @@ pub enum PlanReviewReferenceKind {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "target_type", rename_all = "snake_case")]
 pub enum PlanReviewTarget {
+    /// Opens the destination attached to a rendered Markdown label.
+    MarkdownLink {
+        destination: String,
+    },
     InlineSymbol {
         name: String,
     },

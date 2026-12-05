@@ -13,6 +13,16 @@
         "Waiting on the explorers."
       ],
       "metadata": {
+        "thought": [
+          {
+            "start": { "row": 2, "column": 83 },
+            "end": { "row": 2, "column": 112 }
+          },
+          {
+            "start": { "row": 5, "column": 0 },
+            "end": { "row": 5, "column": 25 }
+          }
+        ],
         "status": {
           "row": 0,
           "animated": true,
@@ -64,6 +74,14 @@
           },
           {
             "range": {
+              "start": { "row": 2, "column": 83 },
+              "end": { "row": 2, "column": 112 }
+            },
+            "capture": "@markup.strong",
+            "priority": 110
+          },
+          {
+            "range": {
               "start": {
                 "row": 3,
                 "column": 10
@@ -111,12 +129,12 @@
                 "column": 0
               },
               "end": {
-                "row": 6,
-                "column": 0
+                "row": 5,
+                "column": 25
               }
             },
             "capture": "ForgeHarnessCommentary",
-            "priority": 100
+            "priority": 105
           }
         ],
         "editable_region": []

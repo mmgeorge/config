@@ -24,6 +24,8 @@ Title and body edits are optional fields of the same route. Omitted fields stay 
 
 Typing sends no request. `<C-s>` or `:w` captures the exact native field text as an immutable save, including CR characters and trailing empty rows. Confirmation advances only the submitted baseline, so text typed after the capture stays dirty. An unknown outcome holds later publication until `github.review.document.reconcile` reads remote truth, and a failed observation keeps the capture and offers retry through `gR`. Lua runs one active publication and keeps at most one queued explicit action.
 
+Rust uses the shared Markdown renderer for read-only descriptions, conversation bodies, review summaries, and threads. Thread bodies use the transcript's soft-wrap projection. Their visible link labels carry target ranges that the review document resolves using the captured destination. Editable description and comment fields keep their authored rows, so a styled preview leaves the save capture's delimiters and URLs intact.
+
 Opening a PR keeps the current buffer until the title, metadata, and description are ready. Files, checks, conversation, and commits then load concurrently, and a failed section shows its diagnostic without hiding the others. Lua keeps at most eight PR documents with their buffers. Reopening shows retained text immediately and refreshes clean fields while keeping local edits.
 
 Diff workers prepare owned blocks and transfer them into the canonical document. Each retained file records its published block count and keeps prepared rows when its heading is unavailable. A full reflow captures those rows or reads the published range from the document. This preserves expanded files and their action targets across section or width changes.

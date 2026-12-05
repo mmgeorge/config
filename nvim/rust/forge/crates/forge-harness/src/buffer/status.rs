@@ -4,6 +4,7 @@ use forge_buffer::block::{
 };
 use forge_buffer::document::BufferDocument;
 use forge_buffer::identity::{BlockId, DocumentId, DocumentRevision, TargetId};
+use forge_buffer::markdown::MarkdownRenderer;
 use forge_buffer::patch::BufferSnapshot;
 use forge_buffer::text::BufferText;
 use forge_buffer::width::{LayoutWidth, WidthProfile};
@@ -144,7 +145,10 @@ impl StatusDocument {
         let prefix = if self.has_staging() { total.min(2) } else { 0 };
         let mut replacement = Vec::new();
         if let Some(staging) = staging {
-            ensure!(staging.id.0 == STAGING_BLOCK, "staging has the wrong block identity");
+            ensure!(
+                staging.id.0 == STAGING_BLOCK,
+                "staging has the wrong block identity"
+            );
             replacement.push(staging);
             if total > prefix {
                 replacement.push(self.staging_gap()?);
@@ -163,12 +167,15 @@ impl StatusDocument {
             }
             replacement.push(phase);
         }
-        self.document.edit(start..self.document.block_count(), replacement)?;
+        self.document
+            .edit(start..self.document.block_count(), replacement)?;
         Ok(())
     }
 
     fn has_staging(&self) -> bool {
-        self.document.block(&BlockId(STAGING_BLOCK.into())).is_some()
+        self.document
+            .block(&BlockId(STAGING_BLOCK.into()))
+            .is_some()
     }
 
     fn staging_gap(&self) -> Result<BufferBlock> {
@@ -305,7 +312,7 @@ impl StatusView<'_> {
             let heading = !delegating
                 && !stopping
                 && (checks.is_some() || !matches!(status, SessionPhase::WaitingForAgent { .. }));
-            append_agents(&mut block, agents, heading, now_ms)?;
+            append_agents(&mut block, agents, heading, now_ms, width)?;
         }
         if status_thoughts
             && let SessionPhase::Working {
@@ -313,7 +320,7 @@ impl StatusView<'_> {
                 ..
             } = status
         {
-            append_reasoning_preview(&mut block, summary)?;
+            append_reasoning_preview(&mut block, summary, width)?;
         }
         Ok(RenderedStatus {
             block: Some(block),
@@ -713,6 +720,7 @@ fn append_agents(
     agents: &[StatusAgent],
     heading: bool,
     now_ms: i64,
+    width: &WidthProfile,
 ) -> Result<()> {
     let mut rows = block
         .text
@@ -774,28 +782,35 @@ fn append_agents(
             capture: "ForgeTimelineStatusSpinner".into(),
             priority: 110,
         });
-        let thought = agent
-            .reasoning_summary
-            .as_deref()
-            .and_then(forge_buffer::markdown::MarkdownRenderer::sentence_preview);
-        if let Some(thought) = thought {
+        if let Some(summary) = &agent.reasoning_summary
+            && let Some(thought) = MarkdownRenderer::styled_sentence(
+                BlockId(format!(
+                    "{}:agent:{}:thought",
+                    block.id.0, agent.exchange_id
+                )),
+                summary,
+                width,
+            )?
+        {
             row.push_str(" │ ");
             let column = row.len();
-            row.push_str(&thought);
-            block.metadata.decoration.push(Decoration {
-                range: TextRange {
-                    start: TextPosition {
-                        row: rows.len(),
-                        column,
-                    },
-                    end: TextPosition {
-                        row: rows.len(),
-                        column: row.len(),
-                    },
+            row.push_str(
+                thought
+                    .block
+                    .text
+                    .row(0)
+                    .expect("styled sentence has one row"),
+            );
+            place_thought(
+                block,
+                thought.block,
+                TextPosition {
+                    row: rows.len(),
+                    column,
                 },
-                capture: "ForgeHarnessAgentThought".into(),
-                priority: 105,
-            });
+                row.len(),
+                "ForgeHarnessAgentThought",
+            );
         }
         rows.push(row);
     }
@@ -827,29 +842,66 @@ fn finalization_label(exchange_outcome: Option<crate::exchange::ExchangeOutcome>
     }
 }
 
-fn append_reasoning_preview(block: &mut BufferBlock, summary: &str) -> Result<()> {
-    let Some(preview) = forge_buffer::markdown::MarkdownRenderer::sentence_preview(summary) else {
+fn append_reasoning_preview(
+    block: &mut BufferBlock,
+    summary: &str,
+    width: &WidthProfile,
+) -> Result<()> {
+    let Some(thought) = MarkdownRenderer::styled_sentence(
+        BlockId(format!("{}:thought", block.id.0)),
+        summary,
+        width,
+    )?
+    else {
         return Ok(());
     };
-    let start = block.text.row_count();
+    let row = block.text.row_count();
+    let preview = thought
+        .block
+        .text
+        .row(0)
+        .expect("styled sentence has one row");
+    let end = preview.len();
     let mut rows = block.text.wire_rows();
-    rows.push(&preview);
-    block.text = forge_buffer::text::BufferText::from_rows(rows)?;
-    block.metadata.decoration.push(Decoration {
-        range: TextRange {
-            start: TextPosition {
-                row: start,
-                column: 0,
-            },
-            end: TextPosition {
-                row: block.text.row_count(),
-                column: 0,
-            },
-        },
-        capture: "ForgeHarnessCommentary".into(),
-        priority: 100,
-    });
+    rows.push(preview);
+    block.text = BufferText::from_rows(rows)?;
+    place_thought(
+        block,
+        thought.block,
+        TextPosition { row, column: 0 },
+        end,
+        "ForgeHarnessCommentary",
+    );
     Ok(())
+}
+
+fn place_thought(
+    block: &mut BufferBlock,
+    thought: BufferBlock,
+    start: TextPosition,
+    end_column: usize,
+    capture: &str,
+) {
+    let range = TextRange {
+        start,
+        end: TextPosition {
+            row: start.row,
+            column: end_column,
+        },
+    };
+    block.metadata.thought.push(range.clone());
+    block.metadata.decoration.push(Decoration {
+        range,
+        capture: capture.into(),
+        priority: 105,
+    });
+    for mut decoration in thought.metadata.decoration {
+        for position in [&mut decoration.range.start, &mut decoration.range.end] {
+            position.row += start.row;
+            position.column += start.column;
+        }
+        block.metadata.decoration.push(decoration);
+    }
 }
 
 fn working_status_text(
@@ -1279,7 +1331,7 @@ mod tests {
             started_at_ms: Some(0),
             activity: WorkflowActivity::Working,
             reasoning_summary: Some(
-                "Reviewing the remaining diagnostics and checking 界界界 for a complete result"
+                "Reviewing the remaining diagnostics and checking **界界界** for a complete result"
                     .into(),
             ),
             running_tool: None,
@@ -1483,18 +1535,20 @@ mod tests {
                 "      └─ ⠋ 43s nested-reviewer · codex · gpt-6-luna +",
             ]
         );
-        let thoughts = block
-            .metadata
-            .decoration
-            .iter()
-            .filter(|decoration| decoration.capture == "ForgeHarnessAgentThought")
-            .collect::<Vec<_>>();
-        assert_eq!(thoughts.len(), 1);
-        let thought = thoughts[0];
+        let thoughts = &block.metadata.thought;
+        assert_eq!(thoughts.len(), 2);
+        let thought = &thoughts[0];
         assert_eq!(
-            &rows[thought.range.start.row][thought.range.start.column..thought.range.end.column],
+            &rows[thought.start.row][thought.start.column..thought.end.column],
             "Tracing reservation admission"
         );
+        let root = &thoughts[1];
+        assert_eq!(root.start.row, 5);
+        assert_eq!(root.start.column, 0);
+        assert_eq!(root.end.column, "Waiting on the explorers.".len());
+        assert!(block.metadata.decoration.iter().any(|decoration| {
+            decoration.capture == "@markup.strong" && &decoration.range == thought
+        }));
         let spinners = block
             .metadata
             .decoration

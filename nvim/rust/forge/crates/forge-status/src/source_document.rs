@@ -523,7 +523,11 @@ impl SourceDocument {
                 }]
             };
             ensure!(
-                self.diff_view.as_ref().expect("validated controls").requested() == request,
+                self.diff_view
+                    .as_ref()
+                    .expect("validated controls")
+                    .requested()
+                    == request,
                 "source diff control was superseded"
             );
             self._admission.check()?;
@@ -579,6 +583,8 @@ impl SourceDocument {
             }
             let mut row_metadata = BlockMetadata::default();
             if let Some(syntax) = &self.syntax {
+                // Historical Markdown keeps file-line coordinates and authored delimiters.
+                // Use source captures without applying display-only replacements.
                 syntax_decorations(
                     syntax,
                     self.row + rows.len(),
@@ -639,6 +645,32 @@ mod tests {
     use super::*;
     use forge_buffer::block::TextPosition;
     use forge_diff::{cache::CacheLimits, engine::DiffEngine};
+
+    #[tokio::test]
+    async fn historical_markdown_keeps_original_rows() -> Result<()> {
+        let store = Arc::new(RepositoryStore::default());
+        let diff = DiffEngine::new(CacheLimits::default(), 2);
+        let syntax = SyntaxEngine::new(diff.analysis_pool());
+        let service = SourceDocumentService::new(store, diff, syntax);
+        let literal = "# Historical heading\n\n**bold** [label](relative.md)\n";
+        let source = SourceVersion::new(
+            literal.as_bytes().to_vec(),
+            forge_diff::source::Representation::Raw,
+        )?;
+        let opened = service
+            .open_version(
+                DocumentId("historical-markdown".into()),
+                RepositoryPath::new(b"README.md".to_vec())?,
+                source,
+            )
+            .await?;
+        let block = &opened.snapshot.block[0];
+        assert_eq!(block.text.wire_rows(), literal.lines().collect::<Vec<_>>());
+        assert!(!block.metadata.visible_decoration.is_empty());
+        assert!(block.metadata.conceal.is_empty());
+        assert!(block.metadata.source_overlay.is_empty());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn saved_diff_controls_preserve_unclassified_patch_and_independent_options() -> Result<()>

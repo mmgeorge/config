@@ -9,8 +9,8 @@ local visual_window, visual_first, visual_last
 ---@param capture string
 ---@return boolean
 function M.full_width(capture)
-  return capture == "ForgeAddBg" or capture == "ForgeDeleteBg" or capture == "ForgeModifyBg" or capture == "RenderMarkdownCode"
-    or capture == "ForgeReviewCommentBox" or capture == "ForgeReviewCommentBoxHeader"
+  return capture == "ForgeAddBg" or capture == "ForgeDeleteBg" or capture == "ForgeModifyBg" or capture == "ForgeMarkdownCode"
+    or capture == "RenderMarkdownCode" or capture == "ForgeReviewCommentBox" or capture == "ForgeReviewCommentBoxHeader"
 end
 
 ---@class ForgeProjectedDecoration

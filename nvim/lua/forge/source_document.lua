@@ -364,8 +364,7 @@ function M.open(options)
     end
     if params.operation == "open" then
       local filetype = vim.filetype.match({ filename = options.path, buf = state.replica.buffer }) or ""
-      vim.b[state.replica.buffer].forge_source_markdown = filetype == "markdown"
-      vim.bo[state.replica.buffer].filetype = filetype
+      vim.bo[state.replica.buffer].filetype = filetype == "markdown" and "" or filetype
       vim.treesitter.stop(state.replica.buffer)
     end
     if (not options.is_current or options.is_current()) and vim.api.nvim_win_is_valid(state.window) and vim.api.nvim_win_get_buf(state.window) == state.origin then

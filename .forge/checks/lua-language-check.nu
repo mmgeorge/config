@@ -7,13 +7,14 @@ def main [server: string, logpath: path] {
   if ($log_parts | take ($workspace_parts | length)) == $workspace_parts {
     error make {msg: "Use a LuaLS log directory outside the workspace"}
   }
+  let standalone_names = [lua-language-server lua-language-server.exe]
   let executable = if ($server | path exists) {
     $server | path expand
   } else {
-    let result = which $server | first
-    $result.path
+    which --all $server | get path | where {|candidate| ($candidate | path basename) in $standalone_names }
+      | get 0? | default ''
   }
-  if ($executable | path basename) not-in [lua-language-server lua-language-server.exe] {
+  if ($executable | path basename) not-in $standalone_names {
     error make {msg: "Select a standalone lua-language-server executable"}
   }
   mkdir $logpath

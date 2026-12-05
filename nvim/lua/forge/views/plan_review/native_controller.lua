@@ -107,10 +107,11 @@ local function show_document(review, snapshot, title, filetype)
   if not view then return end
   local rows = 0
   for _, block in ipairs(snapshot.block) do rows = rows + #block.text end
+  filetype = filetype or "ForgePlan"
   local native_buffer, window = popup.open({ parent_win = view.window, width = math.max(20, math.min(80, vim.api.nvim_win_get_width(view.window) - 4)),
-    height = math.max(1, math.min(rows, 24)), title = title, filetype = filetype or "markdown" })
+    height = math.max(1, math.min(rows, 24)), title = title, filetype = filetype })
   local replica = buffer.open(snapshot.document, { buffer = native_buffer, generated = true,
-    expected_changedtick = vim.api.nvim_buf_get_changedtick(native_buffer), filetype = filetype or "markdown", notice = notice })
+    expected_changedtick = vim.api.nvim_buf_get_changedtick(native_buffer), filetype = filetype, notice = notice })
   if buffer.apply_snapshot(replica, snapshot).kind ~= "Applied" then buffer.close(replica) return end
   local closed = false
   local function close()
@@ -272,6 +273,8 @@ local function action(review, name)
           elseif target then review.owner.definition(captured, result.workspace_definition, target, receive)
           elseif message and message ~= "cancelled" then notifications.info(message, "ForgePlanReview") end
         end)
+    elseif (name == "open" or name == "jump_entity") and type(result.markdown_link) == "string" then
+      require("forge.views.harness.source_actions").open_link(review.workspace or vim.fn.getcwd(), result.markdown_link)
     elseif type(result.message) == "string" then notifications.info(result.message, "ForgePlanReview")
     elseif name == "schema" then show_document(review, result.schema, "Canonical plan", "json")
     elseif name == "entity_info" then

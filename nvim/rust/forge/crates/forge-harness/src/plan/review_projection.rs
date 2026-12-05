@@ -3,8 +3,8 @@ use super::review_source::PlanReviewSource;
 use super::{PlanNavigationAnchor, PlanReviewTarget};
 use anyhow::{Context, Result, ensure};
 use forge_buffer::block::{
-    BlockAnchor, BlockMetadata, BufferBlock, Decoration, EditableRegion, FoldRange, TargetRange,
-    TextPosition, TextRange,
+    BlockAnchor, BlockMetadata, BufferBlock, Decoration, EditableRegion, FoldRange,
+    MarkdownSegment, TargetRange, TextPosition, TextRange,
 };
 use forge_buffer::identity::{BlockId, EditSequence, FoldId, RegionId, RegionRevision, TargetId};
 use forge_buffer::markdown::MarkdownRenderer;
@@ -224,15 +224,18 @@ pub(crate) fn project(
         .and_then(|(mut block, mut target)| {
             if let Some(review) = &source.execution_review {
                 let (heading, body) = review.split_once('\n').unwrap_or((review, ""));
-                let mut heading = MarkdownRenderer::source(
+                let mut heading = render_report_markdown(
                     BlockId("plan:execution:heading".into()),
                     heading,
                     width,
-                )?
-                .block;
-                let report =
-                    MarkdownRenderer::source(BlockId("plan:execution:report".into()), body, width)?
-                        .block;
+                    &mut target,
+                )?;
+                let report = render_report_markdown(
+                    BlockId("plan:execution:report".into()),
+                    body,
+                    width,
+                    &mut target,
+                )?;
                 heading.metadata.fold.push(FoldRange {
                     collapsed_suffix: Some(" …".into()),
                     heading_start: None,
@@ -338,6 +341,9 @@ pub(crate) fn project(
             .context("rendered plan row is missing")?;
         let mut metadata = BlockMetadata {
             decoration: row_decoration.remove(&row).unwrap_or_default(),
+            markdown: row_anchor
+                .get(&row)
+                .is_some_and(|anchor| anchor.json_path == "/overview"),
             ..Default::default()
         };
         if let Some(syntax) = &source.syntax {
@@ -391,6 +397,7 @@ pub(crate) fn project(
                     .get(&annotation.id)
                     .copied()
                     .unwrap_or((RegionRevision(0), EditSequence(0))),
+                &mut target,
             )?);
         }
     }
@@ -551,7 +558,281 @@ pub(crate) fn project(
             block.metadata.editable_region.clear();
         }
     }
+    let mut narrative = narrative_rows(&block, width)?;
+    let mut heights = HashMap::new();
+    for row in &mut block {
+        if let Some(rendered) = narrative.remove(&row.id) {
+            rendered.apply(row, &mut target);
+            heights.insert(row.id.clone(), row.text.row_count());
+        }
+    }
+    for fold in block.iter_mut().flat_map(|row| &mut row.metadata.fold) {
+        if fold.end.position.row > 0
+            && let Some(height) = heights.get(&fold.end.block)
+        {
+            fold.end.position.row = *height;
+        }
+    }
     Ok((block, target))
+}
+
+/// Preserve the authored row identity while replacing a narrative row's contents.
+pub(super) struct NarrativeRow {
+    text: BufferText,
+    decoration: Vec<Decoration>,
+    segment: Vec<MarkdownSegment>,
+    source_start: usize,
+    link: Vec<(TargetRange, String)>,
+}
+
+impl NarrativeRow {
+    /// Rebase authored navigation and style spans onto the row's visible content.
+    pub(super) fn apply(
+        self,
+        row: &mut BufferBlock,
+        target: &mut HashMap<TargetId, PlanNavigationAnchor>,
+    ) {
+        let remap = |range: &TextRange| {
+            if range.end.row > 0 {
+                return Some(TextRange {
+                    start: TextPosition { row: 0, column: 0 },
+                    end: TextPosition {
+                        row: self.text.row_count(),
+                        column: 0,
+                    },
+                });
+            }
+            let start = self.source_start + range.start.column;
+            let end = self.source_start + range.end.column;
+            let mut pieces = self.segment.iter().filter_map(|segment| {
+                let first = start.max(segment.source.start);
+                let last = end.min(segment.source.end);
+                if first >= last {
+                    return None;
+                }
+                let mut range = segment.display.clone();
+                if segment.source.len() == range.end.column - range.start.column {
+                    range.end.column = range.start.column + last - segment.source.start;
+                    range.start.column += first - segment.source.start;
+                }
+                Some(range)
+            });
+            let mut visible = pieces.next()?;
+            for piece in pieces {
+                visible.end = piece.end;
+            }
+            Some(visible)
+        };
+        row.metadata.target.retain_mut(|target| {
+            remap(&target.range).is_some_and(|range| {
+                target.range = range;
+                true
+            })
+        });
+        row.metadata.decoration.retain_mut(|decoration| {
+            remap(&decoration.range).is_some_and(|range| {
+                decoration.range = range;
+                true
+            })
+        });
+        row.metadata.decoration.extend(self.decoration);
+        row.metadata.markdown_segment = self.segment;
+        row.metadata.markdown = false;
+        row.text = self.text;
+        let owner = row
+            .metadata
+            .target
+            .last()
+            .and_then(|entry| target.get(&entry.id));
+        let line = owner.map_or(0, |anchor| anchor.line);
+        let path = owner.map_or_else(String::new, |anchor| anchor.json_path.clone());
+        register_markdown_targets(row, self.link, line, &path, target);
+    }
+}
+
+/// Render contiguous authored narrative, keeping stable row IDs for comments and folds.
+pub(super) fn narrative_rows(
+    source: &[BufferBlock],
+    width: &WidthProfile,
+) -> Result<HashMap<BlockId, NarrativeRow>> {
+    let mut result = HashMap::new();
+    for run in source
+        .split(|row| !row.metadata.markdown)
+        .filter(|run| !run.is_empty())
+    {
+        let mut text = String::new();
+        let mut start = Vec::with_capacity(run.len());
+        for (index, row) in run.iter().enumerate() {
+            if index != 0 {
+                text.push('\n');
+            }
+            start.push(text.len());
+            text.push_str(row.text.row(0).context("plan narrative row is missing")?);
+        }
+        // The diagram view reads the authored Mermaid fences from these rows.
+        let rendered = if run[0].id.0.starts_with("plan:metadata:flows:") {
+            MarkdownRenderer::source(run[0].id.clone(), &text, width)?
+        } else {
+            MarkdownRenderer::render_transcript(run[0].id.clone(), &text, width)?
+        };
+        let display = rendered.block.text.wire_rows();
+        let mut row_decoration = vec![Vec::new(); display.len()];
+        for item in &rendered.block.metadata.decoration {
+            let first = item.range.start.row;
+            let last = (item.range.end.row + 1).min(display.len());
+            for position in first..last {
+                if let Some(range) = row_range(&item.range, position, display[position].len()) {
+                    row_decoration[position].push(Decoration {
+                        range,
+                        capture: item.capture.clone(),
+                        priority: item.priority,
+                    });
+                }
+            }
+        }
+        let link: HashMap<_, _> = rendered
+            .link
+            .into_iter()
+            .map(|link| (link.target, link.destination))
+            .collect();
+        let mut row_link = vec![Vec::new(); display.len()];
+        for item in &rendered.block.metadata.target {
+            let Some(destination) = link.get(&item.id) else {
+                continue;
+            };
+            let first = item.range.start.row;
+            let last = (item.range.end.row + 1).min(display.len());
+            for position in first..last {
+                if let Some(range) = row_range(&item.range, position, display[position].len()) {
+                    row_link[position].push((
+                        TargetRange {
+                            id: item.id.clone(),
+                            range,
+                        },
+                        destination.clone(),
+                    ));
+                }
+            }
+        }
+        let mut display_end = 0;
+        for (index, row) in run.iter().enumerate() {
+            let output = &rendered.source[index].output;
+            let first = display_end;
+            let boundary = rendered
+                .source
+                .get(index + 1)
+                .map_or(display.len(), |next| {
+                    if output.start == next.output.start {
+                        output.end
+                    } else {
+                        next.output.start
+                    }
+                });
+            display_end = boundary.clamp(first, display.len());
+            if index + 1 == run.len() {
+                display_end = display.len();
+            }
+            let mut decoration = Vec::new();
+            let mut link = Vec::new();
+            for (offset, position) in (first..display_end).enumerate() {
+                for mut item in std::mem::take(&mut row_decoration[position]) {
+                    item.range.start.row = offset;
+                    item.range.end.row = offset;
+                    if row.id.0.starts_with("plan:metadata:decisions:")
+                        && item.capture == "@markup.strong"
+                    {
+                        item.capture = "ForgeStatusHeader".into();
+                    }
+                    decoration.push(item);
+                }
+                for (mut item, destination) in std::mem::take(&mut row_link[position]) {
+                    item.id.0 = format!("{}:{}", item.id.0, row.id.0);
+                    item.range.start.row = offset;
+                    item.range.end.row = offset;
+                    link.push((item, destination));
+                }
+            }
+            let segments = &rendered.block.metadata.markdown_segment;
+            let first_segment = segments.partition_point(|item| item.display.start.row < first);
+            let end_segment = segments.partition_point(|item| item.display.start.row < display_end);
+            let segment = segments[first_segment..end_segment]
+                .iter()
+                .cloned()
+                .map(|mut item| {
+                    item.display.start.row -= first;
+                    item.display.end.row -= first;
+                    item
+                })
+                .collect();
+            let text = if first == display_end {
+                BufferText::from_rows([""])?
+            } else {
+                BufferText::from_rows(&display[first..display_end])?
+            };
+            result.insert(
+                row.id.clone(),
+                NarrativeRow {
+                    text,
+                    decoration,
+                    segment,
+                    source_start: start[index],
+                    link,
+                },
+            );
+        }
+    }
+    Ok(result)
+}
+
+fn register_markdown_targets(
+    row: &mut BufferBlock,
+    link: Vec<(TargetRange, String)>,
+    line: u32,
+    path: &str,
+    target: &mut HashMap<TargetId, PlanNavigationAnchor>,
+) {
+    let range = link.into_iter().map(|(range, destination)| {
+        target.insert(
+            range.id.clone(),
+            PlanNavigationAnchor {
+                line,
+                columns: None,
+                label: destination.clone(),
+                target: PlanReviewTarget::MarkdownLink { destination },
+                json_path: path.to_owned(),
+                path: None,
+            },
+        );
+        range
+    });
+    row.metadata.target.splice(..0, range);
+}
+
+fn render_report_markdown(
+    id: BlockId,
+    source: &str,
+    width: &WidthProfile,
+    target: &mut HashMap<TargetId, PlanNavigationAnchor>,
+) -> Result<BufferBlock> {
+    let rendered = MarkdownRenderer::render_transcript(id, source, width)?;
+    let mut block = rendered.block;
+    let link = take_markdown_links(&mut block, rendered.link);
+    register_markdown_targets(&mut block, link, 0, "", target);
+    Ok(block)
+}
+
+fn take_markdown_links(
+    block: &mut BufferBlock,
+    link: Vec<forge_buffer::markdown::MarkdownLink>,
+) -> Vec<(TargetRange, String)> {
+    let destination: HashMap<_, _> = link
+        .into_iter()
+        .map(|link| (link.target, link.destination))
+        .collect();
+    std::mem::take(&mut block.metadata.target)
+        .into_iter()
+        .filter_map(|range| destination.get(&range.id).cloned().map(|url| (range, url)))
+        .collect()
 }
 
 pub(super) fn append_semantic_style(
@@ -1012,6 +1293,7 @@ pub(super) fn annotation_block(
     width: &WidthProfile,
     focused: bool,
     version: (RegionRevision, EditSequence),
+    target: &mut HashMap<TargetId, PlanNavigationAnchor>,
 ) -> Result<BufferBlock> {
     let label = if annotation.source.start_line == annotation.source.end_line {
         format!("line {}", annotation.source.start_line)
@@ -1022,6 +1304,9 @@ pub(super) fn annotation_block(
         )
     };
     let mut rows = Vec::new();
+    let mut body_decoration = Vec::new();
+    let mut body_segment = Vec::new();
+    let mut body_link = Vec::new();
     if focused {
         let right = format!(" {label} ");
         let mut left = " Plan comment ".to_owned();
@@ -1048,8 +1333,37 @@ pub(super) fn annotation_block(
             "  ╭─{heading}{}╮",
             "─".repeat(inner.saturating_sub(width.cells(&heading, 0)? + 1))
         ));
-        for line in profile.wrap_plain(&annotation.source.body, 0)? {
-            let fill = inner.saturating_sub(width.cells(&line, 0)? + 2);
+        let rendered = MarkdownRenderer::render(
+            BlockId(format!("plan:annotation:{}", annotation.id)),
+            &annotation.source.body,
+            &profile,
+        )?;
+        let mut body = rendered.block;
+        body_link = take_markdown_links(&mut body, rendered.link);
+        let rebase = |range: &mut TextRange| {
+            if range.end.row == body.text.row_count() {
+                range.end.row = body.text.row_count() - 1;
+                range.end.column = body.text.row(range.end.row).unwrap_or_default().len();
+            }
+            for position in [&mut range.start, &mut range.end] {
+                position.row += 1;
+                position.column += "  │ ".len();
+            }
+        };
+        for (link, _) in &mut body_link {
+            rebase(&mut link.range);
+        }
+        body_segment = body.metadata.markdown_segment;
+        for segment in &mut body_segment {
+            rebase(&mut segment.display);
+        }
+        body_decoration = body.metadata.decoration;
+        for decoration in &mut body_decoration {
+            rebase(&mut decoration.range);
+            decoration.priority = decoration.priority.saturating_add(30);
+        }
+        for line in body.text.wire_rows() {
+            let fill = inner.saturating_sub(width.cells(line, 0)? + 2);
             rows.push(format!("  │ {line}{} │", " ".repeat(fill)));
         }
     }
@@ -1126,11 +1440,13 @@ pub(super) fn annotation_block(
             });
         }
     }
-    Ok(BufferBlock {
+    decoration.extend(body_decoration);
+    let mut block = BufferBlock {
         id: BlockId(format!("plan:annotation:{}", annotation.id)),
         text: BufferText::from_rows(rows)?,
         metadata: BlockMetadata {
             decoration,
+            markdown_segment: body_segment,
             editable_region: if focused {
                 vec![EditableRegion {
                     id: RegionId(annotation.id.clone()),
@@ -1146,7 +1462,15 @@ pub(super) fn annotation_block(
             },
             ..Default::default()
         },
-    })
+    };
+    register_markdown_targets(
+        &mut block,
+        body_link,
+        annotation.source.end_line,
+        "",
+        target,
+    );
+    Ok(block)
 }
 
 fn row_range(range: &TextRange, row: usize, length: usize) -> Option<TextRange> {
@@ -1193,7 +1517,7 @@ mod tests {
         crate::checks::configure_fixture(&store.workspace);
         let mut canonical = crate::plan::document::test_fixture(
             "plan",
-            "A **bold** overview with several wrapping words",
+            "A **bold** overview with [several words](src/lib.rs)",
         );
         canonical.stages[0].tasks[0].title = "Implement the canonical plan state and preserve every source anchor across repeated inspection and execution transitions without losing evidence".into();
         store
@@ -1267,7 +1591,12 @@ mod tests {
                 assert_eq!(owner.range.start, owner.range.end);
                 assert!(!text.ends_with(' '));
             } else {
-                assert_eq!(text, canonical);
+                assert_eq!(
+                    text,
+                    canonical
+                        .replace("**bold**", "bold")
+                        .replace("[several words](src/lib.rs)", "several words")
+                );
             }
         }
         assert!(owner_count > 0);
@@ -1334,6 +1663,16 @@ mod tests {
                 .values()
                 .any(|target| target.json_path == "/overview")
         );
+        let overview = document
+            .block(&BlockId(format!("plan:row:{}", anchor.line - 1)))
+            .unwrap();
+        let column = overview.text.row(0).unwrap().find("several words").unwrap();
+        let link = overview.target_at(TextPosition { row: 0, column }).unwrap();
+        assert_eq!(target[link].line, anchor.line);
+        assert!(matches!(
+            &target[link].target,
+            PlanReviewTarget::MarkdownLink { destination } if destination == "src/lib.rs"
+        ));
         assert!(
             document
                 .snapshot()

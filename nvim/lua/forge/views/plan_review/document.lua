@@ -504,11 +504,23 @@ function M.attach(options, callback)
       end
       require("forge.shared.comment_highlights").source(options.buffer, namespace, owner.optimistic_source or source, projection)
       if owner.comment_state and options.configure_view then options.configure_view(owner.view, owner) end
-      local ranges = require("forge.views.plan_review.markdown").ranges(source, projection, owner.replica.projection.choice)
-      for _, window in ipairs(vim.fn.win_findbuf(options.buffer)) do
-        require("forge.render.harness.markdown").render(options.buffer, window, ranges)
-      end
       local projected_source = owner.optimistic_source or source
+      for _, record in ipairs(projection.source_record_list) do
+        local row = projected_source[record.source_index]
+        if row.block:match("^plan:metadata:flows:%d+$") then
+          for _, fold in ipairs(row.metadata and row.metadata.fold or {}) do
+            if fold.id == row.block then
+              local closed = owner.replica.projection.choice[fold.id]
+              if closed == nil then closed = fold.closed end
+              vim.api.nvim_buf_set_extmark(options.buffer, namespace, record.row, 0, {
+                virt_text = { { closed and "▸  " or "▾  ", "@markup.heading" } },
+                virt_text_pos = "overlay", hl_mode = "combine", priority = 120,
+              })
+              break
+            end
+          end
+        end
+      end
       if not diagrams then
         for _, row in ipairs(projected_source) do
           if vim.startswith(row.block, "plan:metadata:flows:") then
@@ -716,10 +728,6 @@ function M.attach(options, callback)
     local view = input.open(owner.replica, window, { columns = columns, virtualedit = "", conceal = { level = 3, cursor = "" },
       wrapping = wrapping() })
     owner.views[window] = view
-    if owner.projection then
-      require("forge.render.harness.markdown").render(options.buffer, window,
-        require("forge.views.plan_review.markdown").ranges(owner.source, owner.projection, owner.replica.projection.choice))
-    end
     if owner.ready and alive() then
       request({ operation = "plan_view", document = owner.document, view = view.id, width = owner.source_width }, function(result, failure)
         if not failure and result and result.patch and result.patch ~= vim.NIL then

@@ -24,6 +24,8 @@ pub mod exchange;
 pub mod goal;
 pub(crate) mod input;
 mod limits;
+/// Host-side conversion for formulas in generated Markdown documents.
+pub mod markdown_math;
 pub mod permissions;
 pub mod plan;
 pub(crate) mod process;

@@ -78,6 +78,20 @@ local function validate_metadata(entry, read_row, region_seen, validate_boundary
       end
     end
   end
+  local previous = { row = 0, column = 0 }
+  for _, segment in ipairs(array(entry.metadata.markdown_segment or {})) do
+    validate_range(segment.display)
+    local first, last = segment.display.start, segment.display["end"]
+    assert(before_or_equal(previous, first) and first.row == last.row
+      and first.row < entry.row_count and first.column < last.column, "invalid Markdown display segment")
+    local source = segment.source
+    assert(counter(source.start) <= counter(source["end"]), "invalid Markdown source segment")
+    if segment.cell ~= nil then counter(segment.cell) end
+    assert(segment.join == nil or type(segment.join) == "string", "invalid Markdown wrap whitespace")
+    previous = last
+    cooperative.checkpoint()
+  end
+  for _, range in ipairs(array(entry.metadata.thought or {})) do validate_range(range) end
   for _, collapse in ipairs(array(entry.metadata.collapse or {})) do
     identity(collapse.id)
     assert(type(collapse.closed) == "boolean", "invalid collapse state")
@@ -824,7 +838,6 @@ function M.apply_projected_snapshot(session, snapshot, render_source, mark_phase
     pcall(function() vim.bo[session.buffer].readonly = readonly end)
     if not ok then return M.fail_apply(session, prepared.failure) end
     session.row_count, session.revision = #prepared.text, snapshot.revision
-    session.markdown_generation = (session.markdown_generation or 0) + 1
     session.changedtick = vim.api.nvim_buf_get_changedtick(session.buffer)
     session.status, session.diagnostic = "Applied", nil
     session.expected_changedtick = nil

@@ -1,6 +1,14 @@
 -- Unit tests for `forge.views.plan_review.document` (document.lua).
 local finish_input = dofile("nvim/lua/forge/tests/support/plan_comment_input.lua")
 local MiniTest = require("mini.test")
+
+local function echo_markdown_preview(spec, callback)
+  if spec.method ~= "markdown.preview" then return false end
+  callback({ generation = spec.params.generation, block = {
+    id = spec.params.id, text = vim.split(spec.params.source, "\n", { plain = true }), metadata = {},
+  } })
+  return true
+end
 local isolation = dofile("nvim/lua/forge/tests/support/isolation.lua")
 local buffer_support = dofile("nvim/lua/forge/tests/support/buffer.lua")
 local temp = dofile("nvim/lua/forge/tests/support/temp.lua")
@@ -113,6 +121,7 @@ T["document"] = function()
   client.host_is_accepting = function() return true end
   local requests = {}
   client.request = function(request_specification, callback)
+    if echo_markdown_preview(request_specification, callback) then return end
     local method = request_specification.method
     local params = request_specification.params or {}
 
@@ -269,6 +278,7 @@ T["drafts"] = function()
   client.host_get_generation = function() return 1 end
   client.host_is_accepting = function() return true end
   client.request = function(request_specification, callback)
+    if echo_markdown_preview(request_specification, callback) then return end
     local method = request_specification.method
     local params = request_specification.params or {}
 
@@ -383,6 +393,7 @@ T["questions"] = function()
   client.host_get_generation = function() return 1 end
   client.host_is_accepting = function() return true end
   client.request = function(request_specification, callback, progress)
+    if echo_markdown_preview(request_specification, callback) then return end
     local method = request_specification.method
     local params = request_specification.params or {}
 
@@ -448,16 +459,19 @@ T["questions"] = function()
   local thought = "Noting verification caveat"
   pending[2].progress({ question_id = question_id, model = "test-ask-model", model_label = "Test Ask", effort = "high",
     service_tier = "ultrafast", activity = { elapsed_ms = 4200, successful_tools = 4, total_tools = 5 },
-    reasoning_summary = "**" .. thought .. "**" })
+    thought = { id = "thought", text = { thought }, metadata = { decoration = {
+      { capture = "@markup.strong", priority = 110, range = {
+        start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #thought },
+      } },
+    } } } })
   leave_and_return("󱐋 Test Ask high · 4s · 4/5 tools · " .. thought)
   local row = assert(buffer_support.find_row(buffer, thought)) - 1
   local line = vim.api.nvim_buf_get_lines(buffer, row, row + 1, false)[1]
   local first, last = assert(line:find(thought, 1, true))
   local marks = vim.api.nvim_buf_get_extmarks(buffer, -1, { row, 0 }, { row, -1 }, { details = true })
   assert(vim.iter(marks):any(function(mark)
-    return mark[3] == first - 1 and mark[4].end_col == last and mark[4].hl_group == "ForgeHarnessCommentary"
-      and vim.api.nvim_get_hl(0, { name = mark[4].hl_group, link = false }).italic
-  end), "the thought must be italic without Markdown delimiters")
+    return mark[3] == first - 1 and mark[4].end_col == last and mark[4].hl_group == "@markup.strong"
+  end), "the thought lost its native emphasis span")
   local function response(question, answer)
     return { annotation = { { id = question_id, kind = "question", source = { start_line = 1, end_line = 1, body = question },
       reply = { question_body = question, body = answer, duration_ms = 3210 } } } }
@@ -540,6 +554,7 @@ T["question_whose_answer_did_not_survive_shows_interrupted"] = function()
   client.host_get_generation = function() return 1 end
   client.host_is_accepting = function() return true end
   client.request = function(request_specification, callback)
+    if echo_markdown_preview(request_specification, callback) then return end
     pending[#pending + 1] = { params = request_specification.params or {}, callback = encode_delivery(callback) }
   end
   local buffer = buffer_support.scratch(nil, { name = vim.fn.tempname() .. ".md" })
@@ -573,6 +588,7 @@ T["refused_comment_leaves_mode_and_windows_unchanged"] = function()
   client.host_get_generation = function() return 1 end
   client.host_is_accepting = function() return true end
   client.request = function(request_specification, callback)
+    if echo_markdown_preview(request_specification, callback) then return end
     if vim.startswith(request_specification.method, "text.") then return end
     pending[#pending + 1] = { params = request_specification.params or {}, callback = encode_delivery(callback) }
   end
@@ -634,6 +650,7 @@ local function open_saving_review(annotation, source_text)
   client.host_get_generation = function() return 1 end
   client.host_is_accepting = function() return true end
   client.request = function(request_specification, callback)
+    if echo_markdown_preview(request_specification, callback) then return end
     local params = request_specification.params or {}
     callback = encode_delivery(callback)
     if request_specification.method == "session.document" and params.operation == "plan_save_annotations" then

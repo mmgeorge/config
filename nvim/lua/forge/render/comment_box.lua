@@ -2,13 +2,13 @@
 --- Status-buffer ownership lives in views.status.comment_box_rows.
 
 local display_text = require("forge.render.display_text")
-local markdown_links = require("forge.render.markdown_links")
 local pad = "  "
 
 ---@class ForgeCommentBoxReply
 ---@field heading string
 ---@field body_lines? string[]
----@field status? {text: string, group: string}[] Literal, styled status displayed on one row.
+---@field literal? boolean
+---@field status? ForgeCommentStatusSegment[] Literal, styled status displayed on one row.
 
 --- Box content the renderer reads; the full descriptor adds identity/anchor for dispatch.
 ---@class ForgeCommentBoxContent
@@ -17,7 +17,8 @@ local pad = "  "
 ---@field stale_note string? optional dim note appended below the body
 ---@field replies ForgeCommentBoxReply[]? read-only reply sub-rows
 ---@field continuation boolean? Share the preceding message's bottom border as an internal divider.
----@field markdown boolean? Preserve fenced examples and describe Markdown content spans.
+---@field preview? ForgeMarkdownPreview
+---@field reply_preview? table<integer, ForgeMarkdownPreview>
 ---@field thread? {folded: boolean, message_count: integer} Fold marker and total shown in the root header.
 
 ---@class ForgeCommentDescriptor : ForgeCommentBoxContent
@@ -41,9 +42,8 @@ local M = {}
 ---@field inner_width integer
 ---@field reply_start_row? integer
 ---@field reply_start_list? integer[]
----@field markdown_rows table<integer, { first_col: integer, end_col: integer, starts_body: boolean }>
+---@field body_rows table<integer, { first_col: integer, end_col: integer, starts_body: boolean, preview?: ForgeMarkdownPreview, source_row: integer }>
 ---@field status_rows table<integer, integer> Byte length of each literal status body.
----@field link_rows table<integer, ForgeMarkdownLinkSpan[]>
 
 M.box_max_inner_width = 84
 
@@ -68,7 +68,7 @@ local function truncate_display(value, width)
   return split.prefix .. "…"
 end
 
----@param status {text: string, group: string}[]
+---@param status ForgeCommentStatusSegment[]
 ---@return string
 function M.status_text(status)
   return table.concat(vim.tbl_map(function(segment) return segment.text end, status))
@@ -92,43 +92,14 @@ local function status_row(status, width, style, prefix)
   return row, #visible
 end
 
---- Wrap prose while preserving the authored lines and spacing in fenced examples.
+---Keep Rust's physical rows intact. Wrap literal content locally.
 ---@param lines string[]
 ---@param width integer
----@param markdown boolean?
----@param project_links? boolean
----@return string[], table<integer, ForgeMarkdownLinkSpan[]>?
-function M.wrap_body(lines, width, markdown, project_links)
-  if not markdown then return display_text.wrap(table.concat(lines, "\n"), width) end
-  if #lines == 0 then return { "" } end
-  local wrapped, link_rows, fence = {}, {}, nil
-  local links
-  if project_links then lines, links = markdown_links.labels(lines) end
-  for index, line in ipairs(lines) do
-    local marker, rest = line:match("^ ? ? ?(```+)(.*)$")
-    if not marker then marker, rest = line:match("^ ? ? ?(~~~+)(.*)$") end
-    if fence then
-      wrapped[#wrapped + 1] = line
-      if marker and marker:sub(1, 1) == fence:sub(1, 1) and #marker >= #fence and vim.trim(rest) == "" then
-        fence = nil
-      end
-    elseif marker and (marker:sub(1, 1) == "~" or not rest:find("`", 1, true)) then
-      wrapped[#wrapped + 1] = line
-      fence = marker
-    elseif vim.fn.strdisplaywidth(line, 4) <= width then
-      wrapped[#wrapped + 1] = line
-      link_rows[#wrapped] = links and links[index]
-    else
-      local parts = display_text.wrap(line, width)
-      if links and links[index] then
-        for row, spans in pairs(markdown_links.wrap_spans(line, parts, links[index])) do
-          link_rows[#wrapped + row] = spans
-        end
-      end
-      vim.list_extend(wrapped, parts)
-    end
-  end
-  return wrapped, link_rows
+---@param preview? ForgeMarkdownPreview
+---@return string[]
+function M.wrap_body(lines, width, preview)
+  if preview and #preview.block.text > 0 then return preview.block.text end
+  return display_text.wrap(table.concat(lines, "\n"), width)
 end
 
 ---@param window_width integer
@@ -168,7 +139,7 @@ end
 function M.build_box_lines(desc, win_width, style)
   style = style or M.default_style
   local body_prefix = pad .. "│ "
-  local body_column = desc.markdown and vim.fn.strdisplaywidth(body_prefix) or 0
+  local body_column = vim.fn.strdisplaywidth(body_prefix)
   local inner_width = M.inner_width(tonumber(win_width) or 80)
   if desc.thread then
     local count_width = desc.thread.message_count > 0 and #tostring(desc.thread.message_count) + 2 or 0
@@ -176,20 +147,19 @@ function M.build_box_lines(desc, win_width, style)
   end
   local content_width = math.max(1, inner_width - 2)
 
-  ---@type { text?: string, hl?: string, divider?: boolean, markdown?: boolean, links?: ForgeMarkdownLinkSpan[], starts_body?: boolean, status?: {text: string, group: string}[] }[]
+  ---@type { text?: string, hl?: string, divider?: boolean, source_row?: integer, preview?: ForgeMarkdownPreview, status?: ForgeCommentStatusSegment[] }[]
   local content = {}
-  local function append_body(lines, project_links)
-    local wrapped, link_rows = M.wrap_body(lines, content_width, desc.markdown, project_links)
+  local function append_body(lines, preview)
+    local wrapped = M.wrap_body(lines, content_width, preview)
     for index, line in ipairs(wrapped) do
-      content[#content + 1] = { text = line, hl = style.body, markdown = desc.markdown,
-        starts_body = index == 1, links = link_rows and link_rows[index] }
-      if desc.markdown then inner_width = math.max(inner_width, vim.fn.strdisplaywidth(line, body_column) + 2) end
+      content[#content + 1] = { text = line, hl = style.body, source_row = index - 1, preview = preview }
+      if preview then inner_width = math.max(inner_width, vim.fn.strdisplaywidth(line, body_column) + 2) end
     end
   end
-  append_body(desc.body_lines or {})
+  append_body(desc.body_lines or {}, desc.preview)
   local reply_content_start
   local reply_start_list = {}
-  for _, reply in ipairs(desc.replies or {}) do
+  for index, reply in ipairs(desc.replies or {}) do
     reply_content_start = reply_content_start or #content + 1
     reply_start_list[#reply_start_list + 1] = #content + 1
     if reply.heading and reply.heading ~= "" then
@@ -200,7 +170,7 @@ function M.build_box_lines(desc, win_width, style)
       }
     end
     if reply.status then content[#content + 1] = { status = reply.status }
-    else append_body(reply.body_lines or {}, true) end
+    else append_body(reply.body_lines or {}, desc.reply_preview and desc.reply_preview[index]) end
   end
   if desc.stale_note then
     content[#content + 1] = { text = "", hl = style.body }
@@ -210,9 +180,8 @@ function M.build_box_lines(desc, win_width, style)
   end
 
   local box_lines = {}
-  box_lines.markdown_rows = {}
+  box_lines.body_rows = {}
   box_lines.status_rows = {}
-  box_lines.link_rows = {}
   box_lines.inner_width = inner_width
   box_lines[#box_lines + 1] = top_border(desc.heading, inner_width, style, desc.continuation, desc.thread)
   if desc.thread and desc.thread.folded then
@@ -234,11 +203,11 @@ function M.build_box_lines(desc, win_width, style)
     else
       local row_width = vim.fn.strdisplaywidth(row.text, body_column)
       local fill = (" "):rep(math.max(inner_width - row_width - 2, 0))
-      if row.markdown then
-        box_lines.markdown_rows[#box_lines + 1] = {
-          first_col = #body_prefix, end_col = #body_prefix + #row.text, starts_body = row.starts_body,
+      if row.source_row then
+        box_lines.body_rows[#box_lines + 1] = {
+          first_col = #body_prefix, end_col = #body_prefix + #row.text, starts_body = row.source_row == 0,
+          preview = row.preview, source_row = row.source_row,
         }
-        box_lines.link_rows[#box_lines + 1] = row.links
       end
       box_lines[#box_lines + 1] = {
         { body_prefix, style.border },

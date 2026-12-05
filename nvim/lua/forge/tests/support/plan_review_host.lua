@@ -27,6 +27,7 @@ local plan_review_host = {}
 ---@field block_id? table<integer, string> canonical identity of a presentation row
 ---@field markdown? boolean mark the fixture's source rows as Markdown
 ---@field metadata? table<integer, table> recorded host decorations by source line
+---@field preview? fun(source: string): string[], table?
 ---@field session_id? string defaults to "plan-session"
 ---@field rename? table the `rename` result of a `rename_entity` action
 ---@field open_path? table<string, string> workspace files by their heading block ID
@@ -75,6 +76,14 @@ function plan_review_host.start(options)
   end
 
   local handler = {
+    ["markdown.preview"] = function(spec, callback)
+      local params = spec.params
+      local lines, metadata
+      if options.preview then lines, metadata = options.preview(params.source) end
+      callback({ generation = params.generation, block = { id = params.id,
+        text = lines or vim.split(params.source, "\n", { plain = true }), metadata = metadata or {},
+      } })
+    end,
     ["session.document"] = function(spec, callback)
       local params = spec.params or {}
       if params.operation == "plan_open" then

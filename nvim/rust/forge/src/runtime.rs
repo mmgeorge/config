@@ -5,16 +5,19 @@ use anyhow::{Result, ensure};
 use forge_diff::engine::DiffEngine;
 use forge_git::store::RepositoryStore;
 use forge_github::{remote::GithubClient, service::GithubService};
+use forge_harness::markdown_math::MarkdownMath;
 use forge_harness::service::HarnessService;
 use forge_review::service::ReviewService;
 
 pub(crate) const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 
 pub(crate) mod commit_message;
+pub(crate) mod markdown_preview;
 pub(crate) mod repository_write;
 
 /// Owns shared repository resources for one host without opening a repository at construction.
 pub struct ForgeRuntime {
+    pub(crate) markdown_math: Arc<MarkdownMath>,
     pub(crate) writes: repository_write::RepositoryWriteGateway,
     pub(crate) generation: commit_message::GenerationService,
     pub(crate) text: forge_text::TextCorrectionService,
@@ -55,11 +58,13 @@ impl ForgeRuntime {
             Arc::clone(&diff),
             Arc::clone(&syntax),
         )?;
+        let markdown_math = Arc::new(MarkdownMath::default());
         let harness = HarnessService::new(
             Arc::clone(&repositories),
             Arc::clone(&diff),
             Arc::clone(&syntax),
-        );
+        )
+        .with_markdown_math(Arc::clone(&markdown_math));
         let github = GithubService::default();
         let review = ReviewService::with_engines(
             github.clone(),
@@ -78,6 +83,7 @@ impl ForgeRuntime {
         );
         let github_remote = Arc::new(GithubClient::new("gh".into())?);
         Ok(Self {
+            markdown_math,
             writes,
             generation,
             text: forge_text::TextCorrectionService::new(),

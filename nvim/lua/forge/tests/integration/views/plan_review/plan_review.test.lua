@@ -12,6 +12,16 @@ local wait_until = dofile("nvim/lua/forge/tests/support/wait.lua")
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+local function respond(responses, options)
+  responses["markdown.preview"] = function(spec, reply)
+    local params = spec.params
+    reply({ generation = params.generation,
+      block = { id = params.id, text = vim.split(params.source, "\n", { plain = true }), metadata = {} } })
+  end
+  return mock_client.respond(responses, vim.tbl_extend("force", options or {},
+    { unrecorded = { ["markdown.preview"] = true } }))
+end
+
 local function start_directory_plan()
   local started = host.start({ config = true })
   local workspace = temp.directory("planning-workspace")
@@ -58,7 +68,6 @@ end
 
 -- requires-forge-host
 T["directory_planning"] = function()
-  vim.opt.runtimepath:append(vim.fn.stdpath("data") .. "/lazy/render-markdown.nvim")
   local fixture = start_directory_plan()
   local started, workspace, state, plan = fixture.started, fixture.workspace, fixture.state, fixture.plan
   local errors, request, open_review = fixture.errors, fixture.request, fixture.open_review
@@ -183,14 +192,8 @@ T["directory_planning"] = function()
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = review.buf })
   MiniTest.expect.equality(vim.api.nvim_get_current_line(), "")
   MiniTest.expect.equality(vim.fn.wincol(), content_column, { fail_reason = "the blank comment row placed the cursor outside its gutter" })
-  local rendered
-  require("forge.render.harness.markdown").after_render(review.buf, function(done) rendered = done end)
-  wait_until(function() return rendered ~= nil end, "comment Markdown did not settle")
-  local fence_row = assert(buffer.find_row(review.buf, "use scene::Scene;")) - 2
-  local layout_namespace = vim.api.nvim_get_namespaces()["render-markdown.nvim"]
-  local fence_marks = vim.api.nvim_buf_get_extmarks(review.buf, layout_namespace, { fence_row, 0 }, { fence_row, -1 }, { details = true })
-  assert(vim.iter(fence_marks):any(function(mark) return mark[4].virt_text or mark[4].conceal end),
-    "expanded comment displayed a literal Rust fence")
+  wait_until(function() return buffer.find_row(review.buf, "use scene::Scene;")
+    and not buffer.find_row(review.buf, "```rust") end, "comment Markdown did not settle")
   local draft = comments.capture(review.buf)
   local asked = assert(vim.iter(draft):find(function(item) return item.id == question_id end))
   assert(asked.source.diff.caption:find("src/change.rs · new line", 1, true))
@@ -340,6 +343,16 @@ T["review_answer_reasoning_preview"] = function()
       return text:find(progress_label, 1, true) and text:find("s · " .. stage[2], 1, true)
     end,
       "review answer did not show " .. stage[2], { errors = errors })
+    if stage[1] == "review-first-thought" then
+      local row = assert(buffer.find_row(review.buf, stage[2]))
+      local line = buffer.line(review.buf, row)
+      local first, last = line:find("Inspecting", 1, true)
+      local marks = vim.api.nvim_buf_get_extmarks(review.buf, -1, { row - 1, 0 }, { row - 1, -1 },
+        { details = true })
+      MiniTest.expect.equality(vim.iter(marks):any(function(mark)
+        return mark[3] == first - 1 and (mark[4].end_col or 0) >= last and mark[4].hl_group == "@markup.strong"
+      end), true)
+    end
     barrier("release", stage[1])
   end
   wait_until(function() return review.owner.reply_by_id[follow_up] end, "the follow-up did not finish", { errors = errors })
@@ -477,7 +490,7 @@ T["recovery"] = function()
   client.host_get_generation = function() return generation end
   client.host_is_accepting = function() return true end
   local function hold() end
-  local pending = mock_client.respond({ ["session.document"] = hold, ["session.plan.changes.request"] = hold },
+  local pending = respond({ ["session.document"] = hold, ["session.plan.changes.request"] = hold },
     { wrap_callback = encode_delivery, copy_params = true })
   local native_buffer = buffer.scratch(nil, { name = temp.file("review.md") })
   vim.api.nvim_win_set_buf(0, native_buffer)
@@ -652,7 +665,7 @@ T["plan_test_delete"] = function()
     opened = opened + 1
     callback(presentation(params.document))
   end
-  mock_client.respond({ ["session.plan.test.delete"] = hold, ["session.plan.entity.rename"] = hold,
+  respond({ ["session.plan.test.delete"] = hold, ["session.plan.entity.rename"] = hold,
     ["session.document"] = document })
   local native = require("forge.views.plan_review.native_controller")
   local function open()
@@ -798,7 +811,7 @@ T["walkthrough fold and thread commands share the comment target"] = function()
   client.host_is_accepting = function() return true end
   local frame, code = "plan:walkthrough:1", "plan:declaration"
   local body = "Explain setup"
-  local pending = mock_client.respond({ ["session.document"] = function() end })
+  local pending = respond({ ["session.document"] = function() end })
   require("forge.views.plan_review.native_controller").open({ id = "plan", state = "awaiting_review",
     working_path = temp.file("walkthrough-review.md"), review_digest = "canonical" })
   local review = harness.plan_review
@@ -875,7 +888,17 @@ T["card navigation and native visual selection exclude the frame"] = function()
   child.api.nvim_ui_attach(72, 28, { rgb = true })
   child.lua([[vim.api.nvim__inspect_cell(1, 0, 0)]])
   child.lua([[
-    vim.opt.rtp:prepend(...)
+    local runtime, mini_runtime = ...
+    vim.opt.rtp:prepend(runtime)
+    vim.opt.rtp:prepend(mini_runtime)
+    MiniTest = require("mini.test")
+    dofile("nvim/lua/forge/tests/support/mock_client.lua").respond({
+      ["markdown.preview"] = function(spec, reply)
+        local params = spec.params
+        reply({ generation = params.generation,
+          block = { id = params.id, text = vim.split(params.source, "\n", { plain = true }), metadata = {} } })
+      end,
+    })
     vim.api.nvim_set_hl(0, "Normal", { fg = 0xffffff, bg = 0x000000 })
     vim.api.nvim_set_hl(0, "Visual", { bg = 0x123456 })
     local buf, win = vim.api.nvim_get_current_buf(), vim.api.nvim_get_current_win()
@@ -885,7 +908,8 @@ T["card navigation and native visual selection exclude the frame"] = function()
       } },
     }, { markdown = true, popup_input = true })
     vim.api.nvim_win_set_cursor(win, { 2, 0 })
-  ]], { vim.fs.normalize(vim.fn.fnamemodify("nvim", ":p")) })
+  ]], { vim.fs.normalize(vim.fn.fnamemodify("nvim", ":p")),
+    vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(vim.api.nvim_get_runtime_file("lua/mini/test.lua", false)[1]))) })
   child.api.nvim_win_set_cursor(0, { 3, 0 })
   local content_column = child.fn.wincol()
   child.type_keys("j", "0")
@@ -1141,75 +1165,46 @@ T["behavior-only signature occupies one display row and keeps baseline comments"
 end
 
 T["expanded answer paints fenced Rust inside the card borders"] = function()
-  local child = MiniTest.new_child_neovim()
-  child.start({ "-u", "NONE", "-i", "NONE", "--noplugin" })
-  MiniTest.finally(function() pcall(child.stop) end)
-  child.api.nvim_ui_attach(100, 32, { rgb = true })
-  child.lua([[vim.api.nvim__inspect_cell(1, 0, 0)]])
-  child.lua([[
-    vim.opt.runtimepath:prepend(...)
-    local plugins = vim.fn.stdpath("data") .. "/lazy/"
-    vim.opt.runtimepath:append(plugins .. "render-markdown.nvim")
-    vim.opt.runtimepath:append(plugins .. "nvim-treesitter/runtime")
-    vim.opt.runtimepath:append(vim.fn.stdpath("data") .. "/site")
-    require("render-markdown").setup({})
-    vim.api.nvim_set_hl(0, "@markup.strong.markdown_inline", { fg = "#22cc44", bold = true })
-    vim.api.nvim_set_hl(0, "@keyword.import.rust", { fg = "#ffcc22" })
-    vim.api.nvim_set_hl(0, "@string.rust", { fg = "#1199ff" })
-    vim.api.nvim_set_hl(0, "ForgeWalkthroughComment", { fg = "#999999" })
-    local buf, win = vim.api.nvim_get_current_buf(), vim.api.nvim_get_current_win()
-    vim.bo[buf].filetype = "ForgePlan"
-    local code = 'use scene::Scene;'
-    local lines = { "```rust", code, 'let a = "source";', "```" }
-    local source = vim.tbl_map(function(line) return { text = line, metadata = { markdown = true } } end, lines)
-    local renderer = require("forge.render.harness.markdown")
-    require("forge.draft_comments").attach(buf, win, lines, {
-      { id = "q", source_line = 2, body = "Show **both** versions.", replies = {
-        { heading = "Thought for 7 seconds", body_lines = {
-          "Current code", "```rust", "use engine::scene::Scene;", 'let a = "before";', "```",
-          "Proposed code", "```rust", code, 'let a = "after";', "```",
-        } },
-      } },
-    }, { markdown = true, popup_input = true, after_render = function(_, _, projection)
-      renderer.render(buf, win, require("forge.views.plan_review.markdown").ranges(source, projection))
-    end })
-    renderer.after_render(buf, function(done) _G.rendered = done end)
-  ]], { vim.fs.normalize(vim.fn.fnamemodify("nvim", ":p")) })
-  wait_until(function() return child.lua_get("rendered == true") end, "Rust answer did not render")
-  local cells = child.lua([[
-    vim.cmd("redraw!")
-    local function cell(row, col)
-      return vim.api.nvim__inspect_cell(1, row - 1, col - 1)
-    end
-    local function color(row, col)
-      local pos = vim.fn.screenpos(vim.api.nvim_get_current_win(), row, col)
-      return cell(pos.row, pos.curscol)[2].foreground
-    end
-    local result = { color(2, 1), color(6, 1), color(7, 10), color(11, 1), color(12, 10), color(14, 10), color(3, 8) }
-    for _, row in ipairs({ 5, 10 }) do
-      local pos = vim.fn.screenpos(vim.api.nvim_get_current_win(), row, 1)
-      local text = {}
-      for col = 5, 88 do text[#text + 1] = cell(pos.row, col)[1] end
-      result[#result + 1] = { cell(pos.row, 3)[1], table.concat(text):find("```", 1, true) == nil,
-        table.concat(text):find("rust", 1, true) ~= nil, cell(pos.row, 88)[1] }
-    end
-
-    local last_code = vim.fn.screenpos(vim.api.nvim_get_current_win(), 12, 1)
-    result[#result + 1] = { cell(last_code.row + 1, 3)[1], cell(last_code.row + 1, 88)[1] }
-    return result
-  ]])
-  MiniTest.expect.equality(cells, { 0xffcc22, 0xffcc22, 0x1199ff, 0xffcc22, 0x1199ff, 0x1199ff, 0x22cc44,
-    { "│", true, true, "│" }, { "│", true, true, "│" }, { "╰", "╯" } })
-  local popup_offset = child.lua([[
-    local parent = vim.api.nvim_get_current_win()
-    vim.api.nvim_win_set_cursor(parent, { 12, 0 })
-    local target = assert(require("forge.draft_comments").input_target(vim.api.nvim_get_current_buf()))
-    require("forge.shared.comment_input").open(target, true, function() end)
-    vim.cmd("redraw!")
-    local code = vim.fn.screenpos(parent, 12, 1)
-    return vim.api.nvim_win_get_position(0)[1] - code.row
-  ]])
-  MiniTest.expect.equality(popup_offset, 1)
+  local source = "Show **both** versions."
+  local answer = "Current code\n\n```rust\nuse scene::Scene;\n```"
+  local code = "use scene::Scene;"
+  local strong = function(row, column, width, group)
+    return { capture = group, priority = 110, range = {
+      start = { row = row, column = column }, ["end"] = { row = row, column = column + width },
+    } }
+  end
+  local plan_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({
+    lines = { "Original source" },
+    preview = function(body)
+      if body == source then return { "Show both versions." }, { decoration = {
+        strong(0, 5, 4, "@markup.strong"),
+      } } end
+      if body == answer then return { "Current code", "", code }, { visible_decoration = {
+        strong(2, 0, 3, "@keyword.import.rust"),
+      } } end
+    end,
+  })
+  plan_host.annotation = {
+    { id = "question", kind = "question", source = { start_line = 1, end_line = 1, body = source },
+      reply = { question_body = source, body = answer, duration_ms = 7000 } },
+  }
+  local review = plan_host.open()
+  vim.api.nvim_win_set_cursor(review.win, { review.owner.comment_state.range_list[1].first_row + 1, 0 })
+  keymap.invoke("<Tab>", { buffer = review.buf })
+  wait_until(function() return buffer.find_row(review.buf, "Show both versions.")
+    and buffer.find_row(review.buf, code) end, "host-rendered answer did not arrive")
+  MiniTest.expect.equality(buffer.find_row(review.buf, "```rust"), nil)
+  local function has_span(text, capture, column, end_col)
+    local row = assert(buffer.find_row(review.buf, text)) - 1
+    local namespace = vim.api.nvim_get_namespaces().ForgeDraftComments
+    return vim.iter(vim.api.nvim_buf_get_extmarks(review.buf, namespace, { row, 0 }, { row, -1 },
+      { details = true })):any(function(mark)
+      return mark[3] == column and mark[4].end_col == end_col and mark[4].hl_group == capture
+    end)
+  end
+  MiniTest.expect.equality(has_span("Show both versions.", "@markup.strong", 5, 9), true)
+  MiniTest.expect.equality(has_span(code, "@keyword.import.rust", 0, 3), true)
+  MiniTest.expect.equality(require("forge.draft_comments").capture(review.buf)[1].source.body, source)
 end
 
 T["answer_arrival_leaves_the_readers_cursor_alone"] = function()
@@ -1236,96 +1231,35 @@ T["answer_arrival_leaves_the_readers_cursor_alone"] = function()
   MiniTest.expect.equality(writes, {}, { fail_reason = "answer publication forced cursor layout on an unchanged row" })
 end
 
-T["question_preserves_fenced_code_rendering"] = function()
-  vim.opt.runtimepath:append(vim.fn.stdpath("data") .. "/lazy/render-markdown.nvim")
-  require("render-markdown").setup({})
-  local plan_review_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua")
+T["focused question keeps authored delimiters beside the rendered reply"] = function()
   local question = "Why **local** here?"
   local example = '    local example = "two  spaces"'
-  local plan_host = plan_review_host.start({ markdown = true, lines = {
-    "```lua", "local before = 1", "local after = 2", "```", "", "See usage below.",
-    "", "```text", "application command", "```",
-  } })
+  local plan_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({
+    lines = { "local before = 1", "local after = 2" },
+    preview = function(body)
+      if body == question then return { "Why local here?" } end
+      return { "Call example() like this.", "", example }
+    end,
+  })
   plan_host.annotation = {
-    { id = "question", kind = "question", source = { start_line = 2, end_line = 2, body = question },
-      reply = { question_body = question, body = table.concat({
-        "Call `example()` like this.", "", "```lua", example, "```",
-      }, "\n"), duration_ms = 1000 } },
+    { id = "question", kind = "question", source = { start_line = 1, end_line = 1, body = question },
+      reply = { question_body = question, body = "Call `example()`.\n\n```lua\n" .. example .. "\n```",
+        duration_ms = 1000 } },
   }
   local review = plan_host.open()
   vim.api.nvim_win_set_cursor(review.win, { review.owner.comment_state.range_list[1].first_row + 1, 0 })
   keymap.invoke("<Tab>", { buffer = review.buf })
-  local function wait_for_markdown()
-    local rendered
-    require("forge.render.harness.markdown").after_render(review.buf, function(success) rendered = success end)
-    wait_until(function() return rendered ~= nil end, "plan Markdown did not finish rendering")
-    MiniTest.expect.equality(rendered, true)
-  end
-  wait_for_markdown()
-
-  local parser = vim.treesitter.get_parser(review.buf, "markdown")
-  local lua = assert(parser:children().lua, "the code fence did not inject Lua")
-  local code_by_row = {}
-  for _, tree in pairs(lua:trees()) do
-    for _, range in ipairs(tree:included_ranges(true)) do
-      for row = range[1], range[4] - (range[5] == 0 and 1 or 0) do
-        local line = buffer.line(review.buf, row + 1)
-        local first = row == range[1] and range[2] or 0
-        local last = row == range[4] and range[5] or #line
-        if first < last then code_by_row[row] = (code_by_row[row] or "") .. line:sub(first + 1, last) end
-      end
-    end
-  end
-  local code_rows = vim.tbl_keys(code_by_row)
-  table.sort(code_rows)
-  MiniTest.expect.equality(vim.tbl_map(function(row) return code_by_row[row] end, code_rows),
-    { "local before = 1", example, "local after = 2" })
-
-  local function has_capture(text, language, name)
-    local row = assert(buffer.find_row(review.buf, text)) - 1
-    local col = assert(buffer.line(review.buf, row + 1):find(text, 1, true)) - 1
-    return vim.iter(vim.treesitter.get_captures_at_pos(review.buf, row, col)):any(function(capture)
-      return capture.lang == language and capture.capture == name
-    end)
-  end
-  MiniTest.expect.equality(has_capture("local** here?", "markdown_inline", "markup.strong"), true)
-  MiniTest.expect.equality(has_capture("example()`", "markdown_inline", "markup.raw"), true)
-
-  local namespace = vim.api.nvim_get_namespaces()["render-markdown.nvim"]
-  local closing_row = assert(buffer.find_row(review.buf, "local after = 2"))
-  local next_fence_row = assert(buffer.find_row(review.buf, "```text")) - 1
-  local question_row = assert(buffer.find_row(review.buf, question)) - 1
-  local answer_fence = assert(buffer.find_row(review.buf, example)) - 2
-  local concealed = {}
-  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(review.buf, namespace, 0, -1, { details = true })) do
-    if mark[2] == question_row then
-      MiniTest.expect.no_equality(mark[4].hl_group, "RenderMarkdownCode",
-        { fail_reason = "the surrounding plan fence painted its code background over the question" })
-    end
-    if mark[4].conceal == "" then concealed[mark[2]] = true end
-  end
-  MiniTest.expect.equality(concealed[answer_fence], true)
-  MiniTest.expect.equality(concealed[answer_fence + 2], true)
-  MiniTest.expect.equality(concealed[closing_row], true)
-  MiniTest.expect.equality(concealed[next_fence_row], true)
-
+  wait_until(function() return buffer.find_row(review.buf, "Why local here?") end, "question preview did not arrive")
   local comments = require("forge.draft_comments")
   assert(comments.focus(review.buf, "question"))
-  wait_for_markdown()
-  MiniTest.expect.equality(has_capture("example()`", "markdown_inline", "markup.raw"), true)
-  MiniTest.expect.equality(has_capture('local example = "two  spaces"', "lua", "keyword"), true)
+  wait_until(function() return buffer.find_row(review.buf, "Call example() like this.") end, "reply preview did not arrive")
+  MiniTest.expect.no_equality(buffer.find_row(review.buf, question), nil)
+  MiniTest.expect.no_equality(buffer.find_row(review.buf, example), nil)
+  MiniTest.expect.equality(buffer.find_row(review.buf, "```lua"), nil)
+  MiniTest.expect.equality(comments.capture(review.buf)[1].source.body, question)
 end
 
 T["flow titles fold independently and b browses the flow under the cursor"] = function()
-  vim.opt.termguicolors = true
-  vim.api.nvim__inspect_cell(1, 0, 0)
-  vim.opt.runtimepath:append(vim.fn.stdpath("data") .. "/lazy/render-markdown.nvim")
-  require("render-markdown").setup({
-    heading = { icons = { " " }, position = "inline", sign = false, width = "block", left_pad = 0, right_pad = 1 },
-  })
-  vim.api.nvim_set_hl(0, "RenderMarkdownH2", { fg = 0xffffff, bg = 0x555555 })
-  vim.api.nvim_set_hl(0, "RenderMarkdownH2Bg", { fg = 0xffffff, bg = 0x555555 })
-  vim.api.nvim_set_hl(0, "Visual", { bg = 0x444466 })
   local plan_review_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua")
   local lines = { "Flows", "## First & <flow>", "First description.", "```mermaid", "flowchart TD", "a --> b", "```", "",
     "## Second flow", "Second description.", "```mermaid", "flowchart TD", "b --> c", "```", "Next section" }
@@ -1346,26 +1280,15 @@ T["flow titles fold independently and b browses the flow under the cursor"] = fu
     vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, text)), 0 })
     keymap.invoke(key, { buffer = review.buf })
   end
-  local function expect_first_heading(icon, background)
-    local rendered
-    require("forge.render.harness.markdown").after_render(review.buf, function(success) rendered = success end)
-    wait_until(function() return rendered ~= nil end, "flow headings did not render as Markdown")
-    MiniTest.expect.equality(rendered, true)
+  local function expect_first_heading(icon)
     vim.cmd.redraw({ bang = true })
-    local heading = assert(buffer.find_row(review.buf, "First & <flow>"))
-    local screen_row = vim.fn.screenpos(review.win, heading, 1).row
-    local cells, icon_column = {}, nil
+    local row = assert(buffer.find_row(review.buf, "First & <flow>"))
+    local screen_row = vim.fn.screenpos(review.win, row, 1).row
+    local cells = {}
     for column = 1, vim.api.nvim_win_get_width(review.win) do
-      cells[column] = vim.fn.screenstring(screen_row, column)
-      if cells[column] == icon then icon_column = column end
+      cells[#cells + 1] = vim.fn.screenstring(screen_row, column)
     end
-    local text = table.concat(cells)
-    assert(text:find(icon .. " First & <flow>", 1, true), text)
-    assert(icon_column, text)
-    for column = icon_column, icon_column + 2 do
-      local cell = vim.api.nvim__inspect_cell(1, screen_row - 1, column - 1)
-      assert(cell[2].background == background, vim.inspect(cell))
-    end
+    MiniTest.expect.equality(table.concat(cells):find(icon, 1, true) ~= nil, true)
   end
 
   local opened, rendered = {}, {}
@@ -1381,7 +1304,7 @@ T["flow titles fold independently and b browses the flow under the cursor"] = fu
     return {}
   end
 
-  expect_first_heading("▸", 0x555555)
+  expect_first_heading("▸")
   MiniTest.expect.equality(buffer.find_row(review.buf, "First description."), nil)
   MiniTest.expect.equality(buffer.find_row(review.buf, "Second description."), nil)
   on("First & <flow>", "b")
@@ -1391,11 +1314,11 @@ T["flow titles fold independently and b browses the flow under the cursor"] = fu
   assert(opened[1]:find("Actual size", 1, true))
 
   on("First & <flow>", "<Tab>")
-  expect_first_heading("▾", 0x555555)
+  expect_first_heading("▾")
   assert(buffer.find_row(review.buf, "First description."), "opening the first flow hid its description")
   MiniTest.expect.equality(buffer.find_row(review.buf, "Second description."), nil)
   on("First & <flow>", "<Tab>")
-  expect_first_heading("▸", 0x555555)
+  expect_first_heading("▸")
   local first = assert(buffer.find_row(review.buf, "First & <flow>"))
   local second = assert(buffer.find_row(review.buf, "Second flow"))
   MiniTest.expect.equality(second, first + 2)
@@ -1407,7 +1330,7 @@ T["flow titles fold independently and b browses the flow under the cursor"] = fu
   vim.api.nvim_win_set_cursor(review.win, { first, 0 })
   vim.cmd.normal({ args = { "v2j$" }, bang = true })
   MiniTest.expect.equality(vim.api.nvim_get_mode().mode, "v")
-  expect_first_heading("▸", 0x444466)
+  expect_first_heading("▸")
   vim.cmd.normal({ args = { "\27" }, bang = true })
   on("Second flow", "<Tab>")
   MiniTest.expect.equality(buffer.find_row(review.buf, "First description."), nil)

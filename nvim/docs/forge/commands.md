@@ -463,8 +463,9 @@ declaration and mark omitted lines with `...`, aligned with the excerpt's first
 nonblank line. You can select and copy these rows along with the excerpt.
 Press `.` on an added declaration line to open that line in the source file.
 
-Markdown table borders use one color throughout, while header labels keep their
-muted heading color.
+Wrapped Markdown table cells occupy real buffer rows. Use normal cursor motion
+and Visual mode to select them. A characterwise yank within a single cell joins
+its selected continuations in reading order, including the spaces at a wrap.
 
 `Up` and `Down` move through suggestions while the completion menu is open.
 With the menu closed, `Up` starts browsing prompt history from an empty composer.

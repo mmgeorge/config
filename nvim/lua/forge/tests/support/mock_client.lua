@@ -27,6 +27,7 @@ local mock_client = {}
 ---  recorded or handed to a handler, such as an encoder that delivers results as the host would
 ---@field copy_params? boolean record and hand on a deep copy of `spec.params`, so later mutation by
 ---  the caller cannot change what the case inspects
+---@field unrecorded? table<string, boolean> Methods with fixture replies outside the interaction under test.
 
 ---@param options MockClientOptions
 ---@param requests RecordedRequest[]
@@ -38,7 +39,7 @@ local function intake(options, requests)
     end
     if callback and options.wrap_callback then callback = options.wrap_callback(callback) end
     local request = { spec = spec, callback = callback, progress = progress }
-    requests[#requests + 1] = request
+    if not (options.unrecorded and options.unrecorded[spec.method]) then requests[#requests + 1] = request end
     return request
   end
 end

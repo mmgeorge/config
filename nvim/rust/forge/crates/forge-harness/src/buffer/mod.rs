@@ -5,7 +5,6 @@ mod duration;
 mod failure;
 pub mod identity;
 mod layout;
-mod markdown_math;
 mod message;
 mod nodes;
 pub mod output;
@@ -20,6 +19,7 @@ mod tool_outcome;
 pub mod transcript;
 
 pub use failure::TranscriptProjectionFailure;
+pub use syntax::markdown_code_decorate;
 
 pub(crate) mod sections;
 

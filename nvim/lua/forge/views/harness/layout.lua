@@ -15,11 +15,11 @@ local composer_mode_group = vim.api.nvim_create_augroup("ForgeHarnessComposerMod
 local config = require("forge.infra.config")
 local input_gutter = require("forge.shared.input_gutter")
 
--- Transcript windows soft-wrap raw Markdown, so `list:-1` hangs a wrapped list item under its text
+-- Transcript windows soft-wrap rendered prose, so `list:-1` hangs a wrapped list item under its text
 -- by indenting continuations to the width of the `formatlistpat` match on the item's first row.
 M.transcript_wrapping = { indent = true, options = "shift:0,list:-1" }
 -- The match spans leading indentation, the bullet or number, and the spaces before the item text.
-M.list_item_pattern = [[^\s*\%([-*+]\|\d\+[.)]\)\s\+]]
+M.list_item_pattern = [[^\s*\%([-*+•]\|\d\+[.)]\)\s\+]]
 
 ---Recognize Markdown list items as hanging-indent headers in a transcript buffer.
 ---@param buf integer

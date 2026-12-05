@@ -22,7 +22,7 @@ local hidden_refresh_interval_ns = 1e9
 local transcript_options = {
   margin = 0,
   scrolloff = 3,
-    fold_markers = true,
+  fold_markers = true,
   conceal = { level = 3, cursor = "nvic" },
   columns = { signcolumn = "yes:1", statuscolumn = "%s" },
   wrapping = layout.transcript_wrapping,
@@ -70,13 +70,7 @@ function M.open(options, callback)
     local waiter_list = rendered_waiter_list
     rendered_waiter_list = {}
     for _, waiter in ipairs(waiter_list) do
-      if rendered then
-        require("forge.render.harness.markdown").after_render(options.transcript_buffer, function()
-          waiter(not owner.closed and owner.failure == nil)
-        end)
-      else
-        waiter(false)
-      end
+      waiter(rendered and not owner.closed and owner.failure == nil)
     end
   end
   local function alive()
@@ -151,59 +145,10 @@ function M.open(options, callback)
     end
     return true
   end
-  local markdown = require("forge.render.harness.markdown")
-  ---@param force boolean Render even when the visible messages are unchanged.
-  ---@param scrolled? boolean A window or cursor moved, so the rows near a window may have changed.
-  local function render_markdown(force, scrolled)
-    if not alive() or owner.transcript.status ~= "Applied" or owner.transcript.applying or owner.transcript.update_pending then return end
-    local range_list, retained, window_list = {}, {}, {}
+  local function clamp_preview()
     for window in pairs(owner.views) do
-      if vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == options.transcript_buffer then
-        window_list[#window_list + 1] = window
-        for _, range in ipairs(markdown.viewport(owner.transcript, window)) do
-          if not retained[range.id] then
-            retained[range.id] = true
-            range_list[#range_list + 1] = range
-          end
-        end
-      end
+      layout.clamp_scroll(options.transcript_buffer, window)
     end
-    table.sort(range_list, function(left, right) return left.first0 < right.first0 end)
-    table.sort(window_list)
-    local changedtick = vim.api.nvim_buf_get_changedtick(options.transcript_buffer)
-    -- Overlay previews keep their tail inside the uncovered area after Markdown reflows.
-    -- Ordinary transcripts retain the whitespace that shrinking content leaves behind.
-    local function clamp_after_render()
-      markdown.after_render(options.transcript_buffer, guard(function()
-        for _, window in ipairs(window_list) do layout.clamp_scroll(options.transcript_buffer, window) end
-      end))
-    end
-    -- The pass is skipped while the visible messages, their versions and their rows are those of
-    -- the last pass. A buffer change elsewhere, such as streamed tool output or a status tick,
-    -- needs a pass only when it moved the parser's regions, which `markdown.current` detects.
-    if not force and vim.deep_equal(owner.markdown_ranges, range_list)
-      and vim.deep_equal(owner.markdown_windows, window_list)
-      and (owner.markdown_tick == changedtick or markdown.current(options.transcript_buffer, range_list)) then
-      owner.markdown_tick = changedtick
-      -- The same messages surround the window, but a scroll inside a long message can still
-      -- bring rows into view that were too far from the window to be rendered.
-      if scrolled then
-        for _, window in ipairs(window_list) do markdown.follow_view(options.transcript_buffer, window) end
-        clamp_after_render()
-      end
-      return
-    end
-    owner.markdown_ranges, owner.markdown_windows = range_list, window_list
-    owner.markdown_tick = changedtick
-    if #window_list == 0 then markdown.render(options.transcript_buffer, nil, {}) return end
-    for _, window in ipairs(window_list) do
-      perf.trace("harness", "ui.markdown", { session_id = options.session_id,
-        revision = owner.transcript.revision, buf = options.transcript_buffer,
-        line_count = vim.api.nvim_buf_line_count(options.transcript_buffer), count = #range_list }, function()
-        markdown.render(options.transcript_buffer, window, range_list)
-      end)
-    end
-    clamp_after_render()
   end
   local function dispatch_next()
     if active or retrying or owner.applying then return end
@@ -285,7 +230,6 @@ function M.open(options, callback)
     if view then return view end
     view = input.open(owner.transcript, window, transcript_options)
     owner.views[window] = view
-    if owner.ready then render_markdown(true) end
     request({ operation = "open_view", document = identity, view = view.id,
       width = require("forge.width").capture(window) }, function(_, failure)
       if not alive() then return end
@@ -342,7 +286,6 @@ function M.open(options, callback)
     owner.closed = true
     if owner.status_view then owner.status_view:close() end
     if owner.selection then owner.selection.close() end
-    markdown.clear(options.transcript_buffer)
     if owner.group then vim.api.nvim_del_augroup_by_id(owner.group) end
     if owner.view then input.close(owner.view) end
     if owner.transcript and not owner.transcript.generated_owned then replica.close(owner.transcript) end
@@ -377,14 +320,13 @@ function M.open(options, callback)
   }
   owner.status_view = require("forge.views.harness.status_view").new(status_options)
 
-  ---Call `waiter(true)` once the transcript has opened and the Markdown around its windows has
-  ---rendered, or `waiter(false)` when the presentation fails or closes first. A session switch
-  ---prepares the target out of sight and shows it only then, so it is drawn once.
+  ---Resolve after the initial native transcript and status commit, or report an opening failure.
+  ---A session switch prepares the target out of sight and shows it only after this commit.
   ---@param waiter fun(rendered: boolean)
   function owner.when_rendered(waiter)
     if owner.closed or owner.failure or rendered_outcome == false then waiter(false) return end
+    if rendered_outcome == true then waiter(true) return end
     rendered_waiter_list[#rendered_waiter_list + 1] = waiter
-    if owner.ready then settle_rendered(true) end
   end
 
   ---Give a presentation opened without a composer, as one prepared out of sight, the composer
@@ -477,7 +419,7 @@ function M.open(options, callback)
     owner.exchange_speed = type(opened.exchange_speed) == "string" and opened.exchange_speed or nil
     owner.diff_view = opened.diff_view and opened.diff_view ~= vim.NIL and opened.diff_view or { visibility = "all", presentation = "full" }
     flush_staging()
-    render_markdown()
+    clamp_preview()
     vim.schedule(function() if alive() then owner.observe_sections() end end)
     if not options.read_only then owner.terminals = require("forge.views.harness.terminals").watch({
       session_id = options.session_id, alive = alive, notice = notice, capability = options.capability,
@@ -720,16 +662,12 @@ function M.open(options, callback)
           owner.restore_timeline = nil
         end
         if exchange_preview_update then exchange_preview_update() end
-        render_markdown(switched_timeline)
+        clamp_preview()
         owner.observe_sections()
         if options.on_update then options.on_update(speed_changed) end
-        local revision = owner.transcript.revision
-        markdown.after_render(options.transcript_buffer, guard(function(rendered)
-          if owner.transcript.revision ~= revision then return end
-          response_reveal:publish(owner.transcript, owner.views,
-            exchange_preview_update ~= nil or switched_timeline or not status_applied or not rendered,
-            owner.status_view:handoff())
-        end))
+        response_reveal:publish(owner.transcript, owner.views,
+          exchange_preview_update ~= nil or switched_timeline or not status_applied,
+          owner.status_view:handoff())
         if result.syntax_pending then owner.highlight() end
         if owner.pending then owner.sync() end
         dispatch_next()
@@ -1008,7 +946,7 @@ function M.open(options, callback)
   function owner.resize()
     if not alive() or not owner.ready then return end
     owner.refresh_views()
-    render_markdown(true)
+    clamp_preview()
     owner.status_view:resize()
     owner.pending_width = owner.pending_width or {}
     for window, view in pairs(owner.views) do
@@ -1309,12 +1247,23 @@ function M.open(options, callback)
   end
   owner.group = vim.api.nvim_create_augroup("ForgeHarnessPresentation" .. tostring(vim.uv.hrtime()), { clear = true })
   vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, { group = owner.group, callback = owner.resize })
-  local markdown_scheduled = false
+  vim.api.nvim_create_autocmd("TextYankPost", {
+    group = owner.group, buffer = options.transcript_buffer,
+    callback = function()
+      if owner.transcript.status == "Applied" then
+        require("forge.markdown_position").yank_cell(owner.transcript, vim.v.event)
+      end
+    end,
+  })
+  local observation_scheduled = false
   vim.api.nvim_create_autocmd({ "WinScrolled", "CursorMoved", "CursorMovedI", "BufWinEnter", "WinClosed" }, {
     group = owner.group, callback = function()
-      if markdown_scheduled then return end
-      markdown_scheduled = true
-      vim.schedule(function() markdown_scheduled = false render_markdown(false, true) owner.observe_sections() end)
+      if observation_scheduled then return end
+      observation_scheduled = true
+      vim.schedule(function()
+        observation_scheduled = false
+        owner.observe_sections()
+      end)
     end,
   })
   vim.api.nvim_create_autocmd({ "BufWinEnter", "BufWinLeave", "WinClosed" }, {

@@ -842,6 +842,23 @@ T["stash_restore_moves_only_the_selected_lines_back"] = function()
 end
 
 T["select_text_in_a_diff_answer_and_ask_a_follow_up"] = function()
+  dofile("nvim/lua/forge/tests/support/mock_client.lua").respond({
+    ["markdown.preview"] = function(spec, callback)
+      local params = spec.params
+      local text = params.source
+      local label, destination = text:match("%[([^%]]+)%]%(([^%)]+)%)$")
+      local link, target = {}, {}
+      if label then
+        text = text:sub(1, assert(text:find("[", 1, true)) - 1):gsub("%*%*", "") .. label
+        link[1] = { target = "link", destination = destination }
+        target[1] = { id = "link", range = {
+          start = { row = 0, column = #text - #label }, ["end"] = { row = 0, column = #text },
+        } }
+      end
+      callback({ generation = params.generation, block = { id = params.id, text = { text },
+        metadata = { target = target } }, link = link })
+    end,
+  }, { unknown = "record" })
   local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
   local render = require("forge.status_render")
   local answers = require("forge.views.harness.prompt_answer")
@@ -914,8 +931,10 @@ T["select_text_in_a_diff_answer_and_ask_a_follow_up"] = function()
   MiniTest.expect.equality(prompts[1].text, "Why this line?")
   MiniTest.expect.equality(prompts[1].target.action, "ask")
   MiniTest.expect.equality(prompts[1].target.context.excerpt, { "File: source.txt (unstaged)", "+ new:8 | sec" })
-  local row = assert(buffer.find_row(replica.buffer, "Answer 1:"), "The answer isn't selectable Status buffer text")
-  MiniTest.expect.equality(buffer.line(replica.buffer, row), "Answer 1: **selected** text source")
+  wait_until(function() return buffer.find_row(replica.buffer, "Answer 1: selected text source") end,
+    "The answer isn't selectable Status buffer text")
+  local row = assert(buffer.find_row(replica.buffer, "Answer 1:"))
+  MiniTest.expect.equality(buffer.line(replica.buffer, row), "Answer 1: selected text source")
   MiniTest.expect.equality(render.locate(replica, row - 1, 0), nil)
   local column = assert(buffer.line(replica.buffer, row):find("source", 1, true)) - 1
   vim.api.nvim_win_set_cursor(0, { row, column })
@@ -931,7 +950,7 @@ T["select_text_in_a_diff_answer_and_ask_a_follow_up"] = function()
   MiniTest.expect.equality(vim.api.nvim_get_current_buf(), replica.buffer)
   MiniTest.expect.equality(vim.api.nvim_win_get_cursor(0), origin)
   vim.api.nvim_buf_delete(linked_buffer, {})
-  vim.api.nvim_win_set_cursor(0, { row, 12 })
+  vim.api.nvim_win_set_cursor(0, { row, 10 })
   keymap.feed("v7lC")
   MiniTest.expect.equality(buffer.line(vim.api.nvim_get_current_buf(), 1), "")
   send("Rename this function.")

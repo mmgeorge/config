@@ -18,6 +18,15 @@ function module.executable_path()
   return vim.fs.joinpath(module.data_dir(), "node_modules", ".bin", executable)
 end
 
+--- Get the installed converter's direct argv for the native Forge host.
+---@return string[]?
+function module.host_command()
+  local node = vim.fn.exepath("node")
+  local script = vim.fs.joinpath(module.data_dir(), "node_modules", "forge-utftex", "utftex.mjs")
+  if node == "" or vim.fn.filereadable(script) ~= 1 then return nil end
+  return { node, script }
+end
+
 ---@return string[]
 function module.install_command()
   return {

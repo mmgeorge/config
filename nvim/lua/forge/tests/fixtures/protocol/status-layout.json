@@ -13,6 +13,12 @@
         "Reviewing the remaining diagnostics and checking 界界界 for a complete result"
       ],
       "metadata": {
+        "thought": [
+          {
+            "start": { "row": 5, "column": 0 },
+            "end": { "row": 5, "column": 80 }
+          }
+        ],
         "status": {
           "row": 0,
           "animated": true,
@@ -69,12 +75,20 @@
                 "column": 0
               },
               "end": {
-                "row": 6,
-                "column": 0
+                "row": 5,
+                "column": 80
               }
             },
             "capture": "ForgeHarnessCommentary",
-            "priority": 100
+            "priority": 105
+          },
+          {
+            "range": {
+              "start": { "row": 5, "column": 49 },
+              "end": { "row": 5, "column": 58 }
+            },
+            "capture": "@markup.strong",
+            "priority": 110
           }
         ],
         "editable_region": []

@@ -31,19 +31,4 @@ function M.source(buffer, namespace, source, projection)
   end
 end
 
----Keep each question and answer in its own Markdown region, excluding the frame and progress text.
----@param projection ForgeDraftCommentProjection
----@param ranges? ForgeMarkdownRange[]
----@return ForgeMarkdownRange[]
-function M.ranges(projection, ranges)
-  ranges = ranges or {}
-  for _, region in ipairs(projection.markdown_regions or {}) do
-    local first, after = region[1][1], region[#region][3]
-    ranges[#ranges + 1] = { first0 = first, after0 = after, annotation = true,
-      frame = projection.line_meta_list[first + 1].comment_frame,
-      footer = projection.line_meta_list[after].comment_footer }
-  end
-  return ranges
-end
-
 return M

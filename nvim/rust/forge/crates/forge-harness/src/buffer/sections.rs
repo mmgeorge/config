@@ -9,9 +9,8 @@ use forge_buffer::text::BufferText;
 use forge_buffer::width::WidthProfile;
 
 use super::document::{
-    ActivityActivation, ActivityPromotion, ChecklistChange, FoldChildAppend, FoldLeafReplacement,
-    EntryOrderChange, TranscriptChange, TranscriptDocument,
-    TranscriptEntry, TranscriptSource,
+    ActivityActivation, ActivityPromotion, ChecklistChange, EntryOrderChange, FoldChildAppend,
+    FoldLeafReplacement, TranscriptChange, TranscriptDocument, TranscriptEntry, TranscriptSource,
 };
 
 const PAGE_BYTES: usize = 64 * 1024;
@@ -29,29 +28,54 @@ mod tests {
         let width = WidthProfile::default();
         let reply_block = |text: &str| -> Result<_> {
             let mut block = super::super::transcript::TranscriptRenderer::new(&width)?
-                .response(reply.clone(), text)?.block;
-            block.metadata.node = Some(NodeState::new(FoldId(reply.0.clone()), NodeKind::Message, NodeDisplay::Preview));
+                .response(reply.clone(), text)?
+                .block;
+            block.metadata.node = Some(NodeState::new(
+                FoldId(reply.0.clone()),
+                NodeKind::Message,
+                NodeDisplay::Preview,
+            ));
             super::super::message::prepare(&mut block, &width)?;
             Ok(block)
         };
         let mut source = TranscriptDocument::initialize(
-            DocumentId("source".into()), "session".into(), 0,
-            vec![TranscriptEntry { id: "entry".into(), block: vec![
-                BufferBlock { id: sibling.clone(), text: BufferText::from_rows(["Source sibling"])?, metadata: Default::default() },
-                reply_block("first\nsecond\nthird\nfourth")?,
-            ] }],
+            DocumentId("source".into()),
+            "session".into(),
+            0,
+            vec![TranscriptEntry {
+                id: "entry".into(),
+                block: vec![
+                    BufferBlock {
+                        id: sibling.clone(),
+                        text: BufferText::from_rows(["Source sibling"])?,
+                        metadata: Default::default(),
+                    },
+                    reply_block("first\nsecond\nthird\nfourth")?,
+                ],
+            }],
         )?;
         let mut view = SectionProjection::new(&mut source, DocumentId("view".into()))?;
         assert!(!view.complete.contains(&reply));
-        let mut retained = view.document.document.block(&sibling).context("sibling")?.clone();
+        let mut retained = view
+            .document
+            .document
+            .block(&sibling)
+            .context("sibling")?
+            .clone();
         retained.text = BufferText::from_rows(["Retained view sibling"])?;
         view.document.document.replace_block(retained)?;
 
         source.append(reply_block("updated\nsecond\nthird\nfourth")?)?;
         view.refresh(&mut source)?;
 
-        assert_eq!(view.document.document.block(&sibling).unwrap().text.row(0), Some("Retained view sibling"));
-        assert_eq!(view.document.document.block(&reply).unwrap().text.row(0), Some("updated"));
+        assert_eq!(
+            view.document.document.block(&sibling).unwrap().text.row(0),
+            Some("Retained view sibling")
+        );
+        assert_eq!(
+            view.document.document.block(&reply).unwrap().text.row(0),
+            Some("updated")
+        );
         assert!(!view.complete.contains(&reply));
         Ok(())
     }
@@ -70,29 +94,53 @@ mod tests {
         )?;
         let mut view = SectionProjection::new(&mut source, DocumentId("view".into()))?;
         let stable_id = BlockId("stable-block".into());
-        let mut stable = view.document.document.block(&stable_id)
+        let mut stable = view
+            .document
+            .document
+            .block(&stable_id)
             .context("stable block is missing")?
             .clone();
         stable.text = BufferText::from_rows(["retained layout"])?;
         view.document.document.replace_block(stable)?;
 
         source.apply_event(
-            "session", 0, 1,
+            "session",
+            0,
+            1,
             vec![
-                TranscriptChange::Replace { index: 1, entry: text_entry("former", &["former-block"])? },
-                TranscriptChange::Remove { index: 2, id: "deleted".into() },
-                TranscriptChange::Insert { index: 1, entry: text_entry("recipient", &["transferred-block"])? },
-                TranscriptChange::Insert { index: 3, entry: text_entry("tail", &["tail-block"])? },
+                TranscriptChange::Replace {
+                    index: 1,
+                    entry: text_entry("former", &["former-block"])?,
+                },
+                TranscriptChange::Remove {
+                    index: 2,
+                    id: "deleted".into(),
+                },
+                TranscriptChange::Insert {
+                    index: 1,
+                    entry: text_entry("recipient", &["transferred-block"])?,
+                },
+                TranscriptChange::Insert {
+                    index: 3,
+                    entry: text_entry("tail", &["tail-block"])?,
+                },
             ],
         )?;
         view.refresh(&mut source)?;
 
-        assert!(view.document.entry_ids().eq(["stable", "recipient", "former", "tail"]));
+        assert!(
+            view.document
+                .entry_ids()
+                .eq(["stable", "recipient", "former", "tail"])
+        );
         let transferred = BlockId("transferred-block".into());
         assert_eq!(view.document.block_owner(&transferred), Some("recipient"));
         assert!(view.complete.contains(&transferred));
         assert!(!view.complete.contains(&BlockId("deleted-block".into())));
-        let stable = view.document.document.block(&stable_id)
+        let stable = view
+            .document
+            .document
+            .block(&stable_id)
             .context("stable block is missing")?;
         assert_eq!(stable.text.row(0), Some("retained layout"));
         assert!(view.refresh(&mut source)?.is_empty());
@@ -123,7 +171,11 @@ mod tests {
         )?;
         view.refresh(&mut source)?;
 
-        assert!(view.document.entry_ids().eq(["second", "inserted", "first"]));
+        assert!(
+            view.document
+                .entry_ids()
+                .eq(["second", "inserted", "first"])
+        );
         assert_eq!(view.document.entry_position("first"), Some(2));
         assert!(!view.complete.contains(&BlockId("removed-block".into())));
         assert!(view.refresh(&mut source)?.is_empty());
@@ -374,9 +426,10 @@ impl SectionProjection {
         }
         for change in std::mem::take(&mut source.appended_fold_child) {
             if source.dirty.contains(&change.owner)
-                || change.block.iter().any(|block| {
-                    source.block_owner(block) != Some(change.owner.as_str())
-                })
+                || change
+                    .block
+                    .iter()
+                    .any(|block| source.block_owner(block) != Some(change.owner.as_str()))
             {
                 continue;
             }
@@ -391,24 +444,31 @@ impl SectionProjection {
             if source.dirty.contains(&owner) || source.block_owner(&id) != Some(owner.as_str()) {
                 continue;
             }
-            let block = source.document.block(&id).context("appended block is missing")?;
-            let node = block.metadata.node.as_ref().context("appended response has no node")?;
+            let block = source
+                .document
+                .block(&id)
+                .context("appended block is missing")?;
+            let node = block
+                .metadata
+                .node
+                .as_ref()
+                .context("appended response has no node")?;
             self.nodes.register(block)?;
             let sections = self.entry_sections.entry(owner.clone()).or_default();
             for fold in &block.metadata.fold {
                 self.owner.insert(fold.id.0.clone(), owner.clone());
                 sections.insert(fold.id.0.clone());
             }
-            let mut rendered = super::message::project(
-                block,
-                node,
-                self.nodes.choice.get(&node.id.0).copied(),
-            )?;
+            let mut rendered =
+                super::message::project(block, node, self.nodes.choice.get(&node.id.0).copied())?;
             if rendered.text == block.text {
                 self.complete.insert(id);
             }
             self.nodes.project(&mut rendered);
-            appended.push(TranscriptChange::AppendBlock { owner, block: Box::new(rendered) });
+            appended.push(TranscriptChange::AppendBlock {
+                owner,
+                block: Box::new(rendered),
+            });
         }
         let mut splices = Vec::new();
         let mut node_updates = Vec::new();
@@ -507,12 +567,17 @@ impl SectionProjection {
             }
             if let Some(current) = source.document.block(&id)
                 && let Some(node) = &current.metadata.node
-                && matches!(node.kind, forge_buffer::node::NodeKind::Thought | forge_buffer::node::NodeKind::ToolGroup)
+                && matches!(
+                    node.kind,
+                    forge_buffer::node::NodeKind::Thought | forge_buffer::node::NodeKind::ToolGroup
+                )
                 && node.lifecycle == forge_buffer::node::NodeLifecycle::Settled
                 && self.nodes.lifecycle(&node.id.0) == Some(forge_buffer::node::NodeLifecycle::Live)
             {
                 self.nodes.register(current)?;
-                if node.kind == forge_buffer::node::NodeKind::Thought && let Some(parent) = &node.parent {
+                if node.kind == forge_buffer::node::NodeKind::Thought
+                    && let Some(parent) = &node.parent
+                {
                     self.pending.insert(parent.0.clone());
                     continue;
                 }
@@ -625,15 +690,13 @@ impl SectionProjection {
                 .filter(|id| source.entry_position(id).is_none())
                 .collect(),
         };
-        removals.extend(projected
-            .values()
-            .flat_map(|entry| {
-                entry.block.iter().filter_map(|block| {
-                    self.document
-                        .block_owner(&block.id)
-                        .filter(|owner| *owner != entry.id)
-                })
-            }));
+        removals.extend(projected.values().flat_map(|entry| {
+            entry.block.iter().filter_map(|block| {
+                self.document
+                    .block_owner(&block.id)
+                    .filter(|owner| *owner != entry.id)
+            })
+        }));
         let mut removals = removals
             .into_iter()
             .filter_map(|id| {
@@ -695,7 +758,9 @@ impl SectionProjection {
                 let mut entries = projected
                     .into_values()
                     .map(|entry| {
-                        let index = source.entry_position(&entry.id).context("section owner disappeared")?;
+                        let index = source
+                            .entry_position(&entry.id)
+                            .context("section owner disappeared")?;
                         Ok((index, entry))
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -709,10 +774,15 @@ impl SectionProjection {
                     if let Some(previous) = self.document.entry_position(id)
                         && previous != index
                     {
-                        ensure!(projected.contains_key(id), "moved section source is missing: {id}");
+                        ensure!(
+                            projected.contains_key(id),
+                            "moved section source is missing: {id}"
+                        );
                         patch.extend(self.remove_entry(previous, id.to_owned())?);
                     }
-                    let entry = projected.remove(id).context("replacement section source is missing")?;
+                    let entry = projected
+                        .remove(id)
+                        .context("replacement section source is missing")?;
                     patch.extend(self.project_entry_at(source, index, entry)?);
                 }
             }
@@ -815,7 +885,8 @@ impl SectionProjection {
         for block in self.document.source_entry(&id)?.block {
             self.complete.remove(&block.id);
         }
-        self.document.tool_layout(vec![TranscriptChange::Remove { index, id }])
+        self.document
+            .tool_layout(vec![TranscriptChange::Remove { index, id }])
     }
 
     fn project_entry_at(
@@ -826,13 +897,20 @@ impl SectionProjection {
     ) -> Result<Vec<BufferPatch>> {
         let previous = self.document.entry_position(&entry.id);
         if let Some(previous) = previous {
-            ensure!(previous == index, "loaded section order differs from source");
+            ensure!(
+                previous == index,
+                "loaded section order differs from source"
+            );
             for block in self.document.source_entry(&entry.id)?.block {
                 self.complete.remove(&block.id);
             }
         }
         for block in &entry.block {
-            if source.document.block(&block.id).is_some_and(|source| source.text == block.text) {
+            if source
+                .document
+                .block(&block.id)
+                .is_some_and(|source| source.text == block.text)
+            {
                 self.complete.insert(block.id.clone());
             }
         }
@@ -850,20 +928,36 @@ impl SectionProjection {
         source: &TranscriptDocument,
         change: &ActivityPromotion,
     ) -> Result<Option<Vec<BufferPatch>>> {
-        let canonical_heading = source.document.block(&change.heading)
+        let canonical_heading = source
+            .document
+            .block(&change.heading)
             .context("promoted activity source is missing")?;
-        let canonical_response = source.document.block(&change.response)
+        let canonical_response = source
+            .document
+            .block(&change.response)
             .context("promoted response source is missing")?;
         let owner = &change.owner;
         let Some(mut heading) = self.document.activity_heading_before_promotion(
-            owner, &change.heading, &change.response, Some(!canonical_heading.metadata.fold.is_empty()),
-        )? else { return Ok(None) };
+            owner,
+            &change.heading,
+            &change.response,
+            Some(!canonical_heading.metadata.fold.is_empty()),
+        )?
+        else {
+            return Ok(None);
+        };
         self.nodes.register(canonical_heading)?;
         self.nodes.register(canonical_response)?;
         self.nodes.project(&mut heading);
-        let node = canonical_response.metadata.node.as_ref().context("promoted response has no node")?;
+        let node = canonical_response
+            .metadata
+            .node
+            .as_ref()
+            .context("promoted response has no node")?;
         let mut response = super::message::project(
-            canonical_response, node, self.nodes.choice.get(&node.id.0).copied(),
+            canonical_response,
+            node,
+            self.nodes.choice.get(&node.id.0).copied(),
         )?;
         self.nodes.project(&mut response);
         self.complete.remove(&change.response);
@@ -871,7 +965,12 @@ impl SectionProjection {
             self.complete.insert(change.response.clone());
         }
         let ids = self.entry_sections.entry(owner.clone()).or_default();
-        if canonical_response.metadata.fold.iter().any(|fold| fold.id == node.id) {
+        if canonical_response
+            .metadata
+            .fold
+            .iter()
+            .any(|fold| fold.id == node.id)
+        {
             self.owner.insert(node.id.0.clone(), owner.clone());
             ids.insert(node.id.0.clone());
         } else if self.owner.get(&node.id.0) == Some(owner) {
@@ -880,9 +979,13 @@ impl SectionProjection {
             self.pending.remove(&node.id.0);
             ids.remove(&node.id.0);
         }
-        self.document.tool_layout(vec![TranscriptChange::PromoteActivityMessage {
-            owner: owner.clone(), heading: Box::new(heading), response: Box::new(response),
-        }]).map(Some)
+        self.document
+            .tool_layout(vec![TranscriptChange::PromoteActivityMessage {
+                owner: owner.clone(),
+                heading: Box::new(heading),
+                response: Box::new(response),
+            }])
+            .map(Some)
     }
 
     /// Register and replace a leaf with its new subtree in the loaded view.
@@ -891,27 +994,55 @@ impl SectionProjection {
         source: &TranscriptDocument,
         change: &FoldLeafReplacement,
     ) -> Result<Option<Vec<BufferPatch>>> {
-        let blocks = change.block.iter().map(|id| {
-            source.document.block(id).context("replacement fold leaf source is missing")
-        }).collect::<Result<Vec<_>>>()?;
-        let branch = TranscriptSource { id: &change.owner, block: blocks };
+        let blocks = change
+            .block
+            .iter()
+            .map(|id| {
+                source
+                    .document
+                    .block(id)
+                    .context("replacement fold leaf source is missing")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let branch = TranscriptSource {
+            id: &change.owner,
+            block: blocks,
+        };
         let rendered = if let Some(previous) = self.document.document.block(&change.anchor) {
             if !self.complete.contains(&change.anchor) {
                 return Ok(None);
             }
             let rendered = project(
-                TranscriptSource { id: branch.id, block: branch.block.clone() },
+                TranscriptSource {
+                    id: branch.id,
+                    block: branch.block.clone(),
+                },
                 self.document.document.revision().0 + 1,
                 &self.nodes.choice,
                 &self.quota,
             )?;
-            let bytes: usize = rendered.block.iter().map(|block| block.text.byte_count()).sum();
+            let bytes: usize = rendered
+                .block
+                .iter()
+                .map(|block| block.text.byte_count())
+                .sum();
             for id in &change.parent {
-                let Some(node) = self.document.document.block(id).and_then(|block| block.metadata.node.as_ref()) else {
+                let Some(node) = self
+                    .document
+                    .document
+                    .block(id)
+                    .and_then(|block| block.metadata.node.as_ref())
+                else {
                     return Ok(None);
                 };
-                let maximum = self.quota.get(&node.id.0).map_or(PAGE_BYTES, |quota| quota.bytes);
-                if node.more || node.loaded_bytes.saturating_sub(previous.text.byte_count()) + bytes > maximum {
+                let maximum = self
+                    .quota
+                    .get(&node.id.0)
+                    .map_or(PAGE_BYTES, |quota| quota.bytes);
+                if node.more
+                    || node.loaded_bytes.saturating_sub(previous.text.byte_count()) + bytes
+                        > maximum
+                {
                     return Ok(None);
                 }
             }
@@ -923,18 +1054,32 @@ impl SectionProjection {
             self.nodes.register(block)?;
         }
         let sections = index(&branch, &mut self.owner, &mut self.file);
-        self.entry_sections.entry(change.owner.clone()).or_default().extend(sections);
-        let Some(mut block) = rendered else { return Ok(Some(Vec::new())) };
+        self.entry_sections
+            .entry(change.owner.clone())
+            .or_default()
+            .extend(sections);
+        let Some(mut block) = rendered else {
+            return Ok(Some(Vec::new()));
+        };
         self.complete.remove(&change.anchor);
         for block in &mut block {
-            if source.document.block(&block.id).is_some_and(|original| original.text == block.text) {
+            if source
+                .document
+                .block(&block.id)
+                .is_some_and(|original| original.text == block.text)
+            {
                 self.complete.insert(block.id.clone());
             }
             self.nodes.project(block);
         }
-        self.document.tool_layout(vec![TranscriptChange::ReplaceFoldLeaf {
-            owner: change.owner.clone(), anchor: change.anchor.clone(), parent: change.parent.clone(), block,
-        }]).map(Some)
+        self.document
+            .tool_layout(vec![TranscriptChange::ReplaceFoldLeaf {
+                owner: change.owner.clone(),
+                anchor: change.anchor.clone(),
+                parent: change.parent.clone(),
+                block,
+            }])
+            .map(Some)
     }
 
     /// Refresh one loaded checklist branch and preserve its expansion and page quota.
@@ -958,44 +1103,66 @@ impl SectionProjection {
         let id = &change.heading.0;
         let block = if change.block.is_empty() {
             self.owner.remove(id);
-            self.entry_sections.entry(owner.clone()).or_default().remove(id);
+            self.entry_sections
+                .entry(owner.clone())
+                .or_default()
+                .remove(id);
             self.quota.remove(id);
             self.pending.remove(id);
             self.nodes.retire(id);
             Vec::new()
         } else {
-            let blocks = change.block.iter().map(|id| {
-                source.document.block(id).context("provider checklist source is missing")
-            }).collect::<Result<Vec<_>>>()?;
+            let blocks = change
+                .block
+                .iter()
+                .map(|id| {
+                    source
+                        .document
+                        .block(id)
+                        .context("provider checklist source is missing")
+                })
+                .collect::<Result<Vec<_>>>()?;
             for block in &blocks {
                 self.nodes.register(block)?;
             }
-            let branch = TranscriptSource { id: owner, block: blocks };
-            self.entry_sections.entry(owner.clone()).or_default()
+            let branch = TranscriptSource {
+                id: owner,
+                block: blocks,
+            };
+            self.entry_sections
+                .entry(owner.clone())
+                .or_default()
                 .extend(index(&branch, &mut self.owner, &mut self.file));
             project(
                 branch,
                 self.document.document.revision().0 + 1,
                 &self.nodes.choice,
                 &self.quota,
-            )?.block
+            )?
+            .block
         };
         for id in &change.removed {
             self.complete.remove(id);
         }
         let mut block = block;
         for block in &mut block {
-            if source.document.block(&block.id).is_some_and(|original| original.text == block.text) {
+            if source
+                .document
+                .block(&block.id)
+                .is_some_and(|original| original.text == block.text)
+            {
                 self.complete.insert(block.id.clone());
             }
             self.nodes.project(block);
         }
-        self.document.tool_layout(vec![TranscriptChange::Checklist {
-            owner: owner.clone(),
-            heading: change.heading.clone(),
-            removed,
-            block,
-        }]).map(Some)
+        self.document
+            .tool_layout(vec![TranscriptChange::Checklist {
+                owner: owner.clone(),
+                heading: change.heading.clone(),
+                removed,
+                block,
+            }])
+            .map(Some)
     }
 
     /// Materialize the first child branch at a previously empty activity heading.
@@ -1004,14 +1171,26 @@ impl SectionProjection {
         source: &TranscriptDocument,
         change: ActivityActivation,
     ) -> Result<Vec<BufferPatch>> {
-        let blocks = change.block.iter().map(|id| {
-            source.document.block(id).context("activated activity source is missing")
-        }).collect::<Result<Vec<_>>>()?;
+        let blocks = change
+            .block
+            .iter()
+            .map(|id| {
+                source
+                    .document
+                    .block(id)
+                    .context("activated activity source is missing")
+            })
+            .collect::<Result<Vec<_>>>()?;
         for block in &blocks {
             self.nodes.register(block)?;
         }
-        let branch = TranscriptSource { id: &change.owner, block: blocks };
-        self.entry_sections.entry(change.owner.clone()).or_default()
+        let branch = TranscriptSource {
+            id: &change.owner,
+            block: blocks,
+        };
+        self.entry_sections
+            .entry(change.owner.clone())
+            .or_default()
             .extend(index(&branch, &mut self.owner, &mut self.file));
         let mut rendered = project(
             branch,
@@ -1021,16 +1200,21 @@ impl SectionProjection {
         )?;
         self.complete.remove(&change.anchor);
         for block in &mut rendered.block {
-            if source.document.block(&block.id).is_some_and(|original| original.text == block.text) {
+            if source
+                .document
+                .block(&block.id)
+                .is_some_and(|original| original.text == block.text)
+            {
                 self.complete.insert(block.id.clone());
             }
             self.nodes.project(block);
         }
-        self.document.tool_layout(vec![TranscriptChange::ActivateActivity {
-            owner: change.owner,
-            anchor: change.anchor,
-            block: rendered.block,
-        }])
+        self.document
+            .tool_layout(vec![TranscriptChange::ActivateActivity {
+                owner: change.owner,
+                anchor: change.anchor,
+                block: rendered.block,
+            }])
     }
 
     fn append_fold_child(
@@ -1039,31 +1223,62 @@ impl SectionProjection {
         change: &FoldChildAppend,
     ) -> Result<Option<Vec<BufferPatch>>> {
         let owner = &change.owner;
-        let blocks = change.block.iter().map(|id| {
-            source.document.block(id).context("appended fold child source is missing")
-        }).collect::<Result<Vec<_>>>()?;
-        let branch = TranscriptSource { id: owner, block: blocks };
-        let parent_id = change.parent.first().context("appended fold child has no parent")?;
+        let blocks = change
+            .block
+            .iter()
+            .map(|id| {
+                source
+                    .document
+                    .block(id)
+                    .context("appended fold child source is missing")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let branch = TranscriptSource {
+            id: owner,
+            block: blocks,
+        };
+        let parent_id = change
+            .parent
+            .first()
+            .context("appended fold child has no parent")?;
         let rendered = if let Some(parent) = self.document.document.block(parent_id)
             && parent.metadata.section.iter().any(|section| section.open)
         {
-            let Some(anchor) = parent.metadata.fold.first().map(|fold| fold.end.block.clone()) else {
+            let Some(anchor) = parent
+                .metadata
+                .fold
+                .first()
+                .map(|fold| fold.end.block.clone())
+            else {
                 return Ok(None);
             };
             let rendered = project(
-                TranscriptSource { id: branch.id, block: branch.block.clone() },
+                TranscriptSource {
+                    id: branch.id,
+                    block: branch.block.clone(),
+                },
                 self.document.document.revision().0 + 1,
                 &self.nodes.choice,
                 &self.quota,
             )?;
-            let bytes: usize = rendered.block.iter().map(|block| block.text.byte_count()).sum();
+            let bytes: usize = rendered
+                .block
+                .iter()
+                .map(|block| block.text.byte_count())
+                .sum();
             for id in &change.parent {
-                let Some(node) = self.document.document.block(id)
+                let Some(node) = self
+                    .document
+                    .document
+                    .block(id)
                     .and_then(|block| block.metadata.node.as_ref())
                 else {
                     return Ok(None);
                 };
-                let maximum = self.quota.get(&node.id.0).map_or(PAGE_BYTES, |quota| quota.bytes);
+                let maximum = self
+                    .quota
+                    .get(&node.id.0)
+                    .map_or(PAGE_BYTES, |quota| quota.bytes);
                 if node.more || node.loaded_bytes.saturating_add(bytes) > maximum {
                     return Ok(None);
                 }
@@ -1076,22 +1291,31 @@ impl SectionProjection {
             self.nodes.register(block)?;
         }
         let sections = index(&branch, &mut self.owner, &mut self.file);
-        self.entry_sections.entry(owner.clone()).or_default().extend(sections);
+        self.entry_sections
+            .entry(owner.clone())
+            .or_default()
+            .extend(sections);
         let Some((anchor, mut block)) = rendered else {
             return Ok(Some(Vec::new()));
         };
         for block in &mut block {
-            if source.document.block(&block.id).is_some_and(|original| original.text == block.text) {
+            if source
+                .document
+                .block(&block.id)
+                .is_some_and(|original| original.text == block.text)
+            {
                 self.complete.insert(block.id.clone());
             }
             self.nodes.project(block);
         }
-        self.document.tool_layout(vec![TranscriptChange::AppendFoldChild {
-            owner: owner.clone(),
-            anchor,
-            parent: change.parent.clone(),
-            block,
-        }]).map(Some)
+        self.document
+            .tool_layout(vec![TranscriptChange::AppendFoldChild {
+                owner: owner.clone(),
+                anchor,
+                parent: change.parent.clone(),
+                block,
+            }])
+            .map(Some)
     }
 
     fn subtree<'source>(
@@ -1286,11 +1510,12 @@ impl SectionProjection {
             let next_quota = &mut self.quota;
             if expanded {
                 let entry = next_quota.entry(id.into());
-                let page = (paged && (more || matches!(&entry, std::collections::hash_map::Entry::Vacant(_))))
-                    .then(|| {
-                        let (rows, width) = page.unwrap_or_else(|| (48, WidthProfile::default()));
-                        (rows, Arc::new(width))
-                    });
+                let page = (paged
+                    && (more || matches!(&entry, std::collections::hash_map::Entry::Vacant(_))))
+                .then(|| {
+                    let (rows, width) = page.unwrap_or_else(|| (48, WidthProfile::default()));
+                    (rows, Arc::new(width))
+                });
                 let quota = entry.or_insert_with(|| {
                     if let Some((rows, width)) = &page {
                         PageQuota {
@@ -1721,6 +1946,17 @@ fn prefix(source: &BufferBlock, budget: &PageQuota<&WidthProfile>) -> Result<Buf
         id: source.id.clone(),
         text: BufferText::from_rows(&rows)?,
         metadata: BlockMetadata {
+            markdown_segment: metadata
+                .markdown_segment
+                .iter()
+                .filter_map(|item| item.clipped(Some(end)))
+                .collect(),
+            thought: metadata
+                .thought
+                .iter()
+                .filter(|range| range.end <= end)
+                .cloned()
+                .collect(),
             prompt_input_id: metadata.prompt_input_id.clone(),
             change_scope: metadata.change_scope.clone(),
             transcript_exchange: metadata.transcript_exchange.clone(),

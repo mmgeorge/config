@@ -1,5 +1,5 @@
 {
-  "version": 59,
+  "version": 60,
   "node": {
     "kind": [
       "exchange",
@@ -366,6 +366,13 @@
     "result.complete": {
       "route": "transport",
       "required": {}
+    },
+    "markdown.preview.progress": {
+      "route": "progress",
+      "required": {
+        "generation": "integer",
+        "block": "object"
+      }
     },
     "repository.write.progress": {
       "route": "progress",
@@ -737,6 +744,12 @@
       "recovery": "none"
     },
     "host.transport.consumed": {
+      "session_context": "none",
+      "readiness": "host",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
+    "markdown.preview": {
       "session_context": "none",
       "readiness": "host",
       "admission": "ordinary",

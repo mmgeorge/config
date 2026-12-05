@@ -11,8 +11,12 @@ use forge_diff::source::{Representation, SourceVersion};
 use forge_diff::syntax::{SyntaxEngine, SyntaxLanguage, SyntaxRequest};
 use forge_diff::workers::WorkPriority;
 
-/// Verified context retained for each completed fence in an open transcript.
-pub(super) type ExcerptCache = HashMap<BlockId, HashMap<LinkedCodeFence, Option<ExcerptContext>>>;
+/// Enrichment retained for each block in an open transcript.
+#[derive(Default)]
+pub(super) struct ExcerptCache {
+    pub(super) fence: HashMap<BlockId, HashMap<LinkedCodeFence, Option<ExcerptContext>>>,
+    pub(super) math: HashMap<BlockId, HashMap<String, String>>,
+}
 
 #[derive(Default)]
 pub(crate) struct ExcerptContext {
@@ -29,7 +33,7 @@ struct ContextRow {
 /// Insert resolved context before layout, so the fence's ordinary border, syntax and selection
 /// cover the whole excerpt. Keep unresolved fences for the asynchronous syntax queue.
 pub(super) fn project(rendered: &mut RenderedMarkdown, cache: &ExcerptCache) -> anyhow::Result<()> {
-    let Some(resolved) = cache.get(&rendered.block.id) else {
+    let Some(resolved) = cache.fence.get(&rendered.block.id) else {
         return Ok(());
     };
     let mut insertions = std::collections::BTreeMap::new();
@@ -135,6 +139,20 @@ pub(super) fn project(rendered: &mut RenderedMarkdown, cache: &ExcerptCache) -> 
     }
     for span in &mut block.metadata.decoration {
         translate(&mut span.range);
+    }
+    for segment in &mut block.metadata.markdown_segment {
+        translate(&mut segment.display);
+    }
+    for span in &mut block.metadata.visible_decoration {
+        translate(&mut span.range);
+    }
+    for item in &mut rendered.source {
+        item.output = original_row[item.output.start]..original_row[item.output.end];
+    }
+    for code in &mut rendered.code {
+        for item in &mut code.row {
+            item.position.row = original_row[item.position.row];
+        }
     }
     // The specific context line wins over its enclosing fence's destination.
     targets.append(&mut block.metadata.target);

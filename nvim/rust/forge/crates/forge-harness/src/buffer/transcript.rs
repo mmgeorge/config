@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use anyhow::Result;
 use forge_buffer::block::{
     BlockAnchor, BlockMetadata, BufferBlock, Conceal, ContentLayout, Decoration, FoldRange,
@@ -12,7 +14,6 @@ use forge_buffer::width::LayoutWidth;
 use forge_buffer::width::WidthProfile;
 
 use super::duration::tool_duration;
-use super::markdown_math;
 use super::tool::{ToolOutputPreview, ToolOutputView};
 
 /// Recognize source icons that occupy the shared transcript marker column.
@@ -20,6 +21,7 @@ const HEADING_MARKERS: [&str; 4] = ["▸", "◇", "●", "≡"];
 
 pub struct TranscriptRenderer<'profile> {
     profile: LayoutWidth<'profile>,
+    math: Option<&'profile HashMap<String, String>>,
 }
 
 /// Captures a tool heading's presentation independently of its output body.
@@ -230,7 +232,16 @@ impl<'profile> TranscriptRenderer<'profile> {
     pub fn new(profile: impl Into<LayoutWidth<'profile>>) -> Result<Self> {
         let profile = profile.into();
         profile.validate()?;
-        Ok(Self { profile })
+        Ok(Self {
+            profile,
+            math: None,
+        })
+    }
+
+    /// Use formula output already accepted by the document owner.
+    pub(super) fn with_math(mut self, math: Option<&'profile HashMap<String, String>>) -> Self {
+        self.math = math;
+        self
     }
 
     pub fn prompt(&self, id: BlockId, source: &str) -> Result<BufferBlock> {
@@ -249,8 +260,16 @@ impl<'profile> TranscriptRenderer<'profile> {
 
     /// Show the policy of a restarted attempt beside the original prompt.
     pub(super) fn restarted_turn(&self, id: BlockId, access_label: &str) -> Result<BufferBlock> {
-        let mut block = self.input_row(id, "Turn restarted", "ForgeHarnessCommentary", Some(access_label))?;
-        block.metadata.marker_highlight.get_or_insert_with(|| "ForgeHarnessPrompt".into());
+        let mut block = self.input_row(
+            id,
+            "Turn restarted",
+            "ForgeHarnessCommentary",
+            Some(access_label),
+        )?;
+        block
+            .metadata
+            .marker_highlight
+            .get_or_insert_with(|| "ForgeHarnessPrompt".into());
         Ok(block)
     }
 
@@ -263,9 +282,18 @@ impl<'profile> TranscriptRenderer<'profile> {
         self.input_row(id, source, "ForgeHarnessUnconfirmedPrompt", None)
     }
 
-    fn input_row(&self, id: BlockId, source: &str, marker: &str, access_label: Option<&str>) -> Result<BufferBlock> {
+    fn input_row(
+        &self,
+        id: BlockId,
+        source: &str,
+        marker: &str,
+        access_label: Option<&str>,
+    ) -> Result<BufferBlock> {
         // The concealed marker moves into the sign column, which indents every display row.
-        let line = access_label.map_or_else(|| format!("● {source}"), |label| format!("● ({label}) {source}"));
+        let line = access_label.map_or_else(
+            || format!("● {source}"),
+            |label| format!("● ({label}) {source}"),
+        );
         let mut block = self.literal(id, &line, 0)?;
         let highlight = if matches!(access_label, Some("r" | "rx")) {
             block.metadata.marker_highlight = Some("ForgeHarnessReadOnlyPrompt".into());
@@ -294,9 +322,7 @@ impl<'profile> TranscriptRenderer<'profile> {
     }
 
     pub fn response(&self, id: BlockId, source: &str) -> Result<RenderedMarkdown> {
-        let source = markdown_math::normalize(source);
-        let mut rendered =
-            MarkdownRenderer::link_labels(id, source.trim_end_matches(['\r', '\n']), self.profile)?;
+        let mut rendered = self.render_markdown(id, source.trim_end_matches(['\r', '\n']))?;
         rendered.block.metadata.markdown = true;
         rendered.block.metadata.layout = Some(ContentLayout {
             indent: 2,
@@ -310,12 +336,9 @@ impl<'profile> TranscriptRenderer<'profile> {
     }
 
     pub fn commentary(&self, id: BlockId, source: &str) -> Result<RenderedMarkdown> {
-        let source = markdown_math::normalize(source);
-        let mut rendered =
-            MarkdownRenderer::link_labels(id, source.trim_end_matches(['\r', '\n']), self.profile)?;
+        let mut rendered = self.render_markdown(id, source.trim_end_matches(['\r', '\n']))?;
         let block = &mut rendered.block;
         block.metadata.markdown = true;
-        block.metadata.decoration.clear();
         block.metadata.layout = Some(ContentLayout {
             indent: 2,
             source_indent: 0,
@@ -336,6 +359,15 @@ impl<'profile> TranscriptRenderer<'profile> {
             priority: 50,
         });
         Ok(rendered)
+    }
+
+    pub(super) fn render_markdown(&self, id: BlockId, source: &str) -> Result<RenderedMarkdown> {
+        Ok(match self.math {
+            Some(math) => {
+                MarkdownRenderer::render_transcript_with_math(id, source, self.profile, math)?
+            }
+            None => MarkdownRenderer::render_transcript(id, source, self.profile)?,
+        })
     }
 
     pub fn literal(&self, id: BlockId, source: &str, indent: usize) -> Result<BufferBlock> {
@@ -582,7 +614,8 @@ fn tool_output_rows(
 /// Wraps body content before adding its marker so long tokens cannot strand the marker.
 fn tool_body_rows(profile: LayoutWidth<'_>, text: &str, branch: bool) -> Result<Vec<String>> {
     let margin = 3.min(profile.columns() - 1);
-    Ok(profile.inset(margin)
+    Ok(profile
+        .inset(margin)
         .wrap_plain(text, 0)?
         .into_iter()
         .enumerate()
@@ -880,14 +913,42 @@ mod tests {
     fn write_scope_labels_keep_the_prompt_marker() -> Result<()> {
         let profile = WidthProfile::default();
         let renderer = TranscriptRenderer::new(&profile)?;
-        for label in [None, Some("r"), Some("rx"), Some("rw"), Some("rxw"), Some("rwx"), Some("rxwx")] {
-            let block = renderer.prompt_with_access(BlockId("prompt".into()), "Inspect the sources", label)?;
-            let expected = label.map_or_else(|| "● Inspect the sources".into(), |label| format!("● ({label}) Inspect the sources"));
+        for label in [
+            None,
+            Some("r"),
+            Some("rx"),
+            Some("rw"),
+            Some("rxw"),
+            Some("rwx"),
+            Some("rxwx"),
+        ] {
+            let block = renderer.prompt_with_access(
+                BlockId("prompt".into()),
+                "Inspect the sources",
+                label,
+            )?;
+            let expected = label.map_or_else(
+                || "● Inspect the sources".into(),
+                |label| format!("● ({label}) Inspect the sources"),
+            );
             assert_eq!(block.text.row(0), Some(expected.as_str()));
-            assert_eq!(block.metadata.layout.unwrap().marker.unwrap().capture, "ForgeHarnessPrompt");
+            assert_eq!(
+                block.metadata.layout.unwrap().marker.unwrap().capture,
+                "ForgeHarnessPrompt"
+            );
             let green = matches!(label, Some("r" | "rx"));
-            assert_eq!(block.metadata.marker_highlight.as_deref(), green.then_some("ForgeHarnessReadOnlyPrompt"));
-            assert_eq!(block.metadata.decoration[0].capture, if green { "ForgeHarnessReadOnlyPrompt" } else { "ForgeHarnessPrompt" });
+            assert_eq!(
+                block.metadata.marker_highlight.as_deref(),
+                green.then_some("ForgeHarnessReadOnlyPrompt")
+            );
+            assert_eq!(
+                block.metadata.decoration[0].capture,
+                if green {
+                    "ForgeHarnessReadOnlyPrompt"
+                } else {
+                    "ForgeHarnessPrompt"
+                }
+            );
         }
         Ok(())
     }

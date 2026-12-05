@@ -3,8 +3,53 @@ local MiniTest = require("mini.test")
 local isolation = dofile("nvim/lua/forge/tests/support/isolation.lua")
 local buffer_support = dofile("nvim/lua/forge/tests/support/buffer.lua")
 local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
+local wait_until = dofile("nvim/lua/forge/tests/support/wait.lua")
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
+
+T["late_markdown_preview_preserves_newer_draft"] = function()
+  local comments = require("forge.draft_comments")
+  local requests = mock_client.record()
+  local buf = buffer_support.scratch()
+  local win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(win, buf)
+  local width = 50
+  stub(require("forge.render.comment_editor"), "display_width", function() return width end)
+  local original = "**Old**"
+  comments.attach(buf, win, { "Source" }, {
+    { id = "draft", source_line = 1, end_source_line = 1, body = original },
+  }, { markdown = true, popup_input = true })
+  local function reply(index, line)
+    local request = requests[index]
+    request.callback({ generation = request.spec.params.generation, block = {
+      id = request.spec.params.id, text = { line }, metadata = {},
+    } })
+  end
+  MiniTest.expect.equality(requests[1].spec.params.source, original)
+  assert(comments.focus(buf, "draft"))
+  local row = vim.api.nvim_win_get_cursor(win)[1] - 1
+  local newer = "**New** [target](https://example.com)"
+  vim.api.nvim_buf_set_lines(buf, row, row + 1, false, { newer })
+  vim.api.nvim_win_set_cursor(win, { 1, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
+  local previous_width = requests[2].spec.params.width.columns
+  width = 36
+  vim.api.nvim_exec_autocmds("VimResized", {})
+  MiniTest.expect.equality(requests[3].spec.params.source, newer)
+  MiniTest.expect.equality(requests[3].spec.params.width.columns < previous_width, true)
+  reply(3, "New target")
+  reply(2, "Obsolete width")
+  reply(1, "Obsolete draft")
+  wait_until(function() return buffer_support.find_row(buf, "New target") end, "current preview was discarded")
+  MiniTest.expect.equality(buffer_support.find_row(buf, "Obsolete"), nil)
+  MiniTest.expect.equality(comments.capture(buf)[1].source.body, newer)
+  width = 40
+  vim.api.nvim_exec_autocmds("VimResized", {})
+  comments.detach(buf)
+  reply(4, "Detached preview")
+  MiniTest.expect.equality(buffer_support.lines(buf), { "Source" })
+end
 
 T["resizing a completion popup leaves the draft cursor alone"] = function()
   local comments = require("forge.draft_comments")
