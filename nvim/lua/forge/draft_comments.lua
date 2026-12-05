@@ -14,6 +14,7 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field source_line integer
 ---@field end_source_line integer
 ---@field body string
+---@field diff? ForgeDiffExcerpt
 ---@field focused boolean?
 ---@field new boolean?
 ---@field readonly boolean?
@@ -26,7 +27,7 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@class ForgeDraftCommentCapture
 ---@field id string
 ---@field parent_id string? Parent message when the captured draft is a follow-up.
----@field source {start_line: integer, end_line: integer, body: string}
+---@field source {start_line: integer, end_line: integer, body: string, diff?: ForgeDiffExcerpt}
 ---@field kind string?
 
 ---@class ForgeDraftCommentRange
@@ -182,7 +183,7 @@ end
 ---@return ForgeDraftCommentCapture
 local function capture_annotation(annotation)
   return { id = tostring(annotation.id), kind = annotation.kind, parent_id = annotation.parent_id, source = {
-    start_line = annotation.source_line, end_line = annotation.end_source_line, body = annotation.body } }
+    start_line = annotation.source_line, end_line = annotation.end_source_line, body = annotation.body, diff = annotation.diff } }
 end
 
 --- Capture every comment the user can save, which leaves out the view's transient cards.
@@ -226,6 +227,7 @@ end
 ---@param annotation ForgeDraftComment
 ---@return string
 local function annotation_line_label(annotation)
+  if annotation.diff then return annotation.diff.caption end
   if annotation.source_line == annotation.end_source_line then
     return "line " .. tostring(annotation.source_line)
   end

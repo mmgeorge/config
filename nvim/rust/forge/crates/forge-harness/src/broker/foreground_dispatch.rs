@@ -826,14 +826,14 @@ impl HarnessBroker {
     /// Admit a review answer with its original display text and restricted prompt mode.
     pub(crate) fn begin_review_question_dispatch(
         &mut self,
-        prompt: String,
-        display: String,
+        context: String,
+        question: String,
         sink: publication::SessionUpdateSink,
     ) -> Result<TurnTransaction> {
         let request = Request {
             id: 0,
             method: "session.prompt.submit".into(),
-            params: json!({"text":prompt}),
+            params: json!({"text":question}),
         };
         let mut dispatch = self.begin_foreground_dispatch(request, sink)?;
         let TurnTransaction::Admitting(admission) = &mut dispatch else {
@@ -843,9 +843,10 @@ impl HarnessBroker {
         // instruction rather than a tracked context section; the user's question stays unwrapped.
         admission.local_interaction = Some((
             PromptMode::PlanQuestion,
-            Some(ExchangeAdmission::chat(display)),
+            Some(ExchangeAdmission::chat(question)),
             ProviderInput::kind(forge_provider_api::forge::TurnKind::PlanReviewQuestion {
                 input: forge_provider_api::PromptInput::Text(admission.text.clone()),
+                context,
             }),
         ));
         admission.phase = AdmissionPhase::Prepared;

@@ -1011,6 +1011,18 @@ pub struct PlanAnnotationInput {
     pub start_line: u32,
     pub end_line: u32,
     pub body: String,
+    /// Preserve the displayed diff independently of editable feedback and internal plan offsets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<ReviewDiffExcerpt>,
+}
+
+/// Record the selection as displayed in its original saved comparison.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ReviewDiffExcerpt {
+    pub caption: String,
+    pub excerpt: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
 }
 
 /// Represents one canonical plan subject covered by a review comment.
@@ -1028,6 +1040,8 @@ pub struct PlanAnnotation {
     pub subject: Vec<PlanAnnotationSubject>,
     pub label: String,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<ReviewDiffExcerpt>,
 }
 
 /// Selects enabled checks and removed test declarations in one plan edit.

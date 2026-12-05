@@ -425,6 +425,7 @@ pub(crate) fn resolve_annotations(
                 subject,
                 label,
                 body: input.body,
+                diff: input.diff,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -453,6 +454,7 @@ mod tests {
                 start_line: 1,
                 end_line: 2,
                 body: "literal ** text\n".into(),
+                diff: None,
             },
         }];
         first.replace(annotation.clone()).unwrap();
@@ -481,6 +483,7 @@ mod tests {
                 start_line: 4,
                 end_line: 4,
                 body: body.into(),
+                diff: None,
             },
             anchor: None,
             kind: ReviewAnnotationKind::Comment,

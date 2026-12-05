@@ -909,15 +909,27 @@ impl EditablePlanReview<'_> {
                     && !annotation.source.body.trim().is_empty()
             })
         {
-            let resolved = super::resolve_annotations(
-                &document.source.rendered,
-                vec![annotation.source.clone()],
-            )?;
-            let excerpt = super::render_review_feedback(&document.source.document, &resolved)?;
-            let selection = super::review_feedback::selected_lines(
-                &document.source.rendered,
-                &annotation.source,
-            )?;
+            let evidence = if let Some(diff) = &annotation.source.diff {
+                format!(
+                    "Captured plan diff (old/new numbers are from the displayed comparison):\n{}",
+                    diff.evidence()
+                )
+            } else {
+                let mut resolved = super::resolve_annotations(
+                    &document.source.rendered,
+                    vec![annotation.source.clone()],
+                )?;
+                resolved[0].body.clear();
+                let excerpt = super::render_review_feedback(&document.source.document, &resolved)?;
+                let selection = super::review_feedback::selected_lines(
+                    &document.source.rendered,
+                    &annotation.source,
+                )?;
+                format!(
+                    "Exact selection from the reviewed plan (canonical plan lines):\n{selection}\n\
+                    Semantic source context (declaration excerpts use their own file line numbers):\n{excerpt}"
+                )
+            };
             let (root, thread) = document.annotation.thread_context(annotation)?;
             // A saved review can reopen under a different editor document ID.
             let key = serde_json::to_vec(&(
@@ -932,14 +944,10 @@ impl EditablePlanReview<'_> {
             let prompt = format!(
                 "Reviewed plan: {}\nReviewed plan version: {}\nSaved source digest: {}\n\
                  \nSaved declaration design:\n{context}\n\
-                 \nExact selection from the reviewed plan (numbers identify canonical plan lines, not workspace file lines):\n{selection}\n\
-                 Semantic source context (declaration excerpts use their own file line numbers):\n{excerpt}\n\
-                 Conversation thread:\n{thread}Answer this question:\n{}\n\
-                 \nAnswer specifically about the selected text. Context before, context after, and the saved design are supporting context, not the question's target.",
+                 \n{evidence}\n\nConversation thread:\n{thread}",
                 document.source.document.plan_id,
                 document.source.document.version,
                 document.source.saved_digest,
-                annotation.source.body
             );
             question.push(PlanReviewQuestion {
                 answer_session,
@@ -3467,6 +3475,7 @@ mod tests {
                 start_line: start,
                 end_line: end,
                 body: "Explain both rules.".into(),
+                diff: None,
             },
         }])
         .unwrap();
@@ -3731,6 +3740,7 @@ mod tests {
                 start_line: start,
                 end_line: end,
                 body: "Explain both rules.".into(),
+                diff: None,
             },
         }])
         .unwrap();
@@ -3961,6 +3971,14 @@ mod tests {
                 start_line: line,
                 end_line: line,
                 body: "Why use this owner?".into(),
+                diff: Some(crate::plan::ReviewDiffExcerpt {
+                    caption: "src/lib.rs · new line 1".into(),
+                    excerpt: vec![
+                        "File: src/lib.rs (plan revision 1)".into(),
+                        "+ new:1 | pub struct State;".into(),
+                    ],
+                    quote: None,
+                }),
             },
         };
         let mut comment = question.clone();
@@ -3981,6 +3999,7 @@ mod tests {
                 start_line,
                 end_line,
                 body: "why?".into(),
+                diff: None,
             };
             annotation
         })
@@ -4025,15 +4044,27 @@ mod tests {
         let questions = store.questions("session", input.clone()).unwrap();
         assert_eq!(questions.len(), 1);
         assert!(
-            questions[0].prompt.contains("pub struct State;")
-                && questions[0].prompt.contains("Why use this owner?")
-        );
-        assert!(
             questions[0]
                 .prompt
-                .contains(&format!("Selected plan lines: {line}-{line}"))
+                .contains("File: src/lib.rs (plan revision 1)\n+ new:1 | pub struct State;")
+                && questions[0].body == "Why use this owner?"
         );
-        assert!(questions[0].prompt.contains("Semantic source context"));
+        assert!(
+            !questions[0].prompt.contains("Selected plan lines:")
+                && !questions[0].prompt.contains(&questions[0].body)
+        );
+        {
+            let documents = store.document.lock().unwrap();
+            let source = &documents[&id].0.source;
+            let resolved =
+                crate::plan::resolve_annotations(&source.rendered, vec![comment.source.clone()])
+                    .unwrap();
+            let feedback =
+                crate::plan::render_review_feedback(&source.document, &resolved).unwrap();
+            assert!(feedback.contains(
+                "+ new:1 | pub struct State;\n\nReviewer comment:\nKeep this interface."
+            ));
+        }
         let captured = store
             .answer(&id, &questions[0], "It isolates ownership.".into(), 3210)
             .unwrap();

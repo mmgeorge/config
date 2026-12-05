@@ -10,6 +10,7 @@ local prompt_answer = require("forge.views.harness.prompt_answer")
 local notifications = require("forge.infra.notifications")
 local session = require("forge.session")
 local client = require("forge.client")
+local diff_selection = require("forge.shared.diff_selection")
 
 local namespace = vim.api.nvim_create_namespace("forge.status.diff_questions")
 
@@ -26,7 +27,7 @@ local function live_scope(replica)
   end
 end
 
----@class ForgeStatusQuestionAnchor
+---@class ForgeStatusQuestionAnchor: ForgeDiffSelectionRow
 ---@field path string
 ---@field origin? string
 ---@field commit? string
@@ -55,15 +56,6 @@ end
 ---@field session_id? string
 ---@field input_id? string
 
-local function coordinate(entry, row)
-  local source = entry.metadata.source_anchor
-  if not source or source == vim.NIL then return end
-  local function line(range)
-    return type(range) == "table" and math.min(range.start + row, range["end"] - 1) or nil
-  end
-  return line(source.before), line(source.after)
-end
-
 local function file_fingerprint(model)
   local sequence = model.body and model.body.sequence
   local first = sequence and sequence:count() > 0 and sequence:at(0)
@@ -78,10 +70,11 @@ local function capture(replica, row)
   if not model then return end
   local entry = replica.source_entry[located.block]
   local offset = located.position.row
-  local before, after = coordinate(entry, offset)
+  local before, after = diff_selection.coordinates(entry.metadata, offset)
   return { path = model.record.path, origin = type(model.record.origin) == "string" and model.record.origin or nil,
     commit = model.owner and model.owner.oid, file = file,
-    section = model.record.section, block = located.block, row = offset, text = entry.text[offset + 1],
+    section = model.record.section, comparison = model.owner and model.owner.oid or model.record.section,
+    block = located.block, row = offset, text = entry.text[offset + 1],
     before = before, after = after, generation = model.record.generation,
     heading = location.kind == "file" or type(entry.metadata.node) == "table" or #(entry.metadata.fold or {}) > 0,
     scope = not model.owner and live_scope(replica) or nil,
@@ -117,7 +110,7 @@ local function relocate(replica, anchor)
         for block, entry in pairs(model.body.block) do
           for row, line in ipairs(entry.text) do
             if line == anchor.text then
-              local before, after = coordinate(entry, row - 1)
+              local before, after = diff_selection.coordinates(entry.metadata, row - 1)
               if (before ~= nil) == (anchor.before ~= nil) and (after ~= nil) == (anchor.after ~= nil) then
                 local distance = math.min(before and math.abs(before - anchor.before) or math.huge,
                   after and math.abs(after - anchor.after) or math.huge)
@@ -149,70 +142,14 @@ local function relocate(replica, anchor)
   return projected_row(replica, file_block, 0), best_distance == 0
 end
 
-local function number_ranges(numbers, side)
-  if #numbers == 0 then return end
-  table.sort(numbers)
-  local span, first, last = {}, numbers[1], numbers[1]
-  for index = 2, #numbers do
-    local number = numbers[index]
-    if number > last + 1 then
-      span[#span + 1] = first == last and tostring(first) or ("%d–%d"):format(first, last)
-      first = number
-    end
-    last = number
-  end
-  span[#span + 1] = first == last and tostring(first) or ("%d–%d"):format(first, last)
-  local singular = #span == 1 and first == last
-  return ("%s %s %s"):format(side, singular and "line" or "lines", table.concat(span, ", "))
-end
-
 local function captured_context(replica, first, last, selection)
-  local anchor, change, files, by_file = nil, nil, {}, {}
-  for row = first, last do
-    local current = capture(replica, row)
-    if current then
-      if not anchor or current.before or current.after then anchor = current end
-      if (current.before ~= nil) ~= (current.after ~= nil) then change = current end
-      local file = by_file[current.file]
-      if not file then
-        file = { path = current.path, origin = current.origin, comparison = current.commit or current.section,
-          before = {}, after = {}, lines = {} }
-        by_file[current.file] = file
-        files[#files + 1] = file
-      end
-      if not current.heading then
-        local before, after = current.before, current.after
-        local marker = before == nil and after ~= nil and "+" or after == nil and before ~= nil and "-" or " "
-        local coordinates = {}
-        if before ~= nil then
-          coordinates[#coordinates + 1] = ("old:%d"):format(before + 1)
-          file.before[#file.before + 1] = before + 1
-        end
-        if after ~= nil then
-          coordinates[#coordinates + 1] = ("new:%d"):format(after + 1)
-          file.after[#file.after + 1] = after + 1
-        end
-        local text = selection and selection[row - first + 1] or current.text
-        file.lines[#file.lines + 1] = ("%s %s | %s"):format(marker, table.concat(coordinates, " "), text)
-      end
-    end
-  end
-  if not anchor then return end
-  if change and change.file == anchor.file then anchor = change end
+  local captured, location, anchor = diff_selection.capture(first, last, selection, function(row)
+    return capture(replica, row)
+  end)
+  if not captured then return end
   local repository = replica.inventory.context
   local workspace = type(repository) == "table" and repository.workspace or replica.workspace or replica.display_cwd
-  local labels, excerpt = {}, {}
-  for _, file in ipairs(files) do
-    local path = file.origin and ("%s -> %s"):format(file.origin, file.path) or file.path
-    local old = number_ranges(file.before, "old")
-    local new = number_ranges(file.after, "new")
-    local ranges = old and new and old .. ", " .. new or old or new
-    labels[#labels + 1] = path .. (ranges and " · " .. ranges or "")
-    excerpt[#excerpt + 1] = ("File: %s (%s)"):format(path, file.comparison)
-    vim.list_extend(excerpt, file.lines)
-  end
-  local caption = labels[1] .. (#labels > 1 and (" · +%d files"):format(#labels - 1) or "")
-  return anchor, "Repository: " .. tostring(workspace) .. "\nSelection: " .. table.concat(labels, "; "), excerpt, caption
+  return anchor, "Repository: " .. tostring(workspace) .. "\nSelection: " .. location, captured.excerpt, captured.caption
 end
 
 ---@param replica ForgeStatusReplica
@@ -406,18 +343,8 @@ function M.attach(replica)
     local active_id = session.active_session_id()
     local harness = active_id and session.harness_by_id[active_id]
     local window = vim.api.nvim_get_current_win()
-    local first, last = vim.api.nvim_win_get_cursor(window)[1] - 1
-    local selection, visual_lines
-    if visual then
-      local mode = vim.fn.mode()
-      local start, finish = vim.fn.getpos("v"), vim.fn.getpos(".")
-      local options = { type = mode }
-      local positions = vim.fn.getregionpos(start, finish, options)
-      if #positions == 0 then return end
-      first, last = positions[1][1][2] - 1, positions[#positions][2][2] - 1
-      visual_lines = vim.fn.getregion(start, finish, options)
-      if mode ~= "V" then selection = visual_lines end
-    else last = first end
+    local first, last, selection, visual_lines = diff_selection.region(window, visual)
+    if first == nil or last == nil then return end
     local anchor, context, excerpt, caption = captured_context(replica, first, last, selection)
     if not state then
       local failure = prompt_answer.unavailable(harness)

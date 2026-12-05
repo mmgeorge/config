@@ -153,7 +153,10 @@ impl PlanFileStore {
         }
         Ok(unplaced
             .into_iter()
-            .map(|annotation| annotation.source.body)
+            .map(|annotation| match annotation.source.diff {
+                Some(diff) => diff.feedback(&annotation.source.body),
+                None => annotation.source.body,
+            })
             .collect())
     }
 }
@@ -231,6 +234,7 @@ mod tests {
                 start_line: line,
                 end_line: line,
                 body: body.into(),
+                diff: None,
             },
             anchor: None,
             kind: ReviewAnnotationKind::Comment,

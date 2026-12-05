@@ -1777,8 +1777,11 @@ dividers, padding, and borders.
 Existing threads start folded when you open the plan. Each summary shows its question
 and comment counts. Press `Tab` on the summary to expand it, or anywhere in the thread
 to fold it again. On blank lines inside a card, the cursor stops at the text column.
-Pressing either key with a selection quotes it in the popup and places the cursor on a
-blank line below it. A selection within a thread follows up on the message at the cursor.
+On a declaration diff, the popup starts empty. Its title and the saved card show the file
+and old/new line ranges from the diff gutter. Forge sends those lines and their selected
+text with your question or change request, separately from what you type. A reply in a
+diff thread keeps the original excerpt. Selecting part of a reply adds that text to the
+context. Other plan selections still open as quotes in the popup.
 The card stays boxed as you move through it. Plan Review scrolls to the bottom of its
 thread and opens a multiline input aligned with the card's borders.
 In Insert mode, `Enter` adds a line. `Ctrl-S` or `:write` saves feedback and submits

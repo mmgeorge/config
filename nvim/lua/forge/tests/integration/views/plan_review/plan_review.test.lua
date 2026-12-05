@@ -192,6 +192,9 @@ T["directory_planning"] = function()
   assert(vim.iter(fence_marks):any(function(mark) return mark[4].virt_text or mark[4].conceal end),
     "expanded comment displayed a literal Rust fence")
   local draft = comments.capture(review.buf)
+  local asked = assert(vim.iter(draft):find(function(item) return item.id == question_id end))
+  assert(asked.source.diff.caption:find("src/change.rs · new line", 1, true))
+  assert(table.concat(asked.source.diff.excerpt, "\n"):match("%+ new:%d+ | /// Apply the requested behavior"))
   assert(vim.fn.search([[src/change\.rs]], "cw") > 0)
   local file_row = vim.api.nvim_win_get_cursor(review.win)[1]
   keymap.invoke("U", { buffer = review.buf })
@@ -246,7 +249,7 @@ T["directory_planning"] = function()
   keymap.invoke("C", { buffer = review.buf, mode = "x" })
   local composer = vim.api.nvim_get_current_buf()
   MiniTest.expect.equality(vim.bo[composer].filetype, "ForgePlanCommentInput")
-  MiniTest.expect.equality(buffer.lines(composer), { "> " .. question_body, "> " .. answer_line, "", "" })
+  MiniTest.expect.equality(buffer.lines(composer), { "" })
   keymap.invoke("<Esc>", { buffer = composer })
   MiniTest.expect.equality(comments.capture(review.buf), draft)
   toggle_file()
@@ -983,6 +986,31 @@ T["card navigation and native visual selection exclude the frame"] = function()
   child.api.nvim_ui_try_resize(26, 28)
   local narrow = painted_header()
   assert(vim.startswith(narrow.line, "╭─ Ask ") and vim.endswith(narrow.line, "… ─╮"), narrow.line)
+end
+
+T["a plan diff comment captures the visible sides outside its body"] = function()
+  local host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({
+    lines = { "files: File[]", "count: number" },
+    metadata = {
+      { source_anchor = { owner = "source.ts", before = { start = 323, ["end"] = 324 } } },
+      { source_anchor = { owner = "source.ts", after = { start = 195, ["end"] = 196 } } },
+    },
+  })
+  local review = host.open()
+  vim.api.nvim_win_set_cursor(review.win, { 2, 0 })
+  vim.cmd("normal! Vk")
+  keymap.invoke("C", { buffer = review.buf, mode = "x" })
+  MiniTest.expect.equality(buffer.lines(vim.api.nvim_get_current_buf()), { "" })
+  local location = "source.ts · old line 324, new line 196"
+  assert(vim.inspect(vim.api.nvim_win_get_config(0).title):find(location, 1, true))
+  finish_input({ "Why count instead?" })
+  local captured = require("forge.draft_comments").capture(review.buf)[1].source
+  MiniTest.expect.equality(captured.body, "Why count instead?")
+  MiniTest.expect.equality(captured.diff.caption, location)
+  MiniTest.expect.equality(captured.diff.excerpt, {
+    "File: source.ts (plan revision 1)", "- old:324 | files: File[]", "+ new:196 | count: number",
+  })
+  MiniTest.expect.equality(review.owner.comment_state.source_label(review.owner.comment_state.annotation_list[1]), location)
 end
 
 T["visual S and U prefer selected body rows over their file heading"] = function()

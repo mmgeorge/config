@@ -11,6 +11,22 @@ struct FeedbackFile {
     comment: BTreeMap<usize, BTreeSet<(bool, u32)>>,
 }
 
+impl super::ReviewDiffExcerpt {
+    /// Format captured comparison evidence without mixing in the reviewer's message.
+    pub(super) fn evidence(&self) -> String {
+        let mut text = format!("Selection: {}\n{}", self.caption, self.excerpt.join("\n"));
+        if let Some(quote) = &self.quote {
+            text.push_str(&format!("\nSelected discussion text:\n{quote}"));
+        }
+        text
+    }
+
+    /// Keep the original comparison beside revision feedback even if its anchor disappears.
+    pub(super) fn feedback(&self, body: &str) -> String {
+        format!("{}\n\nReviewer comment:\n{body}", self.evidence())
+    }
+}
+
 /// Extract complete selected plan lines and up to three context lines on each side.
 pub(crate) fn selected_lines(
     rendered: &super::RenderedPlan,
@@ -51,7 +67,13 @@ pub(crate) fn render(document: &PlanDocument, annotation: &[PlanAnnotation]) -> 
     let mut files = BTreeMap::<String, FeedbackFile>::new();
     let mut walkthrough = BTreeMap::<usize, BTreeSet<usize>>::new();
     let mut general = BTreeSet::new();
+    let mut output = String::new();
     for (index, comment) in annotation.iter().enumerate() {
+        if let Some(diff) = &comment.diff {
+            output.push_str(&diff.feedback(&comment.body));
+            output.push_str("\n\n");
+            continue;
+        }
         for subject in &comment.subject {
             let (path, baseline, line) = match &subject.target {
                 PlanReviewTarget::Declaration {
@@ -133,7 +155,6 @@ pub(crate) fn render(document: &PlanDocument, annotation: &[PlanAnnotation]) -> 
                 .insert((baseline, line));
         }
     }
-    let mut output = String::new();
     for file in files.values() {
         let before = design
             .baseline

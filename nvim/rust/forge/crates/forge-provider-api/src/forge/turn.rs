@@ -50,7 +50,12 @@ pub enum TurnKind {
         scope: PendingScope,
     },
     /// The user asked about the plan in a forked review session.
-    PlanReviewQuestion { input: PromptInput },
+    PlanReviewQuestion {
+        input: PromptInput,
+        /// Saved plan evidence and earlier messages, separate from the editable question.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        context: String,
+    },
     /// The user asked about or requested edits to a captured Status diff.
     StatusDiff {
         input: PromptInput,
@@ -594,7 +599,7 @@ impl TurnInput {
             | TurnKind::PlanDiscussion { input }
             | TurnKind::ChecksSetup { input }
             | TurnKind::PendingQuestions { input, .. }
-            | TurnKind::PlanReviewQuestion { input }
+            | TurnKind::PlanReviewQuestion { input, .. }
             | TurnKind::StatusDiff { input, .. }
             | TurnKind::Background { input }
             | TurnKind::QuestionsResolved { original: input } => Some(input),
@@ -620,7 +625,7 @@ impl TurnInput {
             | TurnKind::PlanDiscussion { input }
             | TurnKind::ChecksSetup { input }
             | TurnKind::PendingQuestions { input, .. }
-            | TurnKind::PlanReviewQuestion { input }
+            | TurnKind::PlanReviewQuestion { input, .. }
             | TurnKind::StatusDiff { input, .. }
             | TurnKind::Background { input }
             | TurnKind::QuestionsResolved { original: input } => input,
@@ -650,7 +655,7 @@ impl TurnInput {
             | TurnKind::PlanDiscussion { input }
             | TurnKind::ChecksSetup { input }
             | TurnKind::PendingQuestions { input, .. }
-            | TurnKind::PlanReviewQuestion { input }
+            | TurnKind::PlanReviewQuestion { input, .. }
             | TurnKind::StatusDiff { input, .. }
             | TurnKind::Background { input } => input.display_text(),
             TurnKind::QuestionsResolved { .. } => "Questions resolved".into(),
@@ -787,6 +792,11 @@ impl TurnInput {
             },
             TurnKind::WorkflowAnswers { answers } => answers.write(writer),
             TurnKind::PlanReview { review } => review.write(writer),
+            TurnKind::PlanReviewQuestion { context, .. } => {
+                if !context.is_empty() {
+                    writer.element("plan_review_context", &[], context);
+                }
+            }
             TurnKind::CheckRepair { repair } => repair.write(writer),
             TurnKind::CheckResult { result } => result.write(writer),
             TurnKind::AgentTask { task } => task.write(writer),
@@ -794,7 +804,6 @@ impl TurnInput {
             TurnKind::UserMessage { .. }
             | TurnKind::PlanDiscussion { .. }
             | TurnKind::ChecksSetup { .. }
-            | TurnKind::PlanReviewQuestion { .. }
             | TurnKind::QuestionsResolved { .. }
             | TurnKind::ChildResults
             | TurnKind::PermissionTimeout { .. }

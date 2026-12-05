@@ -1228,6 +1228,19 @@ fn rows(
                     .map(String::as_str)
                     .unwrap_or(&display.text);
                 metadata.change_scope = scope(diff.changes.row(row));
+                metadata.source_anchor = Some(forge_buffer::block::SourceAnchor {
+                    owner: if matches!(status, FileChange::Renamed) {
+                        format!("{identity} -> {path}")
+                    } else {
+                        path.clone()
+                    },
+                    before: display
+                        .old_coordinate()
+                        .map(|source| source.line..source.line + 1),
+                    after: display
+                        .new_coordinate()
+                        .map(|source| source.line..source.line + 1),
+                });
                 if let Some(source_row) = syntax_row
                     && let Some(handle) = syntax.get(&(source_path.clone(), side.into()))
                 {

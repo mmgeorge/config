@@ -159,11 +159,7 @@ impl HarnessBroker {
             effort: self.session.effort.clone(),
             service_tier: self.session.service_tier,
         };
-        let prompt = format!(
-            "Answer this Plan Review question in 1-2 sentences in your final response. Do not edit files or the plan.\n\n{}",
-            scope.question.prompt
-        );
-        Ok((prompt, progress))
+        Ok((scope.question.prompt.clone(), progress))
     }
 
     /// Apply the same read-only model configuration to a warm binding and an answer turn.

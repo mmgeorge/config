@@ -1222,6 +1222,7 @@ mod tests {
                 start_line: anchor.line,
                 end_line: anchor.line,
                 body: "literal **comment**\n".into(),
+                diff: None,
             },
         };
         let width = WidthProfile {

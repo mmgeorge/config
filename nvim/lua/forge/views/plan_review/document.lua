@@ -6,6 +6,7 @@ local comments = require("forge.draft_comments")
 local perf = require("forge.infra.perf")
 local node_projection = require("forge.node_projection")
 local comment_model = require("forge.shared.comment_model")
+local diff_selection = require("forge.shared.diff_selection")
 
 ---@type table<string, table<string, boolean>>
 local file_fold_choices = {}
@@ -20,7 +21,7 @@ local walkthrough_action = { walkthrough_next = true, walkthrough_previous = tru
 ---@field snapshot? {document: string, revision: integer, block: table[]}
 ---@field patch? table
 ---@field source_edit {upsert: {id: string, source_line: integer, test_change?: string, test_file?: string, test_summary?: table<string, integer>, walkthrough_file?: string, walkthrough_note?: {heading: string, body: string}}[], remove: string[]}
----@field annotation {id: string, source: {start_line: integer, end_line: integer, body: string}, kind?: string, parent_id?: string}[]
+---@field annotation {id: string, source: {start_line: integer, end_line: integer, body: string, diff?: ForgeDiffExcerpt}, kind?: string, parent_id?: string}[]
 ---@field public_only boolean
 ---@field show_tests boolean
 ---@field show_imports boolean
@@ -442,7 +443,7 @@ function M.attach(options, callback)
     for _, item in ipairs(captured) do
       annotation[#annotation + 1] = { id = item.id, source_line = item.source.start_line,
         end_source_line = item.source.end_line, body = item.source.body, kind = item.kind, parent_id = item.parent_id,
-        heading = item.kind == "question" and "Plan question" or nil }
+        diff = item.source.diff, heading = item.kind == "question" and "Plan question" or nil }
     end
     if not folded_thread then folded_thread = comments.folded_roots(annotation) end
     owner.comment_state = nil
@@ -888,9 +889,42 @@ function M.attach(options, callback)
   function owner.action(action, receive, window, settled)
     if not owner.attached() then return false end
     if action == "comment" or action == "question" then
-      local target = comments.input_target(options.buffer)
+      local captured
+      local target = comments.input_target(options.buffer, function(annotation)
+        annotation.diff = captured
+        return true
+      end)
       if not target then return false end
-      require("forge.shared.comment_input").open(target, action == "question", save, options.harness)
+      local visual = vim.fn.mode():match("^[vV\22]") ~= nil
+      local first, last, fragments, discussion = diff_selection.region(target.window, visual)
+      if target.parent then
+        if target.parent.diff then
+          captured = vim.deepcopy(target.parent.diff)
+          captured.quote = discussion and table.concat(discussion, "\n") or nil
+        end
+      elseif first and last then
+        captured = diff_selection.capture(first, last, fragments, function(index)
+          local row = owner.projection.line_meta_list[index + 1]
+          if not row or not row.metadata or type(row.metadata.source_anchor) ~= "table" then return end
+          local before, after = diff_selection.coordinates(row.metadata, row.position.row)
+          local path = row.metadata.source_anchor.owner
+          local marker
+          -- A removed pseudocode statement can live on the new side. Use the displayed sign.
+          for _, gutter in ipairs(row.metadata.gutter or {}) do
+            if gutter.position.row == row.position.row then
+              for _, chunk in ipairs(gutter.chunk) do
+                if chunk.text == "+" or chunk.text == "-" or chunk.text == "~" then marker = chunk.text break end
+                if chunk.capture == "ForgeContextLineNr" and chunk.text == " " then marker = " " end
+              end
+            end
+          end
+          return { file = path, path = path, comparison = "plan revision " .. owner.version, text = row.text,
+            before = before, after = after, marker = marker }
+        end)
+      end
+      require("forge.shared.comment_input").open(target, action == "question", save, options.harness, {
+        source_caption = captured and ((action == "question" and "Ask" or "Comment") .. " · " .. captured.caption),
+      })
       receive({}, nil)
       return true
     end
