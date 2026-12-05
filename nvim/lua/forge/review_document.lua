@@ -571,6 +571,8 @@ function M.activate(state, action)
     if delivery.comment and delivery.comment ~= vim.NIL then M.focus_comment(state, delivery.comment) end
     if delivery.diagnostic and delivery.diagnostic ~= vim.NIL then failed(state, delivery.diagnostic) end
     if delivery.refresh == true then M.read_section(state, "overview") end
+    if state.mode == "batched" and (delivery.diff_view or captured.action == "expand" or captured.action == "activate"
+      or captured.action:match("^source_")) then M.refresh(state) end
     M.sync_editing(state)
     M.sync_dirty(state)
     settled(state)
@@ -972,10 +974,11 @@ function M.begin_batched(state, callback)
   return true
 end
 
-function M.set_viewed(state, path, viewed, callback)
-  if not state.active or not state.document or state.batched_running or type(path) ~= "string" or type(viewed) ~= "boolean" then return false end
+local function submit_viewed(state, params, viewed, callback)
+  if not state.active or not state.document or state.batched_running or type(viewed) ~= "boolean" then return false end
   state.batched_running = true
-  request(state, "github.review.document.file.viewed.set", { document = state.document, path = path, viewed = viewed }, function(delivery, failure)
+  params.document, params.viewed = state.document, viewed
+  request(state, "github.review.document.file.viewed.set", params, function(delivery, failure)
     state.batched_running = false
     if failure or type(delivery) ~= "table" then
       failed(state, failure or "Missing native viewed-state delivery")
@@ -989,9 +992,15 @@ function M.set_viewed(state, path, viewed, callback)
   return true
 end
 
-function M.set_viewed_active(state, viewed, callback)
-  if not state.active_file_path then return false end
-  return M.set_viewed(state, state.active_file_path, viewed, callback)
+function M.set_viewed(state, path, viewed, callback)
+  if type(path) ~= "string" then return false end
+  return submit_viewed(state, { path = path }, viewed, callback)
+end
+
+function M.set_viewed_active(state, viewed, visual)
+  local blocks = require("forge.change_selection").review(state.replica, state.window, visual)
+  if #blocks == 0 then return false end
+  return submit_viewed(state, { selected_blocks = blocks, revision = state.replica.revision, visual = visual == true }, viewed)
 end
 
 local function pick_verdict(state, callback)
@@ -1274,7 +1283,7 @@ function M.read_file(state, path, continuation, callback)
         return
       end
     end
-    if not continuation then state.active_file_path = path end
+    if state.mode == "batched" and type(delivery.patch) ~= "table" then M.refresh(state) end
     if callback then callback(delivery) end
     settled(state)
   end)
@@ -1691,8 +1700,8 @@ function M.open(options)
           if not M.save_comment(state, "save") then M.save(state) end
         end,
         delete = function() M.save_comment(state, "delete") end,
-        viewed = function() M.set_viewed_active(state, true) end,
-        unviewed = function() M.set_viewed_active(state, false) end,
+        viewed = function(visual) M.set_viewed_active(state, true, visual) end,
+        unviewed = function(visual) M.set_viewed_active(state, false, visual) end,
         submit = function() M.submit_batched(state) end,
         walkthrough_generate = function() M.generate_walkthrough(state) end,
         walkthrough_next = function() M.step_walkthrough(state, true) end,

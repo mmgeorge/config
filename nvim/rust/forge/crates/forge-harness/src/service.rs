@@ -463,7 +463,7 @@ impl HarnessService {
             }
             crate::buffer::session::PresentationRequest::PlanAction {
                 input,
-                selected_files,
+                selected_blocks,
             } => {
                 if matches!(
                     input.action.as_str(),
@@ -500,7 +500,7 @@ impl HarnessService {
                 let stage = trace.as_ref().map(|trace| trace.stage("action", None));
                 let result = controller
                     .plan_review
-                    .action(input.clone(), selected_files.as_deref())?;
+                    .action(input.clone(), selected_blocks.as_deref())?;
                 if let Some(stage) = preview {
                     stage.complete(json!({"count":result.get("rename").and_then(|rename|rename.get("preview")).and_then(Value::as_array).map_or(0,Vec::len)}));
                 }

@@ -1709,9 +1709,11 @@ visible under the current filters.
 Press `Enter` on a modified or deleted file heading to open its workspace file in a new tab.
 Reopening the same plan in the same Neovim process restores each file's fold state,
 including across revisions. Changes and Tests remember their file folds independently.
-Under Changes, each file starts in **Unviewed Changes**. Press `S` on a file heading or any
-line inside it to move the whole file to **Viewed Changes**. Press `U` to move it back.
-In Visual mode, `S` and `U` move every file touched by the selected rows in one operation.
+Under Changes, each file starts in **Unviewed Changes**. As in batched PR review,
+press `S` on a file heading to mark the file viewed, or on a changed line to mark its hunk.
+On a hunk heading, `S` moves all the raw changes shown together there. `U` moves changes back.
+In Visual mode the commands move the selected changed lines. A partially viewed file appears
+in both sections. Neither review command stages changes in Git.
 As in Forge Status, the cursor and scroll position stay in place when the file moves.
 If the next file takes its row, you can press `S` again to mark that file viewed.
 Comments and questions stay on their original lines. Reopening the same revision restores its viewed

@@ -775,7 +775,7 @@ function M.apply_projected_snapshot(session, snapshot, render_source, mark_phase
     if session.before_commit then session.before_commit() end
     local retained_view = buffer_view.capture(session, function(id)
       local survives = prepared.block[id] ~= nil and prepared.block[id].row_count > 0
-      return survives, survives and displaced and displaced(id, session.sequence, prepared.sequence)
+      return survives, displaced and displaced(id, session.sequence, prepared.sequence)
     end)
     if mark_phase then mark_phase("view_capture_ms") end
     local readonly = vim.bo[session.buffer].readonly

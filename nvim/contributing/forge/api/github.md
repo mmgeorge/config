@@ -416,12 +416,12 @@ These calls use host-owned document identities, not Harness session IDs. Unknown
 
 ## `github.review.document.file.viewed.set`
 
-Set a reviewed file's viewed flag.
+Move a file, raw hunk, or selection of changed lines between the local review sections.
 
 - **Context:** Native GitHub review document; no session envelope.
-- **Input:** document, path, and viewed.
+- **Input:** `document`, `viewed`, and either `path` or `revision`, `selected_blocks`, and `visual`.
 - **Result and effects:** Returns the updated delivery/outcome.
-- **Boundary:** This is a state change and may contact GitHub.
+- **Boundary:** Writes the local review draft without contacting GitHub.
 - **Inspected source:** [`nvim/rust/forge/src/router.rs`](../../../rust/forge/src/router.rs).
 
 **Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
@@ -430,7 +430,7 @@ Set a reviewed file's viewed flag.
 
 ### Contract
 
-Requires `document`, `path`, and `viewed` (boolean). Returns [ReviewBatchedDelivery](review-schemas.md#reviewbatcheddelivery) after updating the locally retained viewed-file set and persisting the draft. This is not a GitHub mark-as-viewed request. The path and review mode must be valid for the retained document, and persistence failures remain errors.
+An explicit path sets whole-file progress. Block selection requires the published revision of the current PR comparison. Normal input resolves a changed line to its raw hunk. Visual input uses its exact side and line. Returns [ReviewBatchedDelivery](review-schemas.md#reviewbatcheddelivery) after persisting the draft.
 
 These calls use host-owned document identities, not Harness session IDs. Unknown input fields fail decoding. They emit no request-progress stream. The terminal response completes this operation; it does not promise that all future document loading or previously admitted remote work has finished.
 
@@ -821,4 +821,3 @@ Read current remote context before submitting a review.
 Requires `repository` ([GithubRepositoryId](github-schemas.md#githubrepositoryid)), `number` (positive integer through the signed 32-bit range), and `expected` (array of [PendingReviewExpected](github-schemas.md#pendingreviewexpected)). `pending_review_id` is optional/null, or a positive integer. Each expected member has a unique positive `id` and exact `body` text.
 
 Returns [ReviewSubmissionContext](github-schemas.md#reviewsubmissioncontext): actor node ID, current PR head commit, optional pending review ID, and captured pending comments. It reads remote identity and review membership, verifies that the review remains pending and belongs to the actor, and compares exact member identities/text. Changed head identity, actor, state, or membership fails instead of authorizing a stale submission. The call does not submit the review or emit request progress.
-

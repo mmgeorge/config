@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use forge_buffer::identity::DocumentId;
-use forge_diff::presentation::file_review::{self, FileReviewSection};
+use forge_diff::presentation::file_review::{FileReviewSection, ReviewProgress};
 use forge_github::review_api::{GithubReviewRemote, ReviewReadRequest, ReviewSection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -60,7 +60,7 @@ pub struct ReviewSummaryPresentation {
     pub submitted_at: String,
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ReviewComparisonIdentity {
     pub base_commit: String,
     pub head_commit: String,
@@ -151,7 +151,7 @@ impl ReviewSectionKind {
 impl ReviewSectionState {
     pub(super) fn partition_files(
         self,
-        viewed_file: &std::collections::BTreeSet<String>,
+        viewed_file: &ReviewProgress,
     ) -> [(FileReviewSection, Self); 2] {
         let Self {
             timing,
@@ -163,12 +163,24 @@ impl ReviewSectionState {
             bytes,
             charge,
         } = self;
-        let [
-            (unviewed_section, unviewed_item),
-            (viewed_section, viewed_item),
-        ] = file_review::partition(item, viewed_file, |item| {
-            item.source.as_ref().map(|source| source.path.as_str())
-        });
+        let mut viewed_item = Vec::new();
+        let mut unviewed_item = Vec::new();
+        for item in item {
+            if item
+                .source
+                .as_ref()
+                .is_some_and(|s| viewed_file.includes(&s.path, true))
+            {
+                viewed_item.push(item.clone());
+            }
+            if item
+                .source
+                .as_ref()
+                .is_none_or(|s| viewed_file.includes(&s.path, false))
+            {
+                unviewed_item.push(item);
+            }
+        }
         let viewed = Self {
             timing: timing.clone(),
             item: viewed_item,
@@ -189,7 +201,10 @@ impl ReviewSectionState {
             bytes,
             charge,
         };
-        [(unviewed_section, unviewed), (viewed_section, viewed)]
+        [
+            (FileReviewSection::Unviewed, unviewed),
+            (FileReviewSection::Viewed, viewed),
+        ]
     }
 }
 

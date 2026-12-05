@@ -205,6 +205,20 @@ impl Drop for RemoteGuard {
     }
 }
 
+/// Capture either an explicit whole file or blocks in a specific published PR revision.
+#[derive(serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum ReviewSelection {
+    Path {
+        path: String,
+    },
+    Blocks {
+        revision: forge_buffer::identity::DocumentRevision,
+        selected_blocks: Vec<forge_buffer::identity::BlockId>,
+        visual: bool,
+    },
+}
+
 impl ReviewService {
     pub async fn begin_batched(&self, id: &DocumentId) -> Result<ReviewBatchedDelivery> {
         let owner = self.owner(id)?;
@@ -219,7 +233,7 @@ impl ReviewService {
             let delivery = ReviewBatchedDelivery {
                 snapshot: document.snapshot()?,
                 mode: document.mode,
-                viewed_file: document.viewed_file.iter().cloned().collect(),
+                viewed_file: document.viewed_file.complete().cloned().collect(),
             };
             (delivery, resource, document.draft_payload()?)
         };
@@ -230,13 +244,13 @@ impl ReviewService {
     pub async fn set_viewed(
         &self,
         id: &DocumentId,
-        path: String,
+        selection: ReviewSelection,
         viewed: bool,
     ) -> Result<ReviewBatchedDelivery> {
         let owner = self.owner(id)?;
         let (delivery, resource, draft) = {
             let mut document = owner.document.lock().expect("review document poisoned");
-            document.set_viewed(path, viewed)?;
+            document.set_viewed(&selection, viewed)?;
             let resource = forge_github::recovery::RecoveryResource {
                 repository: document.target.repository.clone(),
                 kind: forge_github::recovery::RecoveryResourceKind::PullRequest,
@@ -245,7 +259,7 @@ impl ReviewService {
             let delivery = ReviewBatchedDelivery {
                 snapshot: document.snapshot()?,
                 mode: document.mode,
-                viewed_file: document.viewed_file.iter().cloned().collect(),
+                viewed_file: document.viewed_file.complete().cloned().collect(),
             };
             (delivery, resource, document.draft_payload()?)
         };
@@ -351,7 +365,7 @@ impl ReviewService {
                         document.settle_batched_submission(confirmed, terminal)?;
                         (
                             document.snapshot()?,
-                            document.viewed_file.iter().cloned().collect(),
+                            document.viewed_file.complete().cloned().collect(),
                             document.draft_payload()?,
                         )
                     };
@@ -471,7 +485,7 @@ impl ReviewService {
             document.settle_batched_submission(confirmed, true)?;
             (
                 document.snapshot()?,
-                document.viewed_file.iter().cloned().collect(),
+                document.viewed_file.complete().cloned().collect(),
                 document.draft_payload()?,
             )
         };

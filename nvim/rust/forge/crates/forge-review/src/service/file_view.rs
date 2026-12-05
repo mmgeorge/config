@@ -115,9 +115,9 @@ impl ReviewService {
                             previous.identity == file.identity,
                             "review source changed during control preparation"
                         );
-                        if let Some(projection) = projection.as_mut()
+                        if !document.viewed_file.partial(&file.summary.path) && let Some(projection) = projection.as_mut()
                             && let Some(changed) =
-                                file_patch(projection, file, previous.rows.published_count)?
+                                file_patch(projection, file, previous.rows.published_count, document.mode == crate::review::ReviewMode::Batched)?
                         {
                             patch.push(changed);
                         }

@@ -31,7 +31,7 @@ pub(crate) struct ReviewSourceData {
     >,
     pub filter: forge_diff::syntax::DeclarationFilter,
     /// File heading identities marked viewed for this exact review revision.
-    pub viewed_files: std::collections::BTreeSet<String>,
+    pub viewed_files: forge_diff::presentation::file_review::ReviewProgress,
     /// Keeps selected reference context visible without changing the public filter.
     pub revealed: std::collections::HashSet<(String, String, u32)>,
     pub collapse: std::collections::HashMap<forge_buffer::identity::FoldId, bool>,
@@ -109,7 +109,9 @@ impl PlanReviewSource {
     }
 
     /// Read the revision's viewed file headings, including changes from other open tabs.
-    pub(super) fn read_viewed_files(&self) -> Result<std::collections::BTreeSet<String>> {
+    pub(super) fn read_viewed_files(
+        &self,
+    ) -> Result<forge_diff::presentation::file_review::ReviewProgress> {
         let path = self.viewed_path()?;
         let Some(bytes) = super::read_optional_review_file(&path)? else {
             return Ok(Default::default());
@@ -297,7 +299,9 @@ mod tests {
         files.write_working_document("session", "plan", &document)?;
         let (_, _, digest) = files.submit_document_revision("session", "plan", 1, 1)?;
         let first = files.capture_review_source("session", "plan", Some(1), &digest)?;
-        let viewed = std::collections::BTreeSet::from([String::from("plan:design:file:first")]);
+        let viewed = forge_diff::presentation::file_review::ReviewProgress::from_files(
+            [String::from("plan:design:file:first")].into(),
+        );
         super::super::write_json_atomically(&first.viewed_path()?, &viewed)?;
 
         document.version += 1;
@@ -305,7 +309,7 @@ mod tests {
         let (_, _, digest) =
             files.submit_document_revision("session", "plan", 2, document.version)?;
         let second = files.capture_review_source("session", "plan", Some(2), &digest)?;
-        assert!(second.read_viewed_files()?.is_empty());
+        assert_eq!(second.read_viewed_files()?, Default::default());
         assert_eq!(
             files
                 .capture_revision_source("session", "plan", 1)?

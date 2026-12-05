@@ -68,7 +68,7 @@ local function capture_position(session, cursor, retained)
     local source_anchor
     local represented = node.entry.metadata.source_anchor
     local survives, displaced = retained(block)
-    if not survives and represented and represented ~= vim.NIL then
+    if not survives and not displaced and represented and represented ~= vim.NIL then
       source_anchor = { owner = represented.owner }
       for _, side in ipairs({ "before", "after" }) do
         local range = represented[side]

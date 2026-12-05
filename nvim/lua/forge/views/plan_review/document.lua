@@ -568,12 +568,7 @@ function M.attach(options, callback)
       revision = owner.version, count = #selected, duration_ms = perf.elapsed_ms(started) })
     return settle
   end
-  local function changed_file_section(id, before, after)
-    if not vim.startswith(id, "plan:design:file:") then return false end
-    local viewed = "plan:section:changes:viewed"
-    if not before.node[viewed] or not after.node[viewed] then return false end
-    return (before:position(id) > before:position(viewed)) ~= (after:position(id) > after:position(viewed))
-  end
+  local changed_file_section = require("forge.change_selection").crossed("plan:section:changes:viewed")
   local function apply_projection(opened, source, mark_phase)
     vim.api.nvim_buf_clear_namespace(options.buffer, symbol_namespace, 0, -1)
     if not source then
@@ -910,23 +905,10 @@ function M.attach(options, callback)
     end
     local view = owner.current_view(window)
     if not view then receive(nil, "Plan review window is no longer available") return false end
-    local selected_files
+    local selected_blocks
     if (action == "viewed" or action == "unviewed") and vim.fn.mode():match("^[vV\22]") then
-      local first, last = require("forge.document_commands").visual_row_range(view.window)
-      selected_files = {}
-      local seen = {}
-      for row = first, last do
-        local location = buffer.locate(owner.replica, row, 0)
-        local metadata = owner.projection.line_meta_list[row + 1]
-        local file = (location and location.block:match("^(plan:design:file:[^:]+)"))
-          or (metadata and metadata.walkthrough_file)
-        if file and not seen[file] then
-          selected_files[#selected_files + 1] = file
-          seen[file] = true
-        end
-      end
-      vim.cmd("normal! " .. vim.keycode("<Esc>"))
-      if #selected_files == 0 then return false end
+      selected_blocks = require("forge.change_selection").review(owner.replica, view.window, true)
+      if #selected_blocks == 0 then return false end
     end
     local captured, failure = input.capture(owner.replica, view, action)
     if not captured then receive(nil, failure) return false end
@@ -934,7 +916,7 @@ function M.attach(options, callback)
     if preview_started then perf.event("harness", "ui.plan.rename_preview", {
       phase = "request", document = owner.document, revision = owner.version, session_id = options.session_id,
     }) end
-    request({ operation = "plan_action", input = captured, selected_files = selected_files }, function(result, error)
+    request({ operation = "plan_action", input = captured, selected_blocks = selected_blocks }, function(result, error)
       ---@cast captured ForgeDocumentInput
       if preview_started then perf.event("harness", "ui.plan.rename_preview", {
         phase = "response", document = owner.document, revision = owner.version, session_id = options.session_id,

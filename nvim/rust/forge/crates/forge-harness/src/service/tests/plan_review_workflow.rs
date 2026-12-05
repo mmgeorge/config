@@ -2562,7 +2562,7 @@ async fn visual_file_review_moves_only_selected_files_in_one_request() -> Result
     let mut plan = crate::plan::test_fixture("review", "Review multiple files.");
     let mut design = crate::plan::DeclarationDesign::scratch(
         ["a", "b", "c"]
-            .map(|name| (format!("{name}.rs"), format!("pub fn {name}();\n")))
+            .map(|name| (format!("{name}.rs"), format!("pub fn {name}();\npub fn more_{name}();\n")))
             .into(),
     )?;
     design.document.objective = "Review multiple files.".into();
@@ -2597,7 +2597,7 @@ async fn visual_file_review_moves_only_selected_files_in_one_request() -> Result
     let request = serde_json::from_value(json!({"operation":"plan_action",
         "input":{"document":snapshot.document,"revision":snapshot.revision,"view":"view","sequence":1,
             "action":"viewed","block":headings[1].id,"position":target.range.start,"target":target.id},
-        "selected_files":[headings[0].id,headings[1].id]}))?;
+        "selected_blocks":[headings[0].id,headings[1].id]}))?;
     fixture
         .service
         .document(Some(fixture.session_id.clone()), request, &fixture.sink)
@@ -2611,6 +2611,23 @@ async fn visual_file_review_moves_only_selected_files_in_one_request() -> Result
         .map(|block| &block.id)
         .collect();
     assert_eq!(viewed, [&headings[0].id, &headings[1].id]);
+    // A Visual U on a single changed line splits only that file, even after reopening.
+    let file = &headings[0].id.0;
+    let changed: Vec<_> = reopened.block.iter().filter(|b| b.metadata.change_scope.as_ref().is_some_and(|s|
+        &s.file==file && matches!(s.target,forge_buffer::change::ChangeTarget::Line{..}))).collect();
+    assert!(changed.len() >= 2);
+    let block = changed[0];
+    let request = serde_json::from_value(json!({"operation":"plan_action",
+        "input":{"document":"reopened","revision":reopened.revision,"view":"view","sequence":1,
+        "action":"unviewed","block":block.id,"position":{"row":0,"column":0},"target":block.metadata.target.first().map(|t| &t.id)},
+        "selected_blocks":[block.id]}))?;
+    store.insert(open("reopened")?,store.admit(reopened.document.clone())?)?;
+    fixture.service.document(Some(fixture.session_id.clone()),request,&fixture.sink).await?;
+    let split=open("partial")?.snapshot();
+    let index=|id:&str| split.block.iter().position(|b| b.id.0==id).unwrap();
+    let boundary=index("plan:section:changes:viewed");
+    assert!(index(&changed[0].id.0)<boundary && index(&changed[1].id.0)>boundary);
+    assert!(index(file)<boundary && index(&format!("{file}:review-viewed"))>boundary);
     fixture.finish().await
 }
 
@@ -3194,7 +3211,7 @@ async fn reopened_revision_restores_viewed_files_after_restart() -> Result<()> {
                     Some(fixture.session_id.clone()),
                     PresentationRequest::PlanAction {
                         input,
-                        selected_files: None,
+                        selected_blocks: None,
                     },
                     &fixture.sink,
                 )

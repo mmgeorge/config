@@ -143,7 +143,13 @@ impl ReviewService {
                         let projection = document.projection.as_ref();
                         let start = projection.and_then(|projection| projection.block_index(&super::file::file_anchor(path))).map(|index| index + 1);
                         Ok((path.clone(), BodyCapture {
-                            rows: file.rows.capture(projection, start)?,
+                            rows: {
+                                let mut rows = file.rows.capture(projection, start)?;
+                                if document.mode == crate::review::ReviewMode::Batched {
+                                    for row in &mut rows {row.metadata.change_scope = file.changes.get(&row.id).cloned();}
+                                }
+                                rows
+                            },
                             targets: (*file.target).clone(),
                         }))
                     })
@@ -157,7 +163,7 @@ impl ReviewService {
                 owner_width,
                 document.target.repository.repository_name(),
                 document.mode,
-                document.viewed_file.clone(),
+                if document.viewed_comparison.as_ref() == document.comparison() {document.viewed_file.clone()} else { Default::default() },
             )
         };
         for kind in [
@@ -327,6 +333,12 @@ impl ReviewService {
                     super::ReviewSectionKind::Commits => 8,
                 });
                 let mut projected_section = Vec::with_capacity(section.len() + 1);
+                let mut split_files = BTreeMap::new();
+                for path in viewed_file.partial_files() {
+                    if let Some(body) = file.get(path) {
+                        split_files.insert(path.clone(),viewed_file.split(path,body.rows.clone()));
+                    }
+                }
                 for (kind, state) in section {
                     if kind == super::ReviewSectionKind::Files
                         && mode == crate::review::ReviewMode::Batched
@@ -473,7 +485,10 @@ impl ReviewService {
                         } else {
                             &prefix
                         };
-                        let identity = format!("{item_prefix}:{:016x}", hash.finish());
+                        let mut identity = format!("{item_prefix}:{:016x}", hash.finish());
+                        let viewed_copy = heading == Some(forge_diff::presentation::file_review::FileReviewSection::Viewed)
+                            && item.source.as_ref().is_some_and(|s| viewed_file.partial(&s.path));
+                        if viewed_copy {identity.push_str(":review-viewed");}
                         let item_start = block.len();
                         if kind == super::ReviewSectionKind::Checks {
                             block.push(check_block(
@@ -556,6 +571,7 @@ impl ReviewService {
                         }
                         if let Some(source) = &item.source {
                             let mut header = file_header(format!("{identity}:title"), &item)?;
+                            if heading.is_some() {header.metadata.change_scope=Some(forge_buffer::change::ChangeScope{file:source.path.clone(),target:forge_buffer::change::ChangeTarget::File{total:None}});}
                             let target_id = TargetId(format!("{identity}:open-diff"));
                             target.insert(
                                 target_id.clone(),
@@ -595,7 +611,10 @@ impl ReviewService {
                             )?);
                         }
                         if let Some(source) = &item.source {
-                            if let Some(capture) = file.remove(&source.path) {
+                            if let Some(parts) = split_files.get_mut(&source.path) {
+                                block.append(&mut parts[usize::from(viewed_copy)]);
+                                target.extend(file[&source.path].targets.clone());
+                            } else if let Some(capture) = file.remove(&source.path) {
                                 published_file.insert(source.path.clone(), capture.rows.len());
                                 block.extend(capture.rows);
                                 target.extend(capture.targets);
@@ -709,6 +728,7 @@ impl ReviewService {
         document.projection_link = link;
         document.projection_target = target;
         document.projection_width = Some(projection_width);
+        document.projection_comparison = document.comparison().cloned();
         for (path, file) in &mut document.file {
             if let Some(count) = published_file.remove(path) {
                 file.rows.publish(count);

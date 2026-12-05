@@ -868,6 +868,11 @@ fn rows(
                 &label,
                 heading.delta,
             )?);
+            block.last_mut().unwrap().metadata.change_scope =
+                Some(forge_buffer::change::ChangeScope {
+                    file: heading.id.clone(),
+                    target: forge_buffer::change::ChangeTarget::File { total: None },
+                });
             navigation.anchor.push(PlanNavigationAnchor {
                 columns: None,
                 line: block.len() as u32,
@@ -1059,6 +1064,13 @@ fn rows(
             &display,
             delta,
         )?);
+        let scope = |target| {
+            Some(forge_buffer::change::ChangeScope {
+                file: id.clone(),
+                target,
+            })
+        };
+        block[start].metadata.change_scope = scope(diff.changes.file());
         navigation.anchor.push(PlanNavigationAnchor {
             columns: None,
             line: block.len() as u32,
@@ -1078,6 +1090,8 @@ fn rows(
                 &hunk.group,
                 HunkHeading::Counts { added, removed },
             )?);
+            block[hunk_start].metadata.change_scope =
+                scope(diff.changes.group(&hunk.group.raw_ids));
             for (row_index, row) in hunk.row.iter().enumerate() {
                 let id = BlockId(format!("{hunk_id}:row:{row_index}"));
                 let Some(coordinate) = row.new_coordinate().or_else(|| row.old_coordinate()) else {
@@ -1213,6 +1227,7 @@ fn rows(
                     .and_then(|visibility| visibility.replacement.get(&line))
                     .map(String::as_str)
                     .unwrap_or(&display.text);
+                metadata.change_scope = scope(diff.changes.row(row));
                 if let Some(source_row) = syntax_row
                     && let Some(handle) = syntax.get(&(source_path.clone(), side.into()))
                 {
@@ -2953,6 +2968,7 @@ mod tests {
                 contextual: false,
             };
         let mut diff = super::super::review_diff::FileDiff {
+            changes: Default::default(),
             old_path: None,
             new_path: Some(path.into()),
             hunk: vec![

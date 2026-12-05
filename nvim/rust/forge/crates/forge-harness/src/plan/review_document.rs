@@ -602,7 +602,7 @@ impl PlanReviewStore {
     pub(crate) fn action(
         &self,
         input: DocumentInput,
-        selected_files: Option<&[BlockId]>,
+        selected_blocks: Option<&[BlockId]>,
     ) -> Result<serde_json::Value> {
         let mut store = self
             .document
@@ -615,33 +615,16 @@ impl PlanReviewStore {
         let action = input.action.as_str();
         if matches!(action, "viewed" | "unviewed") {
             document.validate_input(&input)?;
-            let cursor_file;
-            let selected = match selected_files {
-                Some(files) => files,
-                None => {
-                    let Some(file) = document.change_file(&input.block) else {
-                        return Ok(serde_json::json!({}));
-                    };
-                    cursor_file = BlockId(file.to_owned());
-                    std::slice::from_ref(&cursor_file)
-                }
-            };
             let mut files = document.source.read_viewed_files()?;
-            let mut changed = false;
-            for file in selected {
-                ensure!(
-                    super::review_projection::change_file(file) == Some(file.0.as_str())
-                        && document.document.block(file).is_some(),
-                    "selected plan file is no longer available: {}",
-                    file.0
-                );
-                changed |= forge_diff::presentation::file_review::set_viewed(
-                    &mut files,
-                    &file.0,
-                    action == "viewed",
-                );
-            }
-            if changed {
+            let previous = files.clone();
+            files.apply_blocks(
+                &document.document,
+                selected_blocks.unwrap_or_else(|| std::slice::from_ref(&input.block)),
+                selected_blocks.is_some(),
+                action == "viewed",
+                "plan:section:changes:viewed",
+            )?;
+            if previous != files {
                 super::write_json_atomically(&document.source.viewed_path()?, &files)?;
             }
             let result = if files == document.source.viewed_files {
@@ -1121,7 +1104,15 @@ impl EditablePlanReview<'_> {
             }
             _ => false,
         };
-        let (block, target) = if tests_only && source.filter.show_tests {
+        let (block, target) = if tests_only
+            && source.filter.show_tests
+            && document
+                .source
+                .viewed_files
+                .partial_files()
+                .next()
+                .is_none()
+        {
             super::review_projection::update_tests(
                 &source,
                 &document.source.rendered,
@@ -2386,6 +2377,10 @@ impl ReadOnlyPlanReview {
     ) -> Result<Self> {
         view.validate()?;
         source.viewed_files = source.read_viewed_files()?;
+        let partial: Vec<_> = source.viewed_files.partial_files().cloned().collect();
+        if let Some(inventory) = &mut source.files {
+            inventory.loaded.extend(partial);
+        }
         let annotation_path = source.plan_directory()?.join("working.json");
         let mut annotation =
             ReviewAnnotationStore::open(annotation_path, source.saved_digest.clone())?;
@@ -2798,7 +2793,17 @@ impl ReadOnlyPlanReview {
                 }),
             },
         )?;
-        let body = forge_buffer::collapse::project(body, &self.source.collapse)?;
+        let mut body = forge_buffer::collapse::project(body, &self.source.collapse)?;
+        if file.starts_with("plan:design:file:") {
+            for block in &mut body {
+                block.metadata.change_scope.get_or_insert_with(|| {
+                    forge_buffer::change::ChangeScope {
+                        file: file.to_owned(),
+                        target: forge_buffer::change::ChangeTarget::Context,
+                    }
+                });
+            }
+        }
         ensure!(!body.is_empty(), "expanded plan file is missing");
         let start = self
             .document
@@ -2845,13 +2850,39 @@ impl ReadOnlyPlanReview {
         )
     }
 
-    /// Move the cached whole-file subtree, including an unloaded heading.
-    fn group_review_files(&mut self, viewed: &BTreeSet<String>) -> Result<serde_json::Value> {
-        let mut blocks = self.document.snapshot().block;
-        super::review_projection::group_changes(&mut blocks, &self.target, viewed)?;
+    /// Regroup cached files or rebuild both occurrences of a partially reviewed file.
+    fn group_review_files(
+        &mut self,
+        viewed: &forge_diff::presentation::file_review::ReviewProgress,
+    ) -> Result<serde_json::Value> {
+        let (blocks, targets) = if viewed.partial_files().next().is_some()
+            || self.source.viewed_files.partial_files().next().is_some()
+        {
+            if let Some(inventory) = &mut self.source.files {
+                inventory.loaded.extend(viewed.partial_files().cloned());
+            }
+            let previous = std::mem::replace(&mut self.source.viewed_files, viewed.clone());
+            let projected = super::review_projection::project(
+                &self.source,
+                &self.width,
+                &[],
+                &self.annotation_revision,
+                self.focused_annotation.as_deref(),
+            );
+            self.source.viewed_files = previous;
+            let (blocks, targets) = projected?;
+            (blocks, Some(targets))
+        } else {
+            let mut blocks = self.document.snapshot().block;
+            super::review_projection::group_changes(&mut blocks, &self.target, viewed)?;
+            (blocks, None)
+        };
         let patch = self
             .document
             .splice(0..self.document.block_count(), blocks)?;
+        if let Some(targets) = targets {
+            self.target = targets;
+        }
         Ok(
             serde_json::json!({"patch":patch, "source_edit":self.source_edit(), "annotation":self.annotation.annotation()}),
         )
@@ -2933,7 +2964,9 @@ impl ReadOnlyPlanReview {
                 &revision,
                 self.focused_annotation.as_deref(),
             )?;
-            let patch = self.document.splice(0..self.document.block_count(), block)?;
+            let patch = self
+                .document
+                .splice(0..self.document.block_count(), block)?;
             Some((profile.clone(), patch, target))
         } else {
             None
@@ -3231,7 +3264,9 @@ mod tests {
             .map(|block| block.id.0.clone())
             .collect();
         assert_eq!(files.len(), 2);
-        let viewed = BTreeSet::from([files[0].clone()]);
+        let viewed = forge_diff::presentation::file_review::ReviewProgress::from_files(
+            [files[0].clone()].into(),
+        );
         let result = review.group_review_files(&viewed)?;
         assert!(result.get("jump").is_none());
         let moved = review.snapshot().block;
@@ -3242,7 +3277,7 @@ mod tests {
         assert!(position(&files[1]) < position("plan:section:changes:viewed"));
         assert!(position("plan:section:changes:viewed") < position(&files[0]));
         review.source.viewed_files = viewed;
-        review.group_review_files(&BTreeSet::new())?;
+        review.group_review_files(&Default::default())?;
         assert_eq!(review.snapshot().block, original);
         Ok(())
     }

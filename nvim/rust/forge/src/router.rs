@@ -196,10 +196,10 @@ struct ReviewLifecycleResolveParams {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ReviewSetViewedParams {
     document: DocumentId,
-    path: String,
+    #[serde(flatten)]
+    selection: forge_review::service::ReviewSelection,
     viewed: bool,
 }
 
@@ -1146,7 +1146,7 @@ impl HostRouter {
                 let result = self
                     .host
                     .review
-                    .set_viewed(&params.document, params.path, params.viewed)
+                    .set_viewed(&params.document, params.selection, params.viewed)
                     .await?;
                 send_completed_result(sink, request.id, result).await?;
             }

@@ -186,6 +186,9 @@ pub enum StatusHint {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockMetadata {
+    /// Change selection independent of this block's comment and navigation targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_scope: Option<crate::change::ChangeScope>,
     /// Submitted message whose local timeline preview this prompt replaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_input_id: Option<String>,

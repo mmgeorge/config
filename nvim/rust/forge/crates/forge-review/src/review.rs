@@ -78,6 +78,7 @@ pub struct ReviewDocument {
         BTreeMap<forge_buffer::identity::TargetId, crate::service::thread_projection::ReviewTarget>,
     pub(crate) thread_loading: std::collections::BTreeSet<String>,
     pub(crate) projection_width: Option<forge_buffer::width::WidthProfile>,
+    pub(crate) projection_comparison: Option<crate::service::ReviewComparisonIdentity>,
     pub(crate) file: BTreeMap<String, crate::service::file::RetainedFile>,
     pub(crate) file_loading: std::collections::BTreeSet<String>,
     pub(crate) commit_view: BTreeMap<String, crate::service::commit::RetainedCommit>,
@@ -90,7 +91,8 @@ pub struct ReviewDocument {
     pub(crate) id: DocumentId,
     pub(crate) target: PullRequestTarget,
     pub(crate) mode: ReviewMode,
-    pub(crate) viewed_file: std::collections::BTreeSet<String>,
+    pub(crate) viewed_file: forge_diff::presentation::file_review::ReviewProgress,
+    pub(crate) viewed_comparison: Option<crate::service::ReviewComparisonIdentity>,
     edits: EditStore,
     reviewers_loaded: bool,
     pub comments: CommentStore,
@@ -145,6 +147,7 @@ impl ReviewDocument {
             projection_target: BTreeMap::new(),
             thread_loading: std::collections::BTreeSet::new(),
             projection_width: None,
+            projection_comparison: None,
             file: BTreeMap::new(),
             file_loading: std::collections::BTreeSet::new(),
             commit_view: BTreeMap::new(),
@@ -155,7 +158,8 @@ impl ReviewDocument {
             id,
             target,
             mode: ReviewMode::Overview,
-            viewed_file: std::collections::BTreeSet::new(),
+            viewed_file: Default::default(),
+            viewed_comparison: None,
             edits,
             reviewers_loaded: false,
             comments,
@@ -366,6 +370,7 @@ impl ReviewDocument {
                     "mode": ReviewMode::Batched,
                     "summary": self.summary_field()?,
                     "viewed_file": self.viewed_file,
+                    "comparison": self.viewed_comparison,
                 }))
             })
             .transpose()
@@ -507,13 +512,69 @@ impl ReviewDocument {
         Ok(())
     }
 
-    pub(crate) fn set_viewed(&mut self, path: String, viewed: bool) -> Result<()> {
+    pub(crate) fn set_viewed(
+        &mut self,
+        selection: &crate::service::ReviewSelection,
+        viewed: bool,
+    ) -> Result<()> {
         ensure!(
             self.mode == ReviewMode::Batched,
             "viewed state requires batched review mode"
         );
-        RepositoryPath::new(path.as_bytes().to_vec())?;
-        forge_diff::presentation::file_review::set_viewed(&mut self.viewed_file, &path, viewed);
+        let comparison = self.comparison().cloned();
+        let mut progress = if comparison == self.viewed_comparison {
+            self.viewed_file.clone()
+        } else {
+            Default::default()
+        };
+        match selection {
+            crate::service::ReviewSelection::Path { path } => {
+                RepositoryPath::new(path.as_bytes().to_vec())?;
+                progress.apply(
+                    &forge_buffer::change::ChangeScope {
+                        file: path.clone(),
+                        target: forge_buffer::change::ChangeTarget::File { total: None },
+                    },
+                    false,
+                    viewed,
+                );
+            }
+            crate::service::ReviewSelection::Blocks {
+                revision,
+                selected_blocks,
+                visual,
+            } => {
+                let projection = self
+                    .projection
+                    .as_ref()
+                    .context("PR presentation is unavailable")?;
+                ensure!(
+                    projection.revision() == *revision && self.projection_comparison == comparison,
+                    "review selection expired"
+                );
+                progress.apply_blocks(
+                    projection,
+                    selected_blocks,
+                    *visual,
+                    viewed,
+                    "section:Files:Viewed:heading",
+                )?;
+                for path in progress.partial_files().cloned().collect::<Vec<_>>() {
+                    if let Some(file) = self.file.get(&path) {
+                        progress.normalize(
+                            &path,
+                            file.diff
+                                .hunks()
+                                .iter()
+                                .map(|h| h.old_lines.len() + h.new_lines.len())
+                                .sum(),
+                        );
+                    }
+                }
+            }
+        }
+        self.viewed_file = progress;
+        self.viewed_comparison = comparison;
         Ok(())
     }
 }

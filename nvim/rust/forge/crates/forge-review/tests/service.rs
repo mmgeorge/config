@@ -308,6 +308,97 @@ async fn extracted_function_preserves_pull_request_inline_comment_sides() {
             .values()
             .any(|anchor| { anchor.side == CommentSide::Right && anchor.first_line == 3 })
     );
+
+    // Moving a changed line in a batched review must not move its sibling or change either inline anchor.
+    service.begin_batched(&document).await.unwrap();
+    let frame = service
+        .materialize(&document, Default::default())
+        .await
+        .unwrap();
+    let changed: Vec<_> = frame
+        .snapshot
+        .block
+        .iter()
+        .filter(|b| {
+            matches!(
+                b.metadata.change_scope.as_ref().map(|s| &s.target),
+                Some(forge_buffer::change::ChangeTarget::Line { .. })
+            )
+        })
+        .map(|b| b.id.clone())
+        .collect();
+    assert!(changed.len() >= 2);
+    let select = |revision, block, visual| forge_review::service::ReviewSelection::Blocks {
+        revision,
+        selected_blocks: vec![block],
+        visual,
+    };
+    service
+        .set_viewed(
+            &document,
+            select(frame.snapshot.revision, changed[0].clone(), true),
+            true,
+        )
+        .await
+        .unwrap();
+    let moved = service
+        .materialize(&document, Default::default())
+        .await
+        .unwrap();
+    let position = |id: &str| {
+        moved
+            .snapshot
+            .block
+            .iter()
+            .position(|b| b.id.0 == id)
+            .unwrap()
+    };
+    let boundary = position("section:Files:Viewed:heading");
+    assert!(position(&changed[0].0) > boundary && position(&changed[1].0) < boundary);
+    assert_eq!(moved.inline_anchor, frame.inline_anchor);
+    service
+        .set_viewed(
+            &document,
+            select(moved.snapshot.revision, changed[0].clone(), true),
+            false,
+        )
+        .await
+        .unwrap();
+    let restored = service
+        .materialize(&document, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(restored.snapshot.block, frame.snapshot.block);
+    service
+        .set_viewed(
+            &document,
+            select(restored.snapshot.revision, changed[0].clone(), false),
+            true,
+        )
+        .await
+        .unwrap();
+    let hunk = service
+        .materialize(&document, Default::default())
+        .await
+        .unwrap();
+    let boundary = hunk
+        .snapshot
+        .block
+        .iter()
+        .position(|b| b.id.0 == "section:Files:Viewed:heading")
+        .unwrap();
+    let moved = &hunk.snapshot.block[boundary + 1..];
+    assert!(
+        moved.iter().any(|b| b.id == changed[1]),
+        "normal S did not move the rest of the raw hunk"
+    );
+    assert!(
+        hunk.snapshot.block[..boundary]
+            .iter()
+            .any(|b| b.id == *changed.last().unwrap()),
+        "normal S also moved a different raw hunk"
+    );
+    assert!(remote.writes.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

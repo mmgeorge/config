@@ -129,6 +129,21 @@ T["directory_planning"] = function()
   MiniTest.expect.equality(buffer.find_row(review.buf, "Algorithm"), nil)
   local body = assert(buffer.find_row(review.buf, "return none"), "algorithm should open in full")
   vim.api.nvim_win_set_cursor(review.win, { body, 0 })
+  vim.cmd("normal! V")
+  keymap.invoke("U", { buffer = review.buf, mode = "x" })
+  local function split_file()
+    for _, row in ipairs(review.owner.source) do
+      if row.block:match("^plan:design:file:[^:]+:review%-viewed$") then return true end
+    end
+    return false
+  end
+  wait_until(split_file, "Visual U did not split the viewed file", { errors = errors })
+  -- The canonical heading now owns only the unviewed side.
+  vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, "src/change.rs")), 0 })
+  keymap.invoke("S", { buffer = review.buf })
+  wait_until(function() return not split_file() and file_section() == "Viewed Changes" end,
+    "S did not reunite the split file", { errors = errors })
+  vim.api.nvim_win_set_cursor(review.win, { body, 0 })
   keymap.invoke("<Tab>", { buffer = review.buf })
   wait_until(function() return not buffer.find_row(review.buf, "return none") end,
     "collapsing the callable left its body visible", { errors = errors })
@@ -970,22 +985,24 @@ T["card navigation and native visual selection exclude the frame"] = function()
   assert(vim.startswith(narrow.line, "╭─ Ask ") and vim.endswith(narrow.line, "… ─╮"), narrow.line)
 end
 
-T["visual S and U capture every selected file once"] = function()
+T["visual S and U prefer selected body rows over their file heading"] = function()
   local a, b, c = "plan:design:file:a", "plan:design:file:b", "plan:design:file:c"
   local host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({
     lines = { "Unviewed", "A", "A body", "B", "Viewed", "C" },
     block_id = { "plan:section:changes:unviewed", a, a .. ":hunk:1:row:1", b, "plan:section:changes:viewed", c },
+    metadata = { [2] = { change_scope = { kind = "file", file = a } },
+      [3] = { change_scope = { kind = "line", file = a } }, [4] = { change_scope = { kind = "file", file = b } } },
   })
   local review = host.open()
   vim.api.nvim_win_set_cursor(review.win, { 2, 0 })
   vim.cmd("normal! V2j")
   keymap.invoke("S", { buffer = review.buf, mode = "x" })
-  MiniTest.expect.equality(host.actions[1].selected_files, { a, b })
+  MiniTest.expect.equality(host.actions[1].selected_blocks, { a .. ":hunk:1:row:1", b })
   host.complete_move(1, { 1, 5, 2, 3, 4, 6 })
   vim.api.nvim_win_set_cursor(review.win, { 5, 0 })
   vim.cmd("normal! v2k")
   keymap.invoke("U", { buffer = review.buf, mode = "x" })
-  MiniTest.expect.equality(host.actions[2].selected_files, { a, b })
+  MiniTest.expect.equality(host.actions[2].selected_blocks, { a .. ":hunk:1:row:1", b })
   MiniTest.expect.equality(#host.actions, 2)
 end
 
@@ -1016,6 +1033,21 @@ T["marking a file viewed keeps the next file in place on screen"] = function()
   vim.cmd("redraw!")
   MiniTest.expect.equality(vim.api.nvim_get_current_line(), "File 70")
   MiniTest.expect.equality(vim.fn.winsaveview().topline, 70)
+end
+
+T["a walkthrough moving with a file does not take the cursor with it"] = function()
+  local a, b = "plan:design:file:a", "plan:design:file:b"
+  local host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({
+    lines = { "Unviewed Changes", "A", "Read this declaration", "B", "Next change", "Viewed Changes" },
+    block_id = { "plan:section:changes:unviewed", a, "plan:walkthrough:1", b, b .. ":hunk:0", "plan:section:changes:viewed" },
+  })
+  local review = host.open()
+  vim.api.nvim_win_set_cursor(review.win, { 2, 0 })
+  keymap.invoke("S", { buffer = review.buf })
+  vim.api.nvim_win_set_cursor(review.win, { 3, 2 })
+  host.complete_move(1, { 1, 4, 5, 6, 2, 3 })
+  MiniTest.expect.equality(vim.api.nvim_win_get_cursor(review.win), { 3, 2 })
+  MiniTest.expect.equality(vim.api.nvim_get_current_line(), "Next change")
 end
 
 T["Enter opens modified and deleted files from their plan headings"] = function()

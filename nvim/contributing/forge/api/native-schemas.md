@@ -344,10 +344,10 @@ Decoder source: [nvim/rust/forge/src/router.rs](../../../rust/forge/src/router.r
 
 ```rust
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ReviewSetViewedParams {
     document: DocumentId,
-    path: String,
+    #[serde(flatten)]
+    selection: forge_review::service::ReviewSelection,
     viewed: bool,
 }
 ```

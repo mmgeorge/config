@@ -30,7 +30,7 @@ pub(super) fn change_file(id: &BlockId) -> Option<&str> {
 pub(super) fn group_changes(
     blocks: &mut Vec<BufferBlock>,
     targets: &HashMap<TargetId, PlanNavigationAnchor>,
-    viewed: &std::collections::BTreeSet<String>,
+    viewed: &forge_diff::presentation::file_review::ReviewProgress,
 ) -> Result<()> {
     let Some(changes) = blocks
         .iter()
@@ -72,9 +72,28 @@ pub(super) fn group_changes(
             .find_map(|range| targets.get(&range.id))
             .map(|anchor| anchor.line)
     });
-    use forge_diff::presentation::file_review::{self, FileReviewSection};
-    for (section, files) in
-        file_review::partition(files, viewed, |file| Some(file[0].id.0.as_str()))
+    use forge_diff::presentation::file_review::FileReviewSection;
+    let mut sections = [Vec::new(), Vec::new()];
+    for mut file in files {
+        let identity = file[0].id.0.clone();
+        for block in &mut file {
+            block
+                .metadata
+                .change_scope
+                .get_or_insert_with(|| forge_buffer::change::ChangeScope {
+                    file: identity.clone(),
+                    target: forge_buffer::change::ChangeTarget::Context,
+                });
+        }
+        for (section, fragment) in sections.iter_mut().zip(viewed.split(&identity, file)) {
+            if !fragment.is_empty() {
+                section.push(fragment);
+            }
+        }
+    }
+    for (section, files) in [FileReviewSection::Unviewed, FileReviewSection::Viewed]
+        .into_iter()
+        .zip(sections)
     {
         let id = match section {
             FileReviewSection::Unviewed => UNVIEWED_GROUP,

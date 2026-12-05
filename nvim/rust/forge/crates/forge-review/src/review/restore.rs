@@ -14,7 +14,8 @@ pub(super) struct PendingPrField {
 struct BatchedDraft {
     mode: ReviewMode,
     summary: ReviewField,
-    viewed_file: std::collections::BTreeSet<String>,
+    viewed_file: forge_diff::presentation::file_review::ReviewProgress,
+    comparison: Option<crate::service::ReviewComparisonIdentity>,
 }
 
 impl ReviewDocument {
@@ -167,7 +168,7 @@ impl ReviewDocument {
             stored.summary.region.0 == "review_summary" && !stored.summary.uncertain,
             "stored review summary is invalid"
         );
-        for path in &stored.viewed_file {
+        for path in stored.viewed_file.complete().chain(stored.viewed_file.partial_files()) {
             RepositoryPath::new(path.as_bytes().to_vec())?;
         }
         self.edits.insert(
@@ -211,6 +212,7 @@ impl ReviewDocument {
         self.comments.set_mode(ReviewMode::Batched)?;
         self.mode = ReviewMode::Batched;
         self.viewed_file = stored.viewed_file;
+        self.viewed_comparison = stored.comparison;
         Ok(())
     }
 

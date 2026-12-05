@@ -46,9 +46,9 @@ Browser actions resolve an explicit comment occurrence or source anchor, so adja
 
 ## Batched review
 
-A `ReviewDocument` is in `Overview` or `Batched` mode. Batched mode adds an editable summary and a viewed-file set, both stored in the durable review draft. Lua changes these only through `github.review.document.batch.begin`, `github.review.document.file.viewed.set`, and `github.review.document.batch.submit`.
+A `ReviewDocument` is in `Overview` or `Batched` mode. Batched mode adds an editable summary and viewed progress to the durable review draft. Progress applies to one base and head commit pair. Marking changes reviewed updates the local draft, not GitHub.
 
-Batched review uses the same whole-file grouping and counted headings as PlanReview through `forge_diff::presentation::file_review`. The pull-request service keeps pagination and loading state on the Unviewed section.
+Batched review uses the same file, raw-hunk, and changed-line targeting and section projection as PlanReview. The editor captures the blocks under the cursor or Visual selection, not the path of the last file opened. When a file appears in both sections the service retains its unsplit source body for pagination and reflow. Section pagination and loading state stay on the Unviewed section.
 
 A submission captures the summary and every inline draft and sends them in one review request. The operation ID and complete capture reach durable storage before dispatch. An unknown outcome survives reopen, blocks another submission, and requires explicit recovery through `gB`. A missing recovery journal cannot establish confirmation.
 

@@ -82,6 +82,7 @@ pub(crate) struct RetainedFile {
     pub new_syntax: Option<SyntaxHandle>,
     pub(super) rows: ReviewRows,
     pub(super) target: Arc<std::collections::BTreeMap<TargetId, super::thread_projection::ReviewTarget>>,
+    pub(super) changes: Arc<std::collections::HashMap<BlockId, forge_buffer::change::ChangeScope>>,
     pub(super) source_anchor: Arc<Vec<forge_buffer::block::SourceAnchor>>,
     pub source_projection: Option<Arc<forge_diff::source_projection::SourceDiffProjection>>,
     pub view_revision: u64,
@@ -214,8 +215,10 @@ pub(super) fn publish_file(
         .checked_add(1)
         .context("review section revision exhausted")?;
     let previous = document.file.get(&path).map_or(0, |file| file.rows.published_count);
-    let patch = match document.projection.as_mut() {
-        Some(projection) => file_patch(projection, &mut file, previous)?,
+    let split = document.viewed_comparison.as_ref() == document.comparison() && document.viewed_file.partial(&path);
+    let batched = document.mode == crate::review::ReviewMode::Batched;
+    let patch = match document.projection.as_mut().filter(|_| !split) {
+        Some(projection) => file_patch(projection, &mut file, previous, batched)?,
         None => None,
     };
     let summary = file.summary.clone();
@@ -247,6 +250,7 @@ pub(super) fn file_patch(
     projection: &mut forge_buffer::document::BufferDocument,
     file: &mut RetainedFile,
     previous: usize,
+    batched: bool,
 ) -> Result<Option<forge_buffer::patch::BufferPatch>> {
     let path = &file.summary.path;
     let Some(anchor) = projection.block_index(&file_anchor(path))
@@ -254,7 +258,10 @@ pub(super) fn file_patch(
         file.rows.published_count = 0;
         return Ok(None);
     };
-    let changed = file.rows.take_pending().context("review file body was not prepared")?;
+    let mut changed = file.rows.take_pending().context("review file body was not prepared")?;
+    if batched {
+        for block in &mut changed {block.metadata.change_scope=file.changes.get(&block.id).cloned();}
+    }
     let count = changed.len();
     let patch = projection.splice(anchor + 1..anchor + 1 + previous, changed)?;
     file.rows.publish(count);
@@ -521,7 +528,7 @@ impl ReviewService {
 }
 
 impl crate::review::ReviewDocument {
-    pub(super) fn comparison(&self) -> Option<&ReviewComparisonIdentity> {
+    pub(crate) fn comparison(&self) -> Option<&ReviewComparisonIdentity> {
         self.section
             .get(&ReviewSectionKind::Overview)?
             .item
@@ -591,6 +598,7 @@ pub(super) async fn analyze_file(
         new_syntax: None,
         rows: ReviewRows::default(),
         target: Arc::default(),
+        changes: Arc::default(),
         source_anchor: Arc::default(),
         source_projection: None,
         view_revision: 0,
@@ -700,7 +708,20 @@ pub(super) fn project_current(file: &mut RetainedFile) -> Result<()> {
         None => source_prefix(&path),
     };
     let mut target = std::collections::BTreeMap::new();
+    let changes = forge_diff::presentation::file_review::RawChangeIndex::new(&file.diff);
+    let mut scopes = std::collections::HashMap::new();
     let mut block = projection.render(&prefix, |element, block| {
+        if file.commit.is_none() {
+            use forge_buffer::change::{ChangeScope,ChangeTarget};
+            scopes.insert(block.id.clone(), ChangeScope {file:path.clone(), target:match &element {
+                SourceDiffElement::Hunk(group) => changes.group(&group.raw_ids),
+                SourceDiffElement::Row(row) => changes.row(row),
+                SourceDiffElement::Declaration(_) => {
+                    let anchor = block.metadata.source_anchor.as_ref().expect("declaration source bounds");
+                    ChangeTarget::Group {ranges: changes.within(anchor)}
+                }
+            }});
+        }
         let action = match element {
             SourceDiffElement::Hunk(_) => None,
             SourceDiffElement::Row(display) => file
@@ -758,6 +779,7 @@ pub(super) fn project_current(file: &mut RetainedFile) -> Result<()> {
     }
     file.rows.prepare(block);
     file.target = Arc::new(target);
+    file.changes = Arc::new(scopes);
     Ok(())
 }
 

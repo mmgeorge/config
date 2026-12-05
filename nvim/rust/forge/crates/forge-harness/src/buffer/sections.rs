@@ -1722,6 +1722,7 @@ fn prefix(source: &BufferBlock, budget: &PageQuota<&WidthProfile>) -> Result<Buf
         text: BufferText::from_rows(&rows)?,
         metadata: BlockMetadata {
             prompt_input_id: metadata.prompt_input_id.clone(),
+            change_scope: metadata.change_scope.clone(),
             transcript_exchange: metadata.transcript_exchange.clone(),
             diff_question_anchor: metadata.diff_question_anchor.clone(),
             diff_question_file: metadata.diff_question_file.clone(),

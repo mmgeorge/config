@@ -461,7 +461,11 @@ local function publish_source(state, fragment, prepared, anchors, incoming, muta
   local view = require("forge.buffer_view")
   local preserve_view = replica.preserve_view
   replica.preserve_view = true
-  local retained = view.capture(replica, function(id) return not prepared.retired[id] end)
+  local crossed = require("forge.change_selection").crossed("section:Files:Viewed:heading")
+  local retained = view.capture(replica, function(id)
+    local survives = not prepared.retired[id]
+    return survives, not mutate and crossed(id, replica.sequence, fragment.sequence)
+  end)
   replica.preserve_view = preserve_view
   if mutate then mutate() end
   replica.sequence, replica.block, replica.region_owner = fragment.sequence, fragment.block, fragment.region_owner

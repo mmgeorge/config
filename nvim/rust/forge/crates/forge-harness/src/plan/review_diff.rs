@@ -52,6 +52,7 @@ impl ReviewSides {
 
 /// Declaration comparison with source coordinates retained for review navigation.
 pub(super) struct FileDiff {
+    pub changes: forge_diff::presentation::file_review::RawChangeIndex,
     /// Captured source path, absent for a new file.
     pub old_path: Option<String>,
     /// Proposed source path, absent for a removed file.
@@ -142,6 +143,7 @@ impl FileDiff {
             forge_diff::raw::compute_anchored_hunks(source, &alignment.anchors)?
         };
         let mut result = Self {
+            changes: forge_diff::presentation::file_review::RawChangeIndex::new(&diff),
             old_path: before.map(|_| path.into()),
             new_path: after.map(|_| destination.into()),
             hunk: Vec::new(),
