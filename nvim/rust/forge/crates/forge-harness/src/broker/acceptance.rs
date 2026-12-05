@@ -394,8 +394,6 @@ impl BrokerObserver {
                 Self::check_design_baseline(&store, &session, &plan.id, design)?;
             }
             {
-                // Decide before a review edit records a revision in the latest exchange.
-                let continued_exchange = Self::revision_exchange(&store, &plan, anchor.as_ref())?;
                 self.prepare_review_revision(
                     &mut plan,
                     &reviewed,
@@ -418,9 +416,9 @@ impl BrokerObserver {
                         &plan.unplaced_review_comments,
                     );
                     plan.review = None;
-                    if executing {
-                        let task = task.as_mut().unwrap();
-                        let WorkflowSnapshot::Implement { execution } = &mut task.workflow else {
+                    let mut revised = if executing {
+                        let mut revised = task.take().unwrap();
+                        let WorkflowSnapshot::Implement { execution } = &mut revised.workflow else {
                             unreachable!()
                         };
                         execution.record.findings.push(format!(
@@ -428,14 +426,13 @@ impl BrokerObserver {
                             review.comment.as_deref().unwrap_or_default()
                         ));
                         execution.record.pending_revision_reason = None;
+                        if execution.record.resume_after_review {
+                            execution.record.state = PlanExecutionState::Active;
+                        }
+                        execution.record.resume_after_review = false;
+                        execution.record.generation += 1;
                         plan.state = PlanState::Revising;
-                        self.finish_review_execution(
-                            task,
-                            instruction,
-                            anchor.clone(),
-                            "Plan revision changes requested",
-                            now_ms,
-                        )?;
+                        revised
                     } else {
                         PlanStateMachine::apply(&mut plan, PlanEvent::ChangesRequested, now_ms)?;
                         // A review decision starts a fresh revision budget.
@@ -445,25 +442,18 @@ impl BrokerObserver {
                             active.artifact = plan.clone();
                             active.paused = false;
                         }
-                        revised.request_entry(instruction, now_ms)?;
-                        let entry = revised
-                            .entry
-                            .as_mut()
-                            .context("revision entry is missing")?;
-                        // A revision in a new exchange continues the announced task rather
-                        // than starting it again.
-                        entry.resumed = continued_exchange.is_none();
-                        entry.review_exchange = continued_exchange;
-                        task = Some(revised);
-                    }
+                        revised
+                    };
+                    revised.request_resume_entry(instruction, now_ms)?;
                     effects.lifecycle.push(self.review_lifecycle(
                         &plan,
-                        anchor.clone(),
+                        None,
                         PlanLifecycleKind::ChangesRequested,
                         review.comment.clone(),
                         annotation,
                         now_ms,
                     ));
+                    task = Some(revised);
                 }
             }
         }
@@ -554,37 +544,6 @@ impl BrokerObserver {
             now_ms,
         ));
         Ok(())
-    }
-
-    /// Select the exchange a requested revision continues.
-    ///
-    /// The revision reopens the latest exchange only when that exchange recorded the reviewed
-    /// revision. A later discussion, question, or unrelated reply is finished work, so the
-    /// revision starts its own exchange instead of relabeling that answer when interrupted.
-    fn revision_exchange(
-        store: &crate::storage::SqliteStore,
-        plan: &PlanRecord,
-        latest: Option<&crate::plan::ExchangeAnchor>,
-    ) -> Result<Option<String>> {
-        let Some(latest) = latest else {
-            return Ok(None);
-        };
-        let recorded = store
-            .list_plan_lifecycle(&plan.session_id)?
-            .into_iter()
-            .any(|lifecycle| {
-                lifecycle.plan_id == plan.id
-                    && lifecycle.model_revision == plan.model_revision
-                    && matches!(
-                        lifecycle.kind,
-                        PlanLifecycleKind::Created | PlanLifecycleKind::RevisionCreated
-                    )
-                    && lifecycle
-                        .anchor
-                        .as_ref()
-                        .is_some_and(|anchor| anchor.exchange_id == latest.exchange_id)
-            });
-        Ok(recorded.then(|| latest.exchange_id.clone()))
     }
 
     fn review_lifecycle(

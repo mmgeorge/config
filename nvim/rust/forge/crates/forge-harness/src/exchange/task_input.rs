@@ -113,6 +113,14 @@ pub(super) fn reconcile(services: &OwnerServices) -> Result<TaskInputProduction,
             } else {
                 return Ok(PreparedProduction::Idle);
             };
+            // A revision request waits for the submitting turn instead of steering that turn.
+            let intent = if matches!(&purpose, InputPurpose::TaskEntry { .. })
+                && crate::plan::PlanPrompt::is_revision_request(text)
+            {
+                InputIntent::Queue
+            } else {
+                InputIntent::Auto
+            };
             // The typed input is what the provider receives; the text is its display label.
             let changed = services.input.reconcile_task_input(
                 InputMessage::queued(crate::input::InputDraft {
@@ -121,7 +129,7 @@ pub(super) fn reconcile(services: &OwnerServices) -> Result<TaskInputProduction,
                     purpose,
                     attachments: Vec::new(),
                     config: None,
-                    intent: InputIntent::Auto,
+                    intent,
                 })
                 .with_turn(text.clone()),
             )?;

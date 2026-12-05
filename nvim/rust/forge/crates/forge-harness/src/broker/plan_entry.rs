@@ -38,17 +38,12 @@ impl HarnessBroker {
         input: ProviderInput,
         mode: PromptMode,
     ) -> Result<ProviderInput> {
-        use forge_provider_api::forge::{PlanReview, TurnKind};
         if mode == PromptMode::PlanDiscussion {
             let review = self.pending_plan_review()?;
             return Ok(input.plan_discussion(review));
         }
-        if matches!(
-            input.turn().kind(),
-            TurnKind::PlanReview {
-                review: PlanReview::ChangesRequested { .. }
-            }
-        ) && let Some(plan) = self.current_plan_record()?
+        if PlanPrompt::is_revision_request(input.turn())
+            && let Some(plan) = self.current_plan_record()?
         {
             self.plan_file.record_review_delivery(&plan)?;
         }

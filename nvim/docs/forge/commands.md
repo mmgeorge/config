@@ -1792,11 +1792,10 @@ open must be reviewed again before the decision can be submitted.
 Accepting with inline comments asks the agent to revise the plan first. The revised
 submission returns for review unless automatic acceptance is enabled for the task.
 Each comment includes its source context and any question-and-answer thread it
-belongs to. Question-only threads are not sent as change requests. Revision work continues
-the exchange that submitted the reviewed revision while that exchange is the latest one;
-after a later discussion or reply, the revision starts its own exchange labeled
-`Revision requested`, so a finished answer is never reopened. When no comment needs a
-change, the agent resubmits the unchanged plan.
+belongs to. Question-only threads are not sent as change requests. Each change request
+opens a new exchange with `Plan revision requested`, even when you request changes
+immediately after submission. The submitted plan and its answer stay in their original
+exchange. When no comment needs a change, the agent resubmits the unchanged plan.
 Review edits and saved comments travel with every message you send the planner while
 they are pending, including a question about the plan, so the review always shows what
 acceptance runs. Once a later revision replaces the document, edits and comments that

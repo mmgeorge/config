@@ -1627,7 +1627,7 @@ impl<'profile> TimelineRenderer<'profile> {
                 if let Some(comment) = lifecycle
                     .overall_comment
                     .as_ref()
-                    .filter(|_| lifecycle.kind != PlanLifecycleKind::ChangesRequested)
+                    .filter(|_| lifecycle.kind != PlanLifecycleKind::ChangesRequested || event.node_count == 0)
                 {
                     self.markdown(
                         &format!("{}:comment", event.id),
@@ -2140,11 +2140,17 @@ impl<'profile> TimelineRenderer<'profile> {
             )?;
         } else if let crate::exchange::ExchangeOpening::TaskContinuation { reason } = &interaction.opening
         {
-            self.task_notice(
-                &format!("{id}:origin"),
-                reason,
-                &interaction.prompt,
-            )?;
+            if let Some(request) = layout.opening.iter().find(|node| matches!(
+                node, ExchangeNode::PlanEvent { event } if matches!(
+                    &event.content, crate::plan::PlanEventContent::Lifecycle { lifecycle, .. }
+                    if lifecycle.kind == crate::plan::PlanLifecycleKind::ChangesRequested
+                )
+            )) {
+                // The decision is the opening prompt, not a second notice above the same input.
+                self.prompt.push(BlockId(request.id().to_owned()));
+            } else {
+                self.task_notice(&format!("{id}:origin"), reason, &interaction.prompt)?;
+            }
         }
         // A task notice whose exchange settled with nothing beneath it stands alone: a heading
         // there would summarize no work, as a goal paused before its first answer shows.

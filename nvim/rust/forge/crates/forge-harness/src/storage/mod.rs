@@ -427,6 +427,15 @@ impl SqliteStore {
 
     /// Commit the owned history before the caller publishes the dependent admission state.
     pub(crate) fn commit_exchange_history(&mut self, interaction: &Exchange) -> Result<()> {
+        self.commit_exchange_and_review(interaction, None)
+    }
+
+    /// Commit an exchange and, on revision admission, bind the review decision to its opening.
+    fn commit_exchange_and_review(
+        &mut self,
+        interaction: &Exchange,
+        decision: Option<&str>,
+    ) -> Result<()> {
         self.retire_late_tool_streams(&interaction.id);
         // A queued save that failed ended this session's saved prefix; a later direct save
         // must not paper over the content that was shown and lost.
@@ -438,7 +447,29 @@ impl SqliteStore {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .context("begin exchange write")?;
         Self::write_exchange(&transaction, interaction).context("write exchange")?;
+        if let Some(decision) = decision {
+            let written = transaction.execute(
+                "UPDATE plan_lifecycle_record SET payload=json_set(payload,'$.anchor',json(?3))
+                 WHERE id=?1 AND session_id=?2 AND json_extract(payload,'$.anchor') IS NULL",
+                params![
+                    decision,
+                    interaction.session_id,
+                    encode(&crate::plan::ExchangeAnchor::capture(interaction))?,
+                ],
+            )?;
+            anyhow::ensure!(written == 1, "revision request no longer awaits an exchange");
+        }
         transaction.commit().context("commit exchange write")
+    }
+
+    /// Publish revision admission only after the new exchange and its opening event both exist.
+    pub(crate) fn save_revision_exchange(
+        &mut self,
+        interaction: &Exchange,
+        decision: &str,
+    ) -> Result<()> {
+        self.commit_exchange_and_review(interaction, Some(decision))?;
+        self.publish_admission_exchange(&interaction.session_id, &interaction.id, Some(false))
     }
 
     /// Get the failure that ended this session's saved prefix, if a queued save failed.
@@ -1122,6 +1153,24 @@ impl SqliteStore {
                 session,
             })
             .collect())
+    }
+
+    /// Find the current change request if admission has not yet assigned it an exchange.
+    pub(crate) fn unanchored_revision_request(
+        &self,
+        session_id: &str,
+        plan_id: &str,
+    ) -> Result<Option<String>> {
+        Ok(self.connection.query_row(
+            "SELECT event.id FROM plan_lifecycle_record event JOIN plan_record plan
+             ON plan.session_id=event.session_id AND plan.id=json_extract(event.payload,'$.plan_id')
+             WHERE plan.session_id=?1 AND plan.id=?2 AND json_extract(event.payload,'$.kind')='changes_requested'
+               AND json_extract(event.payload,'$.user_revision')=json_extract(plan.payload,'$.user_revision')
+               AND json_extract(event.payload,'$.anchor') IS NULL
+             ORDER BY event.rowid DESC LIMIT 1",
+            params![session_id, plan_id],
+            |row| row.get(0),
+        ).optional()?)
     }
 
     /// Load plan lifecycle events in their insertion order.

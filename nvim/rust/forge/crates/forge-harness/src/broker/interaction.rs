@@ -558,28 +558,17 @@ impl HarnessBroker {
                     .and_then(|previous| previous.checklist);
             }
         }
-        if new_interaction {
-            if let Some(event_id) = admission.and_then(|value| value.plan_event_id.as_deref()) {
-                let mut lifecycle = self
-                    .store
-                    .list_plan_lifecycle(&self.session.id)?
-                    .into_iter()
-                    .find(|record| record.id == event_id)
-                    .context("admitted planning event is missing")?;
-                lifecycle.anchor = Some(crate::plan::ExchangeAnchor::capture(&interaction));
-                self.store.save_plan_lifecycle(&lifecycle)?;
-            }
-            if let Some(task) = self.task_controller.current()?
-                && matches!(&task.workflow, crate::task::WorkflowSnapshot::Implement { execution } if execution.record.baseline_checkpoint.is_none())
-                && let Some(checkpoint) = interaction.checkpoint_before.clone()
-            {
-                self.task_controller.apply(
-                    &mut self.store,
-                    &task.permit(),
-                    crate::task::TaskEvent::ExecutionBaselineCaptured(checkpoint),
-                    now_ms,
-                )?;
-            }
+        if new_interaction
+            && let Some(task) = self.task_controller.current()?
+            && matches!(&task.workflow, crate::task::WorkflowSnapshot::Implement { execution } if execution.record.baseline_checkpoint.is_none())
+            && let Some(checkpoint) = interaction.checkpoint_before.clone()
+        {
+            self.task_controller.apply(
+                &mut self.store,
+                &task.permit(),
+                crate::task::TaskEvent::ExecutionBaselineCaptured(checkpoint),
+                now_ms,
+            )?;
         }
         for input_id in input.turn().restarted_steering_ids() {
             interaction.bind_restarted_steering(input_id, submission.receipt_id().clone())?;
@@ -589,6 +578,8 @@ impl HarnessBroker {
             && interaction.elicitation().is_none()
         {
             self.store.save_resumed_exchange(&interaction, previous)?;
+        } else if let Some(decision) = admission.and_then(|value| value.plan_event_id.as_deref()) {
+            self.store.save_revision_exchange(&interaction, decision)?;
         } else {
             self.store.save_exchange(&interaction)?;
         }

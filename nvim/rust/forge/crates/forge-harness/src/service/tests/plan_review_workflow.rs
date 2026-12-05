@@ -613,26 +613,37 @@ async fn abandoned_revision_returns_to_review_and_keeps_comments() -> Result<()>
     fixture.finish().await
 }
 
-/// A revision requested after a later discussion starts its own exchange instead of
-/// reopening the finished discussion.
+/// Requesting changes directly after submission leaves the submission exchange finished.
+#[tokio::test]
+async fn revision_after_submission_starts_its_own_exchange() -> Result<()> {
+    assert_revision_starts_its_own_exchange(None).await
+}
+
+/// A later discussion stays finished when the reviewer requests changes.
 #[tokio::test]
 async fn revision_after_discussion_starts_its_own_exchange() -> Result<()> {
+    assert_revision_starts_its_own_exchange(Some("Explain the proposed callable.")).await
+}
+
+async fn assert_revision_starts_its_own_exchange(discussion: Option<&str>) -> Result<()> {
     let fixture = ReviewFixture::open(true).await?;
     let plan = fixture.plan_in_review().await?;
-    fixture.script_prose_responses(1).await?;
-    fixture.prompt(10, "Explain the proposed callable.").await?;
-    fixture
-        .settled("discussion", |fixture| {
-            Ok(fixture
-                .store()?
-                .latest_exchange(&fixture.session_id)?
-                .is_some_and(|exchange| exchange.is_finished() && exchange.ordinal == 2))
-        })
-        .await?;
-    let discussion = fixture
+    if let Some(prompt) = discussion {
+        fixture.script_prose_responses(1).await?;
+        fixture.prompt(10, prompt).await?;
+        fixture
+            .settled("discussion", |fixture| {
+                Ok(fixture
+                    .store()?
+                    .latest_exchange(&fixture.session_id)?
+                    .is_some_and(|exchange| exchange.is_finished() && exchange.ordinal == 2))
+            })
+            .await?;
+    }
+    let previous = fixture
         .store()?
         .latest_exchange(&fixture.session_id)?
-        .context("discussion exchange is missing")?;
+        .context("previous exchange is missing")?;
     fixture
         .script_prose_responses(usize::from(
             plan.generation.budget.max_consecutive_no_progress,
@@ -657,20 +668,32 @@ async fn revision_after_discussion_starts_its_own_exchange() -> Result<()> {
     let reloaded = store
         .list_exchange(&fixture.session_id)?
         .into_iter()
-        .find(|exchange| exchange.id == discussion.id)
-        .context("discussion exchange disappeared")?;
-    assert_eq!(reloaded.turn.len(), discussion.turn.len());
-    assert_eq!(reloaded.state(), discussion.state());
-    assert_eq!(reloaded.completed_at_ms(), discussion.completed_at_ms());
+        .find(|exchange| exchange.id == previous.id)
+        .context("previous exchange disappeared")?;
+    assert_eq!(
+        reloaded.turn.len(),
+        previous.turn.len(),
+        "revision reopened the previous exchange"
+    );
+    assert_eq!(reloaded.state(), previous.state());
+    assert_eq!(reloaded.completed_at_ms(), previous.completed_at_ms());
     let revision = store
         .list_exchange(&fixture.session_id)?
         .into_iter()
-        .find(|exchange| exchange.ordinal == discussion.ordinal + 1)
+        .find(|exchange| exchange.ordinal == previous.ordinal + 1)
         .context("the revision did not start its own exchange")?;
     assert_eq!(
         revision.opening,
         crate::exchange::ExchangeOpening::task_continuation("Revision requested")
     );
+    let request = store
+        .list_plan_lifecycle(&fixture.session_id)?
+        .into_iter()
+        .find(|record| record.kind == crate::plan::PlanLifecycleKind::ChangesRequested)
+        .context("revision request is missing")?;
+    let anchor = request.anchor.context("revision request has no exchange")?;
+    assert_eq!(anchor.exchange_id, revision.id);
+    assert_eq!(anchor.node_count, 0);
     fixture.finish().await
 }
 
@@ -1694,6 +1717,15 @@ async fn live_transcript_shows_a_submission_before_its_turn_settles() -> Result<
             .any(|row| row.contains("Plan submitted") && row.contains("revision 2")),
         "the live transcript omitted the submission: {rows:#?}"
     );
+    assert_eq!(
+        rows.iter().filter(|row| row.contains("Plan revision requested:")).count(),
+        1,
+        "the live transcript must show one opening review decision: {rows:#?}"
+    );
+    assert!(
+        !rows.iter().any(|row| row.ends_with("Revision requested")),
+        "the revision entry duplicated the decision heading: {rows:#?}"
+    );
     fixture
         .settled("revision", |fixture| {
             Ok(fixture
@@ -1848,13 +1880,16 @@ async fn rolling_back_an_accepted_plan_start_removes_its_artifact() -> Result<()
     fixture.accept_and_answer(20).await?;
     fixture
         .settled("accepted plan execution settled", |fixture| {
-            // Acceptance starts another exchange. Its history must settle before undo captures
-            // the latest exchange and the rollback authority.
+            // A finished exchange can still have a queued execution continuation. Wait for
+            // execution to stop requesting work before undo captures the rollback authority.
             let store = fixture.store()?;
             Ok(store
                 .load_plan(&plan.id)?
                 .is_some_and(|plan| plan.state == crate::plan::PlanState::Accepted)
                 && fixture.entered_execution_rows()? == 1
+                && fixture.controller.task_controller.current()?.is_none_or(|task| {
+                    task.next_action() != crate::task::TaskNextAction::Model
+                })
                 && store
                     .latest_exchange(&fixture.session_id)?
                     .is_some_and(|exchange| exchange.ordinal > 1 && exchange.is_finished()))

@@ -25,6 +25,16 @@ pub enum PlanExecutionPromptKind {
 }
 
 impl PlanPrompt {
+    /// Identify the review decision that starts revision work in a new exchange.
+    pub(crate) fn is_revision_request(input: &TurnInput) -> bool {
+        matches!(
+            input.kind(),
+            TurnKind::PlanReview {
+                review: PlanReview::ChangesRequested { .. }
+            }
+        )
+    }
+
     /// Ask for check configuration before planning the user's request.
     pub(crate) fn checks_setup(request: &str) -> TurnInput {
         TurnInput::new(TurnKind::ChecksSetup {

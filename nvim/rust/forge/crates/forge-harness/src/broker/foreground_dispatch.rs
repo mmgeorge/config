@@ -1829,16 +1829,15 @@ impl HarnessBroker {
                 &task.revision == revision,
                 "task input was replaced before dispatch"
             );
-            let review = if matches!(
+            let task_entry = if matches!(
                 &admission.purpose,
                 crate::input::InputPurpose::TaskEntry { .. }
             ) {
-                task.entry
-                    .as_ref()
-                    .and_then(|entry| entry.review_exchange.as_ref())
+                task.entry.as_ref()
             } else {
                 None
             };
+            let review = task_entry.and_then(|entry| entry.review_exchange.as_ref());
             if let Some(expected) = review {
                 let mut exchange = self
                     .store
@@ -1870,6 +1869,21 @@ impl HarnessBroker {
             };
             let mut exchange_admission = ExchangeAdmission::chat(text.clone());
             exchange_admission.opening = origin;
+            if review.is_none()
+                && task_entry.is_some_and(|entry| PlanPrompt::is_revision_request(&entry.instruction))
+            {
+                let plan_id = match &task.workflow {
+                    crate::task::WorkflowSnapshot::Plan { plan } => &plan.artifact.id,
+                    crate::task::WorkflowSnapshot::Implement { execution } => {
+                        &execution.record.plan_id
+                    }
+                    crate::task::WorkflowSnapshot::Goal { .. } => {
+                        anyhow::bail!("revision entry requires a plan")
+                    }
+                };
+                exchange_admission.plan_event_id =
+                    self.store.unanchored_revision_request(&self.session.id, plan_id)?;
+            }
             let mode = match &task.workflow {
                 crate::task::WorkflowSnapshot::Plan { plan }
                     if plan.artifact.state == PlanState::ConfiguringChecks =>
