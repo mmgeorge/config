@@ -1048,10 +1048,14 @@ fn steering_input_eligible(
             .map_err(InputOfferError::Queue)?,
         InputPurpose::Clarification { .. } => false,
         InputPurpose::TaskEntry { .. } => {
-            services
-                .observer
-                .native_steer_supported()
-                .map_err(InputOfferError::Queue)?
+            // Recovered entries may have been queued before review decisions became queue-only.
+            !message
+                .turn()
+                .is_some_and(crate::plan::PlanPrompt::is_review_decision)
+                && services
+                    .observer
+                    .native_steer_supported()
+                    .map_err(InputOfferError::Queue)?
                 && task
                     .as_ref()
                     .and_then(|task| task.entry.as_ref())

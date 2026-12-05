@@ -986,16 +986,8 @@ impl BrokerObserver {
                 now_ms,
             )?;
             let mut task = current.draft();
-            let crate::task::WorkflowSnapshot::Implement { execution } = &mut task.workflow else {
-                unreachable!()
-            };
-            plan.user_revision += 1;
-            plan.accepted_revision = Some(plan.model_revision);
-            plan.accepted_digest = Some(self.execution_digest(&plan, digest)?);
-            plan.state = PlanState::Accepted;
-            plan.review = None;
-            execution.record.revision = plan.model_revision;
-            execution.record.manual_verification = reviewed
+            let digest = self.execution_digest(&plan, digest)?;
+            let manual_verification = reviewed
                 .document
                 .design
                 .as_ref()
@@ -1003,29 +995,14 @@ impl BrokerObserver {
                 .document
                 .manual_checks
                 .clone();
-            execution
-                .record
-                .revision_history
-                .push(crate::plan::execution::ExecutionRevision {
-                    revision: plan.model_revision,
-                    reason: execution
-                        .record
-                        .pending_revision_reason
-                        .take()
-                        .context("revision reason missing")?,
-                    approval: "user".into(),
-                    recorded_at_ms: now_ms,
-                });
-            if let Some(comment) = &selection.comment {
-                execution.record.approval_comments.push(comment.clone());
-            }
-            execution.record.progress = Default::default();
-            execution.record.findings.clear();
-            self.finish_review_execution(
-                &mut task,
-                PlanPrompt::accepted(plan.model_revision, plan.manual_changes.clone()),
+            task.accept_execution_revision(
+                &mut plan,
+                digest,
+                manual_verification,
+                crate::task::ExecutionRevisionApproval::Manual {
+                    comment: selection.comment.clone(),
+                },
                 anchor.clone(),
-                "Plan revision accepted",
                 now_ms,
             )?;
             effects.lifecycle.push(self.review_lifecycle(

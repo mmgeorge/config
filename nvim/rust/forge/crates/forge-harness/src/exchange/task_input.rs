@@ -113,9 +113,9 @@ pub(super) fn reconcile(services: &OwnerServices) -> Result<TaskInputProduction,
             } else {
                 return Ok(PreparedProduction::Idle);
             };
-            // A revision request waits for the submitting turn instead of steering that turn.
+            // Review decisions wait for the submitting turn to settle.
             let intent = if matches!(&purpose, InputPurpose::TaskEntry { .. })
-                && crate::plan::PlanPrompt::is_revision_request(text)
+                && crate::plan::PlanPrompt::is_review_decision(text)
             {
                 InputIntent::Queue
             } else {

@@ -1,10 +1,13 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 
 use crate::exchange::Exchange;
-use crate::plan::{PlanExecutionRecord, PlanExecutionState, PlanRecord, PlanState};
+use crate::plan::{
+    ExchangeAnchor, PlanExecutionLifecycleEvent, PlanExecutionRecord, PlanExecutionState,
+    PlanPrompt, PlanRecord, PlanState, execution::ExecutionRevision,
+};
 use crate::storage::SqliteStore;
 
-use super::{SessionTaskController, TaskPermit, WorkflowSnapshot};
+use super::{SessionTaskController, TaskPermit, TaskRevision, TaskSnapshot, WorkflowSnapshot};
 
 /// Distinguish phase evidence from a contract revision requiring acceptance.
 pub(crate) enum ExecutionSettlementKind {
@@ -20,6 +23,12 @@ pub(crate) struct ExecutionSettlement<'exchange> {
     pub kind: ExecutionSettlementKind,
     pub title: String,
     pub terminal_request: Option<String>,
+}
+
+/// Identify who approved a submitted execution amendment.
+pub(crate) enum ExecutionRevisionApproval {
+    Automatic,
+    Manual { comment: Option<String> },
 }
 
 impl SessionTaskController {
@@ -53,61 +62,46 @@ impl SessionTaskController {
                 anyhow::bail!("execution settlement requires the current execution task");
             };
             // Acceptance policy and its artifact decision must share the revision-fenced commit.
-            let automatically_accepted = !phase_completion && task.auto_accept_plan;
-            let title = if automatically_accepted {
-                plan.accepted_digest = plan.review_digest.clone();
-                plan.accepted_revision = Some(plan.model_revision);
-                plan.state = PlanState::Accepted;
-                record.revision = plan.model_revision;
-                record.manual_verification =
-                    revised_manual.context("revision manual contract is missing")?;
-                record
-                    .revision_history
-                    .push(crate::plan::execution::ExecutionRevision {
-                        revision: record.revision,
-                        reason: record
-                            .pending_revision_reason
-                            .take()
-                            .context("submitted revision reason is missing")?,
-                        approval: "automatic".into(),
-                        recorded_at_ms: now_ms,
-                    });
-                record.progress = Default::default();
-                record.findings.clear();
-                record.resume_after_review = false;
-                record.state = PlanExecutionState::Active;
-                "Plan revision accepted (auto)"
-            } else {
-                title.as_str()
-            };
-            if !phase_completion || record.state == PlanExecutionState::Complete {
-                record.append_lifecycle(
-                    crate::plan::ExchangeAnchor::capture(exchange),
-                    now_ms,
-                    if phase_completion {
-                        crate::plan::PlanExecutionLifecycleEvent::Completed {
-                            title: plan.title.clone(),
-                        }
-                    } else {
-                        crate::plan::PlanExecutionLifecycleEvent::Review {
-                            title: title.into(),
-                            revision: plan.model_revision,
-                            state: record.state,
-                        }
-                    },
-                );
-            }
             super::controller::validate_execution_update(&previous.record, &record)?;
             let WorkflowSnapshot::Implement { execution } = &mut task.workflow else {
                 unreachable!()
             };
-            execution.record = record.clone();
-            if automatically_accepted {
-                task.request_resume_entry(
-                    crate::plan::PlanPrompt::accepted(plan.model_revision, Vec::new()),
+            let anchor = ExchangeAnchor::capture(exchange);
+            if let Some(manual_verification) = revised_manual.filter(|_| task.auto_accept_plan) {
+                let digest = plan
+                    .review_digest
+                    .clone()
+                    .context("review digest is missing")?;
+                execution.record = record;
+                task.accept_execution_revision(
+                    &mut plan,
+                    digest,
+                    manual_verification,
+                    ExecutionRevisionApproval::Automatic,
+                    Some(anchor),
                     now_ms,
                 )?;
+            } else {
+                if !phase_completion || record.state == PlanExecutionState::Complete {
+                    let event = if phase_completion {
+                        PlanExecutionLifecycleEvent::Completed {
+                            title: plan.title.clone(),
+                        }
+                    } else {
+                        PlanExecutionLifecycleEvent::Review {
+                            title,
+                            revision: plan.model_revision,
+                            state: record.state,
+                        }
+                    };
+                    record.append_lifecycle(anchor, now_ms, event);
+                }
+                execution.record = record;
             }
+            let WorkflowSnapshot::Implement { execution } = &task.workflow else {
+                unreachable!()
+            };
+            let record = execution.record.clone();
             let effects = crate::storage::TaskEffects {
                 terminal_commit: terminal_request.map(|id| crate::storage::TerminalCommit {
                     id,
@@ -119,5 +113,95 @@ impl SessionTaskController {
             };
             Ok((record, effects))
         })
+    }
+}
+
+impl TaskSnapshot {
+    /// Adopt a submitted amendment and record its handoff in the same task update.
+    pub(crate) fn accept_execution_revision(
+        &mut self,
+        plan: &mut PlanRecord,
+        digest: String,
+        manual_verification: Vec<String>,
+        approval: ExecutionRevisionApproval,
+        anchor: Option<ExchangeAnchor>,
+        now_ms: i64,
+    ) -> Result<()> {
+        let WorkflowSnapshot::Implement { execution } = &mut self.workflow else {
+            anyhow::bail!("revision acceptance requires the current execution task");
+        };
+        let record = &mut execution.record;
+        ensure!(
+            record.plan_id == plan.id
+                && plan.state == PlanState::AwaitingReview
+                && plan.model_revision > record.revision,
+            "execution revision is no longer awaiting acceptance"
+        );
+        let reason = record
+            .pending_revision_reason
+            .take()
+            .context("submitted revision reason is missing")?;
+        let (approval, title, edits, review_exchange) = match approval {
+            ExecutionRevisionApproval::Automatic => (
+                "automatic",
+                "Plan revision accepted (auto)",
+                Vec::new(),
+                None,
+            ),
+            ExecutionRevisionApproval::Manual { comment } => {
+                // Manual review settles a separately committed submission.
+                record.generation += 1;
+                plan.user_revision += 1;
+                if let Some(comment) = comment {
+                    record.approval_comments.push(comment);
+                }
+                (
+                    "user",
+                    "Plan revision accepted",
+                    plan.manual_changes.clone(),
+                    anchor.as_ref().map(|anchor| anchor.exchange_id.clone()),
+                )
+            }
+        };
+        // Bind implementation work to the accepted artifact and retire prior evidence.
+        plan.accepted_digest = Some(digest);
+        plan.accepted_revision = Some(plan.model_revision);
+        plan.state = PlanState::Accepted;
+        plan.review = None;
+        record.revision = plan.model_revision;
+        record.manual_verification = manual_verification;
+        record.revision_history.push(ExecutionRevision {
+            revision: record.revision,
+            reason,
+            approval: approval.into(),
+            recorded_at_ms: now_ms,
+        });
+        record.progress = Default::default();
+        record.findings.clear();
+        let resume = std::mem::take(&mut record.resume_after_review);
+        if resume {
+            record.state = PlanExecutionState::Active;
+        }
+        if let Some(anchor) = anchor {
+            record.append_lifecycle(
+                anchor,
+                now_ms,
+                PlanExecutionLifecycleEvent::Review {
+                    title: title.into(),
+                    revision: record.revision,
+                    state: record.state,
+                },
+            );
+        }
+
+        // The submitting turn may settle its exchange after the amendment becomes current.
+        self.observation_revision = TaskRevision::fresh();
+        if resume {
+            self.request_resume_entry(PlanPrompt::accepted(plan.model_revision, edits), now_ms)?;
+            if let Some(entry) = self.entry.as_mut() {
+                entry.review_exchange = review_exchange;
+            }
+        }
+        Ok(())
     }
 }

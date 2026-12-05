@@ -25,6 +25,11 @@ pub enum PlanExecutionPromptKind {
 }
 
 impl PlanPrompt {
+    /// Identify a typed decision that belongs to a new provider turn.
+    pub(crate) fn is_review_decision(input: &TurnInput) -> bool {
+        matches!(input.kind(), TurnKind::PlanReview { .. })
+    }
+
     /// Identify the review decision that starts revision work in a new exchange.
     pub(crate) fn is_revision_request(input: &TurnInput) -> bool {
         matches!(

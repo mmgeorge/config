@@ -1962,21 +1962,11 @@ impl HarnessBroker {
             TurnTransaction::Done(_) | TurnTransaction::Transitioning => None,
         };
         if !restarting
-            && let Some(permit) = failed_task.as_ref()
-            && let Some(task) = self.task_controller.current()?
-            && permit.validate_observation(Some(&task)).is_ok()
-            && task.status() == crate::task::TaskStatus::Running
-            && matches!(
-                task.kind(),
-                crate::task::TaskKind::Goal | crate::task::TaskKind::Implement
-            )
+            && let Some(permit) = failed_task
+            && let Some((previous_revision, paused)) = self
+                .task_controller
+                .observe_foreground_failure(&mut self.store, &permit, self.clock.now_ms())?
         {
-            let paused = self.task_controller.change(
-                &mut self.store,
-                Some(&task.revision),
-                crate::task::TaskChange::Pause,
-                self.clock.now_ms(),
-            )?;
             let scope = match &*dispatch {
                 TurnTransaction::Running { transaction, .. }
                 | TurnTransaction::Finalizing { transaction, .. } => Some(&transaction.state.scope),
@@ -1988,24 +1978,10 @@ impl HarnessBroker {
                 &json!({
                     "pause_cause":"foreground_failure", "exchange_id":scope.map(|s| &s.exchange_id),
                     "turn_id":scope.map(|s| &s.turn_id),
-                    "task_id":task.id, "phase":task.phase(), "previous_revision":task.revision,
-                    "current_revision":paused.as_ref().map(|task| &task.revision),
+                    "task_id":paused.id, "phase":paused.phase(), "previous_revision":previous_revision,
+                    "current_revision":paused.revision,
                 }),
             );
-        } else if !restarting
-            && let Some(permit) = failed_task
-            && let Some(task) = self.task_controller.current()?
-            && permit.validate_observation(Some(&task)).is_ok()
-            && task.kind() == crate::task::TaskKind::Plan
-        {
-            // A failed planning turn fails its draft, so the task reports the failure and
-            // `/plan retry` starts the draft again instead of finding nothing to resume.
-            self.task_controller.apply(
-                &mut self.store,
-                &task.permit(),
-                crate::task::TaskEvent::PlanGenerationFailed,
-                self.clock.now_ms(),
-            )?;
         }
         let settlement = match &*dispatch {
             TurnTransaction::Running { transaction, .. }

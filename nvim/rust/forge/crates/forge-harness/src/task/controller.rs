@@ -1931,6 +1931,38 @@ impl SessionTaskController {
             .ok_or(TaskCommandFailure::StateUnavailable)
     }
 
+    /// Apply a foreground failure only while its invocation still owns task observation.
+    pub(crate) fn observe_foreground_failure(
+        &self,
+        store: &mut SqliteStore,
+        permit: &TaskPermit,
+        now_ms: i64,
+    ) -> Result<Option<(TaskRevision, Task)>> {
+        let committed = store.commit_task_observation(&self.session_id, permit, now_ms, |active| {
+            let task = active.as_mut().context("session has no active task")?;
+            let previous_revision = task.revision.clone();
+            let paused = match task.kind() {
+                TaskKind::Plan => {
+                    task.observe(now_ms, |draft| {
+                        Self::apply_event(draft, super::TaskEvent::PlanGenerationFailed, now_ms)
+                    })?;
+                    None
+                }
+                TaskKind::Implement | TaskKind::Goal if task.status() == TaskStatus::Running => {
+                    Self::apply_change(active, TaskChange::Pause, now_ms)?;
+                    active.clone().map(|paused| (previous_revision, paused))
+                }
+                TaskKind::Implement | TaskKind::Goal => None,
+            };
+            Ok((paused, crate::storage::TaskEffects::default()))
+        });
+        match committed {
+            Ok(result) => result.context("foreground failure unexpectedly reused a command"),
+            Err(error) if error.is::<super::StaleTask>() => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn change(
         &self,
         store: &mut SqliteStore,

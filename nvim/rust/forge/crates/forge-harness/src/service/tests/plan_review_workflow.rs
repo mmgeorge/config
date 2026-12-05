@@ -2218,6 +2218,152 @@ async fn implementation_repairs_conformance_in_the_same_turn() -> Result<()> {
     fixture.finish().await
 }
 
+/// Resume an automatically accepted amendment after its submitting invocation fails.
+#[tokio::test]
+async fn auto_accepted_amendment_survives_submitting_turn_failure() -> Result<()> {
+    use crate::provider::mock_response::MockResponseCommand;
+    use forge_provider_api::testing::{
+        TestHoldId, TestPromptScript, TestPromptStep, TestPromptTerminal,
+    };
+
+    let fixture = ReviewFixture::open(true).await?;
+    let plan = fixture.plan_in_review().await?;
+    let amendment = crate::storage::state::directory(&fixture.controller.data_root)
+        .join("plan-workspaces")
+        .join(&fixture.session_id)
+        .join("amendments/1")
+        .join(&plan.id)
+        .join("files/src/change.rs");
+    let control = fixture
+        .controller
+        .provider_handle()
+        .mock_response_control()
+        .context("mock controls missing")?;
+    control
+        .dispatch(
+            &fixture.session_id,
+            MockResponseCommand::Script {
+                script: TestPromptScript {
+                    acceptance: Default::default(),
+                    steps: vec![
+                        TestPromptStep::Barrier {
+                            id: TestHoldId::new("before-amendment")?,
+                        },
+                        TestPromptStep::ToolCall {
+                            name: "plan_submit".into(),
+                            arguments: json!({"plan_id":plan.id,"reason":"Rename the callable."}),
+                        },
+                        TestPromptStep::Barrier {
+                            id: TestHoldId::new("after-amendment")?,
+                        },
+                    ],
+                    terminal: TestPromptTerminal::Failed(
+                        forge_provider_api::error::ProviderFailureKind::Protocol,
+                    ),
+                },
+            },
+        )
+        .await?;
+    fixture.accept_implementation(20).await?;
+    control
+        .dispatch(
+            &fixture.session_id,
+            MockResponseCommand::Wait {
+                id: "before-amendment".into(),
+            },
+        )
+        .await?;
+    fixture.prompt(21, "/plan accept on").await?;
+    fixture.response(21).await?;
+    let submitting_task = fixture.task()?;
+    assert!(submitting_task.auto_accept_plan);
+    let submitting_permit = submitting_task.permit();
+    std::fs::write(
+        &amendment,
+        "/// Apply the requested behavior.\npub fn apply_change();\n",
+    )?;
+    let source = fixture.root.path().join("src/change.rs");
+    std::fs::create_dir_all(source.parent().context("source path has no parent")?)?;
+    std::fs::write(&source, "pub fn apply_change() {}\n")?;
+    control
+        .dispatch(
+            &fixture.session_id,
+            MockResponseCommand::Release {
+                id: "before-amendment".into(),
+            },
+        )
+        .await?;
+    control
+        .dispatch(
+            &fixture.session_id,
+            MockResponseCommand::Wait {
+                id: "after-amendment".into(),
+            },
+        )
+        .await?;
+    let accepted = fixture
+        .store()?
+        .load_plan(&plan.id)?
+        .context("plan missing")?;
+    assert_eq!(accepted.accepted_revision, Some(2));
+    let task = fixture.task()?;
+    assert!(
+        submitting_permit.validate_observation(Some(&task)).is_err(),
+        "the submitting turn can still pause the accepted amendment"
+    );
+    let entry = task.entry.as_ref().context("accepted entry missing")?;
+    let entry_id = entry.id.as_str();
+    fixture
+        .settled_while_running("queued review decision", |fixture| {
+            let queue = fixture.controller.coordinator.submissions.snapshot()?;
+            let Some(message) = queue.messages.iter().find(|message| message.id == entry_id) else {
+                return Ok(false);
+            };
+            assert_eq!(message.intent, crate::input::InputIntent::Queue);
+            assert_eq!(message.delivery(), crate::input::InputDelivery::Queued);
+            Ok(true)
+        })
+        .await?;
+    control
+        .dispatch(
+            &fixture.session_id,
+            MockResponseCommand::Script {
+                script: TestPromptScript {
+                    acceptance: Default::default(),
+                    steps: vec![TestPromptStep::ToolCall {
+                        name: "plan_complete".into(),
+                        arguments: json!({"summary":"Implemented the amended callable."}),
+                    }],
+                    terminal: TestPromptTerminal::Completed,
+                },
+            },
+        )
+        .await?;
+    control
+        .dispatch(
+            &fixture.session_id,
+            MockResponseCommand::Release {
+                id: "after-amendment".into(),
+            },
+        )
+        .await?;
+    fixture
+        .settled("completion of the accepted amendment", |fixture| {
+            Ok(fixture.controller.task_controller.current()?.is_none())
+        })
+        .await?;
+    let turns = fixture.submitted_turns()?;
+    let accepted_amendment = turns
+        .iter()
+        .filter(|turn| {
+            turn["kind"]["review"]["decision"] == "accepted"
+                && turn["kind"]["review"]["revision"] == 2
+        })
+        .count();
+    assert_eq!(accepted_amendment, 1, "{turns:#?}");
+    fixture.finish().await
+}
+
 /// Keep completion bound to the accepted revision while an independently authored amendment awaits review.
 #[tokio::test]
 async fn rejected_amendment_keeps_the_accepted_contract() -> Result<()> {

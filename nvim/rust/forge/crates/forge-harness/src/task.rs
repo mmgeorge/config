@@ -7,7 +7,9 @@ mod controller;
 mod event;
 mod execution;
 mod installation;
-pub(crate) use execution::{ExecutionSettlement, ExecutionSettlementKind};
+pub(crate) use execution::{
+    ExecutionRevisionApproval, ExecutionSettlement, ExecutionSettlementKind,
+};
 pub(crate) use installation::{TaskInstallation, TaskInstallationWork};
 mod state;
 pub use active::{
