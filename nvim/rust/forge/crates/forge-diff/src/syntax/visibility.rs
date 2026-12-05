@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 use super::declaration::{DeclarationOverview, declaration_surrogate};
 use super::extract::{DeclarationFacts, attached_row};
@@ -95,13 +95,7 @@ impl DeclarationVisibility {
         let language = DeclarationOverview::language(path)
             .ok_or_else(|| SyntaxError::Language(path.into()))?;
         let surrogate = declaration_surrogate(language, text)?;
-        let mut parser = Parser::new();
-        parser
-            .set_language(&language.grammar())
-            .map_err(|error| SyntaxError::Query(error.to_string()))?;
-        let tree = parser
-            .parse(&surrogate, None)
-            .ok_or_else(|| SyntaxError::Query("visibility parsing was cancelled".into()))?;
+        let tree = super::plan_surrogate::declaration_tree(language, &surrogate)?;
         if tree.root_node().has_error() {
             return Err(SyntaxError::Query(
                 "invalid declaration visibility syntax".into(),

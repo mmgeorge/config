@@ -612,7 +612,8 @@ impl DeclarationDesign {
                 .map_err(|error| anyhow::anyhow!("{error:?}"))
                 .with_context(|| format!("extract {path}"))?;
             let text = DeclarationOverview::format_with_width(path, &text, self.line_width)
-                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+                .map_err(|error| anyhow::anyhow!("{error:?}"))
+                .with_context(|| format!("format captured declarations for {path}"))?;
             let mut cache = cache
                 .lock()
                 .map_err(|_| anyhow::anyhow!("source overview cache lock poisoned"))?;

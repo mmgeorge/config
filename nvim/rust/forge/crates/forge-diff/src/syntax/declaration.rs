@@ -5,7 +5,7 @@ use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
 use super::extract::{DeclarationFacts, attached_row};
 use super::imports::{ImportSet, ImportStatement};
 pub(super) use super::plan_surrogate::declaration_surrogate;
-use super::plan_surrogate::{PlanSurrogate, for_language};
+use super::plan_surrogate::{PlanSurrogate, declaration_tree, for_language};
 
 use super::{ConfigurationFormat, SyntaxError, SyntaxLanguage};
 use super::{LanguageCapability, LanguageSpec};
@@ -187,17 +187,26 @@ impl DeclarationOverview {
         let language = Self::language(path).ok_or_else(|| {
             SyntaxError::Query(format!("unsupported declaration language: {path}"))
         })?;
-        let grammar = language.grammar();
-        let mut parser = Parser::new();
-        parser
-            .set_language(&grammar)
-            .map_err(|error| SyntaxError::Query(error.to_string()))?;
-        let tree = parser
-            .parse(source, None)
-            .ok_or_else(|| SyntaxError::Query("declaration parsing was cancelled".into()))?;
-        if tree.root_node().has_error() {
+        let tree = declaration_tree(language, source)?;
+        let mut invalid = tree.root_node();
+        if invalid.has_error() {
+            while !invalid.is_error() && !invalid.is_missing() {
+                let mut cursor = invalid.walk();
+                let Some(child) = invalid.children(&mut cursor).find(Node::has_error) else {
+                    break;
+                };
+                invalid = child;
+            }
+            let position = invalid.start_position();
+            let reason = if invalid.is_missing() {
+                format!("missing `{}`", invalid.kind())
+            } else {
+                "unexpected syntax".to_owned()
+            };
             return Err(SyntaxError::Query(format!(
-                "invalid source syntax in {path}"
+                "{path}:{}:{}: {reason}",
+                position.row + 1,
+                position.column + 1,
             )));
         }
         Self::project_tree(source, formatted, language, &tree)
@@ -416,13 +425,7 @@ fn xml_comments(text: &str) -> Result<Vec<DeclarationComment>, SyntaxError> {
 }
 
 fn formatting_tree(language: SyntaxLanguage, text: &str) -> Result<tree_sitter::Tree, SyntaxError> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&language.grammar())
-        .map_err(|error| SyntaxError::Query(error.to_string()))?;
-    let tree = parser
-        .parse(declaration_surrogate(language, text)?, None)
-        .ok_or_else(|| SyntaxError::Query("declaration formatting was cancelled".into()))?;
+    let tree = declaration_tree(language, &declaration_surrogate(language, text)?)?;
     if tree.root_node().has_error() {
         return Err(SyntaxError::Query(
             "invalid declaration formatting input".into(),
@@ -644,13 +647,7 @@ type LayoutTokenMap = std::collections::BTreeMap<Vec<(u16, usize)>, (Declaration
 
 fn layout_tokens(language: SyntaxLanguage, text: &str) -> Result<LayoutTokenMap, SyntaxError> {
     let surrogate = declaration_surrogate(language, text)?;
-    let mut parser = Parser::new();
-    parser
-        .set_language(&language.grammar())
-        .map_err(|error| SyntaxError::Query(error.to_string()))?;
-    let tree = parser
-        .parse(&surrogate, None)
-        .ok_or_else(|| SyntaxError::Query("declaration mapping was cancelled".into()))?;
+    let tree = declaration_tree(language, &surrogate)?;
     let lengths = text.lines().map(str::len).collect::<Vec<_>>();
     let mut tokens = std::collections::BTreeMap::new();
     collect_tokens(
@@ -713,13 +710,7 @@ fn collect_tokens(
 
 fn format_indentation(language: SyntaxLanguage, text: &str) -> Result<String, SyntaxError> {
     let surrogate = declaration_surrogate(language, text)?;
-    let mut parser = Parser::new();
-    parser
-        .set_language(&language.grammar())
-        .map_err(|error| SyntaxError::Query(error.to_string()))?;
-    let tree = parser
-        .parse(&surrogate, None)
-        .ok_or_else(|| SyntaxError::Query("declaration formatting was cancelled".into()))?;
+    let tree = declaration_tree(language, &surrogate)?;
     if tree.root_node().has_error() {
         return Err(SyntaxError::Query(
             "invalid formatted declaration syntax".into(),

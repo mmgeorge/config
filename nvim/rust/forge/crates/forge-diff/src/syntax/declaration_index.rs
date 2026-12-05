@@ -9,7 +9,7 @@ use super::{
 };
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
-use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
+use tree_sitter::{Node, QueryCursor, StreamingIterator};
 
 /// Accessibility attached to a declaration or re-export.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -138,17 +138,11 @@ impl DeclarationIndex {
             return Err(SyntaxError::Language(path.into()));
         }
         let started = Instant::now();
-        let mut parser = Parser::new();
-        parser
-            .set_language(&language.grammar())
-            .map_err(|error| SyntaxError::Query(error.to_string()))?;
-        let mut tree = parser.parse(source, None).ok_or(SyntaxError::Cancelled)?;
+        let mut tree = super::plan_surrogate::declaration_tree(language, source)?;
         if let Some(projection) =
             super::plan_surrogate::for_language(language).repair_index(source, tree.root_node())
         {
-            tree = parser
-                .parse(&projection, None)
-                .ok_or(SyntaxError::Cancelled)?;
+            tree = super::plan_surrogate::declaration_tree(language, &projection)?;
         }
         let parse = started.elapsed();
         let started = Instant::now();
@@ -161,9 +155,7 @@ impl DeclarationIndex {
             && tree.root_node().has_error()
         {
             surrogate = super::plan_surrogate::declaration_surrogate(language, source)?;
-            tree = parser
-                .parse(&surrogate, None)
-                .ok_or(SyntaxError::Cancelled)?;
+            tree = super::plan_surrogate::declaration_tree(language, &surrogate)?;
             surrogate.as_str()
         } else {
             source

@@ -415,8 +415,15 @@ impl HarnessInspectionScope {
                         "tool occurrence is missing or ambiguous. Select its turn_id"
                     );
                     let (turn, tool) = candidates[0];
-                    page.push(json!({"session_id":session.id,"exchange_id":exchange.id,
-                        "turn_id":turn.id(),"tool_call_id":tool.id,"name":tool.title,"status":tool.status}))?;
+                    let mut detail = json!({"session_id":session.id,"exchange_id":exchange.id,
+                        "turn_id":turn.id(),"tool_call_id":tool.id,"name":tool.title,"status":tool.status});
+                    if let Some(crate::provider::ToolOutcome::Failed { diagnostic }) = exchange
+                        .tool_execution(turn.id(), &tool.id)
+                        .and_then(|execution| execution.outcome.as_ref())
+                    {
+                        detail["diagnostic"] = serde_json::to_value(diagnostic)?;
+                    }
+                    page.push(detail)?;
                     for field in input
                         .fields
                         .clone()

@@ -78,6 +78,7 @@ editor commands. `/config` → **Tools** → **Session history** toggles all sev
 history tools. Configuration inspection and the `forge-sessions` skill remain
 available when history is off. Session-specific reads default to the current
 session. Unfiltered listing/search considers all accessible sessions.
+`harness_session_tool` includes the recorded failure diagnostic when one is available, even if the tool produced no output.
 `harness_session_exchange_list` lists only the current conversation: exchanges an
 `/undo` removed are left out, and a direct read or a search result marks such an
 exchange `history: rolled_back`. A task's opening, such as `Goal started: …`, has
@@ -1060,6 +1061,7 @@ uses the saved choice when opening a session.
 
 Live tool groups show a folded count heading until you expand them. Individual
 tool output stays behind each tool's own expansion control.
+Expand a failed Copilot tool to see the error it reported, even when it returned no other output.
 The latest active commentary stays unfolded to expose that count. The
 "Considering initial steps" group can appear once before the first commentary.
 Tool activity after check-result deliveries joins the preceding commentary.

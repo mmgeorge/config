@@ -28,9 +28,7 @@ impl DeclarationOverview {
         }
         let language = Self::language(path)?;
         let source = super::declaration::declaration_surrogate(language, overview).ok()?;
-        let mut parser = tree_sitter::Parser::new();
-        parser.set_language(&language.grammar()).ok()?;
-        let tree = parser.parse(&source, None)?;
+        let tree = super::plan_surrogate::declaration_tree(language, &source).ok()?;
         let root = tree.root_node();
         if root.has_error() {
             return None;

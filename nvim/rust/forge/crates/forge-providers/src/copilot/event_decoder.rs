@@ -1712,11 +1712,38 @@ impl CopilotEventDecoder {
         let retain_streamed_output = complete
             && tool.output_sequence.is_some()
             && event.data.pointer("/result/detailedContent").is_none();
+        let denial = super::decode::denial_reason(&event.data);
+        let failure_message = if complete && !succeeded && denial.is_none() {
+            event.data.pointer("/error/message")
+                .and_then(Value::as_str)
+                .map(strip_ansi_escapes::strip_str)
+                .filter(|message| !message.trim().is_empty())
+        } else {
+            None
+        };
+        let final_output = text.as_deref().filter(|_| !retain_streamed_output);
+        let additional_error = failure_message.as_deref().filter(|message| {
+            !final_output.is_some_and(|output| output.contains(message))
+        });
+        let has_output =
+            final_output.is_some_and(|output| !output.is_empty()) || retain_streamed_output;
         if let Some(text) = text.filter(|_| !retain_streamed_output) {
             let update = if event.event_type == "tool.shell_output" {
                 TextUpdate::Append(text)
             } else {
                 TextUpdate::Replace(text)
+            };
+            sink.send_wait(tool.address.clone().activity(ItemEvent::Tool {
+                event: ToolItemEvent::Output(update),
+            }))
+            .await?;
+        }
+        if let Some(message) = additional_error {
+            // Keep the actual error with tool output, not in sanitized transport metadata.
+            let update = if has_output {
+                TextUpdate::Append(format!("\n{message}"))
+            } else {
+                TextUpdate::Replace(message.to_owned())
             };
             sink.send_wait(tool.address.clone().activity(ItemEvent::Tool {
                 event: ToolItemEvent::Output(update),
@@ -1734,7 +1761,7 @@ impl CopilotEventDecoder {
         if complete && !tool.finished {
             let outcome = if succeeded {
                 ToolOutcome::Succeeded
-            } else if let Some(reason) = super::decode::denial_reason(&event.data) {
+            } else if let Some(reason) = denial {
                 ToolOutcome::Denied {
                     reason: forge_provider_api::diagnostic::SanitizedMessage::new(reason)
                         .expect("static denial is nonempty"),
@@ -1743,8 +1770,12 @@ impl CopilotEventDecoder {
                 ToolOutcome::Failed {
                     diagnostic: ToolDiagnostic {
                         kind: super::error::tool_failure_kind(&event.data),
-                        message: SanitizedMessage::new("Provider tool execution failed")
-                            .expect("static diagnostic is nonempty"),
+                        message: SanitizedMessage::new(if failure_message.is_some() {
+                            "See the error in the tool output"
+                        } else {
+                            "Copilot reported failure without an error message"
+                        })
+                        .expect("static diagnostic is nonempty"),
                     },
                 }
             };
@@ -2252,6 +2283,64 @@ mod native_agent_replay_tests {
             envelope["agentId"] = json!(agent);
         }
         serde_json::from_value(envelope).expect("fixture envelope is a session event")
+    }
+
+    #[tokio::test]
+    async fn capture_failure_preserves_output_and_explains_missing_errors() -> anyhow::Result<()> {
+        let scope = InvocationScope::new(
+            forge_provider_api::testing::root_thread("session"),
+            "exchange",
+        );
+        let (owner, mut stream) =
+            forge_provider_api::events::channel(BindingId::new("binding")?, scope.clone());
+        let writer = owner.activity_writer();
+        let mut decoder = CopilotEventDecoder::new(scope, ".".into()).with_turn_owner(owner);
+        let mut output = forge_provider_api::completion::ProviderCompletion {
+            provider_session_id: Some("native".try_into()?),
+            ..Default::default()
+        };
+        let cause = "file/query.rs: declaration projection failed";
+        let start = native("start", "input", "assistant.turn_start", None, json!({"turnId":"0"}));
+        decoder.decode(&start, &mut output, &writer).await?;
+        for (call, body, message, expected) in [
+            ("error-only", None, Some(cause), cause.to_owned()),
+            ("both", Some("partial report"), Some(cause), format!("partial report\n{cause}")),
+            ("duplicate", Some(cause), Some(cause), cause.to_owned()),
+            ("no-reason", None, None, String::new()),
+        ] {
+            let request = json!({"toolCallId":call,"name":"plan_capture_file","arguments":{"path":"file/query.rs"}});
+            decoder.request_tool("native", &request, &writer).await?;
+            let event = native(call, "start", "tool.execution_complete", None, json!({
+                "toolCallId":call, "success":false, "result":{"content":body},
+                "error":{"code":"execution","message":message}
+            }));
+            decoder.decode(&event, &mut output, &writer).await?;
+            let mut text = String::new();
+            let mut failure = None;
+            while let Some(update) = stream.try_next()? {
+                let forge_provider_api::ProviderEvent::Item { event, .. } = update.event else {
+                    continue;
+                };
+                match event {
+                    ItemEvent::Tool { event: ToolItemEvent::Output(update) } => match update {
+                        TextUpdate::Replace(body) => text = body,
+                        TextUpdate::Append(body) => text.push_str(&body),
+                    },
+                    ItemEvent::Completed(ItemCompletion::ToolCall(ToolCompletion {
+                        outcome: ToolOutcome::Failed { diagnostic }, ..
+                    })) => failure = Some(diagnostic),
+                    _ => {}
+                }
+            }
+            assert_eq!(text, expected, "{call}");
+            let diagnostic = failure.expect("the tool must remain failed");
+            assert_eq!(
+                diagnostic.message.as_str().contains("without an error message"),
+                message.is_none(),
+                "{call}",
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

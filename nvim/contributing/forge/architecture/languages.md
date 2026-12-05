@@ -21,6 +21,8 @@ Rust, TypeScript, TSX, JavaScript, and Lua provide source declarations. Rust, Ty
 
 Parse errors disable only the affected declarations, so a recovered C or C++ header still produces excerpts.
 
+Rust plan capture recognizes visible opaque types in `extern` blocks, including Wasm bindings. The bundled grammar treats these declarations as errors. The declaration parser reparses that specific syntax as a type alias and maps its ranges back to the original source. Neither the saved proposal nor its navigation positions include the temporary alias value.
+
 ## Parsers and queries
 
 `forge-diff/Cargo.toml` selects upstream grammar crates at exact Git revisions, and `SyntaxLanguage::grammar` consumes each crate's language entry point. Prefer this path for a new language. WGSL, CUE, and LaTeX keep local parser sources, recorded in `forge-diff/grammar/manifest.json` and compiled by `forge-diff/build.rs`, because their upstream bindings need older Tree-sitter runtimes. The patched PowerShell grammar is a Cargo path patch under `forge/vendor/`.

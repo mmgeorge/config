@@ -16,6 +16,8 @@ Claude registers an `InstructionsLoaded` SDK callback for later native loads. Co
 
 ## Task completion and native outcomes
 
+Copilot can complete a failed tool with an error message but no result body. The adapter retains that message as tool output so the timeline and session-history tools can show the cause. When the provider supplies both output and a separate error, the adapter preserves both. Denials still use the approval path.
+
 Adapters report native facts and collect their resources. Successful task tools do not request interruption: there is no `tool_finished` or task handoff callback. Copilot continues through the assistant's final output and ordinary native completion after `plan_complete`. Native interruption remains `ProviderError::Interrupted`; an explicit host stop carries its separate cancellation, reconfiguration, or shutdown provenance. A pending completion request cannot turn a failed or interrupted native turn into success.
 
 Mediated native permission callbacks consult the invocation's shared mutation seal before evaluation and again after an approval wait. Copilot returns one-operation approvals; Claude's tool callback returns a scoped allow/deny result. Codex may grant native permissions for the remainder of a turn, and provider-owned caches or already-authorized processes can avoid another host callback. The seal therefore is not a filesystem lock. Direct Harness tools and check starts share the seal; final Execute evidence compares snapshots after collection and rejects workspace changes after the phase request. External editors and already-admitted writers remain possible and must be reflected in collected evidence. No adapter abort is used as a fallback.

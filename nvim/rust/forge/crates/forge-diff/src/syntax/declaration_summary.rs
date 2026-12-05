@@ -2,7 +2,7 @@ use super::extract::DeclarationFacts;
 use super::imports::ImportSet;
 use super::{DeclarationCalls, DeclarationOverview, SourceDeclaration};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 /// Declaration tokens and authored behavior grouped by lexical owner.
 #[derive(Default)]
@@ -25,9 +25,7 @@ impl ReviewDeclarationInventory {
     ) -> Option<Self> {
         let language = DeclarationOverview::language(path)?;
         let source = super::declaration::declaration_surrogate(language, overview).ok()?;
-        let mut parser = Parser::new();
-        parser.set_language(&language.grammar()).ok()?;
-        let tree = parser.parse(&source, None)?;
+        let tree = super::plan_surrogate::declaration_tree(language, &source).ok()?;
         let root = tree.root_node();
         if root.has_error() {
             return None;

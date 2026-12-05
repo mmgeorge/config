@@ -4,6 +4,74 @@ use super::extract::DeclarationFacts;
 use super::imports::ImportStatement;
 use super::{SyntaxError, SyntaxLanguage};
 
+/// Parse declarations with byte ranges into the original source, including Rust foreign types.
+pub(super) fn declaration_tree(
+    language: SyntaxLanguage,
+    source: &str,
+) -> Result<tree_sitter::Tree, SyntaxError> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&language.grammar())
+        .map_err(|error| SyntaxError::Query(error.to_string()))?;
+    let tree = parser.parse(source, None).ok_or(SyntaxError::Cancelled)?;
+    if language != SyntaxLanguage::Rust || !tree.root_node().has_error() {
+        return Ok(tree);
+    }
+    // tree-sitter-rust 0.24 parses `pub type T;` in an extern block as ERROR + empty_statement.
+    // Parse that item as a type alias, then remove the stand-in from every source range.
+    let mut insertions = Vec::new();
+    let mut pending = vec![tree.root_node()];
+    while let Some(node) = pending.pop() {
+        let mut cursor = node.walk();
+        if node.is_error()
+            && node.parent().is_some_and(|list| {
+                list.kind() == "declaration_list"
+                    && list
+                        .parent()
+                        .is_some_and(|owner| owner.kind() == "foreign_mod_item")
+            })
+            && node
+                .next_named_sibling()
+                .is_some_and(|end| end.kind() == "empty_statement")
+            && let [visibility, keyword, name] = node.children(&mut cursor).collect::<Vec<_>>()[..]
+            && visibility.kind() == "visibility_modifier"
+            && !visibility.has_error()
+            && keyword.kind() == "type"
+            && name.kind() == "identifier"
+            && !name.is_missing()
+        {
+            insertions.push((name.end_byte(), name.end_position()));
+        } else {
+            pending.extend(node.named_children(&mut cursor).filter(Node::has_error));
+        }
+    }
+    if insertions.is_empty() {
+        return Ok(tree);
+    }
+    const ALIAS: &str = "=()";
+    insertions.sort_unstable_by_key(|&(byte, _)| byte);
+    let mut repaired = String::with_capacity(source.len() + ALIAS.len() * insertions.len());
+    let mut previous = 0;
+    for &(byte, _) in &insertions {
+        repaired.push_str(&source[previous..byte]);
+        repaired.push_str(ALIAS);
+        previous = byte;
+    }
+    repaired.push_str(&source[previous..]);
+    let mut tree = parser.parse(repaired, None).ok_or(SyntaxError::Cancelled)?;
+    for (byte, point) in insertions {
+        tree.edit(&tree_sitter::InputEdit {
+            start_byte: byte,
+            old_end_byte: byte + ALIAS.len(),
+            new_end_byte: byte,
+            start_position: point,
+            old_end_position: tree_sitter::Point::new(point.row, point.column + ALIAS.len()),
+            new_end_position: point,
+        });
+    }
+    Ok(tree)
+}
+
 /// Provide the syntax repairs that run before a complete declaration tree exists.
 pub(super) trait PlanSurrogate: Sync {
     fn signature_source(

@@ -33,6 +33,51 @@ const LUA: &str = concat!(
 );
 
 #[test]
+fn capture_failure_query_source_round_trip() {
+    let path = "file/query.rs";
+    let source = concat!(
+        "#[wasm_bindgen]\nextern \"C\" {\n",
+        "  #[wasm_bindgen(typescript_type = \"(row: number) => boolean\")]\n",
+        "  pub type Evaluator; pub(crate) type Handle;\n}\n",
+        "pub struct Query;\nimpl Query { pub fn new() -> Self { Query } }\n",
+    );
+    let overview = DeclarationOverview::extract(path, source).unwrap();
+    let formatted = DeclarationOverview::format_with_width(path, &overview, 80).unwrap();
+    for declaration in [
+        "pub type Evaluator;",
+        "pub(crate) type Handle;",
+        "pub fn new() -> Self;",
+    ] {
+        assert!(formatted.contains(declaration), "{formatted}");
+    }
+    assert!(!formatted.contains("=()"));
+    DeclarationContract::parse(path, &formatted).unwrap();
+    ReviewDeclarationInventory::parse(path, &formatted, HashMap::new()).unwrap();
+    let index = DeclarationIndex::extract(path, source).unwrap();
+    assert!(!index.incomplete);
+    let handle = index
+        .symbol
+        .iter()
+        .find(|symbol| symbol.name == "Handle")
+        .unwrap();
+    assert_eq!(handle.position.line, 4);
+    assert_eq!(
+        handle.position.column as usize,
+        source.lines().nth(3).unwrap().find("Handle").unwrap()
+    );
+    for invalid in [
+        "pub type Evaluator;",
+        "extern \"C\" { pub type Evaluator }",
+        "extern \"C\" { pub type Evaluator; pub fn broken( ; }",
+    ] {
+        assert!(
+            DeclarationOverview::extract(path, invalid).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn declaration_consumers_match_recordings() {
     let mut output = String::new();
     for (path, source, changed) in [

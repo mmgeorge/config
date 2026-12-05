@@ -72,11 +72,7 @@ impl DeclarationCalls {
         } else {
             source.to_owned()
         };
-        let mut parser = Parser::new();
-        parser
-            .set_language(&language.grammar())
-            .map_err(|error| SyntaxError::Query(error.to_string()))?;
-        let tree = parser.parse(&parsed, None).ok_or(SyntaxError::Cancelled)?;
+        let tree = super::plan_surrogate::declaration_tree(language, &parsed)?;
         if tree.root_node().has_error() {
             return Err(SyntaxError::Query(format!(
                 "invalid call extraction syntax in {path}"

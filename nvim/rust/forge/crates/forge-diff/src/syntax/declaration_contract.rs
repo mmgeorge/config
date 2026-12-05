@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 use super::extract::{DeclarationFacts, attached_row};
 use super::imports::ImportSet;
@@ -36,11 +36,7 @@ impl DeclarationContract {
         let language = DeclarationOverview::language(path)
             .ok_or_else(|| SyntaxError::Language(path.into()))?;
         let source = super::declaration::declaration_surrogate(language, overview)?;
-        let mut parser = Parser::new();
-        parser
-            .set_language(&language.grammar())
-            .map_err(|error| SyntaxError::Query(error.to_string()))?;
-        let tree = parser.parse(&source, None).ok_or(SyntaxError::Cancelled)?;
+        let tree = super::plan_surrogate::declaration_tree(language, &source)?;
         if tree.root_node().has_error() {
             return Err(SyntaxError::Query(format!(
                 "invalid declaration contract in {path}"
