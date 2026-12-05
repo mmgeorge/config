@@ -9,8 +9,33 @@ local visual_window, visual_first, visual_last
 ---@param capture string
 ---@return boolean
 function M.full_width(capture)
-  return capture == "ForgeAddBg" or capture == "ForgeDeleteBg" or capture == "ForgeModifyBg" or capture == "ForgeMarkdownCode"
+  return capture == "ForgeAddBg" or capture == "ForgeDeleteBg" or capture == "ForgeModifyBg"
     or capture == "RenderMarkdownCode" or capture == "ForgeReviewCommentBox" or capture == "ForgeReviewCommentBoxHeader"
+end
+
+local function language_icon(language)
+  if not code_info[language] then
+    local icon, capture
+    local loaded, devicons = pcall(require, "nvim-web-devicons")
+    if loaded then icon, capture = devicons.get_icon_by_filetype(language, { default = true }) end
+    code_info[language] = { icon or "", capture }
+  end
+  return code_info[language]
+end
+
+---Draw a filetype icon before a linked path or after an ordinary fence's language.
+---@param capture string
+---@param priority integer
+---@return vim.api.keyset.set_extmark?
+---@return boolean? before
+function M.code_icon(capture, priority)
+  local linked_language = capture:match("^ForgeMarkdownCodeLinkIcon:(.+)$")
+  local language = linked_language or capture:match("^ForgeMarkdownCodeIcon:(.+)$")
+  if not language then return nil end
+  local icon = language_icon(require("markdown_code").language(language))
+  local text = linked_language and icon[1] .. " " or " " .. icon[1]
+  return { virt_text = { { text, icon[2] or "ForgeMarkdownCodeHeader" } },
+    virt_text_pos = "inline", hl_mode = "combine", priority = priority }, linked_language ~= nil
 end
 
 ---@class ForgeProjectedDecoration
@@ -33,6 +58,10 @@ function M.project_row(decoration, relative, row, length, prefix)
   local finish = continues and (length or 0) or last.column
   if length then finish = math.min(finish, length) end
   if not continues and finish <= column then return nil end
+  local icon, before = M.code_icon(decoration.capture, decoration.priority)
+  if icon then
+    return { column = (before and column or finish) + (prefix or 0), options = icon }
+  end
   return {
     column = full_width and 0 or column + (prefix or 0),
     options = {
@@ -47,14 +76,9 @@ end
 local function overlay_chunks(overlay)
   local language = overlay.capture:match("^RenderMarkdownCodeInfo:(.+)$")
   if not language then return { { overlay.text, overlay.capture } } end
-  if not code_info[language] then
-    local icon, capture = "", "RenderMarkdownCodeInfo"
-    local loaded, devicons = pcall(require, "nvim-web-devicons")
-    if loaded then icon, capture = devicons.get_icon_by_filetype(language, { default = true }) end
-    code_info[language] = { icon or "", capture or "RenderMarkdownCodeInfo" }
-  end
-  return { { code_info[language][1] .. " ", code_info[language][2] },
-    { overlay.text, code_info[language][2] } }
+  local icon = language_icon(language)
+  local capture = icon[2] or "RenderMarkdownCodeInfo"
+  return { { icon[1] .. " ", capture }, { overlay.text, capture } }
 end
 
 local function build(values, first, last)

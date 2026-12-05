@@ -1111,7 +1111,6 @@ impl MarkdownRenderer {
         let mut paragraph_continues_item = false;
         let mut linked_fence = Vec::new();
         let mut fence = None;
-        let mut code_start = None;
         let mut math = Vec::new();
         let (normalized, removed) = normalize_math(source);
         let authored = |offset| offset + removed.partition_point(|&boundary| boundary <= offset);
@@ -1198,9 +1197,9 @@ impl MarkdownRenderer {
                         Tag::Strikethrough => state.capture.push("@markup.strikethrough"),
                         Tag::CodeBlock(kind) => {
                             state.break_row(false)?;
-                            code_start = Some(state.row.len() - 1);
                             let language = match kind {
                                 CodeBlockKind::Fenced(info) => {
+                                    let language = info.split_whitespace().next();
                                     let destination = source_fence_destination(&info);
                                     if let Some((destination, _, _)) = &destination {
                                         let target = link_target(
@@ -1215,17 +1214,46 @@ impl MarkdownRenderer {
                                         });
                                         state.active_link.push(target);
                                     }
-                                    if !info.trim().is_empty() {
+                                    if let Some(language) = language {
+                                        let (header, icon_capture, icon_range) = match &destination
+                                        {
+                                            Some((label, _, _)) => (
+                                                *label,
+                                                "ForgeMarkdownCodeLinkIcon",
+                                                0..label.len(),
+                                            ),
+                                            None => {
+                                                let start = info
+                                                    .find(language)
+                                                    .expect("language is in the info string");
+                                                (
+                                                    info.as_ref(),
+                                                    "ForgeMarkdownCodeIcon",
+                                                    start..start + language.len(),
+                                                )
+                                            }
+                                        };
                                         state.capture.push("ForgeMarkdownCodeHeader");
                                         state.append_span(
-                                            &info,
+                                            header,
                                             Some(SourceExtent::of(
                                                 source,
                                                 source_range.clone(),
-                                                &info,
+                                                header,
                                             )),
                                         )?;
                                         state.capture.pop();
+                                        let row = state.row.len() - 1;
+                                        let start = state.row[row].len() - header.len();
+                                        state.metadata.decoration.push(Decoration {
+                                            range: row_range(
+                                                row,
+                                                start + icon_range.start,
+                                                start + icon_range.end,
+                                            ),
+                                            capture: format!("{icon_capture}:{language}"),
+                                            priority: 110,
+                                        });
                                         state.break_row(false)?;
                                     }
                                     if let Some((_, path, rows)) = destination {
@@ -1237,7 +1265,7 @@ impl MarkdownRenderer {
                                             text: String::new(),
                                         });
                                     }
-                                    info.split_whitespace().next().unwrap_or("").to_owned()
+                                    language.unwrap_or_default().to_owned()
                                 }
                                 CodeBlockKind::Indented => String::new(),
                             };
@@ -1339,24 +1367,6 @@ impl MarkdownRenderer {
                         state.capture.pop();
                         state.code = false;
                         state.break_row(false)?;
-                        if let Some(start) = code_start.take()
-                            && start < state.row.len() - 1
-                        {
-                            state.metadata.decoration.push(Decoration {
-                                range: TextRange {
-                                    start: TextPosition {
-                                        row: start,
-                                        column: 0,
-                                    },
-                                    end: TextPosition {
-                                        row: state.row.len() - 1,
-                                        column: 0,
-                                    },
-                                },
-                                capture: "ForgeMarkdownCode".into(),
-                                priority: 90,
-                            });
-                        }
                     }
                     TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {
                         state.capture.pop();
@@ -2330,6 +2340,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["rust", "lua"]
         );
+        for (code, header) in rendered.code.iter().zip(["src/main.rs#L7-L8", "lua"]) {
+            assert_eq!(
+                rendered.block.text.row(code.row[0].position.row - 1),
+                Some(header)
+            );
+        }
         assert_eq!(rendered.linked_fence[0].source, 6..8);
         assert_eq!(
             rendered.code[0].row[0].position.row,

@@ -6,10 +6,6 @@ local M = {}
 
 function M.setup()
   local palette = require("theme.palette")
-  local function get_bg(name)
-    local hl = vim.api.nvim_get_hl(0, { name = name, link = false })
-    return hl.bg
-  end
 
   local add_bg = "#002800"
   local del_bg = "#200000"
@@ -76,7 +72,6 @@ function M.setup()
   vim.api.nvim_set_hl(0, "ForgeHarnessResponse", { fg = palette.white, bold = true })
   vim.api.nvim_set_hl(0, "ForgeHarnessMessageGuide", { link = "ForgeStatusFold" })
   vim.api.nvim_set_hl(0, "ForgeHarnessLink", { fg = palette.light_blue, underline = true })
-  vim.api.nvim_set_hl(0, "ForgeMarkdownCode", { bg = get_bg("CursorLine") or "#202020" })
   vim.api.nvim_set_hl(0, "ForgeMarkdownCodeHeader", { link = "Comment" })
   vim.api.nvim_set_hl(0, "ForgeHarnessGoal", { fg = palette.green, bold = true })
   vim.api.nvim_set_hl(0, "ForgeHarnessRead", { fg = palette.white, bold = true })

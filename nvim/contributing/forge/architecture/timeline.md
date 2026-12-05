@@ -448,13 +448,17 @@ code's language highlighting across the activation range. The header, omission
 markers, and unverified rows go to the excerpt's starting line. Verified rows
 resolve the captured cursor column after subtracting transcript and Markdown
 padding, so activation lands on the corresponding source character.
+Rust displays the path and line range as the header of a linked fence. Neovim
+draws the filetype icon before the path as inline virtual text. Ordinary fenced
+headers show the language with its icon after it. The icon adds no buffer bytes.
+Code uses the surrounding document background.
 Completed linked fences also enter the existing asynchronous syntax queue.
 The host matches the excerpt against the indicated workspace file and uses
 the Tree-sitter outline to find the smallest containing declaration. It returns
 declaration rows with source highlights and line destinations. The open presentation
 retains results by message and exact closed fence, so appending prose reuses the
 same context. It inserts physical rows inside the Markdown fence before layout.
-Neovim includes them in selections and draws the same border around the whole block.
+Neovim includes them in selections and keeps their syntax highlighting.
 Stored messages and provider history retain the authored excerpt.
 
 `NodeMap` owns the expansion choices, node incarnations, and output sources for one open presentation. `NodeState` travels inside block metadata, so one publication changes text, node state, and visible ranges together. Lua sends `set_expansion`, `load_more`, and `retry_loading` actions with a view sequence and node generation, and every window showing the presentation shares the choice. A newer action supersedes an older one in flight, and a superseded answer does not synchronize the replica, so `set_section` sends nothing when the same transition is already in flight for that node generation. An editor that repeated the expansion before each answer arrived once kept the section collapsed although the host had opened it, until an unrelated session read happened to synchronize the transcript.

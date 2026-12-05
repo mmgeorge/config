@@ -510,8 +510,14 @@ local function install_metadata(session, prepared, replace_all)
         mark[#mark + 1] = vim.api.nvim_buf_set_extmark(session.buffer, session.namespace, first, range.start.column, options)
       end
       for _, decoration in ipairs(row_marks.decoration or {}) do
-        install_range(decoration.range, { hl_group = decoration.capture, hl_eol = decorations.full_width(decoration.capture),
-          priority = decoration.priority })
+        local icon, before = decorations.code_icon(decoration.capture, decoration.priority)
+        if icon then
+          local anchor = before and decoration.range.start or decoration.range["end"]
+          install_range({ start = anchor, ["end"] = anchor }, icon)
+        else
+          install_range(decoration.range, { hl_group = decoration.capture,
+            hl_eol = decorations.full_width(decoration.capture), priority = decoration.priority })
+        end
       end
       for _, conceal in ipairs(row_marks.conceal or {}) do
         install_range(conceal.range, { conceal = conceal.replacement, conceal_lines = conceal.line and "" or nil })
