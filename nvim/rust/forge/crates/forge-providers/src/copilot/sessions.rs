@@ -987,6 +987,11 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
         Ok(())
     }
 
+    /// Temporary owners release their slot permanently after native retirement.
+    pub(super) async fn clear_retired_temporary_slot(&self, key: &ThreadId) {
+        self.slots.lock().await.remove(key);
+    }
+
     /// Join a healthy owner's failure relay before removing its generation registration.
     async fn retire_generation_observer(&self, key: &ThreadId) -> Result<(), ProviderError> {
         let mut generations = self.generations.lock().await;

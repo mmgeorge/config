@@ -116,8 +116,8 @@ pub(crate) struct InheritedModelCatalog {
 }
 
 impl InheritedModelCatalog {
-    /// Read the workspace catalog. An unsupported workspace catalog yields an empty list, which
-    /// leaves the inherited settings for the binding to validate when it opens.
+    /// Read the open binding's catalog or discover models for a failed open. Unsupported
+    /// discovery yields an empty catalog and leaves the inherited settings as saved.
     pub(crate) async fn run(
         self,
     ) -> Result<(InheritedModelSettings, Vec<crate::provider::ProviderModel>)> {

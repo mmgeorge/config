@@ -2104,9 +2104,77 @@ impl ProviderBridge {
         selection: forge_provider_api::ModelSelection,
         history: &str,
     ) -> Result<String, ProviderError> {
+        self.generate_text_with_cancellation(request, purpose, selection, history, None)
+            .await
+    }
+
+    /// Publish a repository draft before collection and scope cancellation to its utility job.
+    pub(crate) async fn generate_text_with_cancellation(
+        &self,
+        request: super::ProviderCatalogRequest,
+        purpose: super::TextGeneration,
+        selection: forge_provider_api::ModelSelection,
+        history: &str,
+        cancellation: Option<tokio_util::sync::CancellationToken>,
+    ) -> Result<String, ProviderError> {
         self.ensure_admission(ProviderOperation::ThreadOpen)?;
-        // Check workflow support before allocating temporary history.
         let manifest = self.capabilities(&request.inspection_owner()?).await;
+        let request = Self::generation_request(
+            &manifest,
+            request.workspace,
+            purpose,
+            selection,
+            purpose.input(history),
+        )?;
+        self.utility
+            .generate(
+                self.native.clone(),
+                self.trace.clone(),
+                self.generation_access(),
+                request,
+                cancellation,
+            )
+            .await
+    }
+
+    /// Prepare a temporary conversation owned by the repository generation runtime.
+    pub(crate) fn prepare_text_generation(
+        &self,
+        workspace: String,
+        purpose: super::TextGeneration,
+        selection: forge_provider_api::ModelSelection,
+    ) -> Result<super::text_generation::PreparedGeneration, ProviderError> {
+        self.ensure_admission(ProviderOperation::ThreadOpen)?;
+        let manifest = forge_provider_api::capability::CapabilityManifest::from_descriptor(
+            self.descriptor().clone(),
+        );
+        let request =
+            Self::generation_request(&manifest, workspace, purpose, selection, String::new())?;
+        self.utility.prepare(
+            self.native.clone(),
+            self.trace.clone(),
+            self.generation_access(),
+            request,
+            true,
+        )
+    }
+
+    fn generation_access(&self) -> forge_provider_api::access::AccessPolicy {
+        self.descriptor
+            .capability
+            .resolve_access(forge_provider_api::access::AccessPolicy {
+                write_access: forge_provider_api::access::WriteScope::Off,
+                ..Default::default()
+            })
+    }
+
+    fn generation_request(
+        manifest: &forge_provider_api::capability::CapabilityManifest,
+        workspace: String,
+        purpose: super::TextGeneration,
+        selection: forge_provider_api::ModelSelection,
+        input: String,
+    ) -> Result<forge_provider_api::TextGenerationRequest, ProviderError> {
         if !manifest.supports(forge_provider_api::capability::CapabilityId::IsolatedGeneration) {
             return Err(forge_provider_api::capability::UnsupportedCapability(
                 forge_provider_api::capability::ProviderFeature::TextGeneration,
@@ -2128,27 +2196,15 @@ impl ProviderBridge {
             )
             .into());
         }
-        self.utility
-            .generate(
-                self.native.clone(),
-                self.trace.clone(),
-                self.descriptor.capability.resolve_access(
-                    forge_provider_api::access::AccessPolicy {
-                        write_access: forge_provider_api::access::WriteScope::Off,
-                        ..Default::default()
-                    },
-                ),
-                forge_provider_api::TextGenerationRequest {
-                    workspace: request.workspace,
-                    model: selection.model.unwrap_or_else(|| "default".to_owned()),
-                    reasoning: selection.reasoning,
-                    service_tier: selection.service_tier,
-                    instructions: purpose.instructions().to_owned(),
-                    input: purpose.input(history),
-                    validator: Arc::new(purpose),
-                },
-            )
-            .await
+        Ok(forge_provider_api::TextGenerationRequest {
+            workspace,
+            model: selection.model.unwrap_or_else(|| "default".to_owned()),
+            reasoning: selection.reasoning,
+            service_tier: selection.service_tier,
+            instructions: purpose.instructions().to_owned(),
+            input,
+            validator: Arc::new(purpose),
+        })
     }
 
     /// Read durable identity already published by open or an ordered binding observation.

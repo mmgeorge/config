@@ -417,7 +417,11 @@ async fn isolated_generation_uses_configured_model_without_a_conversation() -> R
     .await
     .unwrap_err();
     assert!(format!("{error:#}").contains("ServiceTier"));
-    assert!(rejected_calls.lock().await.is_empty());
+    {
+        let calls = rejected_calls.lock().await;
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].input.is_empty(), "unsupported tier reached native input");
+    }
     assert!(rejected_shutdown.load(Ordering::Acquire));
     let cancelled_calls = Arc::new(Mutex::new(Vec::new()));
     let cancelled_shutdown = Arc::new(AtomicBool::new(false));

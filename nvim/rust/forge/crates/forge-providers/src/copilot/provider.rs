@@ -1918,8 +1918,9 @@ impl NativeCallbackRouter for NoopNativeCallbacks {
 /// Own Copilot SDK sessions, callback routers, and normalized event streams.
 #[derive(Clone)]
 pub struct CopilotProvider {
-    /// Read-only catalog and persisted-history operations use a separate client.
+    /// Read-only discovery and dedicated temporary generation share this runtime.
     runtime: Arc<CopilotRuntime>,
+    generation_only: bool,
     binding_runtimes: Arc<Mutex<HashMap<forge_provider_api::ThreadId, Arc<CopilotRuntime>>>>,
     sessions: Arc<CopilotSessions<RetainedResources>>,
     runtime_root: PathBuf,
@@ -1941,6 +1942,7 @@ impl CopilotProvider {
         let trace: Arc<dyn forge_provider_api::trace::ProviderTrace> = Arc::new(NullTrace);
         Ok(Self {
             runtime: Arc::new(CopilotRuntime::new(command)),
+            generation_only: false,
             binding_runtimes: Default::default(),
             sessions: Arc::new(CopilotSessions::new(trace)),
             runtime_root,
@@ -1955,6 +1957,11 @@ impl CopilotProvider {
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             forks: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    pub(crate) fn generation_only(mut self, enabled: bool) -> Self {
+        self.generation_only = enabled;
+        self
     }
 
     async fn binding(
@@ -2002,7 +2009,13 @@ impl CopilotProvider {
         }
         runtimes
             .entry(owner.clone())
-            .or_insert_with(|| Arc::new(self.runtime.cleanup_runtime()))
+            .or_insert_with(|| {
+                if self.generation_only {
+                    self.runtime.clone()
+                } else {
+                    Arc::new(self.runtime.cleanup_runtime())
+                }
+            })
             .clone()
     }
 
@@ -2278,7 +2291,9 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
     ) -> Result<bool, ProviderError> {
         context.check_admission(ProviderOperation::ThreadClose)?;
         let runtime = self.binding_runtimes.lock().await.get(thread).cloned();
-        if let Some(runtime) = &runtime {
+        if let Some(runtime) = &runtime
+            && !self.generation_only
+        {
             runtime.terminate_opening().await?;
         }
         self.operations.open.join_operation(opening).await?;
@@ -2444,6 +2459,23 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
             },
         )
         .await
+    }
+
+    async fn release_temporary_generation(
+        &self,
+        operations: forge_provider_api::provider::TemporaryGenerationOperations,
+    ) -> Result<(), ProviderError> {
+        let records = &self.operations;
+        operations
+            .release(&records.open, &records.models, &records.submit, &records.close)
+            .await?;
+        if let Some(binding) = operations.binding {
+            self.closed_bindings
+                .lock()
+                .expect("closed binding registry is not poisoned")
+                .remove(&binding);
+        }
+        Ok(())
     }
 
     async fn model_list(
@@ -2692,7 +2724,11 @@ impl CopilotProvider {
                 }
             }
             InterruptedResource::Opening { owner, operation } => {
-                let _initialization = self.initialization_lock.lock().await;
+                let _initialization = if self.generation_only {
+                    None
+                } else {
+                    Some(self.initialization_lock.lock().await)
+                };
                 let binding = self.owners.lock().await.get(&owner).cloned();
                 if let Some(binding) = binding {
                     let state = self.bindings.lock().await.get(&binding).cloned();
@@ -2824,6 +2860,7 @@ impl CopilotProvider {
             .lock()
             .await
             .values()
+            .filter(|runtime| !Arc::ptr_eq(runtime, &self.runtime))
             .cloned()
             .collect();
         for runtime in &runtimes {
@@ -2891,10 +2928,17 @@ impl CopilotProvider {
         context: QueryContext,
     ) -> Result<Vec<forge_provider_api::ProviderModel>, ProviderError> {
         super::operation::check()?;
-        let workspace = self
-            .query_workspace(context, ProviderOperation::ModelList)
-            .await?;
-        self.runtime.client(&workspace).await?.models().await
+        match context {
+            QueryContext::Workspace(context) => {
+                self.runtime.client(&context.workspace).await?.models().await
+            }
+            QueryContext::Binding(binding) => {
+                let state = self.binding(&binding, ProviderOperation::ModelList).await?;
+                let client = state.session.read().await.client();
+                client.ensure_healthy()?;
+                client.models().await
+            }
+        }
     }
 
     /// Inspect discovered paths on the exact Copilot session.
@@ -3106,6 +3150,12 @@ impl CopilotProvider {
             .capability
             .validate_access(&request.configuration.access)
             .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Rejected))?;
+        if self.generation_only && !matches!(request.history, SessionHistory::Temporary) {
+            return Err(failure(
+                ProviderOperation::ThreadOpen,
+                ProviderFailureKind::Policy,
+            ));
+        }
         let runtime = self.binding_runtime(&request.thread_id).await;
         self.collect_failed_runtime(&runtime).await?;
         if self.owners.lock().await.contains_key(&request.thread_id) {
@@ -4051,7 +4101,12 @@ impl CopilotProvider {
         }
         if !state.native_retired.load(Ordering::Acquire) {
             match super::operation::wait(self.sessions.retire(&state.owner)).await {
-                Ok(Ok(())) => state.native_retired.store(true, Ordering::Release),
+                Ok(Ok(())) => {
+                    if self.generation_only {
+                        self.sessions.clear_retired_temporary_slot(&state.owner).await;
+                    }
+                    state.native_retired.store(true, Ordering::Release);
+                }
                 Ok(Err(error)) => {
                     failures.push(error.downcast::<ProviderError>().unwrap_or_else(|_| {
                         failure(
@@ -4167,7 +4222,9 @@ impl CopilotProvider {
                 }
             });
         }
-        state.runtime.shutdown().await?;
+        if !self.generation_only {
+            state.runtime.shutdown().await?;
+        }
         state.retained_resources.lock().await.take();
         self.closed_bindings
             .lock()
@@ -4201,15 +4258,28 @@ impl CopilotProvider {
         &self,
         thread: &forge_provider_api::ThreadId,
     ) -> Result<(), ProviderError> {
-        let _initialization = self.initialization_lock.lock().await;
+        let _initialization = if self.generation_only {
+            None
+        } else {
+            Some(self.initialization_lock.lock().await)
+        };
         if self.owners.lock().await.contains_key(thread) {
             return Ok(());
         }
         let runtime = self.binding_runtimes.lock().await.get(thread).cloned();
         if let Some(runtime) = runtime {
-            runtime.terminate_opening().await?;
-            self.collect_failed_runtime(&runtime).await?;
-            runtime.shutdown().await?;
+            if self.generation_only {
+                self.collect_failed_runtime(&runtime).await?;
+                self.sessions.retire(thread).await.map_err(|error| {
+                    super::handle::log_native_failure(ProviderOperation::ThreadClose, error.as_ref());
+                    failure(ProviderOperation::ThreadClose, ProviderFailureKind::Transport)
+                })?;
+                self.sessions.clear_retired_temporary_slot(thread).await;
+            } else {
+                runtime.terminate_opening().await?;
+                self.collect_failed_runtime(&runtime).await?;
+                runtime.shutdown().await?;
+            }
             self.binding_runtimes.lock().await.remove(thread);
         }
         Ok(())
@@ -5151,10 +5221,18 @@ fn prepare_profile(
         profile: Some(profile),
         lease,
     }));
-    profiles
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(slot.clone());
+    {
+        let mut profiles = profiles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        profiles.retain(|slot| {
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .profile
+                .is_some()
+        });
+        profiles.push(slot.clone());
+    }
     let owner = RetainedProfile { slot };
     let prepared = {
         let mut retained = owner

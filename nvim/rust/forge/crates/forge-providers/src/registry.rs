@@ -94,6 +94,22 @@ pub fn create(
     launch: forge_provider_api::ProviderLaunch,
     runtime_root: PathBuf,
 ) -> Result<RegisteredProvider, forge_provider_api::ProviderError> {
+    create_provider(launch, runtime_root, false)
+}
+
+/// Build a dedicated owner that may share a CLI across temporary conversations.
+pub fn create_for_generation(
+    launch: forge_provider_api::ProviderLaunch,
+    runtime_root: PathBuf,
+) -> Result<RegisteredProvider, forge_provider_api::ProviderError> {
+    create_provider(launch, runtime_root, true)
+}
+
+fn create_provider(
+    launch: forge_provider_api::ProviderLaunch,
+    runtime_root: PathBuf,
+    generation_only: bool,
+) -> Result<RegisteredProvider, forge_provider_api::ProviderError> {
     let id = &launch.kind;
     resolve(id).map_err(|_| {
         forge_provider_api::ProviderError::Failure(forge_provider_api::ProviderFailure::new(
@@ -104,14 +120,14 @@ pub fn create(
     let metadata = descriptor(id).expect("resolved identities have metadata");
     let mut test_control = None;
     let provider: Arc<dyn forge_provider_api::provider::Provider> = match id.as_str() {
-        "codex" => Arc::new(crate::codex::provider::CodexProvider::new(
-            launch.command,
-            runtime_root,
-        )?),
-        "copilot" => Arc::new(crate::copilot::provider::CopilotProvider::new(
-            launch.command,
-            runtime_root,
-        )?),
+        "codex" => Arc::new(
+            crate::codex::provider::CodexProvider::new(launch.command, runtime_root)?
+                .generation_only(generation_only),
+        ),
+        "copilot" => Arc::new(
+            crate::copilot::provider::CopilotProvider::new(launch.command, runtime_root)?
+                .generation_only(generation_only),
+        ),
         "claude" => Arc::new(crate::claude::ClaudeProvider::new(
             launch.command,
             runtime_root,

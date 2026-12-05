@@ -38,6 +38,7 @@ pub struct ReceivedMessage {
 
 /// Keep the socket reader alive independently of any RPC or foreground consumer.
 pub struct CodexConnection {
+    pub(super) models: super::rpc::ModelCatalog,
     commands: mpsc::Sender<Command>,
     received: tokio::sync::Mutex<mpsc::UnboundedReceiver<ReceivedMessage>>,
     failure: watch::Receiver<Option<CodexConnectionError>>,
@@ -77,6 +78,7 @@ impl CodexConnection {
             drop(publish);
         });
         Ok(Self {
+            models: Default::default(),
             commands,
             received: tokio::sync::Mutex::new(received),
             failure: failures,

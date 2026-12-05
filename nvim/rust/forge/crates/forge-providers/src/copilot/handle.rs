@@ -204,6 +204,13 @@ impl CopilotClient {
 }
 
 impl CopilotSession {
+    pub(super) fn client(&self) -> CopilotClient {
+        CopilotClient {
+            inner: self.inner.client().clone(),
+            generation: self.generation.clone(),
+        }
+    }
+
     /// Let accepted input proceed while selected MCP servers finish starting.
     ///
     /// Copilot holds a queued turn until its in-flight MCP load settles, which a hung server holds

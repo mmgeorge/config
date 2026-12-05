@@ -108,7 +108,6 @@ impl SessionController {
         if !self.provider_fork_ready.load(Ordering::Acquire) {
             return;
         }
-        self.resolve_inherited_model_settings(sink);
         let mut startup = self.provider_startup.lock().await;
         if let Some(task) = startup.as_ref() {
             if !task.is_finished()
@@ -133,6 +132,7 @@ impl SessionController {
             let Some(controller) = controller.upgrade() else {
                 return;
             };
+            let inherited_model_catalog = controller.broker.lock().await.inherited_model_catalog();
             let initialized = controller
                 .prepare_provider_initialization(provider, Some(sink.clone()))
                 .await;
@@ -140,6 +140,17 @@ impl SessionController {
                 .exchange_owner
                 .initialize_provider(initialized, Some(sink.clone()))
                 .await;
+            // Prefer the opened conversation's catalog. A failed open can still use
+            // workspace discovery to correct inherited settings for a later attempt.
+            if !matches!(
+                &result,
+                Err(
+                    ProviderLifecycleFailure::GenerationChanged
+                        | ProviderLifecycleFailure::ControllerClosed
+                )
+            ) {
+                controller.resolve_inherited_model_settings(&sink, inherited_model_catalog);
+            }
             if let Err(error) = result {
                 if matches!(
                     error,

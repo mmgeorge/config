@@ -34,6 +34,7 @@ mod model_label_test;
 pub(crate) use checkpoint_settlement::FinalCheckpointCommit;
 mod compaction;
 mod configuration;
+pub(crate) use configuration::InheritedModelCatalog;
 pub(crate) use compaction::{CompactionEvidenceError, CompactionProvenance, CompactionResult};
 pub(crate) use configuration::{
     ConfigurationCandidate, ConfigurationCatalogResult, ConfigurationEffect,

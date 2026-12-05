@@ -288,7 +288,7 @@ fn verify_background_failure_logs(
                 assert!(!message.contains("Transport"), "{message}");
             }
             BackgroundFailureProvider::Copilot => {
-                assert!(message.contains("ModelList"), "{message}");
+                assert!(message.contains("ThreadOpen"), "{message}");
             }
         }
         assert!(!message.contains("os error"), "{message}");

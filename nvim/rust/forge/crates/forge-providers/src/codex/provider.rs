@@ -38,6 +38,7 @@ pub struct CodexProvider {
     command: Vec<String>,
     runtime_root: PathBuf,
     runtime: Arc<CodexRuntime>,
+    generation_only: bool,
     bindings: Arc<Mutex<HashMap<BindingId, Arc<CodexBinding>>>>,
     owners: Arc<Mutex<HashMap<forge_provider_api::ThreadId, BindingId>>>,
     catalog: Arc<Mutex<Option<CatalogConnection>>>,
@@ -47,7 +48,7 @@ pub struct CodexProvider {
     closed: Arc<AtomicBool>,
     closed_bindings: Arc<Mutex<std::collections::HashSet<BindingId>>>,
     opening: Arc<Mutex<()>>,
-    operations: Arc<Mutex<Vec<Arc<crate::retained_task::RetainedTask>>>>,
+    operations: Arc<Mutex<Vec<(BindingId, Arc<crate::retained_task::RetainedTask>)>>>,
     pending: Arc<Mutex<HashMap<BindingId, Arc<PendingOpen>>>>,
     preparing: Arc<Mutex<HashMap<forge_provider_api::OperationId, Arc<PreparedProfile>>>>,
     fork_targets: Arc<Mutex<HashMap<forge_provider_api::OperationId, Arc<PendingFork>>>>,
@@ -66,6 +67,7 @@ impl CodexProvider {
         }
         Ok(Self {
             runtime: Arc::new(CodexRuntime::new(command.clone())),
+            generation_only: false,
             command,
             runtime_root,
             bindings: Arc::new(Mutex::new(HashMap::new())),
@@ -84,6 +86,11 @@ impl CodexProvider {
             pending_inputs: Arc::new(crate::pending_input::PendingInputs::new()),
             records: Arc::new(super::operations::Records::new()),
         })
+    }
+
+    pub(crate) fn generation_only(mut self, enabled: bool) -> Self {
+        self.generation_only = enabled;
+        self
     }
 
     /// Initialize catalog discovery independently of any conversation or prompt.
@@ -238,6 +245,12 @@ impl CodexProvider {
             &request.history,
             forge_provider_api::session::SessionHistory::Temporary
         );
+        if self.generation_only && !isolated {
+            return Err(failure(
+                ProviderOperation::ThreadOpen,
+                ProviderFailureKind::Policy,
+            ));
+        }
         if isolated
             && (!request.tools.is_empty()
                 || request.tool_endpoint.is_some()
@@ -281,14 +294,16 @@ impl CodexProvider {
             .map_err(|error| error.into_provider_error(ProviderOperation::ThreadOpen))?;
         let profile_root = profile.path().to_path_buf();
         let resources = CodexResources::new(request.configuration.resources.clone(), profile_root);
-        let runtime = Arc::new(
-            CodexRuntime::new(self.command.clone()).owner_bind(
+        let runtime = if self.generation_only {
+            self.runtime.clone()
+        } else {
+            Arc::new(CodexRuntime::new(self.command.clone()).owner_bind(
                 request
                     .resource_lease
                     .as_ref()
                     .and_then(|lease| lease.process_owner()),
-            ),
-        );
+            ))
+        };
         let pending = Arc::new(PendingOpen {
             operation_id: operation_id.clone(),
             runtime: runtime.clone(),
@@ -856,10 +871,13 @@ impl CodexProvider {
         self.operations
             .lock()
             .await
-            .push(Arc::new(crate::retained_task::RetainedTask::new(
-                ProviderOperation::TurnStart,
-                collector,
-            )));
+            .push((
+                session.binding.id.clone(),
+                Arc::new(crate::retained_task::RetainedTask::new(
+                    ProviderOperation::TurnStart,
+                    collector,
+                )),
+            ));
         started.started().await?;
         dispatched.confirm();
         Ok(InputAcceptance {
@@ -2078,6 +2096,12 @@ impl CodexProvider {
         super::operations::mark_changed();
         let _shutdown = self.shutdown_lock.lock().await;
         let mut errors = Vec::new();
+        if self.generation_only && self.runtime.shutdown().await.is_err() {
+            errors.push(failure(
+                ProviderOperation::Shutdown,
+                ProviderFailureKind::Transport,
+            ));
+        }
         if let Err(error) = self.collect_fork_targets().await {
             errors.push(error);
         }
@@ -2112,7 +2136,7 @@ impl CodexProvider {
             }
         }
         let operations = self.operations.lock().await.clone();
-        for operation in operations {
+        for (_, operation) in operations {
             if let Err(error) = operation.join().await {
                 errors.push(error);
             }
@@ -2211,14 +2235,11 @@ impl CodexProvider {
         let started = std::time::Instant::now();
         tracing::info!(target: "forge::provider", event_name = "provider.startup.started",
             provider = "codex", phase = "model_list");
-        let catalog = rpc
-            .request("model/list", json!({}), ProviderOperation::ModelList)
-            .await;
+        let catalog = rpc.models(ProviderOperation::ModelList).await;
         tracing::info!(target: "forge::provider", event_name = "provider.startup.phase",
             provider = "codex", phase = "model_list", success = catalog.is_ok(),
             elapsed_ms = started.elapsed().as_secs_f64() * 1000.0);
-        let catalog = catalog?;
-        Ok(crate::codex::catalog::parse_model_catalog(&catalog))
+        catalog
     }
 
     /// Read native skill definitions while preserving the existing reader and resource choices.
@@ -2617,11 +2638,20 @@ impl CodexProvider {
         if let Err(error) = collect_retired(&session).await {
             errors.push(error);
         }
+        if self.generation_only {
+            let rpc = session.rpc.lock().await;
+            if let Err(error) =
+                release_temporary_thread(&self.runtime, &rpc, &session.history_id()).await
+            {
+                errors.push(error);
+                return combine_errors(errors);
+            }
+        }
         if let Err(error) = session.rpc.lock().await.close().await {
             errors.push(error);
         }
         *session.observations.write().await = true;
-        if session.runtime.lock().await.shutdown().await.is_err() {
+        if !self.generation_only && session.runtime.lock().await.shutdown().await.is_err() {
             errors.push(failure(
                 ProviderOperation::Shutdown,
                 ProviderFailureKind::Transport,
@@ -2672,6 +2702,9 @@ impl CodexProvider {
     /// `thread_open` starts one app-server per binding, and that binding's subagent threads run
     /// inside it, so ending the process ends every native thread and tool the binding owns.
     async fn terminate_binding(&self, binding: &BindingId) -> Result<(), ProviderError> {
+        if self.generation_only {
+            return self.close_binding(binding).await;
+        }
         let session = match self.bindings.lock().await.get(binding).cloned() {
             Some(session) => session,
             None => return Ok(()),
@@ -2745,13 +2778,21 @@ impl CodexProvider {
         let mut errors = Vec::new();
         for (id, pending) in pending {
             let mut failed = false;
+            if self.generation_only
+                && let Some(history) = pending.history.lock().await.as_ref()
+                && let Some(rpc) = pending.rpc.lock().await.as_ref()
+                && let Err(error) = release_temporary_thread(&self.runtime, rpc, history).await
+            {
+                errors.push(error);
+                continue;
+            }
             if let Some(rpc) = pending.rpc.lock().await.as_ref()
                 && let Err(error) = rpc.close().await
             {
                 errors.push(error);
                 failed = true;
             }
-            if pending.runtime.shutdown().await.is_err() {
+            if !self.generation_only && pending.runtime.shutdown().await.is_err() {
                 errors.push(failure(
                     ProviderOperation::Shutdown,
                     ProviderFailureKind::Transport,
@@ -3273,6 +3314,30 @@ impl Provider for CodexProvider {
                 move |reason| cleanup_provider.operation_interruption(native, target, reason),
             )
             .await
+    }
+
+    async fn release_temporary_generation(
+        &self,
+        operations: forge_provider_api::provider::TemporaryGenerationOperations,
+    ) -> Result<(), ProviderError> {
+        let records = &self.records;
+        operations
+            .release(&records.open, &records.models, &records.submit, &records.close)
+            .await?;
+        if let Some(binding) = operations.binding {
+            let collector = {
+                let mut tasks = self.operations.lock().await;
+                tasks
+                    .iter()
+                    .position(|(id, _)| id == &binding)
+                    .map(|index| tasks.swap_remove(index).1)
+            };
+            if let Some(collector) = collector {
+                collector.join().await?;
+            }
+            self.closed_bindings.lock().await.remove(&binding);
+        }
+        Ok(())
     }
 
     async fn model_list(
@@ -4735,6 +4800,21 @@ fn start_terminal_observer(session: &Arc<CodexBinding>) -> tokio::task::JoinHand
 
 /// Unsubscribe the exact native writer and prove it finished before another runtime resumes its history.
 /// The source's ordered notification reader remains untouched throughout this read-only verification.
+async fn release_temporary_thread(
+    runtime: &CodexRuntime,
+    rpc: &NativeRpc,
+    thread: &forge_provider_api::ProviderSessionId,
+) -> Result<(), ProviderError> {
+    if runtime
+        .owns_connection(rpc)
+        .await
+        .map_err(|_| failure(ProviderOperation::ThreadClose, ProviderFailureKind::Transport))?
+    {
+        release_native_thread_writer(rpc, thread, ProviderOperation::ThreadClose).await?;
+    }
+    Ok(())
+}
+
 async fn release_native_thread_writer(
     rpc: &NativeRpc,
     target: &forge_provider_api::ProviderSessionId,
@@ -6230,8 +6310,7 @@ async fn apply_model_selection(
 ) -> Result<Option<String>, ProviderError> {
     validate_model_selection(selection)?;
     parameters["serviceTier"] = json!(selection.service_tier);
-    let catalog = rpc.request("model/list", json!({}), operation).await?;
-    let models = crate::codex::catalog::parse_model_catalog(&catalog);
+    let models = rpc.models(operation).await?;
     let selected = match selection.model.as_deref() {
         Some(id) => models.iter().find(|model| model.id == id),
         None => models.iter().find(|model| model.is_default),

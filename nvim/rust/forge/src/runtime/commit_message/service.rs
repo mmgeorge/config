@@ -235,6 +235,10 @@ impl GenerationService {
                 "PR generation requires the captured head"
             );
             ensure!(
+                request.input.as_ref().is_some_and(|input| !input.trim().is_empty()),
+                "PR generation input cannot be empty"
+            );
+            ensure!(
                 request.base.is_none() && request.max_bytes.is_none(),
                 "PR generation accepts prepared evidence, not context options"
             );
@@ -252,14 +256,25 @@ impl GenerationService {
             ),
             completed: Arc::clone(&self.completed),
         });
+        if let Some(generation) = request.generation.as_ref() {
+            let purpose = if pull_request {
+                TextGeneration::PullRequestDescription
+            } else {
+                TextGeneration::CommitMessage
+            };
+            harness
+                .prepare_generation(
+                    generation,
+                    &request.workspace,
+                    purpose,
+                    lease.as_ref().map(|lease| lease.request_id),
+                )
+                .await;
+        }
         if pull_request {
             let input = request
                 .input
                 .context("PR generation requires prepared input")?;
-            ensure!(
-                !input.trim().is_empty(),
-                "PR generation input cannot be empty"
-            );
             let context = forge_harness::background::BackgroundContext::read(
                 &self.repository,
                 &request.workspace,

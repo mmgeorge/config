@@ -12,7 +12,11 @@ impl SessionController {
     /// meanwhile wins over the late catalog. Until the catalog answers, the provider binding
     /// validates the inherited values when it opens. A catalog that cannot be read leaves the
     /// values as saved; a saved model the catalog does not offer is reported in the session.
-    pub(super) fn resolve_inherited_model_settings(self: &Arc<Self>, sink: &MessageSender) {
+    pub(super) fn resolve_inherited_model_settings(
+        self: &Arc<Self>,
+        sink: &MessageSender,
+        catalog: Result<crate::broker::InheritedModelCatalog>,
+    ) {
         let mut slot = self
             .inherited_model_resolution
             .lock()
@@ -28,11 +32,6 @@ impl SessionController {
             };
             let session_id = started_controller.observer.session_id().to_owned();
             let started = Instant::now();
-            let catalog = started_controller
-                .broker
-                .lock()
-                .await
-                .inherited_model_catalog();
             // Discovery must not keep a closed session's controller alive.
             drop(started_controller);
             let result = match catalog {

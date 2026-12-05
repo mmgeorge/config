@@ -12,6 +12,35 @@ use crate::{
     *,
 };
 
+/// Private operation identities owned only by one temporary text generation job.
+#[derive(Default)]
+pub struct TemporaryGenerationOperations {
+    pub open: Option<OperationId>,
+    pub models: Option<OperationId>,
+    pub submit: Option<OperationId>,
+    pub close: Option<OperationId>,
+    pub binding: Option<BindingId>,
+}
+
+impl TemporaryGenerationOperations {
+    /// Release each private record after its worker and interruption cleanup join.
+    pub async fn release(
+        &self,
+        open: &retained_operation::Store<SessionRequestIdentity, OpenedSession>,
+        models: &retained_operation::Store<QueryContext, Vec<ProviderModel>>,
+        submit: &retained_operation::Store<(BindingId, PromptRequestIdentity), InputAcceptance>,
+        close: &retained_operation::Store<BindingId, ()>,
+    ) -> Result<(), ProviderError> {
+        let outcomes = tokio::join!(
+            open.release_utility_operation(self.open.as_ref()),
+            models.release_utility_operation(self.models.as_ref()),
+            submit.release_utility_operation(self.submit.as_ref()),
+            close.release_utility_operation(self.close.as_ref()),
+        );
+        outcomes.0.and(outcomes.1).and(outcomes.2).and(outcomes.3)
+    }
+}
+
 /// Own native resources behind exactly scoped provider-neutral operations.
 ///
 /// Harness issues one immutable [`OperationContext`] per retained operation and reuses
@@ -255,6 +284,17 @@ pub trait Provider: Send + Sync + 'static {
     /// phase attempts. Success requires actual native/resource collection, not merely joined wrapper
     /// futures. Retain failures and unfinished ownership when interruption or cleanup cannot complete.
     async fn shutdown(&self, context: OperationContext) -> Result<(), ProviderError>;
+
+    /// Join temporary operation workers and release their exact replay records.
+    ///
+    /// The utility owner calls this once after its final observation. No caller may
+    /// replay these private identities afterward. Native cleanup remains adapter-owned.
+    async fn release_temporary_generation(
+        &self,
+        _operations: TemporaryGenerationOperations,
+    ) -> Result<(), ProviderError> {
+        Ok(())
+    }
 
     /// Read normalized opaque model choices for workspace discovery or the exact existing binding.
     /// Do not write configuration or implicitly open/restart a binding. Unsupported discovery

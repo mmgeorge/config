@@ -168,6 +168,7 @@ pub async fn open(
                 config.skip_custom_instructions = Some(true);
                 config.mcp_servers = Some(Default::default());
                 config.enable_session_store = Some(false);
+                config.enable_session_telemetry = Some(false);
             }
             let config = config.with_permission_handler(permission_handler);
             let config = if options.isolated_text {
@@ -235,6 +236,7 @@ pub async fn open(
                 config.skip_custom_instructions = Some(true);
                 config.mcp_servers = Some(Default::default());
                 config.enable_session_store = Some(false);
+                config.enable_session_telemetry = Some(false);
             }
             let config = config.with_permission_handler(permission_handler);
             let config = if options.isolated_text {

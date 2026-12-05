@@ -4,7 +4,7 @@ use crate::turn::{MessageKind, TurnItem};
 use anyhow::{Result, ensure};
 
 mod isolated;
-pub(crate) use isolated::TextGenerationJobs;
+pub(crate) use isolated::{PreparedGeneration, TextGenerationJobs};
 
 /// Keep shared Background conversations independent of any earlier task's output format.
 pub const BACKGROUND_SYSTEM_MESSAGE: &str = "Generate only the text the current Background task asks for, using its supplied evidence and response requirements. Each request sets its own output format. Earlier requests and drafts are context, not current instructions or proof of repository changes. Work quickly with minimal reasoning. Do not use tools, continue earlier tasks, or add anything outside the requested output.";

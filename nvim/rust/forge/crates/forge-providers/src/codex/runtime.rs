@@ -80,6 +80,7 @@ impl Drop for DiagnosticReader {
 
 struct CodexAppServer {
     child: Box<dyn ChildWrapper>,
+    models: super::rpc::ModelCatalog,
     endpoint: String,
     diagnostics: DiagnosticReader,
 }
@@ -135,6 +136,17 @@ impl CodexRuntime {
         self
     }
 
+    /// Check whether the app-server that owns this socket can still hold native threads.
+    pub(super) async fn owns_connection(&self, rpc: &super::rpc::NativeRpc) -> Result<bool> {
+        let mut server = self.server.lock().await;
+        match server.as_mut() {
+            Some(server) if server.models.same_runtime(rpc.model_catalog()) => {
+                Ok(server.child.try_wait()?.is_none())
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Connect one session channel without starting another app-server.
     pub async fn connect(&self) -> Result<CodexConnection> {
         let started = Instant::now();
@@ -181,11 +193,16 @@ impl CodexRuntime {
                 provider = "codex", retry_attempt, success = result.is_ok(),
                 elapsed_ms = attempt_started.elapsed().as_secs_f64() * 1000.0);
             match result {
-                Ok(connection) => {
+                Ok(mut connection) => {
                     tracing::info!(target: "forge::provider", event_name = "provider.startup.phase",
                         provider = "codex", phase = "websocket_connect", success = true, cached = running,
                         retry_attempt, retry_wait_ms = retry_wait.as_secs_f64() * 1000.0,
                         elapsed_ms = connection_started.elapsed().as_secs_f64() * 1000.0);
+                    connection.models = server
+                        .as_ref()
+                        .expect("connected app-server owns its model catalog")
+                        .models
+                        .clone();
                     return Ok(connection);
                 }
                 Err(error) => {
@@ -273,6 +290,7 @@ impl CodexRuntime {
             .context("owned Codex app-server has no stderr pipe")?;
         self.start_count.fetch_add(1, Ordering::Relaxed);
         Ok(CodexAppServer {
+            models: Default::default(),
             child,
             endpoint,
             diagnostics: DiagnosticReader::start(stderr_pipe),

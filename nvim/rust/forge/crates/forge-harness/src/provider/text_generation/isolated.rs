@@ -14,6 +14,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use tokio::sync::{oneshot, watch};
 use tracing::{Instrument, instrument::WithSubscriber};
 
 type Collection = Shared<BoxFuture<'static, Result<(), ProviderError>>>;
@@ -39,6 +40,81 @@ pub(crate) struct TextGenerationJobs {
     state: Mutex<JobState>,
 }
 
+/// Hold sole input admission while a retained worker prepares a temporary conversation.
+pub(crate) struct PreparedGeneration {
+    input: Option<oneshot::Sender<GenerationInput>>,
+    result: Option<oneshot::Receiver<Result<String, ProviderError>>>,
+    ready: watch::Receiver<bool>,
+    cancellation: api::OperationCancellationSource,
+}
+
+struct GenerationInput {
+    text: String,
+    request_id: Option<u64>,
+    cancellation: Option<tokio_util::sync::CancellationToken>,
+}
+
+impl PreparedGeneration {
+    /// Check whether this worker is still available for a draft.
+    pub(crate) fn available(&self) -> bool {
+        self.input.as_ref().is_some_and(|input| !input.is_closed())
+    }
+
+    /// Observe native open and validation independently of draft delivery.
+    pub(crate) fn readiness(&self) -> watch::Receiver<bool> {
+        self.ready.clone()
+    }
+
+    /// Transfer the sole input and await its result.
+    pub(crate) async fn submit(
+        mut self,
+        input: String,
+        cancellation: Option<tokio_util::sync::CancellationToken>,
+        request_id: Option<u64>,
+    ) -> Result<String, ProviderError> {
+        if cancellation
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+        {
+            return Err(failure(
+                ProviderOperation::TurnStart,
+                ProviderFailureKind::Cancelled,
+            ));
+        }
+        let _ = self
+            .input
+            .take()
+            .expect("sole generation input")
+            .send(GenerationInput {
+                text: input,
+                request_id,
+                cancellation: cancellation.clone(),
+            });
+        let mut result = self.result.take().expect("sole generation result");
+        let result = if let Some(cancellation) = cancellation {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => {
+                    self.cancellation.cancel();
+                    result.await
+                }
+                result = &mut result => result,
+            }
+        } else {
+            result.await
+        };
+        result.map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Runtime))?
+    }
+}
+
+impl Drop for PreparedGeneration {
+    fn drop(&mut self) {
+        if self.input.is_some() {
+            self.cancellation.cancel();
+        }
+    }
+}
+
 impl TextGenerationJobs {
     /// Admit isolated work and await its result without transferring collection ownership.
     pub(crate) async fn generate(
@@ -46,47 +122,103 @@ impl TextGenerationJobs {
         provider: Arc<dyn api::provider::Provider>,
         trace: Arc<dyn api::trace::ProviderTrace>,
         access: api::access::AccessPolicy,
-        request: api::TextGenerationRequest,
+        mut request: api::TextGenerationRequest,
+        request_cancellation: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<String, ProviderError> {
-        let (send, receive) = tokio::sync::oneshot::channel();
+        if request_cancellation
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
         {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.closed {
-                return Err(failure(
-                    ProviderOperation::TurnStart,
-                    ProviderFailureKind::Rejected,
-                ));
-            }
-            state
-                .jobs
-                .retain(|job| !matches!(job.collection.clone().now_or_never(), Some(Ok(()))));
-            let (cancellation, observer) = api::OperationCancellation::channel();
-            let worker = tokio::spawn(
-                async move {
-                    let result = generate(provider, trace, access, request, observer).await;
-                    let _ = send.send(result);
-                }
-                .in_current_span()
-                .with_current_subscriber(),
-            );
-            let collection = async move {
-                worker
-                    .await
-                    .map_err(|_| failure(ProviderOperation::Shutdown, ProviderFailureKind::Runtime))
-            }
-            .boxed()
-            .shared();
-            state.jobs.push(UtilityJob {
-                collection,
-                cancellation,
-            });
+            return Err(failure(
+                ProviderOperation::TurnStart,
+                ProviderFailureKind::Cancelled,
+            ));
         }
-        receive
-            .await
-            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Runtime))?
+        let input = std::mem::take(&mut request.input);
+        self.prepare(
+            provider,
+            trace,
+            access,
+            request,
+            request_cancellation.is_some(),
+        )?
+        .submit(input, request_cancellation, None)
+        .await
+    }
+
+    /// Start opening and validating a temporary conversation without dispatching input.
+    pub(crate) fn prepare(
+        &self,
+        provider: Arc<dyn api::provider::Provider>,
+        trace: Arc<dyn api::trace::ProviderTrace>,
+        access: api::access::AccessPolicy,
+        request: api::TextGenerationRequest,
+        early_delivery: bool,
+    ) -> Result<PreparedGeneration, ProviderError> {
+        let (send, result) = oneshot::channel();
+        let (input, turn) = oneshot::channel();
+        let (ready, readiness) = watch::channel(false);
+        let (cancellation, observer) = api::OperationCancellation::channel();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            return Err(failure(
+                ProviderOperation::TurnStart,
+                ProviderFailureKind::Rejected,
+            ));
+        }
+        state
+            .jobs
+            .retain(|job| !matches!(job.collection.clone().now_or_never(), Some(Ok(()))));
+        let worker = tokio::spawn(
+            async move {
+                let mut send = Some(send);
+                let mut operations = api::provider::TemporaryGenerationOperations::default();
+                let result = generate(
+                    provider.clone(), trace, access, request, observer, &mut operations,
+                    (turn, ready),
+                    |text| {
+                        if early_delivery && let Some(send) = send.take() {
+                            let _ = send.send(Ok(text.to_owned()));
+                        }
+                    },
+                )
+                .await;
+                if let Err(error) = provider.release_temporary_generation(operations).await {
+                    tracing::warn!(target: "forge::provider", event_name = "isolated.generation.release_failed", %error);
+                }
+                if let Some(send) = send {
+                    if let Err(Err(error)) = send.send(result)
+                        && !matches!(error, ProviderError::Cancelled)
+                    {
+                        tracing::debug!(target: "forge::provider", event_name = "isolated.generation.unclaimed_failed", %error);
+                    }
+                } else if let Err(error) = result {
+                    tracing::warn!(target: "forge::provider", event_name = "isolated.generation.cleanup_failed", %error);
+                }
+            }
+            .in_current_span()
+            .with_current_subscriber(),
+        );
+        let collection = async move {
+            worker
+                .await
+                .map_err(|_| failure(ProviderOperation::Shutdown, ProviderFailureKind::Runtime))
+        }
+        .boxed()
+        .shared();
+        state.jobs.push(UtilityJob {
+            collection,
+            cancellation: cancellation.clone(),
+        });
+        Ok(PreparedGeneration {
+            input: Some(input),
+            result: Some(result),
+            ready: readiness,
+            cancellation,
+        })
     }
 
     /// Close utility admission and join every retained worker without holding its state lock.
@@ -265,57 +397,27 @@ async fn generate(
     access: api::access::AccessPolicy,
     request: api::TextGenerationRequest,
     cancellation: api::OperationCancellation,
+    operations: &mut api::provider::TemporaryGenerationOperations,
+    turn: (oneshot::Receiver<GenerationInput>, watch::Sender<bool>),
+    deliver: impl FnOnce(&str) + Send,
 ) -> Result<String, ProviderError> {
-    // Resolve the model before opening temporary history.
-    let catalog_operation = OperationControl::fresh(ProviderOperation::ModelList)?;
-    let models = observe_operation(
-        &catalog_operation,
-        &cancellation,
-        api::ProviderPhase::Observation,
-        api::FailureDisposition::Unchanged,
-        provider.model_list(
-            catalog_operation.context(),
-            api::catalog::QueryContext::Workspace(api::catalog::WorkspaceContext {
-                workspace: request.workspace.clone(),
-            }),
-        ),
-    )
-    .await?;
-    let selected = models.iter().find(|model| {
-        model.id == request.model || (request.model == "default" && model.is_default)
-    });
-    let selected = selected
-        .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected))?;
-    request.service_tier.validate_model(selected).map_err(|_| {
-        forge_provider_api::capability::UnsupportedCapability(
-            forge_provider_api::capability::ProviderFeature::ServiceTier,
-        )
-    })?;
-    let reasoning = match request.reasoning {
-        api::ReasoningSelection::Default => api::ReasoningSelection::Default,
-        api::ReasoningSelection::Lowest => api::generation::lowest_effort(selected)?.map_or(
-            api::ReasoningSelection::Default,
-            api::ReasoningSelection::Level,
-        ),
-        api::ReasoningSelection::Level(level) => {
-            if !selected.reasoning.contains(&level) {
-                return Err(failure(
-                    ProviderOperation::TurnStart,
-                    ProviderFailureKind::Rejected,
-                ));
-            }
-            api::ReasoningSelection::Level(level)
-        }
-    };
+    let started = std::time::Instant::now();
+    if cancellation.is_cancelled() {
+        return Err(failure(
+            ProviderOperation::TurnStart,
+            ProviderFailureKind::Cancelled,
+        ));
+    }
     let model = api::ModelSelection {
-        model: Some(selected.id.clone()),
-        reasoning,
+        model: (request.model != "default").then_some(request.model),
+        reasoning: request.reasoning,
         context_window: None,
         service_tier: request.service_tier,
     };
     let owner = crate::provider::ThreadOwner::root(format!("utility-{}", uuid::Uuid::new_v4()));
     let scope = api::InvocationScope::new(owner.clone(), uuid::Uuid::new_v4().to_string());
     let open_operation = OperationControl::fresh(ProviderOperation::ThreadOpen)?;
+    operations.open = Some(open_operation.context().id().clone());
     let opened = observe_operation(
         &open_operation,
         &cancellation,
@@ -329,7 +431,13 @@ async fn generate(
                 workspace: request.workspace,
                 history: api::SessionHistory::Temporary,
                 configuration: api::SessionConfiguration {
-                    model: model.clone(),
+                    model: api::ModelSelection {
+                        reasoning: match &model.reasoning {
+                            api::ReasoningSelection::Lowest => api::ReasoningSelection::Default,
+                            reasoning => reasoning.clone(),
+                        },
+                        ..model.clone()
+                    },
                     access: access.clone(),
                     approval: api::approval::ApprovalMode::Deny,
                     resources: Default::default(),
@@ -342,11 +450,162 @@ async fn generate(
             },
         ),
     )
-    .await?;
+    .await;
+    let opened = match opened {
+        Ok(opened) => opened,
+        Err(primary) => {
+            let context = open_operation.context();
+            if context.cancellation().is_cancelled() {
+                let cleanup = OperationControl::fresh(ProviderOperation::ThreadClose)?;
+                if let Err(secondary) = provider
+                    .thread_terminate_opening(cleanup.context(), &owner.thread_id(), context.id())
+                    .await
+                {
+                    return Err(ProviderError::Combined {
+                        primary: Box::new(primary),
+                        secondary: vec![secondary],
+                    });
+                }
+            }
+            return Err(primary);
+        }
+    };
 
-    // Install the sole reader before the ordinary input submission can publish.
     let binding = opened.binding.id;
+    operations.binding = Some(binding.clone());
     let mut events = opened.events;
+    let result = async {
+        let catalog_operation = OperationControl::fresh(ProviderOperation::ModelList)?;
+        operations.models = Some(catalog_operation.context().id().clone());
+        let model = resolve_model(
+            provider.as_ref(),
+            &catalog_operation,
+            &cancellation,
+            &binding,
+            model,
+        )
+        .await?;
+        let (input, ready) = turn;
+        tracing::info!(target: "forge::provider", event_name = "isolated.generation.prepared",
+            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0);
+        ready.send_replace(true);
+        let input = wait_for_input(input, &cancellation, &binding, &mut events).await?;
+        let submit_operation = OperationControl::fresh(ProviderOperation::TurnStart)?;
+        operations.submit = Some(submit_operation.context().id().clone());
+        let work = observe_operation(
+            &submit_operation,
+            &cancellation,
+            api::ProviderPhase::Observation,
+            api::FailureDisposition::Uncertain,
+            invoke(
+                provider.as_ref(),
+                &submit_operation,
+                &binding,
+                &mut events,
+                scope,
+                api::InvocationConfiguration {
+                    model,
+                    access,
+                    approval: api::approval::ApprovalMode::Deny,
+                },
+                input.text,
+                request.validator.as_ref(),
+            ),
+        )
+        .instrument(tracing::info_span!("isolated.generation.claim", request_id = input.request_id));
+        let result = if let Some(cancelled) = input.cancellation {
+            tokio::pin!(work);
+            tokio::select! {
+                biased;
+                _ = cancelled.cancelled() => {
+                    submit_operation.cancel();
+                    work.await
+                }
+                result = &mut work => result,
+            }
+        } else {
+            work.await
+        };
+        if result.is_err() {
+            submit_operation.cancel();
+        }
+        result
+    }
+    .await;
+    if let Ok(text) = &result {
+        deliver(text);
+    }
+
+    // The retained worker collects the binding even when its spare is dropped unused.
+    let close_operation = OperationControl::fresh(ProviderOperation::ThreadClose)?;
+    operations.close = Some(close_operation.context().id().clone());
+    let closed = close(provider.as_ref(), &close_operation, &binding, &mut events).await;
+    match (result, closed) {
+        (Ok(text), Ok(())) => Ok(text),
+        (Err(primary), Err(secondary)) => Err(ProviderError::Combined {
+            primary: Box::new(primary),
+            secondary: vec![secondary],
+        }),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+    }
+}
+
+async fn wait_for_input(
+    mut input: oneshot::Receiver<GenerationInput>,
+    cancellation: &api::OperationCancellation,
+    binding: &api::BindingId,
+    events: &mut api::ProviderEventStream,
+) -> Result<GenerationInput, ProviderError> {
+    loop {
+        let envelope = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(ProviderError::Cancelled),
+            input = &mut input => return input.map_err(|_| ProviderError::Cancelled),
+            event = events.recv() => event?,
+        };
+        let Some(envelope) = envelope else {
+            return Err(failure(
+                ProviderOperation::TurnStart,
+                ProviderFailureKind::Transport,
+            ));
+        };
+        if &envelope.binding_id != binding {
+            return Err(failure(
+                ProviderOperation::TurnStart,
+                ProviderFailureKind::WrongInvocation,
+            ));
+        }
+        match envelope.event {
+            api::ProviderEvent::Provider {
+                event: api::ProviderConnectionEvent::Unavailable(unavailable),
+            } => return Err(unavailable.failure.into()),
+            api::ProviderEvent::Thread {
+                event: api::ThreadEvent::Error { error },
+                ..
+            } => return Err(error.into()),
+            api::ProviderEvent::Turn { .. }
+            | api::ProviderEvent::Item { .. }
+            | api::ProviderEvent::Agent { .. } => {
+                return Err(failure(
+                    ProviderOperation::TurnStart,
+                    ProviderFailureKind::WrongInvocation,
+                ));
+            }
+            api::ProviderEvent::Provider { .. } | api::ProviderEvent::Thread { .. } => {}
+        }
+    }
+}
+
+async fn invoke(
+    provider: &dyn api::provider::Provider,
+    operation: &OperationControl,
+    binding: &api::BindingId,
+    events: &mut api::events::ProviderEventStream,
+    scope: api::InvocationScope,
+    configuration: api::InvocationConfiguration,
+    input: String,
+    validator: &dyn api::TextValidator,
+) -> Result<String, ProviderError> {
     let submission_id = api::SubmissionId::try_from(uuid::Uuid::new_v4().to_string())
         .expect("a UUID is a nonempty submission identity");
     let attempt_id = api::DeliveryAttemptId::new(uuid::Uuid::new_v4().to_string())
@@ -371,11 +630,7 @@ async fn generate(
 
         scope: scope.clone(),
         execution: api::ExecutionMode::Default,
-        configuration: api::InvocationConfiguration {
-            model,
-            access,
-            approval: api::approval::ApprovalMode::Deny,
-        },
+        configuration,
         tools: Vec::new(),
         tool_endpoint: None,
         resource_lease: None,
@@ -383,7 +638,7 @@ async fn generate(
         attempt_id: attempt_id.clone(),
         // Isolated generation is outside the `<forge>` protocol: its input is plain text.
         input: api::forge::TurnInput::new(api::forge::TurnKind::Background {
-            input: api::PromptInput::Text(request.input),
+            input: api::PromptInput::Text(input),
         }),
         dispatch,
         recovered_inputs: Vec::new(),
@@ -395,42 +650,76 @@ async fn generate(
         turn_control: callbacks.clone(),
         host_effects: callbacks,
     };
-    let submit_operation = OperationControl::fresh(ProviderOperation::TurnStart)?;
-    let result = observe_operation(
-        &submit_operation,
-        &cancellation,
+    let (accepted, text) = tokio::try_join!(
+        provider.turn_start(operation.context(), binding, prompt),
+        collect(events, binding, &scope, &submission_id, &attempt_id)
+    )?;
+    if accepted.submission_id != submission_id {
+        return Err(failure(
+            ProviderOperation::TurnStart,
+            ProviderFailureKind::Protocol,
+        ));
+    }
+    validator.validate(&text)
+}
+
+/// Resolve isolated generation against the catalog of the session that will run the turn.
+async fn resolve_model(
+    provider: &dyn api::provider::Provider,
+    catalog_operation: &OperationControl,
+    cancellation: &api::OperationCancellation,
+    binding: &api::BindingId,
+    requested: api::ModelSelection,
+) -> Result<api::ModelSelection, ProviderError> {
+    let models = observe_operation(
+        catalog_operation,
+        cancellation,
         api::ProviderPhase::Observation,
-        api::FailureDisposition::Uncertain,
-        async {
-            let (accepted, text) = tokio::try_join!(
-                provider.turn_start(submit_operation.context(), &binding, prompt),
-                collect(&mut events, &binding, &scope, &submission_id, &attempt_id)
-            )?;
-            if accepted.submission_id != submission_id {
+        api::FailureDisposition::Unchanged,
+        provider.model_list(
+            catalog_operation.context(),
+            api::catalog::QueryContext::Binding(binding.clone()),
+        ),
+    )
+    .await?;
+    let selected = models.iter().find(|model| {
+        requested
+            .model
+            .as_ref()
+            .map_or(model.is_default, |id| model.id == *id)
+    });
+    let selected = selected
+        .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected))?;
+    requested
+        .service_tier
+        .validate_model(selected)
+        .map_err(|_| {
+            forge_provider_api::capability::UnsupportedCapability(
+                forge_provider_api::capability::ProviderFeature::ServiceTier,
+            )
+        })?;
+    let reasoning = match requested.reasoning {
+        api::ReasoningSelection::Default => api::ReasoningSelection::Default,
+        api::ReasoningSelection::Lowest => api::generation::lowest_effort(selected)?.map_or(
+            api::ReasoningSelection::Default,
+            api::ReasoningSelection::Level,
+        ),
+        api::ReasoningSelection::Level(level) => {
+            if !selected.reasoning.contains(&level) {
                 return Err(failure(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::Protocol,
+                    ProviderFailureKind::Rejected,
                 ));
             }
-            request.validator.validate(&text)
-        },
-    )
-    .await;
-    if result.is_err() {
-        submit_operation.cancel();
-    }
-
-    // Closing revokes callbacks and collects even after validation or explicit cancellation.
-    let close_operation = OperationControl::fresh(ProviderOperation::ThreadClose)?;
-    let closed = close(provider.as_ref(), &close_operation, &binding, &mut events).await;
-    match (result, closed) {
-        (Ok(text), Ok(())) => Ok(text),
-        (Err(primary), Err(secondary)) => Err(ProviderError::Combined {
-            primary: Box::new(primary),
-            secondary: vec![secondary],
-        }),
-        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-    }
+            api::ReasoningSelection::Level(level)
+        }
+    };
+    Ok(api::ModelSelection {
+        model: Some(selected.id.clone()),
+        reasoning,
+        context_window: None,
+        service_tier: requested.service_tier,
+    })
 }
 
 /// Observe the operation policy and explicit utility shutdown without imposing a generation deadline.
@@ -905,6 +1194,7 @@ mod tests {
                             ..Default::default()
                         },
                         input,
+                        None,
                     )
                     .await
             });
@@ -926,6 +1216,126 @@ mod tests {
             assert_eq!(validated.load(Ordering::Acquire), 1);
             assert_eq!(closed.load(Ordering::Acquire), 1);
         }
+        Ok(())
+    }
+
+    /// Deliver consecutive repository drafts while the first native close still owns its session.
+    #[tokio::test]
+    async fn isolated_generation_delivers_drafts_before_cleanup() -> anyhow::Result<()> {
+        let descriptor = forge_providers::registry::descriptor(
+            &forge_providers::registry::nonselectable_id().expect("fixture identity"),
+        )?;
+        let native = EventFixtureProvider::new(descriptor, |request, sink, start, _| async move {
+            finish(&request, &sink, &start, false).await
+        })
+        .with_models(models());
+        let closing = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let closed = Arc::new(AtomicUsize::new(0));
+        native.with_session_close({
+            let closing = closing.clone();
+            let release = release.clone();
+            let closed = closed.clone();
+            move |_| {
+                let closing = closing.clone();
+                let release = release.clone();
+                let closed = closed.clone();
+                async move {
+                    if closed.fetch_add(1, Ordering::AcqRel) == 0 {
+                        closing.notify_one();
+                        release.notified().await;
+                    }
+                    Ok(())
+                }
+            }
+        });
+        let jobs = TextGenerationJobs::default();
+        let access = api::access::AccessPolicy {
+            write_access: api::access::WriteScope::Off,
+            ..Default::default()
+        };
+        let validated = Arc::new(AtomicUsize::new(0));
+        let first = jobs
+            .generate(
+                native.clone(),
+                Arc::new(Trace),
+                access.clone(),
+                request(validated.clone(), false),
+                Some(tokio_util::sync::CancellationToken::new()),
+            )
+            .await?;
+        closing.notified().await;
+        let second = jobs
+            .generate(
+                native,
+                Arc::new(Trace),
+                access,
+                request(validated.clone(), false),
+                Some(tokio_util::sync::CancellationToken::new()),
+            )
+            .await?;
+        assert_eq!(first, second);
+        assert_eq!(validated.load(Ordering::Acquire), 2);
+        release.notify_one();
+        jobs.shutdown().await?;
+        assert_eq!(closed.load(Ordering::Acquire), 2);
+        Ok(())
+    }
+
+    /// Hold opened conversations without sending input and collect unused preparations.
+    #[tokio::test]
+    async fn isolated_generation_prepares_without_sending_input() -> anyhow::Result<()> {
+        let descriptor = forge_providers::registry::descriptor(
+            &forge_providers::registry::nonselectable_id().expect("fixture identity"),
+        )?;
+        let submitted = Arc::new(AtomicUsize::new(0));
+        let native = EventFixtureProvider::new(descriptor, {
+            let submitted = submitted.clone();
+            move |request, sink, start, _| {
+                let submitted = submitted.clone();
+                async move {
+                    submitted.fetch_add(1, Ordering::AcqRel);
+                    finish(&request, &sink, &start, false).await
+                }
+            }
+        })
+        .with_models(models());
+        let closed = Arc::new(AtomicUsize::new(0));
+        native.with_session_close({
+            let closed = closed.clone();
+            move |_| {
+                let closed = closed.clone();
+                async move {
+                    closed.fetch_add(1, Ordering::AcqRel);
+                    Ok(())
+                }
+            }
+        });
+
+        let jobs = TextGenerationJobs::default();
+        let validated = Arc::new(AtomicUsize::new(0));
+        let open = || {
+            jobs.prepare(
+                native.clone(),
+                Arc::new(Trace),
+                api::access::AccessPolicy {
+                    write_access: api::access::WriteScope::Off,
+                    ..Default::default()
+                },
+                request(validated.clone(), false),
+                true,
+            )
+        };
+        let draft = open()?;
+        let spare = open()?;
+        draft.readiness().wait_for(|ready| *ready).await?;
+        spare.readiness().wait_for(|ready| *ready).await?;
+        assert_eq!(submitted.load(Ordering::Acquire), 0);
+        draft.submit("example diff".into(), None, None).await?;
+        assert_eq!(submitted.load(Ordering::Acquire), 1);
+        drop(spare);
+        jobs.shutdown().await?;
+        assert_eq!(closed.load(Ordering::Acquire), 2);
         Ok(())
     }
 
@@ -962,6 +1372,7 @@ mod tests {
                     ..Default::default()
                 },
                 request(validated.clone(), true),
+                None,
             )
             .await
             .expect_err("validation and cleanup both fail");
@@ -1031,6 +1442,7 @@ mod tests {
                         ..Default::default()
                     },
                     input,
+                    None,
                 )
                 .await
         });

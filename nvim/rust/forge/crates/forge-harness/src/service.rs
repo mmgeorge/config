@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -39,6 +38,7 @@ mod cancellation;
 mod check_completion;
 mod command;
 mod compaction;
+mod generation;
 mod inherited_model_settings;
 mod input_delivery;
 #[cfg(test)]
@@ -129,11 +129,25 @@ pub struct HarnessService {
     registry: Mutex<Option<Arc<SessionControllerRegistry>>>,
     /// Independent owner for non-interactive persistent conversations.
     pub background: Arc<crate::background::BackgroundManager>,
+    generation: generation::GenerationRuntimes,
     accepting: AtomicBool,
     activity: RwLock<()>,
 }
 
 impl HarnessService {
+    /// Prepare a repository generation spare while the caller collects its evidence.
+    pub async fn prepare_generation(
+        &self,
+        config: &TextGenerationConfig,
+        workspace: &str,
+        purpose: crate::provider::TextGeneration,
+        request_id: Option<u64>,
+    ) {
+        if let Ok(_activity) = self.admit().await {
+            let _ = self.generation.prepare(config, workspace, purpose, request_id).await;
+        }
+    }
+
     /// Generate isolated text from provider settings without resolving a conversation controller.
     pub async fn generate_text(
         &self,
@@ -145,91 +159,9 @@ impl HarnessService {
         request_id: Option<u64>,
     ) -> Result<String> {
         let _activity = self.admit().await?;
-        let model = config.model;
-        ensure!(
-            !model.is_empty() && model.len() <= 256,
-            "invalid generation model identity"
-        );
-        let temporary = tempfile::tempdir()?;
-        let permission_store = crate::permissions::store::PermissionStore::load(
-            temporary.path().join("permissions.json"),
-            workspace,
-        )?;
-        let permission = Arc::new(crate::provider::approval::PermissionCoordinator::new(
-            Arc::new(std::sync::RwLock::new(permission_store)),
-        ));
-        let trace = Arc::new(crate::trace::TraceStore::open(&config.data_root)?);
-        use tracing::{Instrument, instrument::WithSubscriber};
-        let dispatch = trace.dispatch();
-        let generation_id = format!("generation-{}", uuid::Uuid::new_v4());
-        let span = tracing::dispatcher::with_default(&dispatch, || {
-            tracing::info_span!(
-                "isolated.generation",
-                request_id,
-                process_id = std::process::id(),
-                session_id = generation_id.as_str(),
-                method = "repository.generation",
-                provider = config.provider.kind.as_str()
-            )
-        });
-        let generation = async {
-        let provider =
-            crate::provider::build(config.provider, permission, trace.clone(), config.data_root)?;
-        let request = crate::provider::ProviderCatalogRequest {
-            execution_owner: None,
-            harness_session_id: generation_id.clone(),
-            workspace: workspace.to_owned(),
-            access: provider
-                .descriptor()
-                .capability
-                .resolve_access(crate::session::AccessPolicy {
-                    write_access: crate::session::WriteScope::Off,
-                    ..Default::default()
-                }),
-            approval_mode: crate::session::ApprovalMode::Ask,
-            provider_session_id: None,
-        };
-        let generation = generate_isolated_text(
-            provider.as_ref(),
-            request,
-            purpose,
-            forge_provider_api::ModelSelection {
-                model: Some(model),
-                reasoning: config.reasoning_effort.map_or(
-                    forge_provider_api::ReasoningSelection::Default,
-                    forge_provider_api::ReasoningSelection::Level,
-                ),
-                service_tier: config.service_tier,
-                ..Default::default()
-            },
-            input,
-            cancellation,
-        )
-        .await;
-        drop(provider);
-        if let Err(error) = &generation {
-            tracing::error!(target: "forge::provider", event_name = "isolated.generation.failed", error = %format_args!("{error:#}"));
-        }
-        generation
-        }.instrument(span).with_subscriber(dispatch).await;
-        let collected = tokio::task::spawn_blocking(move || trace.close()).await;
-        // Diagnostic collection cannot change an already established model result.
-        match collected {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "Forge Harness isolated trace collection failed: {error}"
-                );
-            }
-            Err(error) => {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "Forge Harness isolated trace collector failed: {error}"
-                );
-            }
-        }
-        generation
+        self.generation
+            .generate(&config, workspace, purpose, input, cancellation, request_id)
+            .await
     }
 
     pub async fn saved_diff(
@@ -592,6 +524,7 @@ impl HarnessService {
             diff,
             syntax,
             registry: Mutex::new(None),
+            generation: Default::default(),
             accepting: AtomicBool::new(true),
             activity: RwLock::new(()),
         }
@@ -1105,20 +1038,32 @@ impl HarnessService {
     /// session owners, provider runtimes, and leases.
     pub async fn shutdown(&self, deadline: Duration) -> Result<()> {
         self.accepting.store(false, Ordering::Release);
-        let (background, sessions) = tokio::join!(
+        let (background, sessions, generation) = tokio::join!(
             async {
                 tokio::time::timeout(deadline, self.background.shutdown())
                     .await
                     .context("Background shutdown timed out")?
             },
             self.shutdown_sessions(deadline),
+            async {
+                tokio::time::timeout(deadline, self.generation.shutdown())
+                    .await
+                    .context("Repository generation shutdown timed out")?
+            },
         );
-        match (background, sessions) {
+        let result = match (background, sessions) {
             (Ok(()), sessions) => sessions,
             (Err(background), Ok(())) => Err(background),
             (Err(background), Err(sessions)) => {
                 Err(sessions.context(format!("Background shutdown also failed: {background:#}")))
             }
+        };
+        match (result, generation) {
+            (Ok(()), generation) => generation,
+            (Err(error), Ok(())) => Err(error),
+            (Err(error), Err(generation)) => Err(error.context(format!(
+                "Repository generation shutdown also failed: {generation:#}"
+            ))),
         }
     }
 
@@ -2593,6 +2538,7 @@ fn spawn_provider_fork(
     });
 }
 
+#[cfg(test)]
 async fn generate_isolated_text(
     provider: &crate::provider::Provider,
     request: crate::provider::ProviderCatalogRequest,
@@ -2602,16 +2548,9 @@ async fn generate_isolated_text(
     cancellation: crate::background::CancellationToken,
 ) -> Result<String> {
     let provider_label = &provider.descriptor().label;
-    let result = tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => Err(crate::provider::ProviderError::Failure(
-            forge_provider_api::ProviderFailure::new(
-                forge_provider_api::ProviderOperation::TurnStart,
-                forge_provider_api::ProviderFailureKind::Cancelled).at_phase(
-                    forge_provider_api::ProviderPhase::Interruption,
-                    forge_provider_api::FailureDisposition::Uncertain))),
-        result = provider.generate_text(request, purpose, selection, input) => result,
-    };
+    let result = provider
+        .generate_text_with_cancellation(request, purpose, selection, input, Some(cancellation))
+        .await;
     let cleanup = match tokio::time::timeout(Duration::from_secs(8), provider.shutdown()).await {
         Ok(result) => result,
         Err(source) => Err(crate::provider::lifecycle_error::classify_source(

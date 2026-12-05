@@ -2136,6 +2136,17 @@ impl forge_provider_api::provider::Provider for AcpProvider {
             .await
     }
 
+    async fn release_temporary_generation(
+        &self,
+        operations: forge_provider_api::provider::TemporaryGenerationOperations,
+    ) -> Result<(), ProviderError> {
+        let records = &self.operations;
+        operations
+            .release(&records.open, &records.models, &records.submit, &records.close)
+            .await?;
+        Ok(())
+    }
+
     async fn model_list(
         &self,
         context: OperationContext,

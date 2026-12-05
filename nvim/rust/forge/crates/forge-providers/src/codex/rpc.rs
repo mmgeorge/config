@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, OnceCell, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 /// Distinguish a runtime that lacks a request method from every answered reply.
@@ -73,6 +73,22 @@ impl std::ops::Deref for RpcGuard {
 }
 
 type RpcWaiters = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, ProviderError>>>>>;
+
+/// Share one successful model catalog among sockets attached to the same app-server.
+#[derive(Clone)]
+pub(super) struct ModelCatalog(watch::Sender<Arc<OnceCell<Vec<forge_provider_api::ProviderModel>>>>);
+
+impl Default for ModelCatalog {
+    fn default() -> Self {
+        Self(watch::channel(Arc::new(OnceCell::new())).0)
+    }
+}
+
+impl ModelCatalog {
+    pub(super) fn same_runtime(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
+    }
+}
 
 /// Keep startup observations scoped to their thread and the dispatcher that received them.
 pub(super) type McpStatuses = HashMap<
@@ -142,6 +158,7 @@ pub(super) struct PendingRequest {
 /// Own request correlation and continuously dispatch replies away from session notifications.
 pub(super) struct NativeRpc {
     mcp: Arc<Mutex<HashMap<String, Arc<McpStatuses>>>>,
+    models: ModelCatalog,
     connection: Arc<CodexConnection>,
     next_id: AtomicU64,
     waiters: RpcWaiters,
@@ -156,8 +173,13 @@ pub(super) struct NativeRpc {
 }
 
 impl NativeRpc {
+    pub(super) fn model_catalog(&self) -> &ModelCatalog {
+        &self.models
+    }
+
     /// Create a response dispatcher that keeps native request waiters independent of its reader.
     pub(super) fn new(connection: CodexConnection) -> Self {
+        let models = connection.models.clone();
         let connection = Arc::new(connection);
         let waiters = Arc::new(Mutex::new(HashMap::<
             u64,
@@ -172,6 +194,7 @@ impl NativeRpc {
         let thread_updates = closed_threads.clone();
         let mcp = Arc::new(Mutex::new(HashMap::new()));
         let mcp_updates = mcp.clone();
+        let model_updates = models.clone();
         let reader = tokio::spawn(async move {
             loop {
                 let received = match reader_connection.receive().await {
@@ -225,6 +248,9 @@ impl NativeRpc {
                 if terminal_inventory_changed(value) {
                     terminal_updates.send_replace(());
                 }
+                if value["method"] == "account/updated" {
+                    model_updates.0.send_replace(Arc::new(OnceCell::new()));
+                }
                 if value["method"] == "mcpServer/startupStatus/updated" {
                     if let Ok(update) =
                         serde_json::from_value::<McpStartup>(value["params"].clone())
@@ -250,6 +276,7 @@ impl NativeRpc {
         });
         Self {
             mcp,
+            models,
             connection,
             next_id: AtomicU64::new(0),
             waiters,
@@ -259,6 +286,25 @@ impl NativeRpc {
             reader: Mutex::new(Some(reader)),
             terminal_changes,
             closed_threads,
+        }
+    }
+
+    /// Share a successful catalog read until the app-server or authenticated account changes.
+    pub(super) async fn models(
+        &self,
+        operation: ProviderOperation,
+    ) -> Result<Vec<forge_provider_api::ProviderModel>, ProviderError> {
+        loop {
+            let catalog = self.models.0.borrow().clone();
+            let models = catalog
+                .get_or_try_init(|| async {
+                    let response = self.request("model/list", json!({}), operation).await?;
+                    Ok::<_, ProviderError>(super::catalog::parse_model_catalog(&response))
+                })
+                .await?;
+            if Arc::ptr_eq(&catalog, &self.models.0.borrow()) {
+                return Ok(models.clone());
+            }
         }
     }
 

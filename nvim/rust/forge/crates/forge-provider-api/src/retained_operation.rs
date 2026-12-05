@@ -192,6 +192,28 @@ where
         }
     }
 
+    /// Release a private utility operation after its sole owner gives up replay authority.
+    pub async fn release_utility_operation(
+        &self,
+        id: Option<&OperationId>,
+    ) -> Result<(), ProviderError> {
+        let Some(id) = id else { return Ok(()) };
+        self.join_operation(id).await?;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.records.remove(id).is_some() {
+            self.identities
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .operations
+                .remove(id);
+        }
+        Ok(())
+    }
+
     /// Join retained workers while excluding the shutdown operation which owns this await.
     /// As with join_all, success proves future ownership was joined, not native resource release;
     /// historical operation failures remain accessible through their exact recorded outcomes.
